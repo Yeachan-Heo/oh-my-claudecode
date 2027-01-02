@@ -186,6 +186,17 @@ describe('omc memory import --from mem0|supermemory', () => {
     expect(await readAllPages(other)).toHaveLength(0);
   });
 
+  it('refuses a Mem0 import when only the --project directory sets disableExternalLLM, not the process checkout', async () => {
+    const other = realpathSync.native(tempDir('omc-provider-other-'));
+    writeText(join(other, '.claude', 'omc.jsonc'), '{"security":{"disableExternalLLM":true}}');
+    const fake = await startFake(mem0Handler());
+    fakes.push(fake);
+    expect(await memoryImportFromCommand('mem0', { project: other, sourceAccount: 'a', user: 'user1', baseUrl: fake.baseUrl, env: key })).toBe(1);
+    expect(errored.join('\n')).toContain('import from mem0 is refused: security.disableExternalLLM is set');
+    expect(fake.requests).toHaveLength(0);
+    expect(await readAllPages(other)).toHaveLength(0);
+  });
+
   it('keeps records with the same ID from two accounts apart', async () => {
     const same = (req: IncomingMessage, res: ServerResponse) => {
       res.setHeader('content-type', 'application/json');

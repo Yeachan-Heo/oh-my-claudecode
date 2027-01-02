@@ -36,11 +36,12 @@ export const TEXT_ENV: readonly string[] = [
   'OMC_PANEL_WRAPPER_OWNS_RE',
 ];
 
+/** Certificate-authority variables. recover never reads them from settings.json, so its unit always carries the shell value. */
+const CA_ENV: readonly string[] = ['NODE_EXTRA_CA_CERTS', 'SSL_CERT_FILE', 'SSL_CERT_DIR'];
+
 /** System variables the services copy from the shell. Most of them settings.json may also set, and then it wins. */
 export const SYSTEM_ENV: readonly string[] = [
-  'NODE_EXTRA_CA_CERTS',
-  'SSL_CERT_FILE',
-  'SSL_CERT_DIR',
+  ...CA_ENV,
   'XDG_CONFIG_HOME',
   'XDG_STATE_HOME',
   'XDG_DATA_HOME',
@@ -55,9 +56,11 @@ export const SYSTEM_ENV: readonly string[] = [
 const PROXY_ENV: readonly string[] = [
   'HTTP_PROXY',
   'HTTPS_PROXY',
+  'ALL_PROXY',
   'NO_PROXY',
   'http_proxy',
   'https_proxy',
+  'all_proxy',
   'no_proxy',
 ];
 
@@ -99,8 +102,13 @@ function switchAccepts(name: string, value: string): boolean {
   return !TEXT_NAMES.has(name) && ACCEPTS.get(name)?.(value) === true;
 }
 
+/**
+ * Whether settings.json decides `key` for `service`: a value it sets is then not recorded from the shell. recover takes no proxy
+ * or CA value from settings.json (scripts/service-launch.mjs, takes), so for recover those keep the shell value in the unit.
+ */
 function settingsDecides(service: ServiceName, key: string): boolean {
-  return key !== 'PATH' && (!GITHUB_ENV.includes(key) || service === 'event-watch');
+  if (key === 'PATH' || (GITHUB_ENV.includes(key) && service !== 'event-watch')) return false;
+  return service !== 'recover' || (!PROXY_ENV.includes(key) && !CA_ENV.includes(key));
 }
 
 /** The name under which settings.json sets `key`, if it does. A proxy counts in any letter case, as the proxy libraries read it. */
@@ -118,7 +126,8 @@ function expandHome(path: string): string {
 
 /**
  * What install records for one service from the shell, given the env block of settings.json. A name that settings.json sets
- * is never recorded, whatever its value; the shell value only shows up in `overridden`. Pure: reads only its arguments.
+ * is not recorded when the service takes that name from settings.json; the shell value then only shows up in `overridden`.
+ * Pure: reads only its arguments.
  */
 export function recordedEnv(
   name: ServiceName,

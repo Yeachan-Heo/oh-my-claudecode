@@ -2571,3 +2571,21 @@ Two variables change how headings and paths are read. Each does nothing unless i
 **Note:** the autopilot skill text says that `NEEDS_FIX` always uses a validation round. That is the behaviour with this variable set to `1`. With the default, the skill and the code disagree.
 
 **Where it works:** nowhere yet.
+
+## Factcheck sentinel log
+
+`omc factcheck --claims <file>` checks one claims file. When `guards.sentinel.enabled` is `true`, each run also appends one JSON line to the sentinel log. `omc factcheck readiness` reads that log, and so does the completion gate of a team run. Both work on the project root: the git worktree root, or the directory itself outside git. From a subdirectory they read the root's `.claude/omc.jsonc` and the root's log.
+
+**Where the log is:** `sentinel_stop.jsonl` in the project root when that file exists; otherwise `state/sentinel_stop.jsonl` in the OMC state directory of the root (`.omc/` in the project, or the centralized folder when `OMC_STATE_DIR` is set). The writer does not create the project file. To keep the log in the project, create `sentinel_stop.jsonl` at the root once (an empty file is enough). Each later run appends one line to it, and existing lines are not changed.
+
+**Settings:** `guards.sentinel.enabled` (default `false`) and the `guards.sentinel.readiness` thresholds. The project `.claude/omc.jsonc` is merged over the user config. With the guard off, `omc factcheck readiness` prints `sentinel guard is off`, exits 0, and no run is written. The team gate then passes without reading the log.
+
+**Exit codes:** `omc factcheck --claims` exits 0 for PASS and WARN, 1 for FAIL or an unreadable claims file or log. `omc factcheck readiness` exits 0 when the log is ready, 1 when it is not.
+
+**What WARN means:** a WARN is a run that passed with a mismatch to look at. It is not a failed run, and it does not block readiness by itself. Each WARN row counts in `warn_plus_fail_rate`, which must stay at or below `max_warn_plus_fail_rate` (default `0.40`), and the pass rate must stay at or above `min_pass_rate` (default `0.60`). A FAIL as the latest run blocks at once. A log in which every run is WARN therefore never becomes ready.
+
+The mode of a run comes from `guards.factcheck.mode` (default `quick`), or is `strict` when the project directory name matches `guards.factcheck.strict_project_patterns`. The CLI has no mode flag. Where a WARN comes from, by mode:
+
+- `quick`: no gate check. The cwd of the claims is compared with the runtime cwd only when `enforce_cwd_parity_in_quick` is `true`.
+- `declared` and `manual`: the same checks, because the code treats the two names alike. A gate set to `false` gives a WARN (check B, `Unverified gates`) when the claims list at least one file in `files_modified` or `files_created`. Without files the run gets only a note, unless `warn_on_unverified_gates_when_no_source_files` is `true`. Set `warn_on_unverified_gates` to `false` to turn the gate WARN off. A claims `cwd` that differs from the runtime cwd gives a WARN too, unless `warn_on_cwd_mismatch` is `false`.
+- `strict`: a false gate and a cwd mismatch are FAIL instead of WARN.

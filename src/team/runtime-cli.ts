@@ -18,6 +18,7 @@ import { deriveWorkerAttention, formatWorkerAttention, type WorkerAttention } fr
 import { isTeamWaitRunning } from './team-wait.js';
 import { waitForSentinelReadiness } from './sentinel-gate.js';
 import { sentinelLogPath } from '../hooks/factcheck/sentinel.js';
+import { getWorktreeRoot } from '../lib/worktree-paths.js';
 import { isRuntimeV2Enabled, startTeamV2, monitorTeamV2, shutdownTeamV2, executeRecoverDeadWorkerV2Owner, prepareRecoveryOwnerBootstrap, reconcileCommittedTeamServices, runAutoMergeServiceLoop, type AutoMergeServiceInput } from './runtime-v2.js';
 import type { ShutdownTeamV2Result, TeamSnapshotV2 } from './runtime-v2.js';
 import { createSwallowedErrorLogger } from '../lib/swallowed-error.js';
@@ -104,6 +105,15 @@ export function createWorkerAttentionReporter(
     }
     shown = next;
   };
+}
+
+/**
+ * The workspace and sentinel log of the team gate: the project root of the team directory (its git worktree root, or the
+ * directory itself outside git), the same root `omc factcheck` uses, so a team started from a subdirectory reads the root's log.
+ */
+export function sentinelGateTarget(cwd: string): { workspace: string; logPath: string } {
+  const workspace = getWorktreeRoot(cwd) ?? cwd;
+  return { workspace, logPath: sentinelLogPath(workspace) };
 }
 
 function normalizeRuntimeInstanceId(value: unknown): TeamInstanceId | null {
@@ -1334,8 +1344,7 @@ export async function main(): Promise<void> {
         if (!hasFailures) {
           // Sentinel gate before declaring success
           const gateResult = await waitForSentinelReadiness({
-            workspace: cwd,
-            logPath: sentinelLogPath(cwd),
+            ...sentinelGateTarget(cwd),
             timeoutMs: sentinelGateTimeoutMs,
             pollIntervalMs: sentinelGatePollIntervalMs,
           });

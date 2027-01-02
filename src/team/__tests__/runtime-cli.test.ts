@@ -1,5 +1,6 @@
 import { afterEach, beforeEach, describe, it, expect, vi } from 'vitest';
-import { existsSync, mkdtempSync as rawMkdtempSync, readdirSync, readFileSync, rmSync, utimesSync, writeFileSync, mkdirSync } from 'fs';
+import { execFileSync } from 'node:child_process';
+import { existsSync, mkdtempSync as rawMkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, utimesSync, writeFileSync, mkdirSync } from 'fs';
 import { tmpdir } from 'os';
 import { join } from 'path';
 import { createHash } from 'node:crypto';
@@ -22,6 +23,7 @@ import {
   finalizeRuntimeShutdown,
   createRuntimeStartupShutdownBarrier,
   createWorkerAttentionReporter,
+  sentinelGateTarget,
   shutdownNotCleanedError,
   leaderGuidanceFor,
   runWorkerLaunchFromEnvironment,
@@ -247,6 +249,24 @@ describe('runtime-cli worker attention reporting', () => {
     report(first);
     expect(lines).toHaveLength(3);
     expect(lines[2]).toContain('worker=worker-1');
+  });
+});
+describe('runtime-cli sentinel gate target', () => {
+  it('reads and names the sentinel log of the git project root from a subdirectory', () => {
+    const root = realpathSync.native(rawMkdtempSync(join(tmpdir(), 'runtime-cli-sentinel-target-')));
+    try {
+      execFileSync('git', ['init', '-q'], { cwd: root, stdio: 'ignore' });
+      writeFileSync(join(root, 'sentinel_stop.jsonl'), '');
+      const sub = join(root, 'src', 'deep');
+      mkdirSync(sub, { recursive: true });
+
+      expect(sentinelGateTarget(sub)).toEqual({
+        workspace: root,
+        logPath: join(root, 'sentinel_stop.jsonl'),
+      });
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+    }
   });
 });
 describe('runtime-cli worker launch bootstrap', () => {

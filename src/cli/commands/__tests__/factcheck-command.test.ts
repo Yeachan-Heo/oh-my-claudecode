@@ -1,3 +1,4 @@
+import { execFileSync } from 'node:child_process';
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -220,6 +221,48 @@ describe('omc factcheck', () => {
     } finally {
       process.exitCode = undefined;
     }
+  });
+
+  describe('from a subdirectory of a git project', () => {
+    it('reads and appends the sentinel log at the project root', () => {
+      execFileSync('git', ['init', '-q'], { cwd: project, stdio: 'ignore' });
+      writeUserConfig({ sentinel: { enabled: true } });
+      const sub = join(project, 'src', 'deep');
+      mkdirSync(sub, { recursive: true });
+      const rootLog = join(project, 'sentinel_stop.jsonl');
+      const passRow = JSON.stringify({ verdict: 'PASS', reason: 'ok', runtime: { timed_out: false, global_timeout: false } });
+      writeFileSync(rootLog, `${Array(8).fill(passRow).join('\n')}\n`);
+      process.chdir(sub);
+
+      expect(factcheckReadinessCommand()).toBe(0);
+      expect(output()).toContain('sentinel ready');
+
+      const claimsPath = join(sub, 'claims.json');
+      writeFileSync(claimsPath, JSON.stringify(claims(sub)));
+      expect(factcheckClaimsCommand(claimsPath)).toBe(0);
+      expect(readFileSync(rootLog, 'utf8').trim().split('\n')).toHaveLength(9);
+      expect(existsSync(join(sub, 'sentinel_stop.jsonl'))).toBe(false);
+    });
+
+    it('reads the guards of the project config at the root, not of the subdirectory', () => {
+      execFileSync('git', ['init', '-q'], { cwd: project, stdio: 'ignore' });
+      mkdirSync(join(project, '.claude'), { recursive: true });
+      writeFileSync(join(project, '.claude', 'omc.jsonc'), JSON.stringify({ guards: { sentinel: { enabled: true } } }));
+      const sub = join(project, 'src', 'deep');
+      mkdirSync(sub, { recursive: true });
+      const rootLog = join(project, 'sentinel_stop.jsonl');
+      const passRow = JSON.stringify({ verdict: 'PASS', reason: 'ok', runtime: { timed_out: false, global_timeout: false } });
+      writeFileSync(rootLog, `${Array(8).fill(passRow).join('\n')}\n`);
+      process.chdir(sub);
+
+      expect(factcheckReadinessCommand()).toBe(0);
+      expect(output()).toContain('sentinel ready');
+
+      const claimsPath = join(sub, 'claims.json');
+      writeFileSync(claimsPath, JSON.stringify(claims(sub)));
+      expect(factcheckClaimsCommand(claimsPath)).toBe(0);
+      expect(readFileSync(rootLog, 'utf8').trim().split('\n')).toHaveLength(9);
+    });
   });
 
   describe('sentinelLogPath', () => {

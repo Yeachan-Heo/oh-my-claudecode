@@ -166,8 +166,8 @@ function keptText(provider: ImportProvider, row: Row, documents: boolean, now: n
  * before any request is sent, dry run included.
  */
 export async function importProviderMemories(options: ProviderImportOptions): Promise<ProviderImportReport> {
-  // The project file that can set the switch is the one at the top of the git checkout of the process directory.
-  if (isExternalLLMDisabled(getGitTopLevel() ?? process.cwd())) {
+  // The switch is read from the project file of the git checkout of the process directory, and from the project file of the --project directory.
+  if (isExternalLLMDisabled(getGitTopLevel() ?? process.cwd()) || isExternalLLMDisabled(options.projectRoot)) {
     throw new Error(`import from ${options.provider} is refused: security.disableExternalLLM is set, so no request is sent to the ${options.provider} service`);
   }
   validateProviderImport(options);

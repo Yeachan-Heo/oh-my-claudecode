@@ -437,6 +437,61 @@ describe('worktree-paths', () => {
       useGitWithoutPathFormat();
       expect(() => validateWorkingDirectoryOrLinkedWorktree(foreign)).toThrow(ForeignWorkingDirectoryError);
     });
+
+    /**
+     * The identifier of `dir` from git's own --path-format=absolute output (git 2.31+), as getProjectIdentifier takes it: the parent of
+     * a common .git directory is the primary root, anything else is `dir`. The repositories here have no origin, so the primary root is hashed.
+     */
+    function identifierFromAbsoluteCommonDir(dir: string): string {
+      const commonDir = execFileSync('git', ['rev-parse', '--path-format=absolute', '--git-common-dir'], {
+        cwd: dir,
+        encoding: 'utf-8',
+      }).trim();
+      const primaryRoot = basename(commonDir) === '.git' ? dirname(commonDir) : dir;
+      const hash = createHash('sha256').update(primaryRoot).digest('hex').slice(0, 16);
+      return `${basename(primaryRoot).replace(/[^a-zA-Z0-9_-]/g, '_')}-${hash}`;
+    }
+
+    it('gives a linked worktree the identifier git 2.31+ gives, without --path-format', () => {
+      const expected = identifierFromAbsoluteCommonDir(linkedDir);
+      useGitWithoutPathFormat();
+      expect(getProjectIdentifier(linkedDir)).toBe(expected);
+    });
+
+    it('gives a subdirectory of the primary checkout the identifier git 2.31+ gives, without --path-format', () => {
+      const dir = join(primaryDir, 'sub');
+      const expected = identifierFromAbsoluteCommonDir(dir);
+      useGitWithoutPathFormat();
+      expect(getProjectIdentifier(dir)).toBe(expected);
+    });
+
+    it.skipIf(!canSymlink)('gives a symlink to a linked worktree the identifier of the physical primary checkout, without --path-format', () => {
+      const link = join(root, 'linked-link');
+      symlinkSync(linkedDir, link, 'dir');
+      const expected = identifierFromAbsoluteCommonDir(link);
+      useGitWithoutPathFormat();
+      expect(getProjectIdentifier(link)).toBe(expected);
+    });
+
+    it('gives a submodule its own identifier, without --path-format', () => {
+      const source = join(root, 'source');
+      const parent = join(root, 'parent');
+      mkdirSync(source);
+      mkdirSync(parent);
+      execFileSync('git', ['init', '-q'], { cwd: source, stdio: 'pipe' });
+      execFileSync('git', ['commit', '-q', '--allow-empty', '-m', 'sub'], { cwd: source, stdio: 'pipe', env: { ...process.env, ...GIT_IDENTITY_ENV } });
+      execFileSync('git', ['init', '-q'], { cwd: parent, stdio: 'pipe' });
+      execFileSync('git', ['commit', '-q', '--allow-empty', '-m', 'init'], { cwd: parent, stdio: 'pipe', env: { ...process.env, ...GIT_IDENTITY_ENV } });
+      execFileSync('git', ['-c', 'protocol.file.allow=always', 'submodule', 'add', '-q', source, 'mysub'], {
+        cwd: parent,
+        stdio: 'pipe',
+        env: { ...process.env, ...GIT_IDENTITY_ENV },
+      });
+      const submodule = join(parent, 'mysub');
+      const expected = identifierFromAbsoluteCommonDir(submodule);
+      useGitWithoutPathFormat();
+      expect(getProjectIdentifier(submodule)).toBe(expected);
+    });
   });
 
   describe('getProcessSessionId (Issue #456)', () => {

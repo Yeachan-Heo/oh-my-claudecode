@@ -159,15 +159,31 @@ function activate(name: ServiceName, platform: UnitPlatform, unitPath: string): 
   run('launchctl', ['bootstrap', domain, unitPath]);
 }
 
-function deactivate(name: ServiceName, platform: UnitPlatform): void {
+/** True when launchd has the label loaded in the domain of `target`. */
+function launchdLoaded(target: string): boolean {
   try {
-    if (platform === 'linux') {
-      run('systemctl', ['--user', 'disable', '--now', `omc-${name}.service`]);
-    } else {
-      run('launchctl', ['bootout', `gui/${process.getuid?.() ?? 0}/com.oh-my-claudecode.${name}`]);
-    }
+    run('launchctl', ['print', target]);
+    return true;
   } catch {
-    // Not loaded: the unit file is removed all the same.
+    return false;
+  }
+}
+
+/**
+ * Stops and disables the service. A service that is not loaded is not an error; any other failure of the service manager throws,
+ * so the caller keeps the unit file.
+ */
+function deactivate(name: ServiceName, platform: UnitPlatform): void {
+  if (platform === 'linux') {
+    run('systemctl', ['--user', 'disable', '--now', `omc-${name}.service`]);
+    return;
+  }
+  const target = `gui/${process.getuid?.() ?? 0}/com.oh-my-claudecode.${name}`;
+  try {
+    run('launchctl', ['bootout', target]);
+  } catch (error) {
+    if (launchdLoaded(target)) throw error;
+    // Not loaded: nothing is running under this label.
   }
 }
 
@@ -435,7 +451,12 @@ function uninstallServices(names: ServiceName[]): number {
       console.log(`${path} was not written by omc service; left as it is`);
       continue;
     }
-    deactivate(name, platform);
+    try {
+      deactivate(name, platform);
+    } catch (error) {
+      console.error(`cannot stop ${unitLabel(name, platform)}: ${(error as Error).message}. Its unit file is left as it is.`);
+      return 1;
+    }
     rmSync(path, { force: true });
     if (platform === 'linux') {
       try {

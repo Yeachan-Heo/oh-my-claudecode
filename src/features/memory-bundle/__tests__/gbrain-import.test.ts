@@ -12,6 +12,7 @@ import { importGbrainPages } from '../gbrain-import.js';
 import { ingestKnowledge } from '../../../hooks/wiki/ingest.js';
 import { addBlacklistEntry } from '../../../lib/memory-guard/blacklist.js';
 import { listPages, readPage, resolvePageFilename } from '../../../hooks/wiki/storage.js';
+import { clearSecurityConfigCache } from '../../../lib/security-config.js';
 
 // The cursor file name keeps only characters a Windows file name can hold: a colon in the update time would name a stream, not a file.
 const afterName = (updated: string): string => `after-${updated.replace(/[^0-9A-Za-z.-]/g, '_')}.json`;
@@ -328,5 +329,42 @@ describe('importGbrainPages', () => {
     writeFileSync(stateFile(), '{not json');
     await importGbrainPages({ ...base(), apply: false });
     expect(readFileSync(stateFile(), 'utf8')).toBe('{not json');
+  });
+
+  it('refuses the import when only the process checkout sets disableExternalLLM, not the project directory', async () => {
+    mkdirSync(join(project, '.claude'));
+    writeFileSync(join(project, '.claude', 'omc.jsonc'), '{"security":{"disableExternalLLM":true}}');
+    const other = join(root, 'other');
+    mkdirSync(other);
+    const previousCwd = process.cwd();
+    process.chdir(project);
+    clearSecurityConfigCache();
+    try {
+      await expect(importGbrainPages({ ...base(), projectRoot: other, apply: true }))
+        .rejects.toThrow('import from gbrain is refused: security.disableExternalLLM is set');
+      expect(calls()).toEqual([]);
+    } finally {
+      process.chdir(previousCwd);
+      clearSecurityConfigCache();
+    }
+  });
+
+  it('refuses the import when only the project directory sets disableExternalLLM, not the process checkout', async () => {
+    mkdirSync(join(project, '.claude'));
+    writeFileSync(join(project, '.claude', 'omc.jsonc'), '{"security":{"disableExternalLLM":true}}');
+    const neutral = join(root, 'neutral');
+    mkdirSync(neutral);
+    execFileSync('git', ['init', '-q', neutral]);
+    const previousCwd = process.cwd();
+    process.chdir(neutral);
+    clearSecurityConfigCache();
+    try {
+      await expect(importGbrainPages({ ...base(), apply: true }))
+        .rejects.toThrow('import from gbrain is refused: security.disableExternalLLM is set');
+      expect(calls()).toEqual([]);
+    } finally {
+      process.chdir(previousCwd);
+      clearSecurityConfigCache();
+    }
   });
 });

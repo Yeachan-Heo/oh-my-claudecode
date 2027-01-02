@@ -16,6 +16,7 @@ import { dirname, join } from 'node:path';
 import { atomicWriteFileSync } from '../../lib/atomic-write.js';
 import { assertNotBlacklisted } from '../../lib/memory-guard/blacklist.js';
 import { isExternalLLMDisabled } from '../../lib/security-config.js';
+import { getGitTopLevel } from '../../lib/worktree-paths.js';
 import {
   appendLogUnsafe,
   extractWikiLinkNames,
@@ -311,7 +312,8 @@ function placePage(root: string, title: string, page: ListedPage, body: string, 
  * security.disableExternalLLM it is refused before the first gbrain command, as the provider imports are refused before their first request.
  */
 export async function importGbrainPages(options: GbrainImportOptions): Promise<GbrainImportReport> {
-  if (isExternalLLMDisabled(options.projectRoot)) {
+  // The switch is read from the project file of the git checkout of the process directory, and from the project file of projectRoot (--project).
+  if (isExternalLLMDisabled(getGitTopLevel() ?? process.cwd()) || isExternalLLMDisabled(options.projectRoot)) {
     throw new Error('import from gbrain is refused: security.disableExternalLLM is set, so no gbrain command is started');
   }
   const run = options.run ?? runGbrainCommand;

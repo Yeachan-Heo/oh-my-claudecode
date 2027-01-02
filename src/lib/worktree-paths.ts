@@ -1326,30 +1326,25 @@ export function getProjectIdentifier(worktreeRoot?: string, env: NodeJS.ProcessE
   // same project identifier. Without this, sibling worktrees like
   // `repo.feature-x/` and `repo.feature-y/` would create separate state
   // directories despite sharing the same remote URL hash.
+  // Not a git repo or git failed: getGitCommonDir is null and the worktree root stands.
   let primaryRoot = root;
-  try {
-    const commonDir = execFileSync('git', ['rev-parse', '--path-format=absolute', '--git-common-dir'], {
-      cwd: root,
-      encoding: 'utf-8',
-      stdio: ['pipe', 'pipe', 'pipe'],
-      windowsHide: true,
-      timeout: 5000,
-    }).trim();
+  const commonDir = getGitCommonDir(root);
+  if (commonDir) {
+    // git prints forward slashes on Windows; the identifier hashes this path, so it keeps that form.
+    const gitCommonDir = commonDir.replace(/\\/g, '/');
     // Only resolve when --git-common-dir points to a .git directory.
     // - Linked worktrees: returns <primary>/.git → dirname gives primary root ✓
     // - Submodules: returns <super>/.git/modules/<name> → skip (wrong parent)
     // - Bare repos: returns the repo root itself (no .git suffix) → skip
     //   (dirname would go up to the parent folder, colliding sibling repos)
-    const isGitDir = basename(commonDir) === '.git';
-    const isSubmodule = commonDir.includes(`${sep}.git${sep}modules`);
+    const isGitDir = basename(gitCommonDir) === '.git';
+    const isSubmodule = gitCommonDir.includes(`${sep}.git${sep}modules`);
     if (isGitDir && !isSubmodule) {
-      const resolved = dirname(commonDir);
+      const resolved = dirname(gitCommonDir);
       if (resolved && resolved !== root) {
         primaryRoot = resolved;
       }
     }
-  } catch {
-    // Not a git repo or command failed — fall back to worktree root
   }
 
   const source = remoteUrl || primaryRoot;
