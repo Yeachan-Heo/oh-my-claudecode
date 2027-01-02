@@ -1,6 +1,6 @@
-// The leader drops a commit that removed a line and a symlink; the worker keeps only the symlink deletion through a squash.
+// The leader drops a commit that removed a line and a symlink or submodule; the worker keeps only the deletion of the latter through a squash.
 import { describe, expect, it } from 'vitest';
-import { existsSync, lstatSync, symlinkSync, unlinkSync, writeFileSync } from 'node:fs';
+import { lstatSync, mkdirSync, rmdirSync, symlinkSync, unlinkSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { commit, config, fixture, git, leaderFiles, poll, start, useDroppedCommitFixture } from './helpers/dropped-commit-fixture.js';
 
@@ -11,23 +11,34 @@ const textWith = (calls: string[]): string => [
 ].join('\n');
 const [ALL, KEPT] = [textWith(CALLS), textWith(CALLS.slice(1))];
 
-describe('a worker that kept only the symlink deletion of a dropped commit through a squash', () => {
+describe('a worker that kept only the symlink or submodule deletion of a dropped commit through a squash', () => {
   useDroppedCommitFixture();
 
   const removeFile = (cwd: string, path: string): void => {
     const file = join(cwd, path);
-    if (existsSync(file) || lstatSync(file, { throwIfNoEntry: false })) unlinkSync(file);
+    const found = lstatSync(file, { throwIfNoEntry: false });
+    if (found?.isDirectory()) rmdirSync(file);
+    else if (found) unlinkSync(file);
   };
-  const putLink = (cwd: string, target: string, path: string): void => {
+  const put = (cwd: string, kind: string, path: string): void => {
     removeFile(cwd, path);
-    symlinkSync(target, join(cwd, path));
+    if (kind === 'symlink') symlinkSync('x.ts', join(cwd, path));
+    else {
+      mkdirSync(join(cwd, path));
+      git(cwd, 'update-index', '--add', '--cacheinfo', `160000,${'1'.repeat(40)},${path}`);
+    }
   };
 
-  it('holds it after it squashed its commits', async () => {
+  it.each([
+    ['holds it after it squashed its commits', 'symlink', true],
+    ['holds it for a submodule', 'submodule', true],
+    ['merges it when it put the symlink back', 'symlink', false],
+    ['merges it when it put the submodule back', 'submodule', false],
+  ])('%s', async (_name, kind, kept) => {
     const root = config.repoRoot;
     const cwd = fixture.workers[0]!.worktreePath;
     writeFileSync(join(root, 'x.ts'), ALL);
-    putLink(root, 'x.ts', 'link');
+    put(root, kind, 'link');
     git(root, 'add', '--', 'x.ts', 'link');
     git(root, 'commit', '-m', 'Add the file and link');
     const base = fixture.getBranchSha(config.leaderBranch);
@@ -36,12 +47,13 @@ describe('a worker that kept only the symlink deletion of a dropped commit throu
 
     writeFileSync(join(root, 'x.ts'), KEPT);
     git(root, 'add', '--', 'x.ts');
-    git(root, 'rm', '-q', '--', 'link');
+    removeFile(root, 'link');
+    git(root, 'add', '-A', '--', 'link');
     git(root, 'commit', '-m', 'Remove the call and the link');
     git(cwd, 'merge', '--ff-only', config.leaderBranch);
 
     writeFileSync(join(root, 'x.ts'), ALL);
-    putLink(root, 'x.ts', 'link');
+    put(root, kind, 'link');
     git(root, 'add', '--', 'x.ts', 'link');
     git(root, 'commit', '-m', 'Restore the call and the link');
 
@@ -51,10 +63,18 @@ describe('a worker that kept only the symlink deletion of a dropped commit throu
       // A conflict: the worker keeps the restored line and the deleted link below.
     }
     writeFileSync(join(cwd, 'x.ts'), ALL);
-    removeFile(cwd, 'link');
+    if (kept) removeFile(cwd, 'link');
+    else put(cwd, kind, 'link');
     git(cwd, 'add', '-A', '.');
     git(cwd, 'commit', '-m', 'Merge the leader');
     git(root, 'reset', '--hard', base);
+    if (!kept) {
+      commit(cwd, 'newer.txt', 'newer work\n');
+      await poll(handle);
+      expect(leaderFiles()).toContain('newer.txt');
+      expect((await handle.drainAndStop()).unmerged).toHaveLength(0);
+      return;
+    }
     await poll(handle);
 
     git(root, 'reflog', 'expire', '--expire=all', '--all');

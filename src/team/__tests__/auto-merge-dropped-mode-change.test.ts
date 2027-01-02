@@ -18,7 +18,10 @@ describe('a worker that kept a dropped executable-bit change through a squash', 
     git(cwd, 'add', '--', ...files.map(([path]) => path));
   };
 
-  it('holds it while it squashed its commits', async () => {
+  it.each([
+    ['holds it while it squashed its commits', true],
+    ['merges it when it took back both changes', false],
+  ])('%s', async (_name, kept) => {
     const root = config.repoRoot;
     const cwd = fixture.workers[0]!.worktreePath;
     writeFileSync(join(root, 'a.txt'), TEXT);
@@ -43,12 +46,19 @@ describe('a worker that kept a dropped executable-bit change through a squash', 
     try {
       git(cwd, 'merge', '--no-commit', '--no-ff', config.leaderBranch);
     } catch {
-      // A conflict: the worker keeps one executable bit below.
+      // A conflict: the worker keeps one executable bit, or none, below.
     }
-    setModes(cwd, [['a.txt', true], ['b.txt', false]]);
+    setModes(cwd, [['a.txt', kept], ['b.txt', false]]);
     git(cwd, 'add', '-A', '.');
     git(cwd, 'commit', '-m', 'Merge the leader');
     git(root, 'reset', '--hard', before);
+    if (!kept) {
+      commit(cwd, 'newer.txt', 'newer work\n');
+      await poll(handle);
+      expect(leaderFiles()).toContain('newer.txt');
+      expect((await handle.drainAndStop()).unmerged).toHaveLength(0);
+      return;
+    }
     await poll(handle);
 
     git(root, 'reflog', 'expire', '--expire=all', '--all');
