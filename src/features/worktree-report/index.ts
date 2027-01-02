@@ -221,13 +221,20 @@ function listDirs(dir: string, { dotDirs = false }: { dotDirs?: boolean } = {}):
   }
 }
 
-/** Repositories (directories holding `.git`) at most `maxDepth` levels below `root`. Symlinks are not followed. */
+/**
+ * Repositories (directories holding `.git`) at most `maxDepth` levels below `root`. Symlinks are not followed. A dot directory is
+ * checked for `.git` but not searched, so hidden folders such as `.omc` or `.cache` are not walked.
+ */
 function findRepos(root: string, maxDepth: number): string[] {
   const found: string[] = [];
   const visit = (dir: string, depth: number): void => {
     if (existsSync(join(dir, '.git'))) found.push(dir);
     if (depth >= maxDepth) return;
-    for (const name of listDirs(dir)) visit(join(dir, name), depth + 1);
+    for (const name of listDirs(dir, { dotDirs: true })) {
+      const child = join(dir, name);
+      if (!name.startsWith('.')) visit(child, depth + 1);
+      else if (existsSync(join(child, '.git'))) found.push(child);
+    }
   };
   visit(root, 0);
   return found;
@@ -246,10 +253,14 @@ function startingPoints(options: WorktreeReportOptions, cwd: string): string[] {
   if (top.ok && top.stdout.trim() !== '') {
     points.push(top.stdout.trim());
   } else {
-    for (const name of listDirs(cwd)) {
+    for (const name of listDirs(cwd, { dotDirs: true })) {
       if (existsSync(join(cwd, name, '.git'))) points.push(join(cwd, name));
     }
   }
+  // The workspace marker above cwd names the repositories whose task folders and team copies the report must see, even when cwd
+  // is only one of them.
+  const workspace = findWorkspaceRoot(cwd);
+  if (workspace !== null) points.push(...findRepos(workspace, SCAN_DEPTH));
   points.push(...findRepos(join(homedir(), ...COPIES_ROOT_PATH), COPIES_ROOT_DEPTH));
   if (options.scan !== undefined) {
     const dir = resolve(cwd, options.scan);

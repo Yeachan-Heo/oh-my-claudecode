@@ -305,6 +305,26 @@ describe('warm-up after a timed-out snapshot', () => {
     expect(notice).toBe(AUTO_CHECKPOINT_TIMEOUT_NOTICE);
   });
 
+  it('names the second directory of a call that the time limit skipped, after the first one timed out', async () => {
+    vi.stubEnv('OMC_AUTO_COMMIT', '');
+    vi.stubEnv('CLAUDE_PROJECT_DIR', '');
+    const dir = gitRepo();
+    const other = gitRepo();
+    const stateDir = tempDir('omc-warm-state-');
+    const startWarmup = vi.fn((_directory: string, _options: unknown) => false);
+    await onTurn({ sessionId: 's1', prompt: 'fix bug', cwd: dir, stateDir });
+
+    const notice = await writeCall(dir, stateDir, {
+      toolName: 'mcp__t__python_repl',
+      input: { projectDir: other },
+      timeoutMs: 0,
+      startWarmup,
+    });
+
+    expect(notice).toContain(AUTO_CHECKPOINT_TIMEOUT_NOTICE);
+    expect(notice).toContain(`OMC skipped the checkpoint of ${other}: the time limit of this call ran out`);
+  });
+
   it('runs as a process: writes the index of the repository and exits 0', () => {
     const dir = gitRepo();
     writeFileSync(join(dir, 'big.txt'), 'x'.repeat(2048));

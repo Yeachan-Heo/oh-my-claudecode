@@ -1053,6 +1053,25 @@ describe('worktree report workspace state', () => {
     expect(entry.reason).toBe('grouped');
     expect(entry.detail).toBe('another copy in this folder must stay: .github');
   });
+
+  it('lists the copies of a sibling repository of the workspace when cwd is another of its repositories', () => {
+    const frontend = makeRepo('frontend');
+    const backend = makeRepo('backend');
+    const copy = workerCopy(getOmcRoot(root), backend);
+
+    const result = runWorktreeReport({ cwd: frontend, idleDays: 0 });
+    expect(result.report.entries.map((entry) => entry.path)).toContain(copy);
+  });
+
+  it('finds a repository whose name starts with a dot, without --scan', () => {
+    const dotted = makeRepo('.dotrepo');
+    // The copy lies outside the workspace, so only the repository itself can lead the report to it.
+    const copy = join(home, 'dotrepo-copy');
+    git(dotted, 'worktree', 'add', '-q', '--detach', copy, 'main');
+
+    const result = runWorktreeReport({ cwd: root, idleDays: 0 });
+    expect(result.report.entries.map((entry) => entry.path)).toContain(copy);
+  });
 });
 
 describe('worktree report text', () => {
