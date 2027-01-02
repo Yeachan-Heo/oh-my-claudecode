@@ -190,7 +190,7 @@ state_list_active()
 
 ## Notepad
 
-Notepad is a persistent note system that survives context window compaction. In long sessions, when important information from early in the conversation is pushed out of context, notes saved to Notepad are restored after compaction.
+Notepad is a persistent note system that survives context window compaction. In long sessions, when important information from early in the conversation is pushed out of context, the Priority Context section of Notepad is added to the context again. The other notes stay in the file (see [Compaction Behavior](#compaction-behavior)).
 
 ### Storage Path
 
@@ -277,14 +277,7 @@ notepad_read()
 
 ### Compaction Behavior
 
-When Claude Code compacts context:
-
-1. Notepad contents are included in the compaction result
-2. Priority notes are restored first
-3. Working notes are restored next
-4. Pruned notes are excluded
-
-Core context is preserved even in very long sessions.
+After a compaction the Priority Context section is added to the context. With the plugin and `OMC_MEMORY=1`, the Working Memory notes that the same session wrote are added too, as far as they fit. Read everything else with `notepad_read`.
 
 ---
 
@@ -364,7 +357,7 @@ project_memory_remove_directive(id="dir-1a2b3c4d")
 | Scope | Current session | Entire project (persists across sessions) |
 | Purpose | In-progress notes | Project rules, structure, learned knowledge |
 | File | `.omc/notepad.md` | `.omc/project-memory.json` |
-| Compaction | Restored during compaction | Always available |
+| Compaction | Priority Context is added to the context again | Always available |
 
 ### Usage Patterns
 
