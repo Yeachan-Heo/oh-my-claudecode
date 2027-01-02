@@ -388,15 +388,52 @@ class IncomingClaimTest(unittest.TestCase):
             token = bridge.claim_incoming()
         self.assertIsNotNone(token)
         self.assertEqual((self.directory / bridge.INCOMING_CLAIM).read_text(encoding="utf-8"), str(os.getpid()))
+        self.assertEqual(self._names(), [bridge.INCOMING_CLAIM])
+
+    def test_a_claim_is_linked_from_a_working_file_named_by_its_token(self) -> None:
+        linked: list[str] = []
+        real_link = os.link
+
+        def link(source, target):
+            linked.append(Path(source).name)
+            real_link(source, target)
+
+        with mock.patch("os.link", side_effect=link):
+            token = bridge.claim_incoming()
+        self.assertEqual(linked, [f".{bridge.INCOMING_CLAIM}.{token}"])
+        self.assertEqual(self._names(), [bridge.INCOMING_CLAIM])
+
+    def test_a_file_that_exists_is_not_replaced_and_no_exclusive_create_follows(self) -> None:
+        path = self.directory / bridge.INCOMING_CLAIM
+        path.write_text("other", encoding="utf-8")
+        with mock.patch.object(bridge, "_create_exclusive_in_place", side_effect=AssertionError("exclusive create")):
+            self.assertFalse(bridge._create_exclusive(path, "1", "token-1"))
+        self.assertEqual(path.read_text(encoding="utf-8"), "other")
+        self.assertEqual(self._names(), [bridge.INCOMING_CLAIM])
+
+    def test_a_failed_claim_write_leaves_no_working_file(self) -> None:
+        with (
+            mock.patch("os.link", side_effect=OSError(errno.EPERM, "no hard links")),
+            mock.patch.object(bridge, "_create_exclusive_in_place", side_effect=OSError(errno.ENOSPC, "no space")),
+            self.assertRaises(OSError),
+        ):
+            bridge.claim_incoming()
+        self.assertEqual(self._names(), [])
 
     def test_a_claim_and_a_mark_of_another_process_stay(self) -> None:
+        token = bridge.claim_incoming()
+        assert token is not None
         other = str(self._other_process())
-        (self.directory / bridge.INCOMING_CLAIM).write_text(other, encoding="utf-8")
-        (self.directory / bridge.INCOMING_CALL).write_text(other, encoding="utf-8")
+        claim = self.directory / bridge.INCOMING_CLAIM
+        mark = self.directory / bridge.INCOMING_CALL
+        # The claim of our token now names another process: giving the token back must not remove it.
+        claim.write_text(other, encoding="utf-8")
+        mark.write_text(other, encoding="utf-8")
+        bridge.release_incoming_claim(token)
         bridge.release_incoming_claim("token-of-another-call")
         bridge.unmark_incoming_call()
-        self.assertEqual((self.directory / bridge.INCOMING_CLAIM).read_text(encoding="utf-8"), other)
-        self.assertEqual((self.directory / bridge.INCOMING_CALL).read_text(encoding="utf-8"), other)
+        self.assertEqual(claim.read_text(encoding="utf-8"), other)
+        self.assertEqual(mark.read_text(encoding="utf-8"), other)
 
 
 if __name__ == "__main__":

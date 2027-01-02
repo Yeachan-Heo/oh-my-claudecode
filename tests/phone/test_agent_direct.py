@@ -6,6 +6,7 @@ The agent mode is checked too: it keeps its own tools and starts none of these p
 from __future__ import annotations
 
 import asyncio
+import errno
 import json
 import os
 import re
@@ -593,6 +594,35 @@ class OutgoingDirectTest(unittest.IsolatedAsyncioTestCase):
         self.session.emit("close")
         await self._until_gone(claim)
 
+    async def test_a_direct_call_dials_when_the_claim_cannot_be_written(self):
+        ctx = make_context({"call": True})
+        with (
+            mock.patch.object(bridge, "claim_incoming", side_effect=OSError(errno.ENOSPC, "no space left")),
+            self.assertLogs("omc.phone", level="WARNING") as logs,
+        ):
+            await agent._outgoing(ctx, make_config(model="direct"))
+        self.assertEqual(len(logs.output), 1)
+        ctx.api.sip.create_sip_participant.assert_awaited_once()
+        self.assertEqual(self.session.said, [lang.load("pl-PL").text("greeting")])
+        self.state.start.assert_awaited_once()
+
+    async def test_a_cancelled_outgoing_call_gives_back_the_claim(self):
+        claim = Path(self.tmp.name) / bridge.INCOMING_CLAIM
+        dialing = asyncio.Event()
+
+        async def dial(ctx, cfg):
+            dialing.set()
+            await asyncio.Event().wait()
+
+        with mock.patch.object(agent, "_dial", new=dial):
+            task = asyncio.create_task(agent._outgoing(make_context({"call": True}), make_config(model="direct")))
+            await asyncio.wait_for(dialing.wait(), 5)
+            self.assertTrue(claim.exists())
+            task.cancel()
+            with self.assertRaises(asyncio.CancelledError):
+                await task
+        self.assertFalse(claim.exists())
+
     async def test_a_direct_call_dials_when_another_call_holds_the_claim(self):
         claim = Path(self.tmp.name) / bridge.INCOMING_CLAIM
         other = self._other_process()
@@ -918,6 +948,24 @@ class IncomingDirectTest(unittest.IsolatedAsyncioTestCase):
         self.assertFalse(self.mark.exists())
         self.state.stop.assert_awaited()
 
+    async def test_a_cancelled_incoming_call_removes_its_mark_and_gives_back_the_claim(self):
+        hold = asyncio.Event()
+
+        async def start_and_wait() -> None:
+            await hold.wait()
+
+        self.state.start.side_effect = start_and_wait
+        ctx = self._caller(OWNER)
+        task = asyncio.create_task(agent._answer_incoming(ctx, self.cfg, self.direct))
+        await self._type(ctx, f"{PIN}#")
+        await self._until(lambda: self.state.start.called)
+        self.assertTrue(self.mark.exists())
+        task.cancel()
+        with self.assertRaises(asyncio.CancelledError):
+            await task
+        self.assertFalse(self.mark.exists())
+        self.assertFalse(self.claim.exists())
+
     async def test_a_refused_pin_leaves_no_mark(self):
         ctx = self._caller(OWNER)
         await self._answer(ctx, "999999#" * 3)
@@ -1047,7 +1095,7 @@ class IncomingDirectTest(unittest.IsolatedAsyncioTestCase):
         ctx.api.room.delete_room.assert_awaited_once()
         self.assertEqual(self.claim.read_text(encoding="utf-8"), str(other))
         self.assertEqual(self.mark.read_text(encoding="utf-8"), str(other))
-        self.assertEqual(list(Path(self.tmp.name).glob(f".{bridge.INCOMING_CLAIM}-*")), [])
+        self.assertEqual(list(Path(self.tmp.name).glob(f".{bridge.INCOMING_CLAIM}.*")), [])
         self.assertFalse((Path(self.tmp.name) / agent.PIN_STATE_FILE).exists())
 
     async def test_a_claim_of_a_process_that_is_gone_does_not_block_the_owner(self):

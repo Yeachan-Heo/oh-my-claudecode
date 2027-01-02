@@ -180,8 +180,11 @@ def _claim_taken(path: Path) -> bool:
     return pid is not None and _pid_alive(pid)
 
 
-def _create_exclusive(path: Path, text: str) -> bool:
-    """Creates a file with `text`, only when no file is there. False when one is."""
+def _create_exclusive_in_place(path: Path, text: str) -> bool:
+    """Creates a file with `text` with O_EXCL, only when no file is there. False when one is.
+
+    The file can be seen empty for a moment: this is the fallback for a file system without hard links.
+    """
     try:
         descriptor = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
     except FileExistsError:
@@ -189,6 +192,29 @@ def _create_exclusive(path: Path, text: str) -> bool:
     with os.fdopen(descriptor, "w", encoding="utf-8") as handle:
         handle.write(text)
     return True
+
+
+def _create_exclusive(path: Path, text: str, token: str) -> bool:
+    """Creates a file with `text`, only when no file is there. False when one is.
+
+    The text goes to a working file named by `token` first, which is hard-linked to `path`: `path` holds all of the text
+    or nothing. Only an error other than FileExistsError from the link falls back to _create_exclusive_in_place.
+    The working file is removed in every case.
+    """
+    working = path.with_name(f".{path.name}.{token}")
+    descriptor = os.open(working, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+    try:
+        with os.fdopen(descriptor, "w", encoding="utf-8") as handle:
+            handle.write(text)
+        try:
+            os.link(working, path)
+        except FileExistsError:
+            return False
+        except OSError:
+            return _create_exclusive_in_place(path, text)
+        return True
+    finally:
+        working.unlink(missing_ok=True)
 
 
 def _take_stale_claim(path: Path) -> bool:
@@ -205,7 +231,7 @@ def _take_stale_claim(path: Path) -> bool:
         return False
     if _claim_taken(parked):
         # Put back, unless another claim has taken the place meanwhile.
-        _create_exclusive(path, parked.read_text(encoding="utf-8"))
+        _create_exclusive(path, parked.read_text(encoding="utf-8"), secrets.token_hex(8))
         parked.unlink(missing_ok=True)
         return False
     parked.unlink(missing_ok=True)
@@ -216,14 +242,14 @@ def claim_incoming() -> str | None:
     """Takes the claim of a call with a direct model for this process. Returns the token that gives it back. None, and
     nothing written, while a call runs (a model `agent` call has a `call` file) or another live claim exists.
 
-    The claim file is created exclusively and holds the pid of this process.
+    The claim file appears whole, and holds the pid of this process.
     """
     if _call_active() or _claim_taken(_dir() / INCOMING_CLAIM):
         return None
     path = _ensure_dir() / INCOMING_CLAIM
+    token = secrets.token_hex(8)
     for _ in range(2):  # the second try follows the removal of a stale claim
-        if _create_exclusive(path, str(os.getpid())):
-            token = secrets.token_hex(8)
+        if _create_exclusive(path, str(os.getpid()), token):
             _claims.add(token)
             return token
         if _claim_taken(path) or not _take_stale_claim(path):

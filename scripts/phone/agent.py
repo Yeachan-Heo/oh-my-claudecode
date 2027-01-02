@@ -1146,8 +1146,10 @@ async def _answer_incoming(ctx: agents.JobContext, cfg: config.PhoneConfig, dire
             return
         running = await _answer_claimed(ctx, cfg, direct, pin, token)
     finally:
-        # No call runs: the claim goes back here. A running call gives it back in _hold_incoming.
+        # No call runs: the mark and the claim go back here, also when the task is cancelled. A running call gives them
+        # back in _hold_incoming.
         if not running:
+            bridge.unmark_incoming_call()
             bridge.release_incoming_claim(token)
 
 
@@ -1155,7 +1157,8 @@ async def _answer_claimed(
     ctx: agents.JobContext, cfg: config.PhoneConfig, direct: _Direct, pin: str, token: str
 ) -> bool:
     """Answers an incoming call that holds the claim. True once the call runs: then _hold_incoming gives the claim
-    and the mark back when the call ends. Every other exit returns False and leaves the claim to the caller."""
+    and the mark back when the call ends. Every other exit returns False and leaves the claim and the mark to the
+    caller."""
     pack = lang.load(cfg.language)
     closed = asyncio.Event()
     session: AgentSession | None = None
@@ -1197,12 +1200,11 @@ async def _answer_claimed(
         session.input.set_audio_enabled(True)
         await session.say(pack.text("greeting_incoming"), allow_interruptions=False).wait_for_playout()
         _start_call_tasks(session, closed, pack, direct.consent, direct, assistant)
-        # From here _hold_incoming is the only one that gives the claim back, when the call ends.
+        # From here _hold_incoming is the only one that gives the claim and the mark back, when the call ends.
         _spawn(_hold_incoming(closed, token))
         return True
     except Exception as exc:
         logger.error("incoming call failed: %s", type(exc).__name__)
-        bridge.unmark_incoming_call()
         await _hang_up(ctx, session)
         await direct.state.stop()
         return False
@@ -1246,8 +1248,14 @@ async def _outgoing(ctx: agents.JobContext, cfg: config.PhoneConfig) -> None:
     # One consent per call: a command's question and a permission question are never open at once.
     consent = direct.consent if direct is not None else Consent(cfg.language, clock=time.time)
     # A call with a direct model takes the claim of an incoming call too: the owner's callback is refused while it runs.
-    # Without the claim the call goes on all the same.
-    token = bridge.claim_incoming() if direct is not None else None
+    # Without the claim the call goes on all the same, also when the claim file cannot be written.
+    token: str | None = None
+    if direct is not None:
+        try:
+            token = bridge.claim_incoming()
+        except OSError as exc:
+            logger.warning("outgoing call goes on without the claim: %s", type(exc).__name__)
+    running = False
     try:
         if direct is not None:
             # The state starts before the number is dialed and stops when the session closes.
@@ -1269,12 +1277,16 @@ async def _outgoing(ctx: agents.JobContext, cfg: config.PhoneConfig) -> None:
         _start_call_tasks(session, closed, pack, consent, direct, assistant)
         if token is not None:
             _spawn(_hold_claim(closed, token))
+        running = True
     except Exception as exc:
         _log_dial_failure(exc)
         await _hang_up(ctx, session)
         if direct is not None:
             await direct.state.stop()
-        if token is not None:
+    finally:
+        # Only a call that runs keeps the claim: _hold_claim gives it back when the call ends.
+        # A cancelled call gives it back too.
+        if token is not None and not running:
             bridge.release_incoming_claim(token)
 
 
