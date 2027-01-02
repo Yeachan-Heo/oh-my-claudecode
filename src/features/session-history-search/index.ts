@@ -927,8 +927,11 @@ export async function searchSessionHistory(
   // Archives lie outside the workspace boundary, so workspace-only search never includes them. Under OMC_MEMORY=1 they are read unless the
   // caller says otherwise, so session_search, recall_search and mem_search find the same sessions.
   const includeArchived = rawOptions.includeArchived ?? memorySwitch('memory', process.env);
+  // Under OMC_MEMORY=1 the archives are those of every current project root, the roots mem_search indexes: the main repository and the Claude
+  // worktree parent included, as their live transcripts are (buildCurrentProjectTranscriptTargets). So the readers find the same archived sessions.
+  const archiveRoots = memorySwitch('memory', process.env) ? currentProjectRoots : transcriptProjectRoots;
   const archiveTargets = includeArchived && !workspace
-    ? buildArchiveTargets(scopeMode === 'current' ? transcriptProjectRoots : undefined)
+    ? buildArchiveTargets(scopeMode === 'current' ? archiveRoots : undefined)
     : [];
   const liveTargets = workspace
     ? buildWorkspaceTargets(workspace.root, workspace.transcriptRoots)
@@ -973,8 +976,10 @@ export async function searchSessionHistory(
   }
 
   // Under OMC_MEMORY=1 the observer's summaries and the extracts of the project are matches too, also when their transcript is gone: a
-  // record belongs to the project by its checkout (projectSummaryRowsOf). Same query, same off-record rule, same limit. An extract is
-  // shown only while the autonomous memory is on for the project, and its excerpt carries the label that it was generated automatically.
+  // record belongs to the project by its checkout (projectSummaryRowsOf). A summary of an off-record session is always left out, with or
+  // without skipOffRecord: it is kept in the events database and outlives the transcript, so the flag that governs transcripts does not
+  // apply to it. Transcripts still follow skipOffRecord (isLeftOut above), as they did before. Same limit. An extract is shown only while
+  // the autonomous memory is on for the project, and its excerpt carries the label that it was generated automatically.
   if (scopeMode === 'current' && memorySwitch('memory', process.env)) {
     const { file, rows } = projectSummaryRowsOf(currentProjectRoot, currentProjectRoots, offRecordChecker());
     const extractsOn = autoMemoryEnabled(process.env, currentProjectRoot);

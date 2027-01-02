@@ -12,6 +12,7 @@ import { performance } from 'node:perf_hooks';
 import { loadRecallBridge } from './lib/recall-bridge.mjs';
 import { join, dirname, basename, resolve, relative, isAbsolute, sep } from 'path';
 import { homedir } from 'os';
+import { createHash } from 'crypto';
 import { createRequire } from 'node:module';
 import { fileURLToPath, pathToFileURL } from 'url';
 import { getClaudeConfigDir, getOmcConfigDir, getUpdateCheckCachePath } from './lib/config-dir.mjs';
@@ -1135,6 +1136,21 @@ function hasProjectMemoryContent(memory) {
   );
 }
 
+// A note that omc memory consolidate moved to a wiki page is left out while its text is the one moved, under OMC_MEMORY=1 only. This is the
+// rule of isServedByPage (src/hooks/project-memory/types.ts), repeated here because the script reads the memory through the built modules
+// and does not import it: the page's state does not matter, and an edit of the text brings the note back.
+function isServedByPageNote(note) {
+  const moved = note?.moved;
+  if (!moved || typeof moved.page !== 'string' || typeof note.content !== 'string') return false;
+  return memorySwitch('memory', process.env) && moved.sha256 === createHash('sha256').update(note.content).digest('hex');
+}
+
+// The notes the summary may show: the ones served by a page are left out (isServedByPageNote).
+function notesNotServedByPage(memory) {
+  if (!Array.isArray(memory?.customNotes)) return memory;
+  return { ...memory, customNotes: memory.customNotes.filter((note) => !isServedByPageNote(note)) };
+}
+
 async function resolveProjectMemorySummary(projectRoot, projectMemoryModules, directory, memoryPending) {
   const {
     formatContextSummary,
@@ -1152,10 +1168,10 @@ async function resolveProjectMemorySummary(projectRoot, projectMemoryModules, di
   const loaded = await loadProjectMemory?.(projectRoot);
   // Under OMC_MEMORY=1 the rules (directives and manual notes) leave the summary when the memory module answered (memoryStartContext):
   // the module then shows the approved and not-reviewed ones itself, and an answer with no rules leaves none to show. Without an answer
-  // the summary keeps them, and the start notice says their approval was not checked.
+  // the summary keeps them, and the start notice says their approval was not checked. The notes moved to a wiki page stay out either way.
   const memoryStart = await memoryPending;
   const answered = memoryStart?.answered === true;
-  const memory = loaded && answered ? { ...loaded, userDirectives: [], customNotes: [] } : loaded;
+  const memory = loaded && answered ? { ...loaded, userDirectives: [], customNotes: [] } : notesNotServedByPage(loaded);
 
   if (!hasProjectMemoryContent(memory)) {
     return '';

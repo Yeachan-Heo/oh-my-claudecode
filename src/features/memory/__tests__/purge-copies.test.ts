@@ -7,11 +7,12 @@ import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { parseBackup } from '../../backup/index.js';
-import { runMemoryBackup, snapshotName } from '../../memory-bundle/backup.js';
+import { restoreMemoryBackup, runMemoryBackup, snapshotName } from '../../memory-bundle/backup.js';
 import { libraryBackupDir, restoreLibraryBackup, runLibraryBackup } from '../../memory-bundle/library-backup.js';
+import { type Claim, writeClaimUnsafe } from '../../../hooks/wiki/claims.js';
 import { HISTORY_DIR } from '../../../hooks/wiki/history.js';
 import { globalWikiDir } from '../../../hooks/wiki/memory-index.js';
-import { writePage } from '../../../hooks/wiki/storage.js';
+import { getWikiDir, withWikiLock, writePage } from '../../../hooks/wiki/storage.js';
 import { clearWorktreeCache, getOmcRoot } from '../../../lib/worktree-paths.js';
 import { PurgeError } from '../purge.js';
 import { listCopies, purgeCopies } from '../purge-copies.js';
@@ -60,6 +61,29 @@ describe('omc memory copies of one entry', () => {
   const snapshotPath = (name: string) => join(snapshotDir(), `${name}.ndjson`);
   const filesOf = (path: string) => parseBackup(readFileSync(path, 'utf8')).files;
   const textsOf = (path: string) => filesOf(path).map((file) => file.data.toString('utf8')).join('\n');
+
+  /** A claim record of the project wiki, written as the claim command writes it. */
+  function claimOf(id: string, subject: string, text: string): Claim {
+    return {
+      text,
+      frontmatter: {
+        format: 1,
+        id,
+        revision: 1,
+        lifecycle: 'active',
+        subject,
+        claim_kind: 'fact',
+        assertion_origin: 'source',
+        evidence: [],
+        recorded_at: '2026-12-01T00:00:00.000Z',
+        updated_at: '2026-12-01T00:00:00.000Z',
+      },
+    };
+  }
+
+  function writeClaim(claim: Claim): void {
+    withWikiLock(project, () => writeClaimUnsafe(project, claim));
+  }
 
   /** Two pages: alpha with a stored version, and beta, which the entry does not touch. */
   function writeAlphaAndBeta(): void {
@@ -164,6 +188,42 @@ describe('omc memory copies of one entry', () => {
 
     expect(textsOf(snapshotPath(holding.name))).not.toContain('](alpha.md)');
     expect(textsOf(snapshotPath(holding.name))).toContain('](beta.md)');
+  });
+
+  it('removes the claims of the entry from the snapshot, and keeps a claim of another entry', () => {
+    writeAlphaAndBeta();
+    writeClaim(claimOf('claim-alpha', 'alpha.md', 'ALPHA-CLAIM'));
+    writeClaim(claimOf('claim-beta', 'beta.md', 'BETA-CLAIM'));
+    const link = claimOf('claim-link', 'beta.md', 'LINK-CLAIM');
+    writeClaim({ ...link, frontmatter: { ...link.frontmatter, to: 'alpha.md' } });
+    const holding = runMemoryBackup({ projectRoot: project, now: at(1) });
+
+    const list = listCopies(project, 'alpha.md');
+    expect(list.removable).toEqual([expect.objectContaining({ path: snapshotPath(holding.name) })]);
+    expect(purgeCopies(list)).toEqual({ done: list.removable, remaining: [] });
+
+    const paths = filesOf(snapshotPath(holding.name)).map((file) => file.path);
+    expect(paths).not.toContain('wiki/claims/claim-alpha.md');
+    expect(paths).not.toContain('wiki/claims/claim-link.md');
+    expect(paths).toContain('wiki/claims/claim-beta.md');
+    expect(textsOf(snapshotPath(holding.name))).not.toContain('ALPHA-CLAIM');
+    expect(textsOf(snapshotPath(holding.name))).not.toContain('LINK-CLAIM');
+    expect(textsOf(snapshotPath(holding.name))).toContain('BETA-CLAIM');
+  });
+
+  it('does not bring a claim of the entry back when a snapshot that held it is restored after the purge', async () => {
+    writeAlphaAndBeta();
+    writeClaim(claimOf('claim-alpha', 'alpha.md', 'ALPHA-CLAIM'));
+    writeClaim(claimOf('claim-beta', 'beta.md', 'BETA-CLAIM'));
+    const holding = runMemoryBackup({ projectRoot: project, now: at(1) });
+    purgeCopies(listCopies(project, 'alpha.md'));
+    unlinkSync(join(getWikiDir(project), 'claims', 'claim-alpha.md'));
+    unlinkSync(join(getWikiDir(project), 'claims', 'claim-beta.md'));
+
+    await restoreMemoryBackup({ projectRoot: project, name: holding.name, now: at(2) });
+
+    expect(existsSync(join(getWikiDir(project), 'claims', 'claim-alpha.md'))).toBe(false);
+    expect(readFileSync(join(getWikiDir(project), 'claims', 'claim-beta.md'), 'utf8')).toContain('BETA-CLAIM');
   });
 
   it('refuses an id that is not the file name of an entry', () => {

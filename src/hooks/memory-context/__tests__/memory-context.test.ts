@@ -20,6 +20,7 @@ import { recordFeedback } from '../../memory-utility/record.js';
 import { getMemoryPath, saveProjectMemory } from '../../project-memory/storage.js';
 import { sha256Hex } from '../../wiki/history.js';
 import { globalWikiDir } from '../../wiki/memory-index.js';
+import { serializeClaim, type Claim } from '../../wiki/claims.js';
 import { getWikiDir, withWikiLock, writeEnvironmentUnsafe, writePage } from '../../wiki/storage.js';
 import type { WikiPage, WikiPageFrontmatter } from '../../wiki/types.js';
 import { commitSessionStartMemory, sessionStartMemory } from '../../memory-recall/bridge.js';
@@ -984,6 +985,66 @@ describe('composeMemoryContext at the start, without OMC_MEMORY=1', () => {
   });
 });
 
+describe('the start leaves out an expired or conflicted page and an expired or contradicted claim, with OMC_MEMORY=1', () => {
+  beforeEach(() => setMemory(true));
+
+  /** Writes a claim of the test project to its claims folder, the way the wiki writes a claim record. */
+  function writeClaim(id: string, summary: string, extra: Partial<Claim['frontmatter']> = {}): void {
+    const claim: Claim = {
+      frontmatter: {
+        format: 1,
+        revision: 1,
+        id,
+        lifecycle: 'active',
+        subject: 'deploy.md',
+        claim_kind: 'fact',
+        assertion_origin: 'source',
+        evidence: ['e1'],
+        recorded_at: '2026-12-01T00:00:00.000Z',
+        updated_at: '2026-12-01T00:00:00.000Z',
+        recall_summary: summary,
+        ...extra,
+      },
+      text: `${summary}.`,
+    };
+    const claimsDir = path.join(getWikiDir(root), 'claims');
+    mkdirSync(claimsDir, { recursive: true });
+    writeFileSync(path.join(claimsDir, `${id}.md`), serializeClaim(claim));
+  }
+
+  it('shows a valid approved page, and leaves out an expired and a conflicted one though both are approved', async () => {
+    writePage(root, pageOf('valid.md', 'Valid', 'Valid notes in full.', { recall: true, recall_summary: 'Valid summary' }));
+    writePage(root, pageOf('expired.md', 'Expired', 'Expired notes in full.', { recall: true, recall_summary: 'Expired summary', valid_until: OLD }));
+    writePage(root, pageOf('conflicted.md', 'Conflicted', 'Conflicted notes in full.', { recall: true, recall_summary: 'Conflicted summary', conflicted: true }));
+    for (const filename of ['valid.md', 'expired.md', 'conflicted.md']) approve(filename);
+
+    const start = await startOf();
+    expect(start.shown.map(page => page.id)).toEqual(['wiki:valid']);
+    expect(textOf(start)).toContain('Valid summary');
+    expect(textOf(start)).not.toContain('Expired summary');
+    expect(textOf(start)).not.toContain('Conflicted summary');
+    expect(start.waiting).toBe(0);
+  });
+
+  it('counts no expired or contradicted claim as waiting, and counts a valid claim that waits', async () => {
+    writeClaim('11111111-1111-4111-8111-111111111111', 'Expired claim', { valid_until: OLD });
+    writeClaim('22222222-2222-4222-8222-222222222222', 'Contradicted claim');
+    writeClaim('33333333-3333-4333-8333-333333333333', 'Contradicting claim', {
+      relation: 'contradicts',
+      annotates: '22222222-2222-4222-8222-222222222222',
+    });
+
+    const quiet = await startOf();
+    expect(quiet.waiting).toBe(0);
+    expect(quiet.waitingLine).toBeNull();
+
+    writeClaim('44444444-4444-4444-8444-444444444444', 'Valid claim');
+    const start = await startOf();
+    expect(start.waiting).toBe(1);
+    expect(start.waitingLine).toContain('1 item waits');
+  });
+});
+
 describe('composeMemoryContext in a directory in no project, the home directory', () => {
   beforeEach(() => setMemory(true));
 
@@ -1017,6 +1078,19 @@ describe('composeMemoryContext in a directory in no project, the home directory'
     const start = await homeStart();
     expect(textOf(start)).not.toContain('wiki:deploy');
     expect(textOf(start)).not.toContain('Deploy only on Thursday');
+  });
+
+  it('gives a repository whose .git file names no git directory nothing, though the library entry is approved', async () => {
+    writeLibrary('rule.md', 'Schedule rule', 'Ship on Thursday everywhere.');
+    approveGlobalEntry('rule.md', libraryDigest('rule.md'));
+    const foreign = path.join(home, 'foreign-repo');
+    mkdirSync(foreign);
+    writeFileSync(path.join(foreign, '.git'), `gitdir: ${path.join(home, 'missing.git')}\n`);
+
+    expect(textOf(await homeStart())).toContain('Ship on Thursday everywhere.');
+    const start = await composeMemoryContext({ cwd: foreign, sessionId: SESSION });
+    expect(start.blocks).toEqual([]);
+    expect(start.shown).toEqual([]);
   });
 
   it('counts no waiting library entry and shows no working notes', async () => {

@@ -7,6 +7,7 @@ import { isTunerOn } from '../../features/tuner/state.js';
 import { resolveHookMemoryRoot } from './root.js';
 import { loadProjectMemory } from './storage.js';
 import { activeDirectives } from './directive-lifecycle.js';
+import { isServedByPage } from './types.js';
 import {
   formatContextSummary,
   formatContextSummaryWithFrame,
@@ -39,10 +40,12 @@ export async function processPreCompact(input: PreCompactInput): Promise<PreComp
       return { continue: true };
     }
 
-    const memory = await loadProjectMemory(projectRoot);
-    if (!memory) {
+    const loaded = await loadProjectMemory(projectRoot);
+    if (!loaded) {
       return { continue: true };
     }
+    // A note moved to a wiki page is left out while its text is the one moved, as at session start.
+    const memory = { ...loaded, customNotes: loaded.customNotes.filter((note) => !isServedByPage(projectRoot, note)) };
 
     // Check if there's critical info to preserve
     const hasCriticalInfo =

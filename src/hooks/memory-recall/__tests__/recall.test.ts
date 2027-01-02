@@ -1176,6 +1176,17 @@ describe('prompt hook in a directory in no project', () => {
     expect(await homePrompt(SESSION) ?? '').not.toContain('No longer in memory');
   });
 
+  it('gives a repository whose .git file names no git directory nothing, though the home directory gets the approved entry', async () => {
+    writeLibrary('rule.md', 'Schedule rule', APPROVED);
+    approveGlobalEntry('rule.md', libraryDigest('rule.md'));
+    const foreign = path.join(home, 'foreign-repo');
+    mkdirSync(foreign);
+    writeFileSync(path.join(foreign, '.git'), `gitdir: ${path.join(home, 'missing.git')}\n`);
+
+    expect(await homePrompt(`${SESSION}-home`)).toContain(APPROVED);
+    expect(await recallForPrompt({ cwd: foreign, sessionId: `${SESSION}-foreign`, prompt: RULE_PROMPT })).toBeNull();
+  });
+
   it('gives a home prompt with the no-recall line nothing, though the library entry is approved', async () => {
     writeLibrary('rule.md', 'Schedule rule', APPROVED);
     approveGlobalEntry('rule.md', libraryDigest('rule.md'));
@@ -2096,6 +2107,63 @@ describe('local gate (OMC_MEMORY=1)', () => {
       await writeClaimRecord(CONTRADICTION, 'Deploy is on Friday', { relation: 'contradicts', annotates: CONFIRMATION, lifecycle: 'withdrawn' });
       expect(await shownIds()).toContain(`claim:${SOURCE}`);
       expect(await shownIds()).toContain(`claim:${CONFIRMATION}`);
+    });
+
+    it('recalls an approved claim, and not a claim that has expired or that a contradiction disputes', async () => {
+      const CONTRADICTION = '12121212-1212-4121-8121-121212121212';
+      let turn = 0;
+      const recalled = async (): Promise<string> => (await runRecall({
+        root, cwd: root, utilityRoot: root, sessionId: `${SESSION}-claim-${turn++}`, prompt: 'Kiedy robimy deploy?', env: LOCAL, now: Date.now(),
+      })).context ?? '';
+
+      const claim = await writeClaim();
+      approveItem(approvableOf({ kind: 'claim', claim }));
+      expect(await recalled()).toContain(`- claim:${CLAIM_ID}: ${CLAIM_TEXT}`);
+
+      await writeClaim({ valid_until: OLD });
+      expect(await recalled()).not.toContain(`claim:${CLAIM_ID}`);
+
+      await writeClaim();
+      const contradiction = await writeClaimRecord(CONTRADICTION, 'Deploy is on Friday', { relation: 'contradicts', annotates: CLAIM_ID });
+      approveItem(approvableOf({ kind: 'claim', claim: contradiction }));
+      expect(await recalled()).not.toContain(`claim:${CLAIM_ID}`);
+      expect(await recalled()).not.toContain(`claim:${CONTRADICTION}`);
+    });
+
+    it('leaves out a claim that a contradiction disputes under OMC_MEMORY=1, and shows both claims without the switch, as in dev', async () => {
+      const CONTRADICTION = '13131313-1313-4131-8131-131313131313';
+      const legacyRecall = (sessionId: string): Promise<RecallResult> => runRecall({
+        root, cwd: root, utilityRoot: root, sessionId, prompt: PAST_PROMPT, env: ON, now: Date.now(),
+      });
+
+      const claim = await writeClaim();
+      approveItem(approvableOf({ kind: 'claim', claim }));
+      expect(await shownIds()).toContain(`claim:${CLAIM_ID}`);
+
+      const contradiction = await writeClaimRecord(CONTRADICTION, 'Deploy is on Friday', { relation: 'contradicts', annotates: CLAIM_ID });
+      approveItem(approvableOf({ kind: 'claim', claim: contradiction }));
+      expect(await shownIds()).not.toContain(`claim:${CLAIM_ID}`);
+      expect(await shownIds()).not.toContain(`claim:${CONTRADICTION}`);
+
+      const withoutSwitch = (await legacyRecall(`${SESSION}-without-switch`)).context ?? '';
+      expect(withoutSwitch).toContain(`claim:${CLAIM_ID}`);
+      expect(withoutSwitch).toContain(`claim:${CONTRADICTION}`);
+    });
+
+    it('does not recall an approved page that has expired or is conflicted', async () => {
+      writePage(root, wikiPage('expired.md', 'Expired', 'Expired notes in full.', {
+        recall: true, recall_summary: 'Deploy expired summary', created: OLD, valid_until: OLD,
+      }));
+      writePage(root, wikiPage('conflicted.md', 'Conflicted', 'Conflicted notes in full.', {
+        recall: true, recall_summary: 'Deploy conflicted summary', created: OLD, conflicted: true,
+      }));
+      approveAsSaved('expired.md');
+      approveAsSaved('conflicted.md');
+      const result = await runRecall({
+        root, cwd: root, utilityRoot: root, sessionId: `${SESSION}-pages`, prompt: 'Kiedy robimy deploy?', env: LOCAL, now: Date.now(),
+      });
+      expect(result.context ?? '').not.toContain('Deploy expired summary');
+      expect(result.context ?? '').not.toContain('Deploy conflicted summary');
     });
 
     it('shows a learned note of a learner category without approval, and any other learned note only with its approval', async () => {
