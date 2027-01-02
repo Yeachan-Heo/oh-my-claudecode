@@ -56,6 +56,8 @@ interface Scenario {
   shellAfterEnter?: boolean;
   /** Whether Enter number `attempt` (1-based) clears the field. Default: every Enter clears it. */
   clearOnEnter?: (attempt: number) => boolean;
+  /** A text Enter clears leaves no line on the screen: the pane shows no sign that it was sent. */
+  sentLeavesNoTrace?: boolean;
 }
 
 interface PaneState {
@@ -70,6 +72,8 @@ interface PaneState {
   enterFields: string[];
   /** Screen captures so far. */
   captureReads: number;
+  /** Lines above the field: the texts Enter sent, as the agent keeps them. */
+  history: string[];
 }
 
 const pane = vi.hoisted(() => ({ state: undefined as PaneState | undefined }));
@@ -111,10 +115,10 @@ function requireState(): PaneState {
 }
 
 function shownText(state: PaneState): string {
-  const { visibleAfterMs } = state.scenario;
-  if (visibleAfterMs === undefined) return state.text;
+  const { visibleAfterMs, pasted } = state.scenario;
   if (visibleAfterMs === null) return '';
-  return Date.now() - state.typedAt >= visibleAfterMs ? state.text : '';
+  if (visibleAfterMs !== undefined && Date.now() - state.typedAt < visibleAfterMs) return '';
+  return pasted && state.text !== '' ? PASTE_PLACEHOLDER : state.text;
 }
 
 /** The visible screen: a choice dialog, the plain screen, or a Claude field between two rules. */
@@ -123,7 +127,7 @@ function captureScreen(): string {
   if (state.dialog) return CHOICE_DIALOG;
   if (state.scenario.frame === false) return state.scenario.plain ?? '4242\n';
   return [
-    ...(state.scenario.history ?? []),
+    ...state.history,
     RULE,
     `${state.scenario.prompt ?? '❯'} ${shownText(state)}`,
     RULE,
@@ -140,7 +144,7 @@ function typeLiteral(text: string): void {
   const state = requireState();
   state.literals.push(text);
   state.typedAt = Date.now();
-  state.text = state.scenario.pasted ? PASTE_PLACEHOLDER : state.text + text;
+  state.text += text;
   if (state.scenario.dialogAfterLiteral) state.dialog = true;
 }
 
@@ -148,7 +152,11 @@ function pressEnter(): void {
   const state = requireState();
   state.enters += 1;
   state.enterFields.push(state.text);
-  if (state.scenario.clearOnEnter?.(state.enters) ?? true) state.text = '';
+  if (state.scenario.clearOnEnter?.(state.enters) ?? true) {
+    // The agent keeps the sent text above the field, unless the scenario leaves no trace of it.
+    if (state.text !== '' && !state.scenario.sentLeavesNoTrace) state.history.push(`❯ ${state.text}`);
+    state.text = '';
+  }
   if (state.enters === 1 && state.scenario.dialogAfterEnter) state.dialog = true;
   if (state.enters === 1 && state.scenario.shellAfterEnter) state.shellExited = true;
 }
@@ -176,6 +184,7 @@ function setupPane(scenario: Scenario = {}): PaneState {
     literals: [],
     enterFields: [],
     captureReads: 0,
+    history: [...(scenario.history ?? [])],
   };
   return pane.state;
 }
@@ -293,6 +302,12 @@ const UNCONFIRMED: DirectMailboxEffectResult = {
   reason: 'notification_delivery_uncertain',
   cause: 'returned_false',
 };
+const UNCONFIRMED_VANISHED: DirectMailboxEffectResult = {
+  kind: 'attempted_unconfirmed',
+  transport: 'tmux_send_keys',
+  reason: 'notification_delivery_uncertain',
+  cause: 'vanished',
+};
 const NOT_ATTEMPTED_SHELL: DirectMailboxEffectResult = { kind: 'not_attempted', reason: 'shell_mode_open' };
 
 interface Row {
@@ -329,6 +344,13 @@ const ROWS: Row[] = [
     name: 'Enter clears the field, text stays in the history above the frame',
     scenario: { history: ['⏺ Read inbox', `❯ ${MESSAGE}`, '⏺ ok'] },
     expected: CONFIRMED,
+    literals: 1,
+    enters: 1,
+  },
+  {
+    name: 'Enter clears the field, no line of the text stays on the screen',
+    scenario: { sentLeavesNoTrace: true },
+    expected: UNCONFIRMED_VANISHED,
     literals: 1,
     enters: 1,
   },

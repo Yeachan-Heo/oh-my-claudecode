@@ -271,6 +271,23 @@ describe('team question reminder', () => {
     }
   });
 
+  it('checks the team wait once per team in one Stop, not once per waiting worker', () => {
+    writeTeam(omcRoot, 'alpha', {
+      workers: ['worker-1', 'worker-2'],
+      messages: [question('q1', 'worker-1'), question('q2', 'worker-2')],
+    });
+    waitState('alpha', process.pid);
+    const kill = vi.spyOn(process, 'kill');
+
+    try {
+      expect(reminder()).toBeNull();
+      expect(kill).toHaveBeenCalledTimes(1);
+      expect(kill).toHaveBeenCalledWith(process.pid, 0);
+    } finally {
+      kill.mockRestore();
+    }
+  });
+
   it('starts PowerShell by its full path on Windows when it reads a wait start identity', () => {
     writeTeam(omcRoot, 'alpha', { messages: [question('q1', 'worker-1')] });
     waitState('alpha', process.pid, 'win32:1');

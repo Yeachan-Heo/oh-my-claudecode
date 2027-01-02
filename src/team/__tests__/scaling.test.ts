@@ -650,6 +650,17 @@ describe('scaleUp duplicate worker guard', () => {
       expect(launch.envVars).not.toHaveProperty('OMC_TEAM_WORKER_TRANSPORT');
     });
 
+    it('writes the overlay of a scaled-up ACP worker with its task and the ACP answer protocol', async () => {
+      const result = await scaleUp('demo-team', 1, 'gemini', tasks, cwd,
+        { OMC_TEAM_SCALING_ENABLED: '1', OMC_TEAM_SKIP_READY_WAIT: '1', OMC_TEAM_ACP: 'gemini' } as NodeJS.ProcessEnv);
+
+      expect(result).toMatchObject({ ok: true });
+      const overlay = await readFile(join(teamStateRoot(cwd, 'demo-team'), 'workers', 'worker-2', 'AGENTS.md'), 'utf-8');
+      expect(overlay).toContain('- **Task 1**: demo');
+      expect(overlay).toContain('The answer arrives as a mailbox message in this session.');
+      expect(overlay).not.toContain('every 30 seconds');
+    });
+
     it('refuses an unknown OMC_TEAM_ACP value before any worker is reserved or launched', async () => {
       const result = await scaleUp('demo-team', 1, 'gemini', tasks, cwd,
         { OMC_TEAM_SCALING_ENABLED: '1', OMC_TEAM_SKIP_READY_WAIT: '1', OMC_TEAM_ACP: 'claude' } as NodeJS.ProcessEnv);
