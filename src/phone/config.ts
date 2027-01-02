@@ -65,6 +65,8 @@ export interface PhoneConfig {
   publicBaseUrl?: string;
   /** Port of the missed-call receiver, on 127.0.0.1. Must differ from port while the missed call is on or both ports are written. */
   missedCallPort: number;
+  /** Whether calls from the owner's number are answered by a direct model. Off unless set to true. Cannot be on with missedCall. */
+  incomingCall: boolean;
   /** Whether a note of each call is written to calls/notes when the call ends. Off unless set to true. */
   callNote: boolean;
 }
@@ -176,6 +178,8 @@ function parsePhone(top: Raw): PhoneConfig {
   const port = portOf(own('port'));
   const missedCallPort = portOf(own('missedCallPort'), DEFAULT_MISSED_CALL_PORT);
   const missedCall = booleanOf(own('missedCall'), false);
+  const incomingCall = booleanOf(own('incomingCall'), false);
+  if (incomingCall && missedCall) throw new Error('calls.json phone.incomingCall and phone.missedCall cannot both be on');
   // A default missed-call port equal to the voice port is fine while the missed call is off.
   const bothNamed = phone.port !== undefined && phone.missedCallPort !== undefined;
   if (missedCallPort === port && (missedCall || bothNamed)) {
@@ -209,6 +213,7 @@ function parsePhone(top: Raw): PhoneConfig {
     twilioEdge: textOf(own('twilioEdge')),
     destinationCountry: countryOf(own('destinationCountry')),
     missedCall,
+    incomingCall,
     callNote: booleanOf(own('callNote'), false),
   };
 }

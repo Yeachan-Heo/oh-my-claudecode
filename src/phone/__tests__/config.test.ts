@@ -56,6 +56,7 @@ describe('phone settings in calls.json', () => {
       pronunciation: {},
       storeText: false,
       missedCall: false,
+      incomingCall: false,
       callNote: false,
     });
   });
@@ -100,6 +101,7 @@ describe('phone settings in calls.json', () => {
     ['twilioEdge', { twilioEdge: 'frankfurt' }],
     ['destinationCountry', { destinationCountry: 'PL' }],
     ['missedCall', { missedCall: true }],
+    ['incomingCall', { incomingCall: true }],
     ['callNote', { callNote: true }],
   ])('writes %s and reads it back', (_key, patch) => {
     writePhoneConfig(patch, file);
@@ -319,6 +321,23 @@ describe('phone settings in calls.json', () => {
     expect(message).toBe('calls.json phone.publicBaseUrl must be an https address');
     expect(message).not.toContain('Sekret-Haslo');
     expect(message).not.toContain('owner');
+    expect(readFileSync(file, 'utf8')).toBe(before);
+  });
+
+  it('reads a phone object written without incomingCall with the incoming calls off', () => {
+    write({ provider: 'twilio', phone: { port: 8092, from: '+48600300400' } });
+    expect(readPhoneConfig(file).incomingCall).toBe(false);
+  });
+
+  it('refuses incomingCall and missedCall both on, on read and on write, and leaves the file as it was', () => {
+    write({ phone: { incomingCall: true, missedCall: true } });
+    expect(() => readPhoneConfig(file)).toThrow(/^calls\.json phone\.incomingCall and phone\.missedCall cannot both be on$/);
+
+    write({ phone: { incomingCall: true } });
+    const before = readFileSync(file, 'utf8');
+    expect(messageOf(() => writePhoneConfig({ missedCall: true }, file))).toBe(
+      'calls.json phone.incomingCall and phone.missedCall cannot both be on',
+    );
     expect(readFileSync(file, 'utf8')).toBe(before);
   });
 

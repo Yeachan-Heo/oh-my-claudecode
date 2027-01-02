@@ -41,6 +41,7 @@ class PhoneConfig:
     directories: tuple[str, ...]
     store_text: bool
     missed_call: bool
+    incoming_call: bool = False
     keywords: tuple[str, ...]
     pronunciation: Mapping[str, str]
     trunk_id: str | None = None
@@ -101,6 +102,13 @@ def _bool(data: Mapping, key: str) -> bool:
     if not isinstance(value, bool):
         _stop("invalid", key)
     return value
+
+
+def _flag(data: Mapping, key: str) -> bool:
+    """A flag the runtime file may leave out: absent means False, as the TypeScript side reads it."""
+    if key not in data:
+        return False
+    return _bool(data, key)
 
 
 def _port(data: Mapping, key: str) -> int:
@@ -172,6 +180,11 @@ def load(env: Mapping[str, str] = os.environ) -> PhoneConfig:
     pronunciation = dict(pack.pronunciation)
     pronunciation.update(_str_map(runtime, "pronunciation"))
 
+    missed_call = _bool(runtime, "missedCall")
+    incoming_call = _flag(runtime, "incomingCall")
+    if incoming_call and missed_call:
+        raise SystemExit("settings incomingCall and missedCall cannot both be on")
+
     sip_password = env.get(SIP_PASSWORD_ENV, "")
     return PhoneConfig(
         account_id=_str(runtime, "accountId"),
@@ -186,7 +199,8 @@ def load(env: Mapping[str, str] = os.environ) -> PhoneConfig:
         session_effort=_str(session, "effort", "session"),
         directories=_str_list(runtime, "directories"),
         store_text=_bool(runtime, "storeText"),
-        missed_call=_bool(runtime, "missedCall"),
+        missed_call=missed_call,
+        incoming_call=incoming_call,
         keywords=keywords if keywords is not None else pack.keywords,
         pronunciation=MappingProxyType(pronunciation),
         trunk_id=_opt_str(runtime, "trunkId"),

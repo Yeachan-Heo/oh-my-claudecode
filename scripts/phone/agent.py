@@ -4,8 +4,8 @@ Two kinds of job, told apart by the job metadata:
 - `{"call": true}`: an outgoing call. The phone dials the owner; the model (models.choose) answers
   through bridge.py. With `notice` (a reason of the language pack, such as `limit`) the phone only
   says that sentence and hangs up: no model, no transcription.
-- anything else: an incoming call. The agent mode refuses it, since its session makes outgoing calls only.
-  A direct model answers the owner's number and refuses every other caller.
+- anything else: an incoming call. It is refused unless the model is direct and incomingCall is on.
+  Then a direct model answers the owner's number and refuses every other caller.
 
 Values here are the agent mode's; settings come from config, sentences and phrases from lang.
 """
@@ -904,8 +904,8 @@ def _start_call_tasks(
 
 
 async def _incoming(ctx: agents.JobContext) -> None:
-    # The number a caller shows can be faked, and the full session has every tool: no incoming calls.
-    logger.warning("incoming call refused: the phone makes outgoing calls only")
+    # The full session has every tool and makes outgoing calls only, so it takes no incoming call.
+    logger.warning("incoming call refused: incomingCall is off, or the model is agent")
     await _delete_room(ctx)
 
 
@@ -1036,7 +1036,7 @@ async def _entry(ctx: agents.JobContext) -> None:
     metadata = _metadata(ctx)
     if metadata.get("call") is not True:
         direct = _direct_parts(cfg, lang.load(cfg.language))
-        if direct is None:
+        if direct is None or not cfg.incoming_call:
             await _incoming(ctx)
         else:
             await _answer_incoming(ctx, cfg, direct)

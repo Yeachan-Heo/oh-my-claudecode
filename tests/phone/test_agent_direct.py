@@ -493,7 +493,7 @@ class SilenceGuardTest(unittest.IsolatedAsyncioTestCase):
 
 
 class IncomingDirectTest(unittest.IsolatedAsyncioTestCase):
-    """A call to the phone from outside: a direct model answers the owner's number only."""
+    """A call to the phone from outside: a direct model with incomingCall on answers the owner's number only."""
 
     def setUp(self) -> None:
         self.tmp = tempfile.TemporaryDirectory()
@@ -519,7 +519,7 @@ class IncomingDirectTest(unittest.IsolatedAsyncioTestCase):
             consent=consent_,
             commands=commands.Commands("pl-PL", Path(self.tmp.name) / "commands", consent_),
         )
-        self.cfg = make_config(model="direct")
+        self.cfg = make_config(model="direct", incoming_call=True)
 
     def _caller(self, number: str | None):
         """A call whose SIP caller joins with this number. None: the caller shows no number."""
@@ -571,6 +571,88 @@ class IncomingDirectTest(unittest.IsolatedAsyncioTestCase):
         ):
             await agent._entry(ctx)
         answer.assert_awaited_once_with(ctx, self.cfg, self.direct)
+
+    async def test_incoming_calls_off_refuse_the_owner_without_a_model(self):
+        cfg = make_config(model="direct", incoming_call=False)
+        ctx = self._caller(OWNER)
+        answer = mock.AsyncMock(side_effect=AssertionError("direct answer"))
+        with (
+            mock.patch.object(agent.config, "load", return_value=cfg),
+            mock.patch.object(agent, "_direct_parts", return_value=self.direct),
+            mock.patch.object(agent, "_answer_incoming", answer),
+            mock.patch.object(agent, "_session", side_effect=AssertionError("model started")),
+        ):
+            await agent._entry(ctx)
+        answer.assert_not_awaited()
+        ctx.api.room.delete_room.assert_awaited_once()
+        self.state.start.assert_not_awaited()
+        self.assertEqual(self.session.said, [])
+
+    async def test_incoming_calls_on_answer_only_the_owner_through_the_entry_point(self):
+        cfg = make_config(model="direct", incoming_call=True)
+        owner = self._caller(OWNER)
+        stranger = self._caller(STRANGER)
+        with (
+            mock.patch.object(agent.config, "load", return_value=cfg),
+            mock.patch.object(agent, "_direct_parts", return_value=self.direct),
+        ):
+            await agent._entry(owner)
+            await agent._entry(stranger)
+        self.assertEqual(self.session.said, [PACK.text("greeting_incoming")])
+        owner.api.room.delete_room.assert_not_awaited()
+        stranger.api.room.delete_room.assert_awaited_once()
+        self.state.start.assert_awaited_once()
+
+
+class IncomingFlagTest(unittest.TestCase):
+    """The incomingCall flag of runtime.json: off when the file leaves it out, refused together with missedCall."""
+
+    RUNTIME = {
+        "accountId": "AC-test-account",
+        "from": STRANGER,
+        "ownerNumber": OWNER,
+        "fishVoiceId": "test-voice-id",
+        "language": "pl-PL",
+        "livekitUrl": "wss://example.invalid",
+        "port": 8092,
+        "model": "openai",
+        "session": {"model": "sonnet", "effort": "medium"},
+        "directories": [],
+        "storeText": False,
+        "missedCall": False,
+    }
+    SECRETS = {
+        "LIVEKIT_API_KEY": "lk-key-test",
+        "LIVEKIT_API_SECRET": "lk-secret-test",
+        "OPENAI_API_KEY": "openai-test",
+        "FISH_API_KEY": "fish-test",
+    }
+
+    def _load(self, **changes) -> config.PhoneConfig:
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "runtime.json"
+            path.write_text(json.dumps({**self.RUNTIME, **changes}), encoding="utf-8")
+            return config.load({config.RUNTIME_ENV: str(path), **self.SECRETS})
+
+    def test_a_runtime_file_without_the_flag_reads_it_off(self):
+        self.assertFalse(self._load().incoming_call)
+
+    def test_the_flag_reads_on_when_missed_call_is_off(self):
+        cfg = self._load(incomingCall=True)
+        self.assertTrue(cfg.incoming_call)
+        self.assertFalse(cfg.missed_call)
+
+    def test_a_flag_that_is_not_true_or_false_is_refused_by_name(self):
+        with self.assertRaises(SystemExit) as caught:
+            self._load(incomingCall="yes")
+        self.assertIn("incomingCall", str(caught.exception))
+
+    def test_both_incoming_and_missed_call_on_are_refused_by_name(self):
+        with self.assertRaises(SystemExit) as caught:
+            self._load(incomingCall=True, missedCall=True)
+        message = str(caught.exception)
+        self.assertIn("incomingCall", message)
+        self.assertIn("missedCall", message)
 
 
 class PermissionTest(DirectCase):
