@@ -1122,7 +1122,20 @@ function normalizePath(p) {
 }
 
 /**
- * Check if a state belongs to the current project.
+ * The root of the git worktree that holds `directory`: its nearest ancestor with a .git entry, found without spawning git.
+ * A directory outside git is its own root. Two worktrees of one repository have two roots.
+ */
+function worktreeRootOf(directory) {
+  if (!directory) return "";
+  const start = resolve(directory);
+  for (let cursor = start; ; cursor = dirname(cursor)) {
+    if (existsSync(join(cursor, ".git"))) return normalizePath(cursor);
+    if (dirname(cursor) === cursor) return normalizePath(start);
+  }
+}
+
+/**
+ * Check if a state belongs to the current project: the worktree root of its project_path is the worktree root of the directory.
  */
 function isStateForCurrentProject(
   state,
@@ -1138,7 +1151,7 @@ function isStateForCurrentProject(
     return true;
   }
 
-  return normalizePath(state.project_path) === normalizePath(currentDirectory);
+  return worktreeRootOf(state.project_path) === worktreeRootOf(currentDirectory);
 }
 
 /**

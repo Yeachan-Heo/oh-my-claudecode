@@ -255,6 +255,10 @@ export async function onPreTool({ sessionId, toolName, agentId, command, input, 
       const notice = await turnPointIn(directory, { sessionId, agent, path, state, checkpoint, deadline, startWarmup });
       if (notice !== undefined && !notices.includes(notice)) notices.push(notice);
     }
+    if (notices.includes(AUTO_CHECKPOINT_FILTER_NOTICE)) {
+      state.filterNotified = true;
+      writeState(path, state);
+    }
     return notices.length > 0 ? notices.join('\n') : undefined;
   });
 }
@@ -279,10 +283,8 @@ async function turnPointIn(directory, { sessionId, agent, path, state, checkpoin
     // A clean or process filter runs inside the snapshot (git add), before the user approves anything: no automatic point while one
     // is configured, and the user hears about it once per session.
     if (checkpoint.snapshotFilters(directory, { shadowFallback: true, timeoutMs: deadline - Date.now() }).length > 0) {
-      if (state.filterNotified === true) return undefined;
-      state.filterNotified = true;
-      writeState(path, state);
-      return AUTO_CHECKPOINT_FILTER_NOTICE;
+      // onPreTool marks the notice as shown once its result carries it, so a hook cut short before that shows it again.
+      return state.filterNotified === true ? undefined : AUTO_CHECKPOINT_FILTER_NOTICE;
     }
     checkpoint.recordTurnPoint(directory, sessionId, state.turn, label, { shadowFallback: true, timeoutMs: deadline - Date.now() });
     if (warmupOn()) {
