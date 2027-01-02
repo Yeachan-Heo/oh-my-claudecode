@@ -557,12 +557,18 @@ export async function terminateWindowsOwnerTree(
     const tree = readWindowsOwnerTree(pid, rootStartTicks, teamPaths, verified);
     if (tree.status === 'unknown') return 'unknown';
     if (tree.status === 'stopped') {
+      let added: Iterable<string> = [];
       try {
-        unfinished.clear();
+        added = unfinished.remove(verified).keys();
       } catch {
         // Its processes have ended, so what is left of the record blocks nothing.
       }
-      return result;
+      const known = verified.size;
+      // Another process found these meanwhile.
+      for (const identity of added) verified.add(identity);
+      if (verified.size === known) return result;
+      if (Date.now() >= deadline) return 'deadline-exceeded';
+      continue;
     }
     // A hook of the owner runs this shutdown, which would end itself with the tree.
     if (tree.members.some(member => member.pid === process.pid)) return 'unknown';

@@ -1,8 +1,9 @@
 // The Git hooks, or on Windows the processes, that an unfinished shutdown of an owner knew. A later scan can miss one: it can have left the team paths, or cleared its
 // marker. The next shutdown can be another process, so they are kept in a file beside the other records that outlive the team's state.
 import { createHash } from 'node:crypto';
-import { readFileSync, unlinkSync } from 'node:fs';
+import { existsSync, readFileSync, unlinkSync } from 'node:fs';
 
+import { withFileLockSync } from '../lib/file-lock.js';
 import { atomicWriteJson } from './fs-utils.js';
 import type { OwnerGroupMember } from './runtime-owner-fenced-hooks.js';
 import { readLinuxBootId } from './scale-up-descendants.js';
@@ -34,10 +35,14 @@ function currentBoot(): string | null {
 interface UnfinishedRecord<Key, Entry> {
   /** Throws if the record cannot be read: nobody knows then what still runs. */
   read: () => Map<Key, Entry>;
-  /** Adds these to the record. Throws if that fails. */
+  /** Adds these to the record, also while other processes add theirs. Throws if that fails. */
   add: (entries: Iterable<Entry>) => void;
-  clear: () => void;
+  /** Takes out these, which have ended, and returns what is left: another process can have added more. Throws if that fails. */
+  remove: (ended: Iterable<Entry>) => Map<Key, Entry>;
 }
+
+/** A writer needs the lock for some milliseconds. That of a writer that has ended is taken over at once. */
+const RECORD_LOCK = { timeoutMs: 2_000, retryDelayMs: 5, staleLockMs: 0, incompleteGraceMs: 30_000 };
 
 /** The record for this owner. Without a team path or an instance there is none. */
 function recordOf<Key, Entry>(
@@ -46,7 +51,7 @@ function recordOf<Key, Entry>(
 ): UnfinishedRecord<Key, Entry> {
   // The first path is the working directory of the team, see ownerTeamTreePaths().
   const cwd = owner.teamPaths[0];
-  if (cwd === undefined || !owner.instanceId) return { read: () => new Map(), add: () => {}, clear: () => {} };
+  if (cwd === undefined || !owner.instanceId) return { read: () => new Map(), add: () => {}, remove: () => new Map() };
   const key = createHash('sha256').update(JSON.stringify([owner.instanceId, owner.pid, owner.processStartedAt])).digest('hex');
   const path = canonicalTeamStatePath(cwd, TeamPaths.unfinishedHooks(key));
   const read = (): Map<Key, Entry> => {
@@ -64,21 +69,28 @@ function recordOf<Key, Entry>(
     // No process of an earlier boot runs, and its start ticks can be those of another one now.
     return new Map(record!.boot === currentBoot() ? entries.map((entry) => [keyOf(entry), entry]) : []);
   };
+  const isIn = (known: Map<Key, Entry>, entry: Entry): boolean => JSON.stringify(known.get(keyOf(entry))) === JSON.stringify(entry);
   return {
     read,
     add: (entries) => {
-      const known = read();
-      const before = JSON.stringify(Array.from(known.values()));
-      for (const entry of entries) known.set(keyOf(entry), entry);
-      const all = Array.from(known.values());
-      if (JSON.stringify(all) !== before) atomicWriteJson(path, { boot: currentBoot(), [field]: all });
+      const added = Array.from(entries);
+      const before = read();
+      if (added.every((entry) => isIn(before, entry))) return;
+      withFileLockSync(`${path}.lock`, () => {
+        const known = read();
+        for (const entry of added) known.set(keyOf(entry), entry);
+        atomicWriteJson(path, { boot: currentBoot(), [field]: Array.from(known.values()) });
+      }, RECORD_LOCK);
     },
-    clear: () => {
-      try {
-        unlinkSync(path);
-      } catch (error) {
-        if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error;
-      }
+    remove: (ended) => {
+      if (!existsSync(path)) return new Map();
+      return withFileLockSync(`${path}.lock`, () => {
+        const known = read();
+        for (const entry of ended) if (isIn(known, entry)) known.delete(keyOf(entry));
+        if (known.size > 0) atomicWriteJson(path, { boot: currentBoot(), [field]: Array.from(known.values()) });
+        else if (existsSync(path)) unlinkSync(path);
+        return known;
+      }, RECORD_LOCK);
     },
   };
 }

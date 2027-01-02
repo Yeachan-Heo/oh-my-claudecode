@@ -73,7 +73,7 @@ describe.skipIf(process.platform !== 'linux')('the record of the hooks of an unf
     try {
       const record = unfinishedHooksOf(DEAD_OWNER_PID, currentProcessStartIdentity()!, [root], INSTANCE_ID);
       const [member] = record.read().values();
-      record.clear();
+      record.remove([member!]);
       record.add([{ ...member!, pid: leader.pid!, session: leader.pid!, startTicks: readLinuxProcStat(leader.pid!)!.startTicks - 1 }]);
       // While it runs, its start time shows that it is not the hook.
       expect(inspect()).toBe('stopped');
