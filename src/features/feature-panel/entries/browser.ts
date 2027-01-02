@@ -553,7 +553,7 @@ const file: GroupFile = {
         {
           kind: 'sends-data',
           when: 'on',
-          text: 'Images and PDF pages that Claude reads go to the vision model of the provider profile, only when the session model has no image input; none are sent when disableExternalLLM is set or OMC_SECURITY is strict.',
+          text: 'Images and PDF pages that Claude reads go to the vision model of the provider profile, only when the session model has no image input; none are sent when disableExternalLLM is set, when OMC_SECURITY is strict, or in an off-record session.',
         },
         {
           kind: 'costs-money',

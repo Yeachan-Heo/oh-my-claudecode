@@ -13,6 +13,7 @@ import { readFile, stat } from 'node:fs/promises';
 import { isAbsolute } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { externalLlmDisabled } from './lib/external-llm.mjs';
+import { offRecordMarkedSync } from './lib/off-record-gate.mjs';
 import { readStdin } from './lib/stdin.mjs';
 import { hardenWindowsExeSearch } from './lib/windows-search.mjs';
 
@@ -97,6 +98,8 @@ export async function visionReplacement(data, env = process.env) {
   // With external LLM use disabled the file never leaves the machine: the result is kept, as vision_describe refuses.
   // The payload cwd is the authoritative session directory of the project config (see externalLlmDisabled).
   if (externalLlmDisabled(typeof data.cwd === 'string' ? data.cwd : undefined, env)) return null;
+  // An off-record session sends no file either (docs/JEV.md, "Off-record sessions").
+  if (offRecordMarkedSync(data.session_id, env)) return null;
   // The provider modules load only past the switch and the shape checks, so a Read that is kept costs no module load.
   const { loadProfile } = await import('./provider/lib/profile.cjs');
   let profile;
