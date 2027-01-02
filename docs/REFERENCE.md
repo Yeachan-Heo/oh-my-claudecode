@@ -1724,6 +1724,7 @@ omc session search needle --include-archived
 ```
 
 - Claude Code deletes transcripts after `cleanupPeriodDays` (default 30) without a message. `archive` keeps a gzip copy with metadata under the OMC state directory (`session-archive/<project>/`); the original stays unless `--move` is given
+- These commands are not limited to the current project. `archive --older-than` and `archive --all-closed` take the sessions of every project under the active Claude configuration directory, and `archived` and `prune` work on the whole archive, which all projects share. The archive is in the global OMC state directory: `$OMC_HOME/state` when `OMC_HOME` is set, else `~/.omc/state` on macOS and Windows and `~/.local/state/omc` (or `$XDG_STATE_HOME/omc`) on Linux. `OMC_STATE_DIR` does not move it
 - `archive` takes session ids, `--older-than <duration>` (`m`, `h`, `d`, `w`), or `--all-closed` (transcripts idle for at least one hour)
 - `archived` lists the archive newest first; `--query` filters by id, project, or first prompt
 - `restore` checks the SHA-256 of the archive before it writes anything, puts the original bytes back, and refuses to overwrite without `--force`; a mismatch exits with code 2
