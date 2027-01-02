@@ -1728,7 +1728,7 @@ omc session search needle --include-archived
 - `archived` lists the archive newest first; `--query` filters by id, project, or first prompt
 - `restore` checks the SHA-256 of the archive before it writes anything, puts the original bytes back, and refuses to overwrite without `--force`; a mismatch exits with code 2
 - `open` unpacks a verified copy outside the Claude projects directory and prints the `claude --resume <path>` command
-- `prune` removes archives older than `--keep-days` and those beyond the newest `--max-entries`; it deletes only with `--yes` and previews with `--dry-run`
+- `prune` removes archives older than `--keep-days` and those beyond the newest `--max-entries`; it deletes only with `--yes` and previews with `--dry-run`. Each line of its plan ends with the project of the archive, as Claude Code names its folder under `projects/` (`/home/me/app` is `-home-me-app`)
 - `search --include-archived` also searches the archive
 - Opt-in SessionStart hook: `OMC_SESSION_ARCHIVE=1` archives transcripts older than `cleanupPeriodDays` minus 7 days; it never changes or removes the originals
 
