@@ -544,6 +544,15 @@ function belongsToSession(filePath: string, sessionId: string): boolean {
   return filePath.split(/[\\/]/).some((part) => part === sessionId || part === `${sessionId}.jsonl`);
 }
 
+/**
+ * The identity of the fragment a match is: its session, its source file (an observer summary has a source of its own for each batch and each
+ * extract), its line, its time and its kind of entry. It does not depend on the query, so one entry that several phrasings find keeps it,
+ * while two fragments of one session differ by their source, line or time.
+ */
+export function sessionFragmentOf(match: SessionHistoryMatch): string {
+  return JSON.stringify([match.sessionId, match.sourcePath, match.line, match.timestamp ?? '', match.entryType ?? '']);
+}
+
 function createExcerpt(text: string, matchIndex: number, contextChars: number): string {
   const compacted = compactWhitespace(text);
   if (compacted.length <= contextChars * 2) {

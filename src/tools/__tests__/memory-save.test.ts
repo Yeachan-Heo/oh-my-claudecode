@@ -1618,7 +1618,7 @@ describe('memory_save and memory_entry mirror a file of an entry moved from a no
       replaces: moved,
       expected_revision: 1,
       mirrors: file,
-      decided_at: '2027-01-16',
+      decided_at: '2027-01-15',
     });
 
     expect(outcome.isError).toBe(false);

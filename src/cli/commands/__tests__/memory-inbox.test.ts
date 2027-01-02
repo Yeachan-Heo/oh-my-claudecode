@@ -12,7 +12,7 @@ import { getWikiDir, readPage, resolvePageFilename } from '../../../hooks/wiki/s
 import { ingestKnowledge } from '../../../hooks/wiki/ingest.js';
 import { sha256Hex } from '../../../hooks/wiki/history.js';
 import { approvableOf } from '../../../features/memory/approvable.js';
-import { approvalStorePath, isApproved } from '../../../features/memory/approvals.js';
+import { approveEntry, approvalStorePath, isApproved } from '../../../features/memory/approvals.js';
 import { setOffRecord } from '../../../../scripts/lib/off-record-gate.mjs';
 import { memoryInboxAcceptCommand, memoryInboxListCommand, memoryInboxRejectCommand } from '../memory-inbox.js';
 
@@ -355,6 +355,36 @@ describe('omc memory inbox with OMC_MEMORY=1', () => {
     const file = join(getWikiDir(project), filename);
     expect(isApproved(project, filename, sha256Hex(readFileSync(file)))).toBe(true);
     expect(logs.join('\n')).toContain(`Accepted ${CANDIDATE.id} as wiki in ${file}. Approved: yes.`);
+    expect(readInbox(project)).toEqual([]);
+  });
+
+  it('accept into an existing wiki page approves it when the text it had was approved', async () => {
+    ingestKnowledge(project, { title: CANDIDATE.text, content: 'Earlier text.', tags: ['memory-inbox'], category: 'reference', sources: [CANDIDATE.session] });
+    const filename = resolvePageFilename(project, CANDIDATE.text);
+    const file = join(getWikiDir(project), filename);
+    approveEntry(project, filename, sha256Hex(readFileSync(file)));
+    const { logs, logger } = captureLogger();
+
+    expect(await memoryInboxAcceptCommand(CANDIDATE.id, { as: 'wiki', workingDirectory: project }, logger)).toBe(0);
+
+    expect(readFileSync(file, 'utf-8')).toContain(CANDIDATE.text);
+    expect(isApproved(project, filename, sha256Hex(readFileSync(file)))).toBe(true);
+    expect(logs.join('\n')).toContain(`Accepted ${CANDIDATE.id} as wiki in ${file}. Approved: yes.`);
+    expect(readInbox(project)).toEqual([]);
+  });
+
+  it('accept into an existing wiki page is not approved when the text it had was not approved', async () => {
+    ingestKnowledge(project, { title: CANDIDATE.text, content: 'Earlier text.', tags: ['memory-inbox'], category: 'reference', sources: [CANDIDATE.session] });
+    const filename = resolvePageFilename(project, CANDIDATE.text);
+    const file = join(getWikiDir(project), filename);
+    const { logs, logger } = captureLogger();
+
+    expect(await memoryInboxAcceptCommand(CANDIDATE.id, { as: 'wiki', workingDirectory: project }, logger)).toBe(0);
+
+    expect(readFileSync(file, 'utf-8')).toContain(CANDIDATE.text);
+    expect(isApproved(project, filename, sha256Hex(readFileSync(file)))).toBe(false);
+    expect(logs.join('\n')).toContain(`Accepted ${CANDIDATE.id} as wiki in ${file}. Approved: no.`);
+    expect(logs.join('\n')).toContain(`omc memory approve ${filename}`);
     expect(readInbox(project)).toEqual([]);
   });
 

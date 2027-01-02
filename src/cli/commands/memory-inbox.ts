@@ -3,6 +3,7 @@
  * Accepting writes through the same guarded paths as the project memory tools and wiki_ingest, so the write
  * guard (OMC_MEMORY_GUARD=1) judges the candidate. Rejecting only removes the row.
  * With OMC_MEMORY=1 an accept is also the user's consent: the stored item is approved, and an accept without a kind makes a wiki page.
+ * A wiki page that already had text the user has not approved is not approved by an accept: the approval covers the whole page.
  */
 
 import { readFileSync } from 'node:fs';
@@ -15,11 +16,11 @@ import { resolveSessionMemoryRoot } from '../../hooks/project-memory/root.js';
 import { getMemoryPath, loadProjectMemory, readableMemoryPath, saveProjectMemory, withProjectMemoryLock } from '../../hooks/project-memory/storage.js';
 import { resolvePageFilename } from '../../hooks/wiki/index.js';
 import { sha256Hex } from '../../hooks/wiki/history.js';
-import { getWikiDir } from '../../hooks/wiki/storage.js';
+import { getWikiDir, pageFileExists } from '../../hooks/wiki/storage.js';
 import type { CustomNote, ProjectMemory, UserDirective } from '../../hooks/project-memory/types.js';
 import { ingestKnowledge } from '../../hooks/wiki/ingest.js';
 import { approvableOf, type Approvable } from '../../features/memory/approvable.js';
-import { approveEntries } from '../../features/memory/approvals.js';
+import { approveEntries, isApproved } from '../../features/memory/approvals.js';
 import { memoryWriteRefusal } from '../../features/memory/write-gate.js';
 import { judgeMemoryWrite, settleMemoryWrite, settleWikiWrite } from '../../lib/memory-guard/guard.js';
 import { findMemoryItem, inputOf, wikiIdOf } from '../../lib/memory-guard/items.js';
@@ -54,9 +55,11 @@ interface LoggerLike {
   error: (message?: unknown) => void;
 }
 
-/** The consent of an accepted candidate: approved, or why the approval store refused it after the write. */
+/** The consent of an accepted candidate: approved, or why it is not: the page needs a review first, or the approval store refused it. */
 interface Consent {
   approved: boolean;
+  /** Names the command that approves the page, when the page had text that was not approved before the accept. */
+  hint?: string;
   approvalError?: string;
 }
 
@@ -167,7 +170,8 @@ function reportAccepted(id: string, kind: InboxKind, accepted: Accepted, logger:
     logger.log(`Accepted ${id} as ${kind}.`);
     return 0;
   }
-  logger.log(`Accepted ${id} as ${kind} in ${accepted.place}. Approved: ${accepted.consent.approved ? 'yes' : 'no'}.`);
+  const hint = accepted.consent.hint === undefined ? '' : ` ${accepted.consent.hint}`;
+  logger.log(`Accepted ${id} as ${kind} in ${accepted.place}. Approved: ${accepted.consent.approved ? 'yes' : 'no'}.${hint}`);
   if (accepted.consent.approvalError !== undefined) {
     logger.error(`Warning: ${id} was written to ${accepted.place}, but its approval was not saved: ${accepted.consent.approvalError}`);
   }
@@ -186,6 +190,32 @@ function approveStored(root: string, approvable: () => Approvable): Consent | nu
   } catch (error) {
     return { approved: false, approvalError: error instanceof Error ? error.message : String(error) };
   }
+}
+
+/**
+ * The consent of a wiki page an accept wrote, when OMC_MEMORY=1. A new page holds the candidate alone, so it is approved. An existing
+ * page is approved only when the text it had before this write was approved: the approval covers the whole page, and the candidate is
+ * not the only text in it.
+ */
+function pageConsent(root: string, file: string, priorSha256: string | null): Consent | null {
+  if (!memorySwitch('memory', process.env)) return null;
+  let priorApproved: boolean;
+  try {
+    priorApproved = priorSha256 === null || isApproved(root, file, priorSha256);
+  } catch (error) {
+    return { approved: false, approvalError: error instanceof Error ? error.message : String(error) };
+  }
+  if (!priorApproved) {
+    return {
+      approved: false,
+      hint: `The page had text that was not approved before this accept; review the page and approve it with \`omc memory approve ${file}\`.`,
+    };
+  }
+  return approveStored(root, () => approvableOf({
+    kind: 'page',
+    filename: file,
+    fileSha256: sha256Hex(readFileSync(join(getWikiDir(root), file))),
+  }));
 }
 
 async function acceptInto(root: string, kind: InboxKind, row: InboxRow, logger: LoggerLike, cwd: string): Promise<Accepted> {
@@ -251,15 +281,20 @@ async function acceptDirective(root: string, row: InboxRow, cwd: string): Promis
 async function acceptWiki(root: string, row: InboxRow, logger: LoggerLike, cwd: string): Promise<Accepted> {
   const title = row.text.slice(0, WIKI_TITLE_CHARS);
   const tags = [WIKI_TAG];
+  const filename = resolvePageFilename(root, title);
   // As in wiki_ingest: the page this write updates is not compared with the text written into it.
   const decision = await judgeMemoryWrite(
     root,
     root,
     { kind: 'wiki', title, text: row.text, tags, category: 'reference' },
     undefined,
-    wikiIdOf(resolvePageFilename(root, title)),
+    wikiIdOf(filename),
     cwd,
   );
+  // The bytes of the page before this write, read only when they can decide the consent (OMC_MEMORY=1 and an existing page).
+  const priorSha256 = memorySwitch('memory', process.env) && pageFileExists(root, filename)
+    ? sha256Hex(readFileSync(join(getWikiDir(root), filename)))
+    : null;
   const result = ingestKnowledge(root, { title, content: row.text, tags, category: 'reference', sources: [row.session] });
   if (result.warning) logger.error(`Warning: ${result.updated[0]}: ${result.warning}`);
   const file = result.created[0] ?? result.updated[0];
@@ -270,12 +305,5 @@ async function acceptWiki(root: string, row: InboxRow, logger: LoggerLike, cwd: 
     logger.error(`Warning: the page for ${row.id} was written, but its memory guard flag was not saved: ${error instanceof Error ? error.message : String(error)}`);
   }
   // The page is approved by the bytes it has now: a change made after this write ends the approval, as for any page.
-  return {
-    place: join(getWikiDir(root), file),
-    consent: approveStored(root, () => approvableOf({
-      kind: 'page',
-      filename: file,
-      fileSha256: sha256Hex(readFileSync(join(getWikiDir(root), file))),
-    })),
-  };
+  return { place: join(getWikiDir(root), file), consent: pageConsent(root, file, priorSha256) };
 }

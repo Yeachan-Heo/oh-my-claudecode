@@ -76,7 +76,7 @@ import {
   validateWorkingDirectoryOrLinkedWorktree,
 } from '../lib/worktree-paths.js';
 import { NO_PROJECT_REASON, type NoProject, noProjectOf } from '../lib/memory-location.js';
-import { searchSessionHistory } from '../features/session-history-search/index.js';
+import { searchSessionHistory, sessionFragmentOf } from '../features/session-history-search/index.js';
 import { maskSessionText } from './session-history-tools.js';
 import {
   closeStore,
@@ -155,6 +155,8 @@ export interface RecallHit {
   wikiCovered?: true;
   /** The tags of the entry, its `type:<value>` tag among them; absent when its store keeps none. Read by the type and tag filter under OMC_MEMORY=1. */
   tags?: string[];
+  /** Identity of a session fragment, the same under every phrasing (see sessionFragmentOf). Set by the session reader only, and never shown in a reply. */
+  fragment?: string;
 }
 
 export interface RankedRecallHit extends RecallHit {
@@ -1236,7 +1238,7 @@ async function sessionsReader(ctx: RecallContext): Promise<RecallHit[]> {
   );
   // The history keeps only the entries that hold every query word or the phrase, so each hit has all of them.
   return report.results
-    .map((result) => ({ scope: 'sessions' as const, ref: `session:${result.sessionId}`, text: result.excerpt, storeScore: 1 }));
+    .map((result) => ({ scope: 'sessions' as const, ref: `session:${result.sessionId}`, text: result.excerpt, storeScore: 1, fragment: sessionFragmentOf(result) }));
 }
 
 const DEFAULT_READERS: Record<RecallScope, RecallReader> = {
@@ -1342,11 +1344,11 @@ async function searchPhrasing(args: RecallArgs, options: RecallOptions, mirrors:
         if (hit.storeScore !== undefined) {
           // Under refine an output hit must hold every query word: its store score is the share of them.
           if (refine !== undefined && scope === 'outputs' && hit.storeScore < 1) return [];
-          return [{ scope, ref: hit.ref, text: hit.text, score: hit.storeScore, label: hit.label, order: hit.order ?? NO_ORDER, tier: hit.tier, date: hit.date, approval: hit.approval, tags: hit.tags }];
+          return [{ scope, ref: hit.ref, text: hit.text, score: hit.storeScore, label: hit.label, order: hit.order ?? NO_ORDER, tier: hit.tier, date: hit.date, approval: hit.approval, tags: hit.tags, fragment: hit.fragment }];
         }
         const matched = countWords(hit.countText ?? hit.text, queryWords);
         return matched >= minimum
-          ? [{ scope, ref: hit.ref, text: hit.text, score: matched / queryWords.length, label: hit.label, tier: hit.tier, date: hit.date, approval: hit.approval, wikiCovered: hit.wikiCovered, tags: hit.tags }]
+          ? [{ scope, ref: hit.ref, text: hit.text, score: matched / queryWords.length, label: hit.label, tier: hit.tier, date: hit.date, approval: hit.approval, wikiCovered: hit.wikiCovered, tags: hit.tags, fragment: hit.fragment }]
           : [];
       });
       return { scope, kept, failed: false };
@@ -1411,10 +1413,15 @@ function passesTagFilter(hit: RecallHit, filter: TagFilter): boolean {
 /** The constant of reciprocal rank fusion: the hit at rank r (from 1) of a list scores 1 / (RRF_K + r) in that list. */
 const RRF_K = 60;
 
-/** The identity of a hit across phrasings: its scope and ref, and for a session or output fragment its text too, since one session or output yields several fragments. */
+/**
+ * The identity of a hit across phrasings: its scope and ref, and for a session fragment its fragment identity, since one session yields several
+ * fragments. The session text is not used: it is an excerpt cut around the query, so it differs between phrasings. An output yields several
+ * chunks under one sha, and its chunk text does not depend on the query, so the text tells its chunks apart.
+ */
 function fusionKeyOf(hit: RankedRecallHit): string {
   const entry = `${hit.scope}:${hit.ref}`;
-  return hit.scope === 'sessions' || hit.scope === 'outputs' ? `${entry}\0${normalizedKey(hit.text)}` : entry;
+  if (hit.fragment !== undefined) return `${entry}\0${hit.fragment}`;
+  return hit.scope === 'outputs' ? `${entry}\0${normalizedKey(hit.text)}` : entry;
 }
 
 /**

@@ -592,7 +592,7 @@ describe('memory_entry neighbors', () => {
     const { dir, ids } = await chain('neighbors-withdrawn');
     for (const id of [ids.A, ids.B, ids.C, ids.D]) approve(dir, id);
     const withdrawn = await memoryEntryTool.handler({
-      action: 'withdraw', id: ids.B, expected_revision: 1, reason: 'no longer true', workingDirectory: dir,
+      action: 'withdraw', id: ids.B, expected_revision: 2, reason: 'no longer true', workingDirectory: dir,
     });
     expect(withdrawn.isError).toBeUndefined();
     // The withdrawal changes the file, so B is approved again with its new text: only the withdrawal can hide it now.

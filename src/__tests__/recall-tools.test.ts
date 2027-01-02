@@ -1111,7 +1111,7 @@ describe('recall_search: other phrasings and the type and tag filter under OMC_M
 
   it('keeps each fragment of one session, and a session with several fragments does not outrank a decision', async () => {
     const decision = line(1, 'Blue green deploy decided for the API.');
-    const fragment = (text: string): RecallHit => ({ scope: 'sessions', ref: 'session:s1', text, storeScore: 1 });
+    const fragment = (text: string, identity: string): RecallHit => ({ scope: 'sessions', ref: 'session:s1', text, storeScore: 1, fragment: identity });
     const result = await search(
       { query: 'blue green deploy', phrasings: ['deploy blue green'], scopes: ['notepad', 'sessions'] },
       {
@@ -1119,9 +1119,9 @@ describe('recall_search: other phrasings and the type and tag filter under OMC_M
           notepad: async (ctx) => (ctx.query === 'blue green deploy' ? [decision] : []),
           sessions: async (ctx) => (ctx.query === 'blue green deploy'
             ? [
-              fragment('Blue green deploy came up first.'),
-              fragment('Blue green deploy was tested twice.'),
-              fragment('Blue green deploy rollout was agreed.'),
+              fragment('Blue green deploy came up first.', 'line 2'),
+              fragment('Blue green deploy was tested twice.', 'line 7'),
+              fragment('Blue green deploy rollout was agreed.', 'line 9'),
             ]
             : []),
         },
@@ -1133,6 +1133,50 @@ describe('recall_search: other phrasings and the type and tag filter under OMC_M
       'Blue green deploy was tested twice.',
       'Blue green deploy rollout was agreed.',
     ]);
+  });
+
+  /** Writes one session transcript whose entries are the given texts, one entry per text, each a minute after the one before. */
+  function writeSessionMessages(sessionId: string, texts: string[]): void {
+    writeTranscript(join(claudeDir, 'projects', encodeProjectPath(root), `${sessionId}.jsonl`), texts.map((text, index) => ({
+      sessionId,
+      cwd: root,
+      type: 'assistant',
+      timestamp: `2026-12-10T10:${String(index).padStart(2, '0')}:00.000Z`,
+      message: { role: 'assistant', content: [{ type: 'text', text }] },
+    })));
+  }
+
+  it('lists one long session message once when two phrasings with different first words find it', async () => {
+    writeSessionMessages('session-long', [
+      `${'Notes from the review. '.repeat(12)}Blue green deploy was agreed for the API. ${'More context follows here. '.repeat(12)}Later the team said deploy blue green again.`,
+    ]);
+    const result = await search({ query: 'blue green deploy', phrasings: ['deploy blue green'], scopes: ['sessions'] });
+    expect(result.hits.map((hit) => hit.ref)).toEqual(['session:session-long']);
+  });
+
+  it('keeps two long messages of one session apart when two phrasings find both', async () => {
+    writeSessionMessages('session-two', [
+      `${'Notes from the review. '.repeat(12)}Blue green deploy was agreed for the API. ${'More context follows here. '.repeat(12)}`,
+      `${'Follow-up notes. '.repeat(12)}The team again said deploy blue green for the API. ${'Closing remarks here. '.repeat(12)}`,
+    ]);
+    const result = await search({ query: 'blue green deploy', phrasings: ['deploy blue green'], scopes: ['sessions'] });
+    expect(result.hits.map((hit) => hit.ref)).toEqual(['session:session-two', 'session:session-two']);
+    expect(result.hits.filter((hit) => hit.text.includes('agreed for the API'))).toHaveLength(1);
+  });
+
+  it('does not show the fragment identity of a session hit in the reply', async () => {
+    const { recallSearchReply } = await recall();
+    writeSessionMessages('session-long', [
+      `${'Notes from the review. '.repeat(12)}Blue green deploy was agreed for the API. ${'More context follows here. '.repeat(12)}Later the team said deploy blue green again.`,
+    ]);
+    const reply = await recallSearchReply(
+      { query: 'blue green deploy', phrasings: ['deploy blue green'], scopes: ['sessions'], workingDirectory: root },
+    );
+    const text = replyText(reply);
+    expect(text.match(/^\[\d+\] scope=/gm)?.length).toBe(1);
+    expect(text).toContain('ref=session:session-long');
+    expect(text).not.toContain('.jsonl');
+    expect(text).not.toContain('fragment');
   });
 
   it('keeps at most two hits of other projects after fusing the phrasings', async () => {
