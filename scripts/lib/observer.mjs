@@ -5,10 +5,10 @@
  * data: only the XML elements named below are read from it.
  */
 import { appendFileSync } from 'node:fs';
-import { join } from 'node:path';
+import { dirname, join } from 'node:path';
 import { acquireLease, newLeaseOwner, releaseLease, renewLease } from './auto-memory-store.mjs';
 import { offRecordEverSync, offRecordMarkedSync } from './off-record-gate.mjs';
-import { observationMemoryRoot, observationQueueRoot } from './memory-root.mjs';
+import { memoryOmcRoot, observationMemoryRoot, observationQueueRoot } from './memory-root.mjs';
 import { memorySwitch } from './memory-switch.cjs';
 import { explicitMode, languageLine, resolveMode } from './memory-modes.mjs';
 import { providerLib } from './provider-lib.mjs';
@@ -286,6 +286,14 @@ function offRecordCheckOf(env) {
   return (session) => offRecordMarkedSync(session, env);
 }
 
+// The directory whose memory mode applies under OMC_MEMORY=1. A folder outside git that stores in another folder (observationMemoryRoot names
+// that folder's .omc, which differs from its own memoryOmcRoot) takes the mode of that folder, as its observations do. Any other directory
+// takes its own, so a repository keeps the mode file of the working folder up to its root.
+async function modeDirOf(directory, storeRoot, env) {
+  if (!memorySwitch('memory', env)) return directory;
+  return storeRoot === (await memoryOmcRoot(directory)) ? directory : dirname(storeRoot);
+}
+
 /**
  * One observer run over the project of `omcRoot`. `exclude` is a session that is still running; off-record sessions are left
  * alone. Returns { status: 'off' | 'unavailable' | 'idle' | 'busy' } or { status: 'done', ... } with the counts of the run.
@@ -338,7 +346,7 @@ export async function runObserver({
     for (const session of eventSessions(db)) {
       if (await isOff(session)) dropSessionEvents(db, session);
     }
-    const chosen = explicitMode(await resolveMode({ cwd: directory, env }));
+    const chosen = explicitMode(await resolveMode({ cwd: await modeDirOf(directory, storeRoot, env), env }));
     const role = observerRoleOf(chosen);
     const observationsRole = observerRoleOf(chosen, false);
     sessions: for (const session of pendingSessions(db, exclude)) {

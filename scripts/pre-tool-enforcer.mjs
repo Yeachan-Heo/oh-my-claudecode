@@ -34,7 +34,7 @@ import { evaluateReadBudget, evaluateReadHistoryContext, skeletonMayShow } from 
 import { readDedupDenial } from './lib/read-dedup.mjs';
 import { fileObservationRows, HISTORY_CONTEXT_BYTES, readGateHistoryOn, timelineText } from './lib/read-gate-history.mjs';
 import { writeReadSkeleton } from './lib/code-skeleton.mjs';
-import { memoryOmcRoot } from './lib/memory-root.mjs';
+import { observationMemoryRoot } from './lib/memory-root.mjs';
 import { projectRootOf, resolveOmcStateRoot, resolveSessionStatePathsForHook, resolveTddRulesRoot } from './lib/state-root.mjs';
 import { readStdin } from './lib/stdin.mjs';
 import { isBackgroundCall } from './lib/background-call.mjs';
@@ -6032,10 +6032,11 @@ async function main() {
     // allowlisted paths, and OMC_READ_BUDGET=off pass through.
     // OMC_READ_GATE_HISTORY=1: the warning and the denial quote the observations of the file (see read-gate-history.mjs).
     // Relative spellings of the file are read from the project root, not from the cwd, which may be a subdirectory of it.
-    // The observations are read from the .omc the observer writes to: the memory location under OMC_MEMORY=1, else omcRoot. It is resolved
+    // The observations are read from the .omc the observer writes to: under OMC_MEMORY=1 the memory location of the folder that owns them
+    // (observationMemoryRoot), else omcRoot. It is resolved
     // once, and only when the timeline is on for a Read or a Bash call, since this hook runs before every tool. A refused location (null) reads nothing.
     const historyRoot = readGateHistoryOn() && (toolName === 'Read' || toolName === 'Bash')
-      ? (memorySwitch('memory') ? await memoryOmcRoot(directory) : omcRoot)
+      ? (memorySwitch('memory') ? await observationMemoryRoot(directory) : omcRoot)
       : null;
     const historyLookup = (absolutePath) => historyRoot === null ? null : fileObservationRows({ omcRoot: historyRoot, absolutePath, projectRoot: projectRootOf(directory) ?? directory });
     // Not in auto mode: a Read input changed without a decision may be rejected there, as the image copy and the Bash rewrite are skipped too.

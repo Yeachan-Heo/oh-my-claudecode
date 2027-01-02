@@ -1,4 +1,4 @@
-import { execFile } from 'node:child_process';
+import { execFile, execFileSync } from 'node:child_process';
 import { mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, statSync, utimesSync, writeFileSync } from 'node:fs';
 import { createRequire } from 'node:module';
 import { tmpdir } from 'node:os';
@@ -212,6 +212,8 @@ describe('session summary store (observation-store.mjs, auto-memory-store.mjs)',
   });
 
   it('the observer skips a session that was ever off-record, and stores the checkout on the session record', async () => {
+    // The project is a repository, so its memory location is its own .omc and the events of the test stay in omcRoot.
+    execFileSync('git', ['init', '-q'], { cwd: project, stdio: 'ignore' });
     const db = openEvents(omcRoot)!;
     const now = Date.now();
     try {
@@ -225,7 +227,7 @@ describe('session summary store (observation-store.mjs, auto-memory-store.mjs)',
     const xml = '<observation><type>decision</type><title>t</title><narrative>n</narrative><files></files><concepts>c</concepts></observation>'
       + '<summary><investigated>looked</investigated><learned></learned><completed></completed><notes></notes></summary>';
     await runObserver({ omcRoot, directory: project, env, now: now + IDLE_CLOSE_MS * 2, runModel: async () => answer(xml) });
-    // The events stay in the state root, while the summaries and the session records go to the memory location of the folder.
+    // The events stay in the state root, while the summaries and the session records go to the memory location of the project.
     const storeRoot = await memoryOmcRoot(project);
     expect(storeRoot).not.toBeNull();
     const events = openEvents(omcRoot)!;

@@ -10,7 +10,7 @@ import { bridgeContext, isNewBridgeContext, wantsObservationContext } from './li
 import { closeEvents, eventsDbPath, observationRowsOnRecord, observationsOn, openEvents } from './lib/observation-store.mjs';
 import { offRecordEverSync } from './lib/off-record-gate.mjs';
 import { getClaudeConfigDir } from './lib/config-dir.mjs';
-import { memoryOmcRoot } from './lib/memory-root.mjs';
+import { observationMemoryRoot } from './lib/memory-root.mjs';
 import { memorySwitch } from './lib/memory-switch.cjs';
 import { resolveOmcStateRoot } from './lib/state-root.mjs';
 
@@ -33,9 +33,10 @@ async function main() {
     if (!wantsObservationContext({ toolName: payload.tool_name, toolInput: payload.tool_input, env: process.env, claudeDir })) return;
     const directory = typeof payload.cwd === 'string' && payload.cwd !== '' ? payload.cwd : process.cwd();
     const omcRoot = await resolveOmcStateRoot(directory);
-    // The observations are read from the root the observer writes them to: the memory location under OMC_MEMORY=1, where a refused
-    // location gives none. The bridge record stays in the state root of the worktree (isNewBridgeContext).
-    const eventsRoot = memorySwitch('memory', process.env) ? await memoryOmcRoot(directory) : omcRoot;
+    // The observations are read from the root the observer writes them to: under OMC_MEMORY=1 the memory location of the folder that owns
+    // them (observationMemoryRoot), where a refused location gives none. The bridge record stays in the state root of the worktree
+    // (isNewBridgeContext).
+    const eventsRoot = memorySwitch('memory', process.env) ? await observationMemoryRoot(directory) : omcRoot;
     if (eventsRoot === null) return;
     const db = openEvents(eventsRoot, { create: false });
     if (!db) return;

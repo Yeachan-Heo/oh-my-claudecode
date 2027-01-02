@@ -1037,6 +1037,31 @@ describe('observation queue of two folders outside git', () => {
     expect(existsSync(join(sub, '.omc'))).toBe(false);
   });
 
+  it('under OMC_MEMORY=1 an event from a subfolder is observed with the memory mode chosen in the folder of CLAUDE_PROJECT_DIR', async () => {
+    const sub = join(folderA, 'sub');
+    mkdirSync(sub);
+    mkdirSync(join(folderA, '.omc'));
+    writeFileSync(join(folderA, '.omc', 'memory-mode.json'), '{"mode":"knowledge"}');
+    const knowledgeRole: string = JSON.parse(readFileSync(new URL('../../templates/memory-modes/knowledge.json', import.meta.url), 'utf8')).role;
+    const projectEnv = { CLAUDE_PROJECT_DIR: folderA };
+    const memoryA = (await memoryOmcRoot(folderA))!;
+    runHook(sub, 'a3', { ...hookEnv(true), ...projectEnv });
+    endSession(memoryA, 'a3');
+
+    // The subfolder has no mode file of its own: its observer takes the mode of the folder that owns the queue.
+    const runModel = vi.fn(async () => answer(observationXml(1)));
+    await runObserver({
+      omcRoot: await resolveOmcStateRoot(sub),
+      directory: sub,
+      env: { ...observerEnv, ...projectEnv, OMC_STATE_DIR: sharedState },
+      runModel,
+      isOff: noOff,
+    });
+
+    expect(runModel).toHaveBeenCalledTimes(1);
+    expect(runModel.mock.calls[0][0].role).toContain(knowledgeRole);
+  });
+
   describe('under a home directory that is a git repository', () => {
     let savedHome: string | undefined;
     let savedUserProfile: string | undefined;
