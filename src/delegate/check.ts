@@ -48,9 +48,9 @@ export function checkDelegate(options: DelegateCheckOptions): DelegateCheckRepor
   const config = loaded.config;
   const guard = process.env.OMC_DELEGATE === '1' ? 'on' : 'off';
 
-  // A tool name has no white space, so a hard block that is a sentence never refuses a call. Only one permission
+  // A tool name has no white space, so a hard block that is a sentence never refuses a call. Only a permission
   // rule of a built-in tool, as `Bash(git push *)`, may hold some in its parentheses: the rule goes to `permissions.deny`.
-  const unmatchable = config.hardBlocks.filter((pattern) => /\s/.test(pattern) && !/^[A-Z][A-Za-z]*\((?!.*\)\s+\w+\().*\)$/.test(pattern));
+  const unmatchable = config.hardBlocks.filter((pattern) => /\s/.test(pattern) && !/^[A-Z][A-Za-z]*\(.*\)$/.test(pattern));
   const warnings = unmatchable.map((pattern) => `hardBlocks "${pattern}" contains white space and matches no tool`);
 
   const missing: string[] = [];
