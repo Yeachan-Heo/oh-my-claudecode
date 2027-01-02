@@ -9,6 +9,7 @@ import { join } from 'node:path';
 import { fileURLToPath, URL } from 'node:url';
 import { mkdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { makeTmp, writeProfile } from './_helpers.mjs';
+import { setOffRecord } from '../../../scripts/lib/off-record-gate.mjs';
 import { CLI_END, CLI_END_ESCAPED } from '../../../scripts/vision-bridge.mjs';
 import { CLI_END as TOOL_OUTPUT_CLI_END, CLI_END_ESCAPED as TOOL_OUTPUT_CLI_END_ESCAPED } from '../../tools/tool-output.ts';
 import { wrapUntrustedCliResponse } from '../../agents/prompt-helpers.ts';
@@ -215,6 +216,18 @@ describe('vision bridge hook (Read of an image)', () => {
     const out = await runHook(sessionEnv({ OMC_SECURITY: 'strict' }), READ_INPUT);
     expect(out).toEqual({ continue: true });
     expect(requests).toHaveLength(0);
+  });
+
+  it('keeps the image and sends nothing while the session of the payload is off-record, and sends again once it is on record', async () => {
+    const env = sessionEnv({ OMC_OFF_RECORD: '1', OMC_JEV_LOG_DIR: join(tmp.dir, 'jev-off-record') });
+    const input = { ...READ_INPUT, session_id: 'vision-off-record' };
+    setOffRecord({ sessionId: 'vision-off-record', offRecord: true }, env);
+    expect(await runHook(env, input)).toEqual({ continue: true });
+    expect(requests).toHaveLength(0);
+
+    setOffRecord({ sessionId: 'vision-off-record', offRecord: false }, env);
+    expect((await runHook(env, input)).hookSpecificOutput.updatedToolOutput).toBeDefined();
+    expect(requests).toHaveLength(1);
   });
 
   it('keeps the image and sends nothing when the user config sets disableExternalLLM (comments and trailing commas allowed)', async () => {
