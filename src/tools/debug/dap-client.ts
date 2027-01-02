@@ -599,6 +599,18 @@ function reservePort(): Promise<number> {
   });
 }
 
+/**
+ * A TCP socket whose local end is also its remote end. With no listener on the port, the kernel can connect a socket to
+ * itself when it picks that port as its own ephemeral one; such a connection is not an adapter. Unix sockets have no ports.
+ */
+function isSelfConnected(socket: Socket): boolean {
+  return (
+    socket.remotePort !== undefined &&
+    socket.localPort === socket.remotePort &&
+    socket.localAddress === socket.remoteAddress
+  );
+}
+
 /** Retry the connection until the adapter accepts it, the adapter exits, or `timeoutMs` passes. */
 export async function connectWithRetry(
   open: () => Socket,
@@ -623,6 +635,10 @@ export async function connectWithRetry(
         socket.once('error', onError);
         socket.once('connect', () => {
           clearTimeout(timer);
+          if (isSelfConnected(socket)) {
+            reject(new Error('connected to its own port'));
+            return;
+          }
           socket.off('error', onError);
           resolve();
         });
