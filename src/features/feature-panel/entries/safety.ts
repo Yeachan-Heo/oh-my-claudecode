@@ -161,7 +161,7 @@ const group: GroupFile = {
         {
           kind: 'writes-files',
           when: 'on',
-          text: 'Copies of untracked files, and of ignored files the command would remove, stay in omc-preserve in the git directory for 14 days; with OMC_PRESERVE_DIRTY=1 or require, pre-tool-enforcer also saves the dirty tree, untracked files included, as a checkpoint before each program runs, unless automatic checkpoints are off.',
+          text: 'Copies of untracked files, and of ignored files the command would remove, stay in omc-preserve in the git directory for 14 days; with OMC_PRESERVE_DIRTY=1 or require, pre-tool-enforcer also saves the dirty tree, untracked files included, as a checkpoint before each program runs, unless automatic checkpoints are off. This checkpoint leaves out untracked files larger than OMC_PRESERVE_MAX_BYTES (100 MB by default); a notice names the first ten and counts the rest.',
         },
         {
           kind: 'blocks',

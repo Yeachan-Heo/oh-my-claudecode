@@ -12,7 +12,7 @@ export const guide: GuideFile = {
       does: 'Claude works on a task in new sessions until your checks pass. You start it with omc ralph loop. In each round one session does the work and a second one reviews it. When the reviewer accepts, OMC runs the check commands from your task file, and all of them must succeed.',
       when: 'A task is too long for one conversation, and your tests can tell whether it is done.',
       after: 'Turning this bundle on starts nothing. By default a loop runs up to 20 paid sessions, and --max-iterations can double that. Workers edit files without asking. Off at first: Check Ralph\'s claims before it ends, Skip repeated Ralph checks, Related tests only while stories remain, and Your settings in unattended runs.',
-      youNeed: 'The claude program, and a file prd.json in the project with the task and its check commands (feedbackCommands). Without these commands the loop does not start.',
+      youNeed: 'The claude program, and a file prd.json in the project with the task and its check commands (feedbackCommands). Without them, or before you approve them with --approve, the loop does not start.',
     },
     'graph-flows': {
       does: 'Your step-by-step runs can wait, choose a path and stop cleanly. Such a run is called a graph: a file of steps that OMC works through. A step can wait for a time, for GitHub or for your answer, and its output can choose the next step. An interrupted run also stops its commands.',
@@ -94,7 +94,7 @@ export const guide: GuideFile = {
       does: 'You get omc ralph loop, which works on one task in rounds. A new Claude session does the work, a second one with no file-editing tools reviews it, and its notes go to the next round. The loop ends when the reviewer accepts and every check command in your task file succeeds.',
       when: 'A refactoring needs several attempts, and by the third one the old conversation is full of dead ends.',
       example: 'omc ralph loop "move the date helpers to one file" --max-iterations 3 asks you to confirm up to 6 sessions and then starts.',
-      after: 'Two paid sessions a round; 10 rounds by default, at most 20. A hard cost limit set in OMC may not stop them. Workers edit files without asking. It starts only if prd.json, the project\'s task file, lists feedbackCommands and you approved them; package.json scripts do not count. A worker that needs you ends the loop.',
+      after: 'Two paid sessions a round; 10 rounds by default, at most 20. A hard cost limit set in OMC may not stop them. Workers edit files without asking. It starts only if prd.json, your task file, lists feedbackCommands that you approved with --approve; package.json scripts do not count. A worker that needs you ends the loop.',
       with: [
         { feature: 'afk-user-settings', why: 'Worker sessions then load your own settings and hooks, which they skip otherwise.' },
       ],
