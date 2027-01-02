@@ -322,21 +322,34 @@ export function collectMemorySet(directory: string): BackupFile[] {
  * The memory set of a project with its events database taken from `eventsRoot`: the memory root for a snapshot, and the root a restore writes to for
  * its pre-restore snapshot, so that snapshot holds every database the restore replaces. The manifest names the events database as the project's only
  * when it is taken from the memory root under OMC_MEMORY=1; a restore reads that name back (eventsOfProjectOf). `kept` names areas a restore replaces,
- * which its pre-restore snapshot takes even where the registry leaves them out without the switch.
+ * which its pre-restore snapshot takes even where the registry leaves them out without the switch. Without the switch an area may be taken flat or left
+ * out (Area.withoutSwitch); a flat area is named in the manifest's `flat`.
  */
 function memorySetOf(projectRoot: string, eventsRoot: string, kept: ReadonlySet<string>): BackupFile[] {
   const stateRoot = getOmcRoot(projectRoot);
-  const areas = areasOf().filter((area) => isBackedUp(area.store) || kept.has(area.id));
-  const manifest: { areas: string[]; events?: string } = { areas: areas.map((area) => area.id) };
-  if (memorySwitch('memory', process.env) && eventsRoot === memoryOmcRootOf(projectRoot)) manifest.events = EVENTS_IN_MEMORY;
+  const switchOn = memorySwitch('memory', process.env);
+  // Without the switch an area is taken as the backup took it before the switch (Area.withoutSwitch), unless a restore replaces it (`kept`).
+  const areas = areasOf().filter((area) => kept.has(area.id) || (isBackedUp(area.store) && (switchOn || area.withoutSwitch !== 'skip')));
+  const flat = new Set(areas.filter((area) => !switchOn && !kept.has(area.id) && area.withoutSwitch === 'flat').map((area) => area.id));
+  const manifest: { areas: string[]; flat?: string[]; events?: string } = { areas: areas.map((area) => area.id) };
+  if (flat.size > 0) manifest.flat = [...flat];
+  if (switchOn && eventsRoot === memoryOmcRootOf(projectRoot)) manifest.events = EVENTS_IN_MEMORY;
   const files: BackupFile[] = [{ path: MANIFEST, mode: 0o600, data: Buffer.from(`${JSON.stringify(manifest)}\n`) }];
-  for (const area of areas) files.push(...filesOfArea(area, projectRoot, stateRoot, eventsRoot));
+  for (const area of areas) files.push(...filesOfArea(area, projectRoot, stateRoot, eventsRoot, flat.has(area.id)));
   return files;
 }
 
-function filesOfArea(area: Area, projectRoot: string, stateRoot: string, eventsRoot: string): BackupFile[] {
+/** The shape of the files an area takes: its own, or with `flat` only the top-level markdown files, as a folder was taken before the switch. */
+function shapeOf(area: Area, flat: boolean): Pick<Area, 'recursive' | 'accepts'> {
+  return flat ? { recursive: false, accepts: MARKDOWN } : area;
+}
+
+function filesOfArea(area: Area, projectRoot: string, stateRoot: string, eventsRoot: string, flat: boolean): BackupFile[] {
   const location = area.location(projectRoot, stateRoot, eventsRoot);
-  if (area.single !== true) return folderFiles(location, area.archive, area.recursive, area.accepts);
+  if (area.single !== true) {
+    const shape = shapeOf(area, flat);
+    return folderFiles(location, area.archive, shape.recursive, shape.accepts);
+  }
   if (!existsSync(location)) return [];
   if (area.database === true) return eventsDbFiles(location);
   return [{ path: area.archive, mode: statSync(location).mode & 0o777, data: readFileSync(location) }];
@@ -473,8 +486,9 @@ export function isBackedUp(store: string): boolean {
  * A part of the memory set: a folder whose files are listed (`accepts`, and `recursive` for subfolders), or a single file at `location`.
  * `store` names its registry entry; the area is in a snapshot only while the registry answers `yes` for that store. `legacy` says what a snapshot
  * without a manifest (written before the areas existed) holds of it: `always`; `present`, only when the snapshot holds a file of the area; or `none`.
- * `legacyFlat` limits a legacy snapshot's skills to their top-level files, so the skill folders it never held are left as they are. `own` is the
- * restore gate: `observations` (the events database), `events` (the checkout's session summaries) or `skills`, see restoreMemoryBackup.
+ * `withoutSwitch` says how a snapshot taken without OMC_MEMORY=1 holds the area: `flat` (its top-level markdown files only, as the backup took a
+ * skill folder before the switch) or `skip` (not at all). A manifest names the areas it holds flat in `flat`; a legacy snapshot holds its areas as a
+ * snapshot without the switch does, so the skill folders it never held are left as they are. `own` is the restore gate: `observations` (the events database), `events` (the checkout's session summaries) or `skills`, see restoreMemoryBackup.
  */
 interface Area {
   id: string;
@@ -489,7 +503,7 @@ interface Area {
   accepts: (relative: string) => boolean;
   recursive: boolean;
   legacy: 'always' | 'present' | 'none';
-  legacyFlat?: boolean;
+  withoutSwitch?: 'flat' | 'skip';
   own?: 'events' | 'observations' | 'skills';
 }
 
@@ -502,8 +516,8 @@ function areasOf(): Area[] {
     { id: 'project-memory', store: 'project-memory', archive: 'project-memory.json', single: true, location: (root) => getMemoryPath(projectMemoryRootOf(root)), accepts: NONE, recursive: false, legacy: 'always' },
     { id: 'notepad', store: 'notepad', archive: 'notepad.md', single: true, location: (root) => getNotepadPath(root), accepts: NONE, recursive: false, legacy: 'always' },
     { id: EVENTS_AREA_ID, store: 'observations', archive: EVENTS_DB, single: true, database: true, location: (_root, _state, events) => eventsDbPath(events), accepts: NONE, recursive: false, legacy: 'always', own: 'observations' },
-    { id: 'skills', store: 'skills', archive: 'skills/', location: (root) => skillsDirOf(root), accepts: ALL, recursive: true, legacy: 'always', legacyFlat: true, own: 'skills' },
-    { id: 'agents-skills', store: 'skills', archive: 'agents-skills/', location: (root) => join(root, '.agents', 'skills'), accepts: ALL, recursive: true, legacy: 'none', own: 'skills' },
+    { id: 'skills', store: 'skills', archive: 'skills/', location: (root) => skillsDirOf(root), accepts: ALL, recursive: true, legacy: 'always', withoutSwitch: 'flat', own: 'skills' },
+    { id: 'agents-skills', store: 'skills', archive: 'agents-skills/', location: (root) => join(root, '.agents', 'skills'), accepts: ALL, recursive: true, legacy: 'none', withoutSwitch: 'skip', own: 'skills' },
     { id: 'session-summaries', store: 'session-summaries', archive: 'sessions/', location: (_root, state) => join(state, 'sessions'), accepts: JSON_FILE, recursive: false, legacy: 'none', own: 'events' },
     { id: 'session-summary-cache', store: 'session-summaries', archive: 'state/', location: (_root, state) => join(state, 'state'), accepts: SESSION_SUMMARY, recursive: false, legacy: 'none', own: 'events' },
   ];
@@ -736,6 +750,8 @@ function placeOf(projectRoot: string, stateRoot: string, eventsRoot: string, pat
 /** A snapshot's manifest: the areas it names, and `events` when the events database it holds is the project's (EVENTS_IN_MEMORY). */
 interface Manifest {
   areas: Set<string>;
+  /** The areas the snapshot holds as top-level files only (Area.withoutSwitch `flat`). */
+  flat: Set<string>;
   events: string | undefined;
 }
 
@@ -745,10 +761,12 @@ function manifestOf(files: BackupFile[]): Manifest | null {
   if (file === undefined) return null;
   const value: unknown = JSON.parse(file.data.toString('utf8'));
   const areas = value !== null && typeof value === 'object' ? (value as { areas?: unknown }).areas : undefined;
+  const flat = value !== null && typeof value === 'object' ? (value as { flat?: unknown }).flat ?? [] : [];
   const events = value !== null && typeof value === 'object' ? (value as { events?: unknown }).events : undefined;
   if (!Array.isArray(areas) || !areas.every((area): area is string => typeof area === 'string')) throw new Error('the manifest of the snapshot is unreadable');
+  if (!Array.isArray(flat) || !flat.every((area): area is string => typeof area === 'string')) throw new Error('the manifest of the snapshot is unreadable');
   if (events !== undefined && events !== EVENTS_IN_MEMORY) throw new Error('the manifest of the snapshot is unreadable');
-  return { areas: new Set(areas as string[]), events: events as string | undefined };
+  return { areas: new Set(areas as string[]), flat: new Set(flat as string[]), events: events as string | undefined };
 }
 
 /**
@@ -761,14 +779,14 @@ function eventsOfProjectOf(manifest: Manifest | null, checkout: string): boolean
 }
 
 /**
- * The files an area holds on disk now, as restore targets. A legacy snapshot's skills are the top-level markdown files only (legacyFlat), so the
- * skill folders it never held are left as they are.
+ * The files an area holds on disk now, as restore targets. An area the snapshot holds flat lists its top-level markdown files only, so the skill
+ * folders it never held are left as they are.
  */
-function filesOnDisk(area: Area, projectRoot: string, stateRoot: string, eventsRoot: string, legacy: boolean): string[] {
+function filesOnDisk(area: Area, projectRoot: string, stateRoot: string, eventsRoot: string, flat: boolean): string[] {
   const location = area.location(projectRoot, stateRoot, eventsRoot);
   if (area.single === true) return existsSync(location) ? [location] : [];
-  const flat = legacy && area.legacyFlat === true;
-  return listFiles(location, flat ? false : area.recursive, flat ? MARKDOWN : area.accepts).map((relative) => join(location, relative));
+  const shape = shapeOf(area, flat);
+  return listFiles(location, shape.recursive, shape.accepts).map((relative) => join(location, relative));
 }
 
 export interface RestoreResult {
@@ -859,6 +877,8 @@ export async function restoreMemoryBackup(options: {
     if (area.legacy === 'present') return files.some((file) => file.path.startsWith(area.archive));
     return area.legacy === 'always';
   };
+  // A legacy snapshot holds its areas as a snapshot without the switch does (withoutSwitch).
+  const flatOf = (area: Area): boolean => (manifest === null ? area.withoutSwitch === 'flat' : manifest.flat.has(area.id));
 
   // Checked before the pre-restore snapshot, which is itself a write: one blacklisted text refuses the whole restore.
   // log.md and index.md repeat page titles and a sweep does not clean them, so they are not checked: a snapshot taken after a sweep would
@@ -887,7 +907,7 @@ export async function restoreMemoryBackup(options: {
     let removed = 0;
     for (const area of areasOf()) {
       if (!inSnapshot(area) || !gateOpen(area)) continue;
-      for (const current of filesOnDisk(area, projectRoot, stateRoot, eventsRoot, manifest === null)) {
+      for (const current of filesOnDisk(area, projectRoot, stateRoot, eventsRoot, flatOf(area))) {
         if (keep.has(current)) continue;
         unlinkSync(current);
         for (const sidecar of ['-wal', '-shm']) rmSync(`${current}${sidecar}`, { force: true });

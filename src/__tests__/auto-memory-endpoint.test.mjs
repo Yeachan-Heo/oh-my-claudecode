@@ -778,7 +778,7 @@ describe('auto memory with the endpoint backend: every directory of a session, t
     const box = sandbox();
     const sub = join(box.project, 'sub');
     mkdirSync(sub, { recursive: true });
-    writeMovedSession(box, 'obs-sub', 20 * HOUR, 'Done: SUB-OBS build.', realpathSync(sub), realpathSync(box.project));
+    writeMovedSession(box, 'obs-sub', 20 * HOUR, 'Done: SUB-OBS build.', realpathSync(box.project), realpathSync(sub));
     seedObserver(box, 'obs-sub', 'OBSERVER-SUB-TEXT');
     const srv = await endpoint();
     try {
@@ -791,6 +791,80 @@ describe('auto memory with the endpoint backend: every directory of a session, t
       expect(srv.hits.slice(before)).toHaveLength(0);
       expect(readFileSync(join(memoryStoreOf(box), 'memory_summary.md'), 'utf8')).toContain('Summary of the sessions.');
       expect(readFileSync(join(memoryStoreOf(box), 'MEMORY.md'), 'utf8')).toContain('- obs-sub:');
+    } finally {
+      await srv.close();
+    }
+  }, 120000);
+
+  // Grows an observer's transcript past the size limit; truncate changes the mtime, so the idle time is set again.
+  const overLimit = (box, sid) => {
+    const file = join(transcriptDir(box), `${sid}.jsonl`);
+    truncateSync(file, 64 * 1024 * 1024 + 1);
+    const at = new Date(Date.now() - 20 * HOUR);
+    utimesSync(file, at, at);
+    return file;
+  };
+
+  it('an observer session over the size limit stays out of a remote summary once its transcript is deleted', async () => {
+    const box = sandbox();
+    writeSession(box, 'obs-big', 20 * HOUR, 'Done: OBS-BIG build.');
+    seedObserver(box, 'obs-big', 'OBSERVER-BIG-TEXT');
+    writeSession(box, 'plain', 21 * HOUR, 'Done: plain build.');
+    const big = overLimit(box, 'obs-big');
+    const srv = await endpoint();
+    try {
+      const env = remoteEnv(box, srv, MEMORY);
+      expect((await rebuild(box, [], env)).status).toBe(0);
+      expect(srv.hits.some((hit) => hit.raw.includes('OBSERVER-BIG-TEXT'))).toBe(false);
+      rmSync(big);
+      writeSession(box, 'next', 13 * HOUR, 'Done: next build.');
+      const before = srv.hits.length;
+      expect((await rebuild(box, [], env)).status).toBe(0);
+      expect(srv.hits.slice(before).some((hit) => hit.raw.includes(SUMMARY_LINE))).toBe(true);
+      expect(srv.hits.some((hit) => hit.raw.includes('OBSERVER-BIG-TEXT'))).toBe(false);
+      expect(readFileSync(join(memoryStoreOf(box), 'MEMORY.md'), 'utf8')).not.toContain('obs-big');
+    } finally {
+      await srv.close();
+    }
+  }, 120000);
+
+  it('an observer session over the size limit, run by the default backend first, stays out of a remote summary once its transcript is deleted', async () => {
+    const box = sandbox();
+    writeSession(box, 'obs-big', 20 * HOUR, 'Done: OBS-BIG build.');
+    seedObserver(box, 'obs-big', 'OBSERVER-BIG-TEXT');
+    writeSession(box, 'plain', 21 * HOUR, 'Done: plain build.');
+    const big = overLimit(box, 'obs-big');
+    const srv = await endpoint();
+    try {
+      expect((await rebuild(box, [], MEMORY)).status).toBe(0);
+      expect(srv.hits).toHaveLength(0);
+      rmSync(big);
+      writeSession(box, 'next', 13 * HOUR, 'Done: next build.');
+      expect((await rebuild(box, [], remoteEnv(box, srv, MEMORY))).status).toBe(0);
+      expect(srv.hits.some((hit) => hit.raw.includes(SUMMARY_LINE))).toBe(true);
+      expect(srv.hits.some((hit) => hit.raw.includes('OBSERVER-BIG-TEXT'))).toBe(false);
+    } finally {
+      await srv.close();
+    }
+  }, 120000);
+
+  it('an observer session that moved into a directory with the security switch, run by the default backend first, stays out of a remote summary once its transcript is deleted', async () => {
+    const box = sandbox();
+    const sealed = join(box.project, 'sealed');
+    mkdirSync(sealed, { recursive: true });
+    sealDir(sealed);
+    const file = writeMovedSession(box, 'obs-moved-gone', 20 * HOUR, 'Done: OBS-MOVED-GONE build.', realpathSync(box.project), realpathSync(sealed));
+    seedObserver(box, 'obs-moved-gone', 'OBSERVER-MOVED-GONE-TEXT');
+    writeSession(box, 'plain', 21 * HOUR, 'Done: plain build.');
+    const srv = await endpoint();
+    try {
+      expect((await rebuild(box, [], MEMORY)).status).toBe(0);
+      expect(srv.hits).toHaveLength(0);
+      rmSync(file);
+      writeSession(box, 'next', 13 * HOUR, 'Done: next build.');
+      expect((await rebuild(box, [], remoteEnv(box, srv, MEMORY))).status).toBe(0);
+      expect(srv.hits.some((hit) => hit.raw.includes(SUMMARY_LINE))).toBe(true);
+      expect(srv.hits.some((hit) => hit.raw.includes('OBSERVER-MOVED-GONE-TEXT'))).toBe(false);
     } finally {
       await srv.close();
     }

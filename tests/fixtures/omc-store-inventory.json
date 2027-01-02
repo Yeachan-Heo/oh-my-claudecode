@@ -302,6 +302,7 @@
     { "name": "leader", "class": "not-memory", "reason": "leader folder of a team run: its inbox, no memory text" },
     { "name": "leases", "class": "not-memory", "reason": "browser profile leases: which session holds each profile, no memory text" },
     { "name": "ledger.jsonl", "class": "not-memory", "reason": "append-only ledger of runs and change windows: ids and states, no memory text" },
+    { "name": "library", "class": "store", "store": "memory-snapshots" },
     { "name": "line-entries.json", "class": "not-memory", "reason": "state of the LINE notification platform: its entries with the answer text, not a memory store" },
     { "name": "live-data-policy.json", "class": "not-memory", "reason": "policy of the live data sources of the auto slash command, no memory text" },
     { "name": "locks", "class": "not-memory", "reason": "lock folder of the task board, no memory text" },

@@ -139,7 +139,7 @@ export const MEMORY_STORES: readonly MemoryStore[] = [
     expiry: rule('valid_until and expires_at of each claim'),
     recall: { kind: 'yes', condition: 'under OMC_MEMORY=1 only the claims the approval of this computer names by sha256 (approvable.ts); without it the claims with a recall_summary' },
     purge: YES,
-    backup: { kind: 'yes', condition: 'the top-level .md files of the claims folder (backup.ts, area wiki-claims)' },
+    backup: { kind: 'yes', condition: 'the top-level .md files of the claims folder, under OMC_MEMORY=1 (backup.ts, area wiki-claims)' },
     sync: { kind: 'ask' },
   },
   {
@@ -154,7 +154,7 @@ export const MEMORY_STORES: readonly MemoryStore[] = [
     expiry: rule('valid_until and withdrawal, as for the wiki'),
     recall: YES,
     purge: YES,
-    backup: { kind: 'yes', condition: 'its own snapshot in global-memory/backups/library, written by omc memory backup run (library-backup.ts)' },
+    backup: { kind: 'yes', condition: 'its own snapshot in global-memory/backups/library, under OMC_MEMORY=1, written by omc memory backup run (library-backup.ts)' },
     sync: { kind: 'ask' },
   },
   {
@@ -435,7 +435,7 @@ export const MEMORY_STORES: readonly MemoryStore[] = [
     expiry: none('no expiry'),
     recall: no('recall_search does not read skills'),
     purge: no('removed by deleting the file'),
-    backup: { kind: 'yes', condition: 'the skill folders of .omc/skills and .agents/skills, recursively (backup.ts, areas skills and agents-skills)' },
+    backup: { kind: 'yes', condition: 'the top-level .md files of .omc/skills; under OMC_MEMORY=1 the skill folders of .omc/skills and .agents/skills, recursively (backup.ts, areas skills and agents-skills)' },
     sync: YES,
   },
   {
@@ -485,10 +485,10 @@ export const MEMORY_STORES: readonly MemoryStore[] = [
   },
   {
     id: 'memory-snapshots',
-    role: 'Daily snapshots of the memory set, and copies taken before a restore',
+    role: 'Daily snapshots of the memory set, copies taken before a restore, and the snapshots of the global library (backups/library beside its folder)',
     scope: 'project',
     content: true,
-    locate: (project) => [snapshotDir(memoryOmcRootOf(project))],
+    locate: (project) => [snapshotDir(memoryOmcRootOf(project)), join(dirname(globalWikiDir()), 'backups', 'library')],
     writers: ['cli:omc memory backup run', 'cli:omc memory restore'],
     consent: none('a snapshot is taken by the user or by the daily job; no approval'),
     offRecord: none('not checked in the code'),
@@ -751,7 +751,7 @@ export const MEMORY_STORES: readonly MemoryStore[] = [
     expiry: none('no expiry found in the code'),
     recall: { kind: 'yes', condition: 'only the records in .omc/sessions (session-history-search); the cached summaries in .omc/state are not searched' },
     purge: no('omc memory delete does not read the summaries (purge.ts)'),
-    backup: { kind: 'yes', condition: 'the .json records in .omc/sessions and the cached summaries in .omc/state (backup.ts, areas session-summaries and session-summary-cache)' },
+    backup: { kind: 'yes', condition: 'the .json records in .omc/sessions and the cached summaries in .omc/state, under OMC_MEMORY=1 (backup.ts, areas session-summaries and session-summary-cache)' },
     sync: no('the sync bundle does not take them'),
   },
   {

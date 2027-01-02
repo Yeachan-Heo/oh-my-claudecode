@@ -689,7 +689,7 @@ describe('omc memory backup of a linked worktree under OMC_MEMORY=1', () => {
     const dir = join(getOmcRoot(main), 'backups', 'memory');
     mkdirSync(dir, { recursive: true });
     writeFileSync(join(dir, `${name}.ndjson`), encodeBackup(
-      { createdAt: new Date(T0).toISOString(), omcVersion: '0.0.0', projectId: getProjectIdentifier(main), checkout: checkoutIdentity(linked) },
+      { createdAt: new Date(T0).toISOString(), omcVersion: '0.0.0', projectId: getProjectIdentifier(main), checkout: checkoutIdentity(linked)! },
       [
         { path: 'manifest.json', mode: 0o600, data: Buffer.from('{"areas":["observations"]}\n') },
         { path: 'observations/events.db', mode: 0o600, data: Buffer.from('linked own events\n') },
@@ -711,7 +711,7 @@ describe('omc memory backup of a linked worktree under OMC_MEMORY=1', () => {
     const dir = join(getOmcRoot(main), 'backups', 'memory');
     mkdirSync(dir, { recursive: true });
     writeFileSync(join(dir, `${name}.ndjson`), encodeBackup(
-      { createdAt: new Date(T0).toISOString(), omcVersion: '0.0.0', projectId: getProjectIdentifier(main), checkout: checkoutIdentity(linked) },
+      { createdAt: new Date(T0).toISOString(), omcVersion: '0.0.0', projectId: getProjectIdentifier(main), checkout: checkoutIdentity(linked)! },
       [
         { path: 'manifest.json', mode: 0o600, data: Buffer.from('{"areas":["observations"]}\n') },
         { path: 'observations/events.db', mode: 0o600, data: Buffer.from('restored events\n') },
@@ -1686,6 +1686,56 @@ describe('omc memory backup without OMC_MEMORY takes the areas it took before th
     expect(isBackedUp('wiki-claims')).toBe(false);
     expect(isBackedUp('session-summaries')).toBe(false);
     expect(isBackedUp('global-library')).toBe(false);
+  });
+
+  it('takes the top-level skill files only, and no .agents/skills, without the switch', () => {
+    writeText(join(project, '.omc', 'skills', 'folder', 'SKILL.md'), 'folder skill v1\n');
+    writeText(join(project, '.agents', 'skills', 'agent.md'), 'agent skill v1\n');
+    const snap = runMemoryBackup({ projectRoot: project, now: at(0) });
+    const paths = parseBackup(readFileSync(join(snapshotDir(omc), `${snap.name}.ndjson`), 'utf8')).files.map((file) => file.path);
+
+    expect(paths).toContain('skills/review.md');
+    expect(paths).not.toContain('skills/folder/SKILL.md');
+    expect(paths.some((path) => path.startsWith('agents-skills/'))).toBe(false);
+  });
+
+  it('takes the skill folders and .agents/skills with OMC_MEMORY=1', () => {
+    writeText(join(project, '.omc', 'skills', 'folder', 'SKILL.md'), 'folder skill v1\n');
+    writeText(join(project, '.agents', 'skills', 'agent.md'), 'agent skill v1\n');
+    vi.stubEnv('OMC_MEMORY', '1');
+    const snap = runMemoryBackup({ projectRoot: project, now: at(0) });
+    const paths = parseBackup(readFileSync(join(snapshotDir(omc), `${snap.name}.ndjson`), 'utf8')).files.map((file) => file.path);
+
+    expect(paths).toContain('skills/folder/SKILL.md');
+    expect(paths).toContain('agents-skills/agent.md');
+  });
+
+  it('restores a snapshot without the switch and keeps the skill folders and .agents/skills it never held', async () => {
+    const snap = runMemoryBackup({ projectRoot: project, now: at(0) });
+    writeText(join(project, '.omc', 'skills', 'folder', 'SKILL.md'), 'folder skill v1\n');
+    writeText(join(project, '.agents', 'skills', 'agent.md'), 'agent skill v1\n');
+    writeText(join(project, '.omc', 'skills', 'review.md'), 'skill v2\n');
+
+    await restoreMemoryBackup({ projectRoot: project, name: snap.name, now: at(1) });
+
+    expect(readFileSync(join(project, '.omc', 'skills', 'review.md'), 'utf8')).toBe('skill v1\n');
+    expect(readFileSync(join(project, '.omc', 'skills', 'folder', 'SKILL.md'), 'utf8')).toBe('folder skill v1\n');
+    expect(readFileSync(join(project, '.agents', 'skills', 'agent.md'), 'utf8')).toBe('agent skill v1\n');
+  });
+
+  it('restores the skill folders and .agents/skills of a snapshot taken with OMC_MEMORY=1, without the switch', async () => {
+    writeText(join(project, '.omc', 'skills', 'folder', 'SKILL.md'), 'folder skill v1\n');
+    writeText(join(project, '.agents', 'skills', 'agent.md'), 'agent skill v1\n');
+    vi.stubEnv('OMC_MEMORY', '1');
+    const snap = runMemoryBackup({ projectRoot: project, now: at(0) });
+    vi.stubEnv('OMC_MEMORY', '');
+    writeText(join(project, '.omc', 'skills', 'folder', 'SKILL.md'), 'folder skill v2\n');
+    writeText(join(project, '.agents', 'skills', 'agent.md'), 'agent skill v2\n');
+
+    await restoreMemoryBackup({ projectRoot: project, name: snap.name, now: at(1) });
+
+    expect(readFileSync(join(project, '.omc', 'skills', 'folder', 'SKILL.md'), 'utf8')).toBe('folder skill v1\n');
+    expect(readFileSync(join(project, '.agents', 'skills', 'agent.md'), 'utf8')).toBe('agent skill v1\n');
   });
 
   it('takes the claims, the session summaries and the global library with OMC_MEMORY=1', () => {

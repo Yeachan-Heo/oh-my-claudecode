@@ -11,7 +11,7 @@ import { setTimeout as delay } from 'node:timers/promises';
 import { afterAll, describe, expect, it } from 'vitest';
 import { condense } from '../../scripts/auto-memory.mjs';
 import { setOffRecord } from '../../scripts/lib/off-record-gate.mjs';
-import { closeEvents, insertSummary, openEvents, sessionSummaryAccess, sessionSummaryRows, summaryRows } from '../../scripts/lib/observation-store.mjs';
+import { closeEvents, deleteSessionSummary, insertSummary, openEvents, sessionSummaryAccess, sessionSummaryRows, summaryRows } from '../../scripts/lib/observation-store.mjs';
 
 const PIPELINE = fileURLToPath(new URL('../../scripts/auto-memory.mjs', import.meta.url));
 
@@ -1253,6 +1253,27 @@ describe('auto memory pipeline: one record per session, off-record, clear and th
     expect(existsSync(join(store, 'memory_summary.md'))).toBe(false);
     expect(existsSync(join(store, 'MEMORY.md'))).toBe(false);
     expect(summaryCalls(box)).toHaveLength(1);
+  }, 120000);
+
+  it('a deleted session that was the only input leaves neither the summary nor its index behind', () => {
+    const box = sandbox();
+    writeSession(box, box.project, 'observed', { idleMs: 20 * HOUR, firstUser: 'OBSERVED-TRANSCRIPT' });
+    seedObserver(box, 'observed', 'OBSERVER-DELETED-TEXT');
+    expect(rebuild(box, box.project, [], MEMORY).status).toBe(0);
+    expect(readFileSync(join(storeAt(box), 'MEMORY.md'), 'utf8')).toContain('- observed: OBSERVER-DELETED-TEXT');
+    const db = openEvents(join(box.project, '.omc'));
+    try {
+      deleteSessionSummary(db, 'observed');
+    } finally {
+      closeEvents(db);
+    }
+    const summariesBefore = summaryCalls(box).length;
+    const result = rebuild(box, box.project, [], MEMORY);
+    expect(result.status, result.stderr).toBe(0);
+    expect(JSON.parse(result.stdout.trim())).toMatchObject({ extracted: 0, skipped: 0 });
+    expect(summaryCalls(box)).toHaveLength(summariesBefore);
+    expect(existsSync(join(storeAt(box), 'memory_summary.md'))).toBe(false);
+    expect(existsSync(join(storeAt(box), 'MEMORY.md'))).toBe(false);
   }, 120000);
 
   it('clear under the memory switch removes the extracts of the project from the events database and keeps the observer batches', () => {

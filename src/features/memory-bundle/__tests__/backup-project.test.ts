@@ -9,6 +9,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { memoryBackupRunCommand, memoryRestoreCommand } from '../../../cli/commands/memory-backup.js';
 import { loadProjectMemory } from '../../../hooks/project-memory/storage.js';
 import { globalWikiDir } from '../../../hooks/wiki/memory-index.js';
+import { MEMORY_STORES } from '../../memory/stores.js';
 import { checkoutIdentity } from '../../../lib/memory-location.js';
 import { getOmcRoot, getProjectIdentifier } from '../../../lib/worktree-paths.js';
 import { encodeBackup, parseBackup } from '../../backup/index.js';
@@ -292,6 +293,8 @@ describe('omc memory backup run takes the global library, and restore --library 
     vi.stubEnv('HOME', join(base, 'home'));
     vi.stubEnv('USERPROFILE', join(base, 'home'));
     vi.stubEnv('OMC_HOME', join(base, 'omc-home'));
+    vi.stubEnv('OMC_MEMORY', '1');
+    vi.stubEnv('OMC_STATE_DIR', '');
     vi.spyOn(console, 'log').mockImplementation(() => {});
   });
 
@@ -299,6 +302,14 @@ describe('omc memory backup run takes the global library, and restore --library 
     vi.restoreAllMocks();
     vi.unstubAllEnvs();
     rmSync(base, { recursive: true, force: true });
+  });
+
+  it('locates the library snapshots with the memory snapshots, where omc memory status reads them', () => {
+    const project = join(base, 'project');
+    mkdirSync(project);
+    execFileSync('git', ['init', '-q', project], { stdio: 'ignore' });
+
+    expect(MEMORY_STORES.find((store) => store.id === 'memory-snapshots')?.locate(project)).toContain(libraryBackupDir());
   });
 
   it('writes a library snapshot with backup run, and restore --library brings back a page deleted after it', async () => {
