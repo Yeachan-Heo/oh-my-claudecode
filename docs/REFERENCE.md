@@ -294,9 +294,9 @@ For configurable skill reviews in deep-interview, ralplan, and omc-review, see [
 | `OMC_RALPH_VERIFY_RELATED` | `0` | Set to `1`, with `OMC_RALPH_VERIFY_REUSE=1`, so `omc ralph verify` runs only the tests related to the change since the baseline while stories remain. Once every story is complete, or when the baseline did not pass the command, or when no related test is known, the full command runs. A related run is never remembered as a full result. |
 | `OMC_RALPH_VERIFY_REUSE` | `0` | Set to `1` to skip a verify command when the commit and the working tree match its last remembered result. It also makes non-reviewer team workers run `omc check` before they report success. |
 | `OMC_RALPH_VERIFY_TIMEOUT_SECONDS` | `600` | Per-command timeout of `omc ralph verify` in seconds. `--timeout` overrides it. |
-| `OMC_READ_BUDGET` | on | Set to `1` to turn the read-budget gate on even when `context.readBudget.enabled` is `false`; `off` disables it. It is on unless `context.readBudget.enabled` is `false`. |
-| `OMC_READ_BUDGET_MAX_LINES` | `1500` | Line threshold of the read budget for one run. Positive integer. |
-| `OMC_READ_BUDGET_MAX_BYTES` | `45000` | Byte threshold of the read budget for one run. Positive integer. |
+| `OMC_READ_BUDGET` | on | Set to `1` to turn the read-budget gate on even when `context.readBudget.enabled` is `false`; `off` disables it. It is on unless `context.readBudget.enabled` is `false`. Plugin only: a standalone install has no such gate. |
+| `OMC_READ_BUDGET_MAX_LINES` | `1500` | Line threshold of the read budget for one run. Positive integer. Plugin only. |
+| `OMC_READ_BUDGET_MAX_BYTES` | `45000` | Byte threshold of the read budget for one run. Positive integer. Plugin only. |
 | `OMC_REPLY_CARRY_CURSORS` | `0` | Set to `1` to keep the reply cursors of the last listener run across a restart. |
 | `OMC_REPLY_DISCORD_USER_IDS` | _(unset)_ | Comma-separated Discord user IDs allowed to send replies. |
 | `OMC_REPLY_SLACK_USER_IDS` | _(unset)_ | Comma-separated Slack user IDs allowed to send replies. |
