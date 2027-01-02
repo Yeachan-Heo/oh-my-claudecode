@@ -727,7 +727,7 @@ Inside a Claude Code session, a bundle command uses the settings file and not a 
 - What you get: Claude can save a decision with its date, find it, correct it and undo a change (`memory_save`, `memory_entry` and `recall_search`). With each message, OMC looks for matching saved pages on this computer. Approved pages give Claude their text; others give only titles. This last part needs the OMC plugin.
 - What is written to disk: the decisions and their earlier versions in `.omc/wiki` in the project, and a search index with a copy of their text in `.omc/state/index`. The index also holds the text of the project notes, the notepad and the notes of Claude Code. A decision for all projects goes to `~/.omc/global-memory/wiki`, and only when that is asked for. `OMC_STATE_DIR` and `OMC_HOME` change these places.
 - What leaves the computer: nothing by default. Text is sent only when you set up a search service (`OMC_EMBED_URL`) or an outside memory service.
-- Turn it off: `omc features disable memory`, then start a new session. The files stay, and a replaced decision does not come back as the current one. A single switch that you turned on yourself, such as `OMC_MEMORY_INDEX`, stays on.
+- Turn it off: `omc features bundle disable project-memory`, then start a new session. The plan it prints lists what it turns off and what it leaves as it is; off-record stays on unless you name it with `--also` and agree to `removes-protection`, and a switch that your project file or shell sets stays as it is. The files stay, and a replaced decision does not come back as the current one.
 
 The switches that `OMC_MEMORY=1` turns on are listed in [TOOLS.md](TOOLS.md#memory-switches).
 
