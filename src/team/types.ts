@@ -318,6 +318,11 @@ export interface RecoverDeadWorkerV2OutcomeBase {
    * worker is remote: this process cannot see the host's environment.
    */
   missing_env_names?: string[];
+  /**
+   * Why the verdicts the replaced agent left unstored were not stored: one text per refused or dropped verdict of the worker's link, as
+   * `verdictReasons` gives them. Present only when the replacement took over a link that held such verdicts; a new link does not keep them.
+   */
+  unstored_verdicts?: string[];
 }
 
 export interface RecoverDeadWorkerV2Success extends RecoverDeadWorkerV2OutcomeBase {

@@ -10,7 +10,7 @@ import type { ToolDef } from '../mcp/tool-registry.js';
 import { isExternalLLMDisabled } from '../lib/security-config.js';
 import { secretsEnvironment } from '../notifications/secrets-helper.js';
 import { CALL_MODES, CALL_POLICIES, isLiveMode, readCallsConfig, type CallMode, type CallsConfig } from '../voice/calls/config.js';
-import { formatCallReport, type CallRecord, type CallState } from '../voice/calls/core.js';
+import { formatCallReport, reason, type CallRecord, type CallState } from '../voice/calls/core.js';
 import { createVoiceRuntime, realtimeKeyConfigured, type VoiceRuntime } from '../voice/calls/runtime.js';
 import { capToolText, frameUntrusted } from './tool-output.js';
 
@@ -102,7 +102,14 @@ function refuseLine(action: 'continue_call' | 'speak_to_user', record: CallRecor
 
 /** Hangs up the call and gives its report to the owner's pane, once. A report not given stays retryable. */
 async function endCall(runtime: VoiceRuntime, callId: string, pane: string | undefined): Promise<string> {
-  const record = await runtime.manager.end(callId);
+  // An unknown call is refused as it is, before the hangup; a failed hangup is the only error that says the call may still run.
+  runtime.manager.get(callId);
+  let record: CallRecord;
+  try {
+    record = await runtime.manager.end(callId);
+  } catch (error) {
+    throw new Error(`hangup failed: ${reason(error)}; call ${callId} may still be connected, check get_status and retry end_call`);
+  }
   if (record.reportedAt !== undefined) return `Call ${record.callId} ${record.state}. The report was given already.`;
   const delivery = await runtime.report(record, pane);
   if (delivery.delivered) runtime.manager.markReported(record.callId);

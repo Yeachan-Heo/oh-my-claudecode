@@ -629,7 +629,10 @@ describe('omc team wake', () => {
       await teamCommand(['wake', 'api', '--report']);
 
       expect(logs.some((line) => line.startsWith('Run omc team wake api from a terminal'))).toBe(false);
-      expect(logs).toContain('Run omc team shutdown api (this stops every helper), then start the team again with API_TOKEN added to OMC_TEAM_CONTAINER_ENV, from a terminal that has API_TOKEN.');
+      expect(logs).toContain(
+        'To keep the team\'s tasks, let them finish and read their results before you run omc team shutdown api --force, which stops every helper and removes the team\'s tasks. '
+        + 'Then start the team again with API_TOKEN added to OMC_TEAM_CONTAINER_ENV, from a terminal that has API_TOKEN.',
+      );
     } finally {
       Object.defineProperty(process, 'platform', platform);
     }
@@ -646,10 +649,11 @@ describe('omc team wake', () => {
 
       await teamCommand(['wake', 'api', '--report']);
 
-      expect(logs.filter((line) => line.startsWith('Run omc team wake api from a terminal that has'))).toEqual([
-        'Run omc team wake api from a terminal that has AWS_PROFILE.',
-      ]);
-      expect(logs).toContain('Run omc team shutdown api (this stops every helper), then start the team again with API_TOKEN added to OMC_TEAM_CONTAINER_ENV, from a terminal that has API_TOKEN.');
+      expect(logs).toContain(
+        'To keep the team\'s tasks, let them finish and read their results before you run omc team shutdown api --force, which stops every helper and removes the team\'s tasks. '
+        + 'Then start the team again with API_TOKEN added to OMC_TEAM_CONTAINER_ENV, from a terminal that has AWS_PROFILE, API_TOKEN.',
+      );
+      expect(logs.some((line) => line.startsWith('Run omc team wake api') || line.includes('omc team sleep') || line.startsWith('Retry the missing workers'))).toBe(false);
     } finally {
       Object.defineProperty(process, 'platform', platform);
     }
@@ -668,7 +672,10 @@ describe('omc team wake', () => {
       await teamCommand(['wake', 'api', '--report']);
 
       expect(logs.filter((line) => line.includes('API_TOKEN'))).toEqual(['worker-2 may be without API_TOKEN.']);
-      expect(logs).toContain('Run omc team shutdown api (this stops every helper), then start the team again with OTHER_TOKEN added to OMC_TEAM_CONTAINER_ENV, from a terminal that has OTHER_TOKEN.');
+      expect(logs).toContain(
+        'To keep the team\'s tasks, let them finish and read their results before you run omc team shutdown api --force, which stops every helper and removes the team\'s tasks. '
+        + 'Then start the team again with OTHER_TOKEN added to OMC_TEAM_CONTAINER_ENV, from a terminal that has OTHER_TOKEN.',
+      );
       expect(logs.some((line) => line.startsWith('Run omc team wake api from a terminal'))).toBe(false);
     } finally {
       Object.defineProperty(process, 'platform', platform);

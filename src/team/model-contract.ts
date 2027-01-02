@@ -244,15 +244,18 @@ export interface CliBinaryOptions {
 const DEFAULT_BINARY_NAME = /^[A-Za-z0-9._-]+$/;
 
 /**
- * The candidate lines of a where or which run. On Windows, where.exe writes in the console code page, so a path with a letter
- * outside ASCII reads back with U+FFFD; the PATH search finds the file then. Empty when that search finds nothing either.
+ * The candidate lines of a where or which run. On Windows, where.exe writes in the console code page, so a letter outside it reads
+ * back as U+FFFD or as `?`: an absolute candidate that is not on disk is dropped. When none is left, the PATH search finds the file;
+ * empty when that search finds nothing either.
  */
 function finderCandidates(binary: string, stdout: string): string[] {
-  if (process.platform === 'win32' && stdout.includes('\uFFFD')) {
-    const found = findWindowsCommand(binary);
-    return found ? [found] : [];
-  }
-  return stdout.split(/\r?\n/).map(line => line.trim()).filter(Boolean);
+  const lines = stdout.split(/\r?\n/).map(line => line.trim()).filter(Boolean);
+  if (process.platform !== 'win32' || lines.length === 0) return lines;
+  // A relative line stays, so the caller still rejects it as a relative path.
+  const onDisk = lines.filter(line => !win32Path.isAbsolute(line) || existsSync(line));
+  if (onDisk.length > 0) return onDisk;
+  const found = findWindowsCommand(binary);
+  return found ? [found] : [];
 }
 
 /** Resolve a CLI binary on PATH, reject untrusted locations, and cache the result. */
@@ -1325,7 +1328,7 @@ function withAcpLaunchSettings(
 ): WorkerLaunchDescriptor {
   const { provider } = descriptor;
   if (settings.reasoningEffort !== undefined) {
-    throw new LaunchSettingsError('effort_unsupported', settings.reasoningEffort, provider, 'reasoning effort cannot be changed on a retry over ACP');
+    throw new LaunchSettingsError('effort_unsupported', settings.reasoningEffort, provider, 'Reasoning effort cannot be changed on a retry over ACP. Retry without an effort');
   }
   if (settings.model === undefined) return descriptor;
   assertValidLaunchModel(provider, settings.model);

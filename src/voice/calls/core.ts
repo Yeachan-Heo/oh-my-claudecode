@@ -507,7 +507,7 @@ export class CallManager implements LiveCallWriter {
 
   /**
    * Hangs up and marks the call completed. A failed call that can still be connected is hung up too, and stays failed.
-   * A failed hangup leaves the call as it was.
+   * A failed hangup leaves the call as it was, unless a webhook has recorded the hangup in the meantime: then the call is ended.
    */
   async end(callId: string): Promise<CallRecord> {
     const record = this.get(callId);
@@ -517,7 +517,8 @@ export class CallManager implements LiveCallWriter {
     }
     // A webhook can bind a new id while the provider hangs up (Plivo: the request id of a ringing call, then the call UUID).
     // Each id is hung up once; an id that the webhook repeats is not hung up again, so the loop ends.
-    // A failed hangup moves on only to a new id; without one, the error goes on to the caller.
+    // A failed hangup moves on only to a new id; without one, the error goes on to the caller, unless a webhook has already
+    // recorded the hangup: then the call is ended and the failed request is not an error.
     const hungUpIds = new Set<string>();
     const freshId = (): string | undefined => {
       const current = this.get(callId);
@@ -530,6 +531,7 @@ export class CallManager implements LiveCallWriter {
       try {
         await this.options.provider.hangup({ callId, providerCallId: next });
       } catch (error) {
+        if (this.get(callId).hungUp) break;
         if (freshId() === undefined) throw error;
       }
       next = freshId();

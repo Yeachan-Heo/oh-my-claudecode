@@ -10,7 +10,14 @@ import { processStartIdentity } from '../../scripts/lib/state-lock.mjs';
 type RecordOptions = Parameters<typeof recordMcpList>[0];
 type RecordedServers = Record<string, { hash: string; source: string }>;
 
-const ENV_NAMES = ['NODE_ENV', 'OMC_HOME', 'OMC_MCP_LIST_RECORD', 'OMC_TEST_EMERGENCY_PROCESS_START_UNKNOWN_PID'] as const;
+const ENV_NAMES = [
+  'NODE_ENV',
+  'OMC_HOME',
+  'OMC_MCP_LIST_RECORD',
+  'OMC_TEST_EMERGENCY_PROCESS_START_UNKNOWN_PID',
+  'MCP_LIST_RECORD_TEST_NAME',
+  'MCP_LIST_RECORD_TEST_OTHER',
+] as const;
 const HOUR_MS = 60 * 60 * 1000;
 const DAY_MS = 24 * HOUR_MS;
 const NOW = Date.UTC(2026, 11, 31, 4, 0, 0);
@@ -208,7 +215,64 @@ describe('recordMcpList', () => {
       config_dir: null,
       servers: mcpFingerprint(servers()),
       disabled: ['github'],
+      env_names: expect.arrayContaining(['OMC_HOME', 'OMC_MCP_LIST_RECORD']),
     });
+  });
+
+  it('records the names of the environment variables and never their values, sorted', () => {
+    process.env.MCP_LIST_RECORD_TEST_NAME = 'env-value-must-not-be-recorded';
+    expect(startup('s-1')).toBe(true);
+    expect(readFileSync(recordFile('s-1'), 'utf8')).not.toContain('env-value-must-not-be-recorded');
+    const names = readRecord('s-1').env_names as string[];
+    expect(names).toContain('MCP_LIST_RECORD_TEST_NAME');
+    expect(names).toEqual([...names].sort());
+  });
+
+  it('a resume and a clear record the variables of the current process, and keep the servers of the record they continue', () => {
+    process.env.MCP_LIST_RECORD_TEST_NAME = 'first';
+    startup('s-1', { now: NOW });
+    delete process.env.MCP_LIST_RECORD_TEST_NAME;
+    process.env.MCP_LIST_RECORD_TEST_OTHER = 'second';
+
+    expect(
+      recordMcpList({ sessionId: 's-2', source: 'resume', cwd: CWD, tmuxPane: PANE, tmuxSocket: SOCKET, hostPid: HOST, servers: () => servers('t', ['t'], true), now: NOW + HOUR_MS }),
+    ).toBe(true);
+    const resumed = readRecord('s-2');
+    expect(resumed).toMatchObject({ recorded_at: iso(NOW), servers: mcpFingerprint(servers()) });
+    expect(resumed.env_names).toContain('MCP_LIST_RECORD_TEST_OTHER');
+    expect(resumed.env_names).not.toContain('MCP_LIST_RECORD_TEST_NAME');
+
+    expect(clear('s-3', { now: NOW + 2 * HOUR_MS })).toBe(true);
+    expect(readRecord('s-3')).toMatchObject({ recorded_at: iso(NOW), servers: mcpFingerprint(servers()) });
+    expect(readRecord('s-3').env_names).toContain('MCP_LIST_RECORD_TEST_OTHER');
+  });
+
+  it('a record written before env_names existed is still carried by a resume', () => {
+    mkdirSync(listDir, { recursive: true });
+    writeFileSync(
+      recordFile('s-1'),
+      JSON.stringify({
+        schema: 1,
+        session_id: 's-1',
+        cwd: CWD,
+        recorded_at: iso(NOW),
+        source: 'startup',
+        tmux_pane: PANE,
+        tmux_socket: SOCKET,
+        host_pid: HOST,
+        host_start: HOST_START,
+        config_dir: null,
+        servers: mcpFingerprint(servers()),
+        disabled: ['github'],
+      }),
+    );
+    setFileTime('s-1', NOW);
+
+    expect(
+      recordMcpList({ sessionId: 's-2', source: 'resume', cwd: CWD, tmuxPane: PANE, tmuxSocket: SOCKET, hostPid: HOST, servers: () => null, now: NOW + HOUR_MS }),
+    ).toBe(true);
+    expect(readRecord('s-2')).toMatchObject({ recorded_at: iso(NOW), servers: mcpFingerprint(servers()), disabled: ['github'] });
+    expect(readRecord('s-2').env_names).toContain('OMC_HOME');
   });
 
   it('records the servers configuredServers returns: a changed argument changes its hash, and a turned-off server is listed', () => {

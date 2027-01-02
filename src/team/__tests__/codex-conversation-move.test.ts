@@ -11,9 +11,23 @@ vi.mock('../../lib/atomic-write.js', async (importOriginal) => {
   return { ...actual, atomicWriteFileSync: vi.fn(actual.atomicWriteFileSync) };
 });
 
+const fsControl = vi.hoisted(() => ({
+  // Refuse the restore of a file set aside by a copy, as a failing disk does.
+  failRestores: false,
+}));
+
 vi.mock('node:fs', async (importOriginal) => {
   const actual = await importOriginal<typeof import('node:fs')>();
-  return { ...actual, renameSync: vi.fn(actual.renameSync), writeSync: vi.fn(actual.writeSync) };
+  return {
+    ...actual,
+    renameSync: vi.fn((...args: Parameters<typeof actual.renameSync>) => {
+      if (fsControl.failRestores && String(args[0]).includes('.replaced-')) {
+        throw Object.assign(new Error('EIO: rename refused'), { code: 'EIO' });
+      }
+      return actual.renameSync(...args);
+    }),
+    writeSync: vi.fn(actual.writeSync),
+  };
 });
 
 const SESSION = '0198a1b2-c3d4-4e5f-8a6b-7c8d9e0f1a2b';
@@ -72,6 +86,7 @@ beforeEach(() => {
 });
 
 afterEach(() => {
+  fsControl.failRestores = false;
   vi.mocked(atomicWriteFileSync).mockClear();
   rmSync(root, { recursive: true, force: true });
 });
@@ -224,17 +239,44 @@ describe('copyCodexConversation', () => {
     expect(sessionsOf(toHome)).toEqual([]);
   });
 
-  it('restores the old names of the target part when the copy fails', () => {
+  it('restores the old names of the target part when the copy fails', async () => {
     write(toHome, rollout(SESSION, '.jsonl'), 'old target', 100);
     write(fromHome, rollout(SESSION, '.jsonl.zst'), 'newer source', 200);
-    vi.mocked(atomicWriteFileSync).mockImplementationOnce(() => {
-      throw Object.assign(new Error('EIO: write refused'), { code: 'EIO' });
-    });
+    const actual = await vi.importActual<typeof import('node:fs')>('node:fs');
+    // The first rename sets the old file aside; the second, which publishes the copy, fails.
+    vi.mocked(renameSync)
+      .mockImplementationOnce(actual.renameSync)
+      .mockImplementationOnce(() => {
+        throw Object.assign(new Error('EIO: rename refused'), { code: 'EIO' });
+      });
 
-    expect(() => copyCodexConversation({ sessionId: SESSION, fromHome, toHome })).toThrow('EIO: write refused');
+    expect(() => copyCodexConversation({ sessionId: SESSION, fromHome, toHome })).toThrow('EIO: rename refused');
 
     expect(sessionsOf(toHome)).toEqual([join(DAY, rollout(SESSION, '.jsonl'))]);
     expect(readFileSync(join(toHome, 'sessions', DAY, rollout(SESSION, '.jsonl')), 'utf8')).toBe('old target');
+  });
+
+  // The copy order follows the directory listing, so the first part may be either one; the check holds for both orders.
+  it.each([
+    ['a different name', '.jsonl.zst'],
+    ['the same name', '.jsonl'],
+  ])('keeps the copy of a part when a later part fails and its old file cannot be restored, with %s', async (_form, ending) => {
+    write(toHome, rollout(SESSION, '.jsonl'), 'old one', 100);
+    write(toHome, rollout(SESSION, `_${PART}.jsonl`), 'old two', 100);
+    write(fromHome, rollout(SESSION, ending), 'newer one', 200);
+    write(fromHome, rollout(SESSION, `_${PART}${ending}`), 'newer two', 200);
+    const actual = await vi.importActual<typeof import('../../lib/atomic-write.js')>('../../lib/atomic-write.js');
+    vi.mocked(atomicWriteFileSync)
+      .mockImplementationOnce(actual.atomicWriteFileSync)
+      .mockImplementationOnce(() => {
+        throw Object.assign(new Error('EIO: write refused'), { code: 'EIO' });
+      });
+    fsControl.failRestores = true;
+
+    expect(() => copyCodexConversation({ sessionId: SESSION, fromHome, toHome })).toThrow('EIO: write refused');
+
+    const kept = sessionsOf(toHome).filter((name) => !name.includes('.replaced-'));
+    expect(kept.filter((name) => readFileSync(join(toHome, 'sessions', name), 'utf8').startsWith('newer'))).toHaveLength(1);
   });
 
   it('fails and leaves no copy when the source is cut short after it was checked', async () => {

@@ -91,7 +91,8 @@ function isDeliveredEntry(value: unknown): value is DeliveredEntry {
   if (typeof value !== 'object' || value === null) return false;
   const entry = value as Partial<Record<keyof DeliveredEntry, unknown>>;
   return (typeof entry.sha256 === 'string' || entry.sha256 === null)
-    && (entry.rejected === undefined || typeof entry.rejected === 'string');
+    && (entry.rejected === undefined || typeof entry.rejected === 'string')
+    && (entry.host_refused === undefined || entry.host_refused === true);
 }
 
 /**

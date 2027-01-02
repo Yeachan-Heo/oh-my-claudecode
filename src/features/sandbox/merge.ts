@@ -10,7 +10,7 @@
  */
 
 import { execFileSync } from 'child_process';
-import { existsSync, lstatSync, mkdtempSync, rmSync, writeFileSync } from 'fs';
+import { existsSync, lstatSync, mkdtempSync, readdirSync, rmSync, writeFileSync } from 'fs';
 import { tmpdir } from 'os';
 import { posix, resolve, join } from 'path';
 import {
@@ -221,20 +221,12 @@ function diffFromBase(checkout: string, base: string): Diff {
   const indexNames = new Set(gitText(checkout, ['ls-files', '-z']).split('\0'));
   const tracked = [...indexNames].filter((path) => path && !inBase.has(path) && !isNeverMerged(path));
   // On a case-insensitive file system a case-only rename changes no content, so the temporary index sees no change.
-  // A base path the index no longer names is matched by lower-case name; a match that is the same file is refused here.
-  const gone = new Map(
-    [...inBase]
-      .filter((path) => path && !indexNames.has(path))
-      .map((path): [string, string] => [path.toLowerCase(), path]),
-  );
-  const recased = tracked.flatMap((path) => {
-    const old = gone.get(path.toLowerCase());
-    return old !== undefined && sameFile(join(checkout, old), join(checkout, path)) ? [`${old} -> ${path}`] : [];
-  });
+  // Such a name is refused here, before any write.
+  const recased = caseOnlyChanges(checkout, [...indexNames].filter(Boolean), inBase, tracked);
   if (recased.length > 0) {
     throw new SandboxError(
       'merge_unsupported_change',
-      `${checkout} renames by letter case only: ${recased.join(', ')}; nothing was written. ` +
+      `${checkout} renames by letter case only in the source: ${recased.join(', ')}; nothing was written. ` +
         'Undo the rename in the source, merge, then run git mv in the main tree.',
     );
   }
@@ -285,6 +277,104 @@ function diffFromBase(checkout: string, base: string): Diff {
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }
+}
+
+/** The key a file system that ignores letter case compares a name by: Unicode composed, then lower-cased. */
+function caseKey(name: string): string {
+  return name.normalize('NFC').toLowerCase();
+}
+
+function addToGroup(groups: Map<string, string[]>, key: string, name: string): void {
+  const group = groups.get(key);
+  if (group) group.push(name);
+  else groups.set(key, [name]);
+}
+
+/** Swaps the case of each character of `text`; a character whose swap changes its length is kept as it is. */
+function swapLetterCase(text: string): string {
+  return [...text]
+    .map((char) => {
+      const swapped = char === char.toLowerCase() ? char.toUpperCase() : char.toLowerCase();
+      return swapped.length === char.length ? swapped : char;
+    })
+    .join('');
+}
+
+/**
+ * Whether the file system of `checkout` ignores letter case. Judged on the first tracked file that exists and has a letter
+ * to swap: its name with the case swapped is the same file there, and another file, or none, on one that keeps case.
+ */
+function ignoresLetterCase(checkout: string, indexNames: readonly string[]): boolean {
+  for (const path of indexNames) {
+    const file = join(checkout, path);
+    if (!existsSync(file)) continue;
+    const slash = path.lastIndexOf('/');
+    const name = path.slice(slash + 1);
+    const swapped = swapLetterCase(name);
+    if (swapped === name) continue;
+    return sameFile(file, join(checkout, path.slice(0, slash + 1), swapped));
+  }
+  return false;
+}
+
+/** The names one folder holds on disk, grouped by `caseKey`. A folder that is not on disk holds none. */
+function namesOnDisk(folder: string): Map<string, string[]> {
+  const names = new Map<string, string[]>();
+  let entries: string[];
+  try {
+    entries = readdirSync(folder);
+  } catch {
+    // Missing, or not a folder: there is no name on disk to compare with.
+    return names;
+  }
+  for (const entry of entries) addToGroup(names, caseKey(entry), entry);
+  return names;
+}
+
+/**
+ * The changes that are letter case only, on a file system that ignores letter case, where one file holds both names: a
+ * merge would write them into that file. Each is named as `old -> new` and found before any write. A name the change
+ * adds is compared with a base name the index no longer has. Each tracked path is compared, component by component, with
+ * the names its folders hold on disk; each folder is read once. Two Unicode forms of one name are not a letter change.
+ */
+function caseOnlyChanges(
+  checkout: string,
+  indexNames: readonly string[],
+  inBase: ReadonlySet<string>,
+  added: readonly string[],
+): string[] {
+  if (!ignoresLetterCase(checkout, indexNames)) return [];
+  const changes: string[] = [];
+  const names = new Set(indexNames);
+  const removed = new Map<string, string[]>();
+  for (const path of inBase) {
+    if (path && !names.has(path) && !isNeverMerged(path)) addToGroup(removed, caseKey(path), path);
+  }
+  for (const path of added) {
+    for (const old of removed.get(caseKey(path)) ?? []) {
+      if (old.normalize('NFC') !== path.normalize('NFC')) changes.push(`${old} -> ${path}`);
+    }
+  }
+  const folders = new Map<string, Map<string, string[]>>();
+  for (const path of indexNames) {
+    if (isNeverMerged(path)) continue;
+    const parts = path.split('/');
+    for (let i = 0; i < parts.length; i++) {
+      const folder = parts.slice(0, i).join('/');
+      let listing = folders.get(folder);
+      if (listing === undefined) {
+        listing = namesOnDisk(join(checkout, folder));
+        folders.set(folder, listing);
+      }
+      const name = parts[i];
+      for (const disk of listing.get(caseKey(name)) ?? []) {
+        if (disk.normalize('NFC') === name.normalize('NFC')) continue;
+        const onDisk = [...parts.slice(0, i), disk, ...parts.slice(i + 1)].join('/');
+        changes.push(`${path} -> ${onDisk}`);
+      }
+    }
+  }
+  return changes;
 }
 
 /** Whether `bytes` is valid UTF-8: decoding and encoding it again returns the same bytes. */

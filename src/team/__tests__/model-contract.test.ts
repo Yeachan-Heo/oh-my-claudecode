@@ -1,6 +1,6 @@
 import { afterEach, beforeEach, describe, it, expect, vi } from 'vitest';
 import { spawnSync } from 'child_process';
-import { mkdirSync, mkdtempSync, realpathSync, rmSync } from 'fs';
+import { existsSync, mkdirSync, mkdtempSync, realpathSync, rmSync } from 'fs';
 import { homedir, tmpdir } from 'os';
 import { join, sep } from 'path';
 import { teamStateRoot } from '../state-paths.js';
@@ -49,6 +49,7 @@ vi.mock('fs', async (importOriginal) => {
   const actual = await importOriginal<typeof import('fs')>();
   return {
     ...actual,
+    existsSync: vi.fn(actual.existsSync),
     realpathSync: vi.fn(actual.realpathSync),
   };
 });
@@ -67,6 +68,13 @@ function setProcessPlatform(platform: NodeJS.Platform): () => void {
   return () => {
     Object.defineProperty(process, 'platform', { value: originalPlatform, configurable: true });
   };
+}
+
+/** A fake Windows disk: every path exists except one mangled by the console code page (U+FFFD). Returns the restore. */
+function stubWindowsDisk(): () => void {
+  const mockExistsSync = vi.mocked(existsSync);
+  mockExistsSync.mockImplementation((path) => !String(path).includes('\uFFFD'));
+  return () => mockExistsSync.mockRestore();
 }
 
 function withAnthropicApiKey(value: string | undefined, fn: () => void): void {
@@ -111,6 +119,7 @@ describe('model-contract', () => {
     it('resolveCliBinaryPath selects the PATHEXT candidate over an npm extensionless shim on win32', () => {
       const mockSpawnSync = vi.mocked(spawnSync);
       const restorePlatform = setProcessPlatform('win32');
+      const restoreDisk = stubWindowsDisk();
       vi.stubEnv('PATHEXT', '.COM;.EXE;.BAT;.CMD');
       const warn = vi.spyOn(console, 'warn').mockImplementation(() => {});
       mockSpawnSync.mockReturnValue({
@@ -125,6 +134,7 @@ describe('model-contract', () => {
         clearResolvedPathCache();
         warn.mockRestore();
         vi.unstubAllEnvs();
+        restoreDisk();
         restorePlatform();
         mockSpawnSync.mockRestore();
       }
@@ -995,6 +1005,7 @@ describe('model-contract', () => {
     it('selects the PATHEXT candidate over an npm extensionless shim on win32', () => {
       const mockSpawnSync = vi.mocked(spawnSync);
       const restorePlatform = setProcessPlatform('win32');
+      const restoreDisk = stubWindowsDisk();
       vi.stubEnv('PATHEXT', '.COM;.EXE;.BAT;.CMD');
       mockSpawnSync.mockReturnValueOnce({
         status: 0,
@@ -1006,8 +1017,66 @@ describe('model-contract', () => {
           .toBe('C:\\Users\\dev\\AppData\\Roaming\\npm\\codex.cmd');
       } finally {
         vi.unstubAllEnvs();
+        restoreDisk();
         restorePlatform();
         mockSpawnSync.mockRestore();
+      }
+    });
+  });
+
+  describe('Windows where.exe candidates that are not on disk', () => {
+    const mockSpawnSync = vi.mocked(spawnSync);
+    const mockExistsSync = vi.mocked(existsSync);
+    const mockFindWindowsCommand = vi.mocked(findWindowsCommand);
+
+    beforeEach(() => {
+      mockSpawnSync.mockReset();
+      mockFindWindowsCommand.mockReset();
+      clearResolvedPathCache();
+    });
+
+    afterEach(() => {
+      clearResolvedPathCache();
+      mockExistsSync.mockRestore();
+    });
+
+    it('drops a where.exe candidate that is not on disk and takes the PATH match', () => {
+      const restorePlatform = setProcessPlatform('win32');
+      mockExistsSync.mockImplementation((path) => path === 'C:\\Narzędzia\\codex.cmd');
+      mockFindWindowsCommand.mockReturnValueOnce('C:\\Narzędzia\\codex.cmd');
+      mockSpawnSync.mockReturnValueOnce({ status: 0, stdout: 'C:\\Narzedzia\\codex.cmd\r\n', stderr: '', pid: 0, output: [], signal: null } as any);
+
+      try {
+        expect(resolveCliBinaryPath('codex', { warnNonStandard: false })).toBe('C:\\Narzędzia\\codex.cmd');
+        expect(mockFindWindowsCommand).toHaveBeenCalledWith('codex');
+      } finally {
+        restorePlatform();
+      }
+    });
+
+    it('keeps the where.exe candidate that is on disk and does not search PATH', () => {
+      const restorePlatform = setProcessPlatform('win32');
+      mockExistsSync.mockImplementation((path) => path === 'C:\\Tools\\codex.cmd');
+      mockSpawnSync.mockReturnValueOnce({ status: 0, stdout: 'C:\\Narzedzia\\codex.cmd\r\nC:\\Tools\\codex.cmd\r\n', stderr: '', pid: 0, output: [], signal: null } as any);
+
+      try {
+        expect(resolveCliBinaryPath('codex', { warnNonStandard: false })).toBe('C:\\Tools\\codex.cmd');
+        expect(mockFindWindowsCommand).not.toHaveBeenCalled();
+      } finally {
+        restorePlatform();
+      }
+    });
+
+    it('throws the missing-CLI error when no where.exe candidate is on disk and the PATH search finds nothing', () => {
+      const restorePlatform = setProcessPlatform('win32');
+      mockExistsSync.mockReturnValue(false);
+      mockFindWindowsCommand.mockReturnValueOnce(null);
+      mockSpawnSync.mockReturnValueOnce({ status: 0, stdout: 'C:\\Narzedzia\\codex.cmd\r\n', stderr: '', pid: 0, output: [], signal: null } as any);
+
+      try {
+        expect(() => resolveCliBinaryPath('codex')).toThrow("CLI binary 'codex' not found in PATH");
+      } finally {
+        restorePlatform();
       }
     });
   });
@@ -1044,6 +1113,7 @@ describe('model-contract', () => {
     it('uses COMSPEC for .cmd binaries on win32', () => {
       const mockSpawnSync = vi.mocked(spawnSync);
       const restorePlatform = setProcessPlatform('win32');
+      const restoreDisk = stubWindowsDisk();
       vi.stubEnv('COMSPEC', 'C:\\Windows\\System32\\cmd.exe');
       clearResolvedPathCache();
 
@@ -1060,6 +1130,7 @@ describe('model-contract', () => {
         ['/d', '/s', '/c', '"C:\\Tools\\codex.cmd" --version'],
         { timeout: 5000 }
       );
+      restoreDisk();
       restorePlatform();
       clearResolvedPathCache();
       mockSpawnSync.mockRestore();
@@ -1126,12 +1197,14 @@ describe('model-contract', () => {
 
     it('resolveCliBinaryPath does not search PATH when where.exe output is readable', () => {
       const restorePlatform = setProcessPlatform('win32');
+      const restoreDisk = stubWindowsDisk();
       mockSpawnSync.mockReturnValueOnce({ status: 0, stdout: 'C:\\Tools\\codex.cmd\r\n', stderr: '', pid: 0, output: [], signal: null } as any);
 
       try {
         expect(resolveCliBinaryPath('codex', { warnNonStandard: false })).toBe('C:\\Tools\\codex.cmd');
         expect(mockFindWindowsCommand).not.toHaveBeenCalled();
       } finally {
+        restoreDisk();
         restorePlatform();
       }
     });
@@ -1888,7 +1961,7 @@ describe('ACP worker launch: reasoning effort', () => {
   it('refuses an effort on a retry over ACP with the retry message', () => {
     const launch = buildAcpWorkerLaunchDescriptor('codex', workerConfig({ model: 'gpt-5.5' }), {});
     expect(refusalOf(() => withLaunchSettings(launch, { reasoningEffort: 'high' })).message).toBe(
-      'reasoning effort cannot be changed on a retry over ACP',
+      'Reasoning effort cannot be changed on a retry over ACP. Retry without an effort',
     );
   });
 

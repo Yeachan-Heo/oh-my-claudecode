@@ -98,9 +98,11 @@ interface PsEntry {
  * Parses the output of `ps -E -ww -o command=` on macOS, given the output of `ps -ww -o command=` for the same process.
  * The environment is read only after the arguments, which must be the start of the output followed by a space, so an
  * argument that looks like `NAME=value` is never taken for a variable. A word that is not an assignment belongs to the
- * value before it, since ps prints the spaces of a value unchanged. ps escapes control and meta bytes: the value of the
- * account variable is refused when it has one, and other values are restored as ps prints them. The account variable is
- * also refused when it has a space or when it is set twice.
+ * value before it, since ps prints the spaces of a value unchanged. A word with `=` after a space is taken for a new
+ * variable, so it can cut the value before it short. The parser cannot see that; the caller detects it by comparing the
+ * names it receives with the names it expects. ps escapes control and meta bytes: the value of the account variable is
+ * refused when it has one, and other values are restored as ps prints them. The account variable is also refused when it
+ * has a space. A name that is set twice is refused for any name, since the right value cannot be told apart.
  */
 export function parseDarwinProcessEnvironment(command: string, output: string, paneId: string): SessionEnvironment {
   const prefix = command.replace(/\n$/, '');
@@ -120,14 +122,13 @@ export function parseDarwinProcessEnvironment(command: string, output: string, p
     last.joined = true;
   }
   const variables = new Map<string, string>();
-  let accountCount = 0;
   for (const entry of entries) {
+    if (variables.has(entry.name)) return { ok: false, reason: 'environment_ambiguous' };
     if (entry.name === ACCOUNT_VARIABLE) {
-      accountCount += 1;
-      if (accountCount > 1 || entry.joined) return { ok: false, reason: 'environment_ambiguous' };
+      if (entry.joined) return { ok: false, reason: 'environment_ambiguous' };
       if (PS_ESCAPE.test(entry.value)) return { ok: false, reason: 'environment_escaped' };
     }
-    if (!variables.has(entry.name)) variables.set(entry.name, entry.value);
+    variables.set(entry.name, entry.value);
   }
   return sessionEnvironment(variables, paneId);
 }
@@ -186,9 +187,33 @@ export function writeRestartLauncher(input: {
   };
 }
 
+/** Written in place of a `--settings` JSON value, which may hold a token. The person running the command fills it in. */
+const SETTINGS_PLACEHOLDER = '<your --settings JSON>';
+
 /**
- * The command a person runs by hand to resume the conversation in `cwd`. It is the one place where a session value, the
- * CLAUDE_CONFIG_DIR path, is written out.
+ * The flags for the manual command. A `--settings` value that starts with `{` is replaced by the placeholder, in both
+ * forms.
+ */
+function manualFlags(flags: string[]): string[] {
+  const words: string[] = [];
+  for (let index = 0; index < flags.length; index += 1) {
+    const flag = flags[index];
+    const next = flags[index + 1];
+    if (flag === '--settings' && next !== undefined && next.startsWith('{')) {
+      words.push(flag, SETTINGS_PLACEHOLDER);
+      index += 1;
+    } else if (flag.startsWith('--settings=') && flag.slice('--settings='.length).startsWith('{')) {
+      words.push(`--settings=${SETTINGS_PLACEHOLDER}`);
+    } else {
+      words.push(flag);
+    }
+  }
+  return words;
+}
+
+/**
+ * The command a person runs by hand to resume the conversation in `cwd`. It writes out the CLAUDE_CONFIG_DIR path, and
+ * replaces the `--settings` JSON with a placeholder. The flags passed to the restart itself are not changed.
  */
 export function manualResumeCommand(input: {
   cwd: string;
@@ -198,6 +223,6 @@ export function manualResumeCommand(input: {
 }): string {
   const words = [`cd ${shellQuote(input.cwd)} &&`];
   if (input.configDir) words.push(`CLAUDE_CONFIG_DIR=${shellQuote(input.configDir)}`);
-  words.push('claude', ...input.flags.map(shellQuote), '--resume', shellQuote(input.sessionId));
+  words.push('claude', ...manualFlags(input.flags).map(shellQuote), '--resume', shellQuote(input.sessionId));
   return words.join(' ');
 }

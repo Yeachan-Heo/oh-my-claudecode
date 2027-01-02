@@ -1,6 +1,7 @@
 import { describe, expect, it } from 'vitest';
 import {
   formatOmcCliInvocation,
+  formatOmcTeamApiCommand,
   resolveOmcCliPrefix,
   rewriteOmcCliInvocations,
 } from '../utils/omc-cli-rendering.js';
@@ -59,5 +60,23 @@ describe('omc CLI rendering', () => {
   it('leaves text unchanged when omc remains the selected prefix', () => {
     const input = 'Use `omc team status demo` and\nomc team wait demo';
     expect(rewriteOmcCliInvocations(input, { omcAvailable: true, env: {} as NodeJS.ProcessEnv })).toBe(input);
+  });
+
+  it('renders a team API command for bash with the JSON as one single-quoted argument', () => {
+    expect(formatOmcTeamApiCommand('recover-worker', { team_name: 'my-team', worker: 'worker-1' }, 'bash'))
+      .toBe(`omc team api recover-worker --input '{"team_name":"my-team","worker":"worker-1"}' --json`);
+  });
+
+  it('renders a team API command for PowerShell with the JSON piped into --input -', () => {
+    expect(formatOmcTeamApiCommand('recover-worker', { team_name: 'my-team', worker: 'worker-1' }, 'powershell'))
+      .toBe(`'{"team_name":"my-team","worker":"worker-1"}' | omc team api recover-worker --input - --json`);
+  });
+
+  it('escapes an apostrophe in a value for bash by closing and reopening the quote, and for PowerShell by doubling it', () => {
+    const input = { team_name: 'my-team', worker: "O'Brien" };
+    expect(formatOmcTeamApiCommand('recover-worker', input, 'bash'))
+      .toBe(`omc team api recover-worker --input '{"team_name":"my-team","worker":"O'\\''Brien"}' --json`);
+    expect(formatOmcTeamApiCommand('recover-worker', input, 'powershell'))
+      .toBe(`'{"team_name":"my-team","worker":"O''Brien"}' | omc team api recover-worker --input - --json`);
   });
 });

@@ -63,9 +63,11 @@ function fakeChild(spawnOptions: SpawnOptions): ChildProcess {
 }
 
 /** The listeners of a process event, as the handlers of this test call them. */
-function listenersOf(event: 'exit' | 'SIGINT'): Array<(...args: unknown[]) => void> {
+function listenersOf(event: 'exit' | 'SIGINT' | 'SIGHUP'): Array<(...args: unknown[]) => void> {
   // process.listeners has overloads for literal event names only, so each name is passed on its own.
-  return (event === 'exit' ? process.listeners('exit') : process.listeners(event)) as Array<(...args: unknown[]) => void>;
+  const listeners =
+    event === 'exit' ? process.listeners('exit') : event === 'SIGINT' ? process.listeners('SIGINT') : process.listeners('SIGHUP');
+  return listeners as Array<(...args: unknown[]) => void>;
 }
 
 function spawnCalls(): unknown[][] {
@@ -152,36 +154,36 @@ afterEach(() => {
 });
 
 describe('probeCodexSignIn', () => {
-  it('is true when codex login status exits 0 for the home, with no output piped', async () => {
+  it('is signed_in when codex login status exits 0 for the home, with no output piped', async () => {
     outcomes.set(a, 0);
 
-    await expect(probeCodexSignIn(CODEX_BIN, a)).resolves.toBe(true);
+    await expect(probeCodexSignIn(CODEX_BIN, a)).resolves.toBe('signed_in');
 
     expect(spawnCalls()).toEqual([
       [CODEX_BIN, ['login', 'status'], expect.objectContaining({ stdio: 'ignore', env: expect.objectContaining({ CODEX_HOME: a }) })],
     ]);
   });
 
-  it('is false when codex exits with a code other than 0', async () => {
+  it('is signed_out when codex exits with a code other than 0', async () => {
     outcomes.set(a, 1);
 
-    await expect(probeCodexSignIn(CODEX_BIN, a)).resolves.toBe(false);
+    await expect(probeCodexSignIn(CODEX_BIN, a)).resolves.toBe('signed_out');
   });
 
-  it('is false when codex cannot be started', async () => {
+  it('is signed_out when codex cannot be started', async () => {
     outcomes.set(a, 'error');
 
-    await expect(probeCodexSignIn(CODEX_BIN, a)).resolves.toBe(false);
+    await expect(probeCodexSignIn(CODEX_BIN, a)).resolves.toBe('signed_out');
   });
 
-  it('is false, and ends the whole process tree of codex, when codex does not exit within 10 seconds', async () => {
+  it('is signed_out, and ends the whole process tree of codex, when codex does not exit within 10 seconds', async () => {
     vi.useFakeTimers();
     outcomes.set(a, 'hang');
 
     const answer = probeCodexSignIn(CODEX_BIN, a);
     await vi.advanceTimersByTimeAsync(10_000);
 
-    await expect(answer).resolves.toBe(false);
+    await expect(answer).resolves.toBe('signed_out');
     expect(killProcessTreeSync).toHaveBeenCalledWith(FAKE_PID, 'SIGKILL');
     expect(spawnCalls()).toEqual([
       [CODEX_BIN, ['login', 'status'], expect.objectContaining({ detached: process.platform !== 'win32' })],
@@ -194,7 +196,7 @@ describe('probeCodexSignIn', () => {
     writeFileSync(shim, '@echo off\r\ncodex.exe %*\r\n');
     outcomes.set(a, 0);
 
-    await expect(onWindows(() => probeCodexSignIn(shim, a))).resolves.toBe(true);
+    await expect(onWindows(() => probeCodexSignIn(shim, a))).resolves.toBe('signed_in');
 
     expect(spawnCalls()).toEqual([
       [
@@ -217,7 +219,7 @@ describe('probeCodexSignIn', () => {
 
     expect(killProcessTreeSync).toHaveBeenCalledWith(FAKE_PID, 'SIGKILL');
     await vi.advanceTimersByTimeAsync(10_000);
-    await expect(answer).resolves.toBe(false);
+    await expect(answer).resolves.toBe('signed_out');
     expect(listenersOf('exit')).toEqual(exitsBefore);
   });
 
@@ -235,10 +237,57 @@ describe('probeCodexSignIn', () => {
 
       expect(killProcessTreeSync).toHaveBeenCalledWith(FAKE_PID, 'SIGKILL');
       expect(kill).toHaveBeenCalledWith(process.pid, 'SIGINT');
-      await expect(answer).resolves.toBe(false);
+      await expect(answer).resolves.toBe('interrupted');
       expect(listenersOf('SIGINT')).toEqual([]);
     } finally {
       for (const listener of others) process.on('SIGINT', listener);
+      kill.mockRestore();
+    }
+  });
+
+  it('is interrupted, and does not re-raise the signal, while another once listener of the signal is still to run', async () => {
+    vi.useFakeTimers();
+    outcomes.set(a, 'hang');
+    const kill = vi.spyOn(process, 'kill').mockImplementation(() => true);
+    const others = listenersOf('SIGINT');
+    process.removeAllListeners('SIGINT');
+    const cleanup = vi.fn();
+    process.once('SIGINT', cleanup);
+    try {
+      const answer = probeCodexSignIn(CODEX_BIN, a);
+      process.emit('SIGINT');
+
+      expect(cleanup).toHaveBeenCalledTimes(1);
+      expect(kill).not.toHaveBeenCalled();
+      await expect(answer).resolves.toBe('interrupted');
+    } finally {
+      process.removeListener('SIGINT', cleanup);
+      for (const listener of others) process.on('SIGINT', listener);
+      kill.mockRestore();
+    }
+  });
+
+  it('exits with 129 on Windows when SIGHUP has no other listener, instead of raising it again', async () => {
+    outcomes.set(a, 'hang');
+    const exit = vi.spyOn(process, 'exit').mockImplementation((() => undefined) as never);
+    const kill = vi.spyOn(process, 'kill').mockImplementation(() => {
+      throw new Error('SIGHUP cannot be sent on Windows');
+    });
+    const others = listenersOf('SIGHUP');
+    process.removeAllListeners('SIGHUP');
+    try {
+      const answer = await onWindows(() => {
+        const pending = probeCodexSignIn(CODEX_BIN, a);
+        process.emit('SIGHUP');
+        return pending;
+      });
+
+      expect(exit).toHaveBeenCalledWith(129);
+      expect(kill).not.toHaveBeenCalled();
+      expect(answer).toBe('interrupted');
+    } finally {
+      for (const listener of others) process.on('SIGHUP', listener);
+      exit.mockRestore();
       kill.mockRestore();
     }
   });
@@ -415,6 +464,27 @@ describe('nextFreeAccount', () => {
       ],
     });
     expect(readCodexAccount).not.toHaveBeenCalled();
+  });
+
+  it('ends the search on an interrupt without marking the probed account signed_out, and probes no next account', async () => {
+    vi.useFakeTimers();
+    outcomes.set(b, 'hang');
+    outcomes.set(c, 0);
+    const kill = vi.spyOn(process, 'kill').mockImplementation(() => true);
+    const others = listenersOf('SIGINT');
+    process.removeAllListeners('SIGINT');
+    try {
+      const search = nextFreeAccount(options());
+      // The probe of the first candidate, codex-2, has registered its interrupt listener, since nextFreeAccount starts it synchronously.
+      process.emit('SIGINT');
+
+      await expect(search).resolves.toEqual({ none: true, skipped: [] });
+      expect(spawnCalls()).toHaveLength(1);
+      expect(readCodexAccount).not.toHaveBeenCalled();
+    } finally {
+      for (const listener of others) process.on('SIGINT', listener);
+      kill.mockRestore();
+    }
   });
 
   it('skips an account that does not trust the folder when the current account does', async () => {

@@ -107,7 +107,7 @@ function renameWithRetry(from: string, to: string): void {
 /**
  * Streams the bytes of `from` into the open `fd` from its start; the rollout is never held whole in memory. The copy must
  * hold at least the source's size from the check, so a source cut short while it is copied fails instead of leaving a
- * short copy behind. A source that grew after the check is copied in full.
+ * short copy behind. A source that grew after the check is copied up to the end the copy reads.
  */
 function copyInto(fd: number, { from, source }: PartCopy): void {
   const input = openSync(from, 'r');
@@ -135,9 +135,17 @@ function copyInto(fd: number, { from, source }: PartCopy): void {
 /**
  * Publishes the copy at `target` through the atomic writer. The bytes are copied, synced and dated on the unpublished file
  * before the rename, and only then are the target's replaced files set aside, so a failed copy leaves them where they were.
- * Every rename is recorded in `undo` as soon as it succeeds.
+ *
+ * The undo step puts the set-aside files back first and removes the copy only after every one of them is back, so a restore
+ * that fails keeps the copy. A copy at the name of a replaced file is not removed at all: the restore replaces it.
  */
 function publishCopy(copy: PartCopy, undo: Array<() => void>): void {
+  const moved: Array<{ file: string; aside: string }> = [];
+  let published = false;
+  undo.push(() => {
+    for (const { file, aside } of moved.reverse()) renameWithRetry(aside, file);
+    if (published && !copy.replaced.includes(copy.target)) unlinkSync(copy.target);
+  });
   atomicWriteFileSync(copy.target, '', {
     beforeRename: ({ fd }) => {
       copyInto(fd, copy);
@@ -146,11 +154,11 @@ function publishCopy(copy: PartCopy, undo: Array<() => void>): void {
       for (const file of copy.replaced) {
         const aside = `${file}.replaced-${randomUUID()}`;
         renameWithRetry(file, aside);
-        undo.push(() => renameWithRetry(aside, file));
+        moved.push({ file, aside });
       }
     },
   });
-  undo.push(() => unlinkSync(copy.target));
+  published = true;
 }
 
 /**
@@ -160,7 +168,9 @@ function publishCopy(copy: PartCopy, undo: Array<() => void>): void {
  * A part is a `.jsonl` rollout and its `.zst` form in one directory; the newer non-empty file of the pair is the part.
  * When the source's part is newer than the target's, the copy is written first and then the target's files of that part are
  * renamed to `<file>.replaced-<uuid>` and the copy takes their place. When the target's part is as new or newer, it stays.
- * If any copy fails, every rename and copy made by this call is undone before the error is thrown.
+ * If any copy fails, every rename and copy made by this call is undone before the error is thrown; a copy stays in place when
+ * the old file it replaced cannot be put back. Codex that still writes the conversation must be stopped before the copy: a
+ * copy holds the bytes a rollout has when the copy reads its end, and bytes written after that are not in it.
  *
  * Throws with code `conversation_not_found` when the source has no rollout of the conversation with content,
  * `source_outside_sessions` when a rollout resolves outside the source's sessions directory, `target_occupied` when a

@@ -39,6 +39,7 @@ import { scaleFenceBlocksTeamMutations } from './scaling.js';
 import { assertTeamInstanceUnderLock, createTeamInstanceBinding, withTeamInstanceLifecycleLock } from './team-instance.js';
 import { runTmuxServerIdentityGuard } from './tmux-session.js';
 import { quiesceMergeOrchestrators, resumeMergeOrchestrators } from './merge-orchestrator.js';
+import { appendToLeaderInbox } from './leader-inbox.js';
 export { runTmuxServerIdentityGuard } from './tmux-session.js';
 import { ACP_WORKER_PROVIDERS, runAcpWorker, type AcpWorkerProvider } from './acp-worker.js';
 import { refreshPaneRules } from './pane-rules-update.js';
@@ -587,7 +588,9 @@ function recoveryOwnerYieldsToCaller(
  * Keep a detached successor alive as a normal v2 owner. It never starts a
  * team: it drains durable recovery intent, reconciles durable services, and
  * maintains persisted all-dead grace while its exact epoch is authoritative.
- * Resolves to 'yielded' when it hands ownership to a caller that holds a missing launch variable, after its exit cleanup; the intent stays pending for the next owner. A caller that dies during the cleanup does not hand over: the owner keeps serving.
+ * Resolves to 'yielded' when it hands ownership to a caller that holds a missing launch variable, after its exit cleanup; the intent stays pending for the next owner.
+ * A caller that dies during the cleanup, or whose state cannot be read, does not hand over: the owner keeps serving.
+ * A cleanup that does not finish still yields, but first leaves a note in the leader inbox to retry the wake or recover-worker.
  */
 export async function runPersistentRecoveryOwnerLoop(
   input: RecoverDeadWorkerOwnerInput,
@@ -607,6 +610,8 @@ export async function runPersistentRecoveryOwnerLoop(
   let iteration = 0;
   let bootstrapBindingRequired = Boolean(input.bootstrap);
   let bootstrapPending = true;
+  // Set when a hand-off lifted the commit cadence but the merge resume threw; the next pass that keeps serving retries it.
+  let mergeResumePending = false;
   while (options.shouldContinue?.(iteration) ?? true) {
     let current: Awaited<ReturnType<typeof readRevisionedTeamConfig>>;
     try { current = await readRevisionedTeamConfig(input.teamName, input.cwd); } catch (error) {
@@ -668,29 +673,42 @@ export async function runPersistentRecoveryOwnerLoop(
       const binding = runtimeInstanceBinding(input.teamName, input.cwd, expectedInstanceId);
       const yieldsToCaller = (config: PersistedTeamConfig): boolean => recoveryOwnerYieldsToCaller(input.teamName, input.cwd,
         expectedInstanceId, config, { requestId: input.requestId, raiser: options.raiser ?? null });
-      const callerStillYields = (): Promise<boolean> => withTeamInstanceLifecycleLock(binding.cwd, binding.team_name, async () => {
-        await assertTeamInstanceUnderLock(binding);
-        const latest = await readRevisionedTeamConfig(input.teamName, input.cwd);
-        return Boolean(latest && yieldsToCaller(latest.config));
-      });
+      const callerStillYields = async (): Promise<boolean> => {
+        try {
+          return await withTeamInstanceLifecycleLock(binding.cwd, binding.team_name, async () => {
+            await assertTeamInstanceUnderLock(binding);
+            const latest = await readRevisionedTeamConfig(input.teamName, input.cwd);
+            return Boolean(latest && yieldsToCaller(latest.config));
+          });
+        } catch (error) {
+          // An unreadable caller state is not a hand-over: the owner keeps serving.
+          process.stderr.write(`[runtime-cli/v2] recovery owner could not confirm the caller takes ownership: ${error}\n`);
+          return false;
+        }
+      };
       // The owner runs the intent it was raised for (execute above) before it may yield to another caller.
       const yielded = await withTeamInstanceLifecycleLock(binding.cwd, binding.team_name, async () => {
         await assertTeamInstanceUnderLock(binding);
         // Re-read under the lock: execute() above may have committed a new config.
         const latest = await readRevisionedTeamConfig(input.teamName, input.cwd);
         if (latest && yieldsToCaller(latest.config)) return true;
+        // This owner keeps serving, so a merge resume that failed on a hand-off is retried now.
+        if (mergeResumePending) mergeResumePending = !resumeMergesAfterHandOff();
         await reconcileServices(latest?.config ?? current.config, input.cwd);
         return false;
       });
       if (yielded) {
-        // The cleanup runs first. A caller that died during it leaves nobody to hand to: this owner keeps serving its intents,
-        // and the services it stopped for the hand-over are resumed. A caller still alive gets the ownership, as before.
-        if (await settleBeforeYield(input.teamName) && !await callerStillYields()) {
-          resumeMergeOrchestrators();
-          resumeTeamCadenceAfterHandOff(input.teamName);
-          continue;
+        // The cleanup runs first. A caller that died during it, or whose state cannot be read, leaves nobody to hand to: this
+        // owner keeps serving its intents, and the services it stopped for the hand-over are resumed. A caller still alive gets
+        // the ownership, as before. An unfinished cleanup hands over too, but the leader is asked to retry the wake first.
+        if (!await settleBeforeYield(input.teamName)) {
+          await noteUnsettledHandOff(input.teamName, input.cwd, input.workerName);
+          return 'yielded';
         }
-        return 'yielded';
+        if (await callerStillYields()) return 'yielded';
+        if (!resumeMergesAfterHandOff()) mergeResumePending = true;
+        resumeTeamCadenceAfterHandOff(input.teamName);
+        continue;
       }
     } catch (error) {
       process.stderr.write(`[runtime-cli/v2] recovery owner service maintenance failed: ${error}\n`);
@@ -1561,9 +1579,10 @@ export interface RecoveryOwnerExitCleanup {
 }
 
 /**
- * Cleanup before a yielding recovery owner exits: stops the team's commit cadence, then waits for the merges in flight.
- * Both steps share one bound. A failure or a hang is reported on stderr and never keeps the process alive. Resolves true only
- * when the merges were quiesced within the bound; the owner may then resume instead of exiting.
+ * Cleanup before a yielding recovery owner exits: stops the team's commit cadence and waits for the merges in flight.
+ * Both start at once, the cadence first, and share one bound. A slow cadence stop does not delay the merge quiesce, and the
+ * reverse. A failure or a hang is reported on stderr and never keeps the process alive. Resolves true only when the merges
+ * were quiesced within the bound and the cleanup did not time out; the owner may then resume instead of exiting.
  */
 export async function settleRecoveryOwnerBeforeExit(
   teamName: string,
@@ -1579,21 +1598,23 @@ export async function settleRecoveryOwnerBeforeExit(
     timer = setTimeout(() => resolve('timed-out'), timeoutMs);
   });
   let mergesQuiesced = false;
-  const work = (async (): Promise<'done'> => {
-    // The cadence goes first: it is the part that leaves state on disk (the worker's hook) when the bound cuts the cleanup short.
+  // The cadence stop leaves state on disk (the worker's hook), so it is started first. Both calls are made before either is awaited.
+  const cadence = (async (): Promise<void> => {
     try {
       await cleanup.stopCadence(teamName);
     } catch (err) {
       report(`commit cadence was not stopped: ${err instanceof Error ? err.message : String(err)}`);
     }
+  })();
+  const merges = (async (): Promise<void> => {
     try {
       mergesQuiesced = await cleanup.quiesce(Math.max(0, deadline - Date.now()));
       if (!mergesQuiesced) report('recovery owner exits while a merge is still running');
     } catch (err) {
       report(`merge quiesce failed: ${err instanceof Error ? err.message : String(err)}`);
     }
-    return 'done';
   })();
+  const work = Promise.all([cadence, merges]).then((): 'done' => 'done');
   try {
     if (await Promise.race([work, bound]) === 'timed-out') {
       report('recovery owner exits before its cleanup finished');
@@ -1602,6 +1623,37 @@ export async function settleRecoveryOwnerBeforeExit(
     return mergesQuiesced;
   } finally {
     clearTimeout(timer);
+  }
+}
+
+/**
+ * Lets the merges that a hand-off quiesced run again. Returns false when the resume threw, so the caller retries it later.
+ */
+function resumeMergesAfterHandOff(): boolean {
+  try {
+    resumeMergeOrchestrators();
+    return true;
+  } catch (error) {
+    process.stderr.write(`[runtime-cli/v2] merge resume failed, retried on the next pass: ${error}\n`);
+    return false;
+  }
+}
+
+/**
+ * Tells the leader that a recovery owner left before its exit cleanup finished, so the commit cadence or the merges may still be
+ * stopped. A failed write is reported and does not keep the owner from exiting.
+ */
+async function noteUnsettledHandOff(teamName: string, cwd: string, workerName: string): Promise<void> {
+  const message = [
+    '## Recovery owner exited before its cleanup finished',
+    '',
+    `The recovery owner for ${workerName} left before its exit cleanup finished, so the commit cadence or the merges may still be stopped.`,
+    `Retry the wake, or run recover-worker for ${workerName}, to resume them.`,
+  ].join('\n');
+  try {
+    await appendToLeaderInbox(teamName, message, cwd);
+  } catch (error) {
+    process.stderr.write(`[runtime-cli/v2] leader inbox note failed: ${error}\n`);
   }
 }
 

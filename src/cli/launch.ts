@@ -1796,12 +1796,9 @@ function removeSensitiveEnvArtifacts(file: string | undefined, dir: string | und
  * removed by the command and by cleanup() on pre-execution failures. Windows
  * values retain the existing percent escaping and NUL/CR/LF rejection.
  */
-export function buildSensitiveEnvFilePrefix(
-  vars: string[],
-  env: NodeJS.ProcessEnv = process.env,
-): SensitiveEnvTransport {
+export function buildSensitiveEnvFilePrefix(vars: string[]): SensitiveEnvTransport {
   const sensitive = vars.filter((name) => {
-    const value = getProcessEnvironmentValue(name, env);
+    const value = getProcessEnvironmentValue(name, process.env);
     return value !== undefined && isSensitiveTmuxEnvironmentVariable(name, value);
   });
   if (sensitive.length === 0) return emptySensitiveEnvTransport();
@@ -1815,8 +1812,8 @@ export function buildSensitiveEnvFilePrefix(
     // directory when a credential contains a rejected control character.
     const values = sensitive.map((name) => ({
       name,
-      value: getProcessEnvironmentValue(name, env) as string,
-      encoded: nativeWindows ? escapeForCmdSet(getProcessEnvironmentValue(name, env) as string) : null,
+      value: getProcessEnvironmentValue(name, process.env) as string,
+      encoded: nativeWindows ? escapeForCmdSet(getProcessEnvironmentValue(name, process.env) as string) : null,
     }));
 
     dir = mkdtempSync(join(tmpdir(), 'omc-launch-env-'));
@@ -1973,7 +1970,7 @@ export function buildTmuxClaudeLaunch(
   // Only a command that goes to tmux reads the tmux server environment.
   const unsetNames = options.inTmux ? tmuxEnvironmentNamesToUnset(process.env) : [];
   const nativeWindows = isNativeWindowsShell();
-  const transport = buildSensitiveEnvFilePrefix(forwardedEnvNames, process.env);
+  const transport = buildSensitiveEnvFilePrefix(forwardedEnvNames);
   try {
     const rawClaudeCmd = nativeWindows
       ? buildTmuxShellCommandWithEnv('claude', args, withoutSensitiveEnv(forwardedEnv))

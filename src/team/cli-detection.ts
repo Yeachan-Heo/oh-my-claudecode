@@ -114,10 +114,6 @@ function resolveCliPath(binary: string, model: PlatformModel): string | undefine
   if (result.error || result.signal || result.status !== 0) return undefined;
 
   const stdout = asText(result.stdout);
-  // where.exe writes in the console code page, not UTF-8: a path with a letter outside ASCII reads back with U+FFFD.
-  // The PATH search finds the file then; when it finds nothing either, the result is the same as for a missing tool.
-  if (model.isWindows && stdout.includes('\uFFFD')) return findWindowsCommand(binary) ?? undefined;
-
   const candidates: string[] = [];
   for (const line of stdout.split(/\r\n|\n|\r/)) {
     const candidate = line.trim();
@@ -125,20 +121,23 @@ function resolveCliPath(binary: string, model: PlatformModel): string | undefine
   }
   if (candidates.length === 0) return undefined;
 
-  if (model.isWindows) {
-    const pathExtensions = new Set(
-      (process.env.PATHEXT ?? DEFAULT_PATHEXT)
-        .split(';')
-        .map((extension) => extension.trim().toLowerCase())
-        .filter(Boolean),
-    );
-    const preferredCandidate = candidates.find((candidate) =>
-      pathExtensions.has(model.pathFlavor.extname(candidate).toLowerCase()),
-    );
-    if (preferredCandidate) return preferredCandidate;
-  }
+  if (!model.isWindows) return candidates[0];
 
-  return candidates[0];
+  // where.exe writes in the console code page, so a letter outside it reads back as U+FFFD or as `?`. Keep only the candidates on
+  // disk; when none is left, the PATH search finds the file, and when it finds nothing either, the result is that of a missing tool.
+  const onDisk = candidates.filter((candidate) => existsSync(candidate));
+  if (onDisk.length === 0) return findWindowsCommand(binary) ?? undefined;
+
+  const pathExtensions = new Set(
+    (process.env.PATHEXT ?? DEFAULT_PATHEXT)
+      .split(';')
+      .map((extension) => extension.trim().toLowerCase())
+      .filter(Boolean),
+  );
+  const preferredCandidate = onDisk.find((candidate) =>
+    pathExtensions.has(model.pathFlavor.extname(candidate).toLowerCase()),
+  );
+  return preferredCandidate ?? onDisk[0];
 }
 
 function directVersionOptions(): SpawnSyncOptionsWithStringEncoding {
@@ -187,7 +186,8 @@ function canUseBatchFallback(
 /**
  * The invocation that starts a batch file with literal arguments, as commandInvocation picks it for the validated COMSPEC.
  * Undefined when an argument is not a literal word, or when commandInvocation refuses the path: a percent sign, bang, double
- * quote, line break, or NUL. Any other character, such as & | < > ^ ( ) or a non-ASCII letter, stays inside the quotes.
+ * quote, line break, or NUL. Each literal word goes to cmd.exe bare, so a batch file that compares %1 with the word matches it;
+ * the program path stays inside the quotes.
  */
 function batchInvocation(
   resolvedPath: string,
@@ -196,7 +196,7 @@ function batchInvocation(
 ): CommandInvocation | undefined {
   if (!args.every((arg) => SAFE_BATCH_ARGUMENT.test(arg))) return undefined;
   try {
-    return commandInvocation(resolvedPath, [...args], { platform: 'win32', comspec });
+    return commandInvocation(resolvedPath, [...args], { platform: 'win32', comspec, bareWords: true });
   } catch {
     return undefined;
   }

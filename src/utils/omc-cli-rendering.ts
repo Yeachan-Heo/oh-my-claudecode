@@ -66,3 +66,32 @@ export function rewriteOmcCliInvocations(
       return `${lineStart}${leader}${prefix} ${suffix}`;
     });
 }
+
+/** The shell a command is written for. */
+export type OmcCommandShell = 'bash' | 'powershell';
+
+/**
+ * Quotes a text as one literal word of the shell. bash closes and reopens its single quotes around each
+ * apostrophe; PowerShell doubles it inside single quotes.
+ */
+function quoteShellLiteral(text: string, shell: OmcCommandShell): string {
+  return shell === 'powershell'
+    ? `'${text.replace(/'/g, "''")}'`
+    : `'${text.replace(/'/g, "'\\''")}'`;
+}
+
+/**
+ * The `omc team api <operation>` command that takes `input` as its JSON object, written for `shell`. bash passes
+ * the JSON as an argument. PowerShell pipes it into `--input -`, because Windows PowerShell 5.1 drops the double
+ * quotes inside an argument of a native command.
+ */
+export function formatOmcTeamApiCommand(
+  operation: string,
+  input: Record<string, unknown>,
+  shell: OmcCommandShell,
+): string {
+  const json = quoteShellLiteral(JSON.stringify(input), shell);
+  return shell === 'powershell'
+    ? `${json} | ${OMC_CLI_BINARY} team api ${operation} --input - --json`
+    : `${OMC_CLI_BINARY} team api ${operation} --input ${json} --json`;
+}

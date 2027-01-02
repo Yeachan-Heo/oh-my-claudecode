@@ -233,6 +233,14 @@ describe('parseDarwinProcessEnvironment', () => {
     });
   });
 
+  it('refuses any variable that is set twice, not only the account one', () => {
+    const text = `${COMMAND} HOME=/Users/ana X=a PATH=/zly PATH=/usr/bin TMUX_PANE=%4\n`;
+    expect(parseDarwinProcessEnvironment(`${COMMAND}\n`, text, PANE)).toEqual({
+      ok: false,
+      reason: 'environment_ambiguous',
+    });
+  });
+
   it('lists the names it cannot carry over, without their values', () => {
     const text = `${COMMAND} HOME=/Users/ana PATH=/usr/bin TMUX_PANE=%4 UID=501 BAD-NAME=secret-value\n`;
     const result = parseDarwinProcessEnvironment(`${COMMAND}\n`, text, PANE);
@@ -306,5 +314,38 @@ describe('manualResumeCommand', () => {
     expect(
       manualResumeCommand({ cwd: '/work', configDir: '/home/ana/.claude "w"', flags: [], sessionId: SESSION }),
     ).toBe(`cd '/work' && CLAUDE_CONFIG_DIR='/home/ana/.claude "w"' claude --resume '${SESSION}'`);
+  });
+
+  it('replaces a --settings JSON value with a placeholder and keeps the token out', () => {
+    const command = manualResumeCommand({
+      cwd: '/work',
+      configDir: null,
+      flags: ['--settings', '{"env":{"T":"sekret"}}'],
+      sessionId: SESSION,
+    });
+    expect(command).toBe(`cd '/work' && claude '--settings' '<your --settings JSON>' --resume '${SESSION}'`);
+    expect(command).not.toContain('sekret');
+  });
+
+  it('replaces a --settings={...} value with a placeholder and keeps the token out', () => {
+    const command = manualResumeCommand({
+      cwd: '/work',
+      configDir: null,
+      flags: ['--settings={"env":{"T":"sekret"}}'],
+      sessionId: SESSION,
+    });
+    expect(command).toBe(`cd '/work' && claude '--settings=<your --settings JSON>' --resume '${SESSION}'`);
+    expect(command).not.toContain('sekret');
+  });
+
+  it('keeps a --settings file path as it is', () => {
+    expect(
+      manualResumeCommand({
+        cwd: '/work',
+        configDir: null,
+        flags: ['--settings', '/x/settings.json'],
+        sessionId: SESSION,
+      }),
+    ).toBe(`cd '/work' && claude '--settings' '/x/settings.json' --resume '${SESSION}'`);
   });
 });

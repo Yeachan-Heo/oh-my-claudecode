@@ -11,7 +11,7 @@ import process from 'node:process';
 import { createInterface } from 'node:readline';
 import { setTimeout as sleep } from 'node:timers/promises';
 import { currentStrictProcessStartIdentity } from '../../team-owner-epoch.ts';
-import { commandAt } from './team-command.mjs';
+import { inboxCommands } from './team-command.mjs';
 
 const IDLE_PROMPT = '❯ ';
 const SHUTDOWN_POLL_MS = 100;
@@ -152,19 +152,6 @@ const awaitStartupTrigger = {
     }
   },
 };
-// Every team API command of an inbox, each read whole. The body of a
-// here-document is data, so the lines inside it are skipped.
-function inboxCommands(lines) {
-  const commands = [];
-  for (let index = 0; index < lines.length; index++) {
-    if (!/\bteam api \S/.test(lines[index])) continue;
-    const command = commandAt(lines, index);
-    commands.push(command);
-    index += command.split('\n').length - 1;
-  }
-  return commands;
-}
-
 // The inline "- Check mailbox:" and "- Mark delivered:" lines hold their command between backticks.
 function inlineCommand(inbox, label) {
   return new RegExp(`^- ${label}: \`(.+)\`$`, 'm').exec(inbox)?.[1];
@@ -539,15 +526,7 @@ const SCENARIOS = {
     banner,
     idlePrompt,
     awaitStartupTrigger,
-    {
-      name: 'read-inbox',
-      run: (context) => {
-        const inbox = readFileSync(context.inboxPath, 'utf8');
-        return inbox.includes('## Recovery Continuation')
-          ? { continuations: parseRecoveryContinuations(inbox) }
-          : readInbox.run(context);
-      },
-    },
+    readInboxOrContinuations,
     { ...claimTask, skip: ({ continuations, idle }) => continuations !== undefined || idle === true },
     { ...completeTask, skip: ({ continuations, idle }) => continuations !== undefined || idle === true },
     {

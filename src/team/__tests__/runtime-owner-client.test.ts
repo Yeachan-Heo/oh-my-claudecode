@@ -818,10 +818,11 @@ describe('recovery owner client waiting for a dead owner', () => {
     let liveProbes = 0;
     let onLiveProbe!: () => void;
     const liveProbed = new Promise<void>(resolve => { onLiveProbe = resolve; });
-    // The liveness probe is synchronous, so its verdict is fixed once it has returned. The first raise probes the owner twice;
-    // the third probe comes from the retry loop, which runs while the owner is still live and nothing has been published.
+    // The liveness probe is synchronous, so its verdict is fixed once it has returned. The first raise probes the owner twice,
+    // and so does each retry pass while the owner is live. The fifth probe is the first probe of the second retry pass, so the
+    // test waits until the loop has already seen the live owner on an earlier pass, and a replacement on that pass fails the race.
     const killSpy = vi.spyOn(process, 'kill').mockImplementation((pid: number, signal?: string | number) => {
-      if (pid === livePid && ++liveProbes === 3) onLiveProbe();
+      if (pid === livePid && ++liveProbes === 5) onLiveProbe();
       return originalKill.call(process, pid, signal);
     });
     liveOwnerCleanup = () => { killSpy.mockRestore(); };

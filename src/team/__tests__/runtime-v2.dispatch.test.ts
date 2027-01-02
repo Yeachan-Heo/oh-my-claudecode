@@ -3104,6 +3104,24 @@ describe('runtime v2 startup inbox dispatch', () => {
     expect(cadenceMocks.uninstallCommitCadence).toHaveBeenCalledTimes(1);
   });
 
+  it('removes the hook of a cadence before it waits for a commit that is still running', async () => {
+    await startCadenceTeamForHandOff('omc-runtime-v2-cadence-hook-first-', ['codex']);
+    const { stopTeamCadenceForHandOff } = await import('../runtime-v2.js');
+    const poller = cadenceMocks.startFallbackPoller.mock.results[0]?.value as { stop: ReturnType<typeof vi.fn> };
+    const commit = deferred<void>();
+    poller.stop.mockReturnValue(commit.promise);
+
+    let settled = false;
+    const handOff = stopTeamCadenceForHandOff('dispatch-team').then(() => { settled = true; });
+    await flushRealIo();
+    // The commit has not ended, yet its hook is already removed.
+    expect(cadenceMocks.uninstallCommitCadence).toHaveBeenCalledTimes(1);
+    expect(settled).toBe(false);
+
+    commit.resolve();
+    await handOff;
+  });
+
   async function startCadenceTeamForHandOff(prefix: string, agentTypes: string[]): Promise<void> {
     cwd = await mkdtempFixture(prefix);
     const gitIdentity = {

@@ -256,10 +256,13 @@ describe.skipIf(!SMOKE_ENABLED)('team restart e2e: fake claude workers through a
     return `== ${title} ==\n${body}`;
   }
 
-  // The task as the runtime holds it. Its claim token is only collected for scrubbing, never printed.
+  // The task as the runtime holds it. Every read collects its claim token for scrubbing, never printed, so a token that a later claim replaces stays scrubbed.
   async function rawTask(taskId: string): Promise<TeamTaskV2 | null> {
     const envelope = await executeTeamApiOperation('read-task', { team_name: teamName, task_id: taskId }, cwd);
-    return envelope.ok ? (envelope.data.task as TeamTaskV2) : null;
+    if (!envelope.ok) return null;
+    const task = envelope.data.task as TeamTaskV2;
+    if (task.claim?.token) claimTokens.add(task.claim.token);
+    return task;
   }
 
   async function taskSummary(taskId: string): Promise<string> {
@@ -301,10 +304,7 @@ describe.skipIf(!SMOKE_ENABLED)('team restart e2e: fake claude workers through a
   // Everything a failed case needs to explain itself. Each part is read on its own, so this never throws.
   async function diagnostics(): Promise<string> {
     try {
-      for (const taskId of ['1', '2']) {
-        const task = await rawTask(taskId).catch(() => null);
-        if (task?.claim?.token) claimTokens.add(task.claim.token);
-      }
+      for (const taskId of ['1', '2']) await rawTask(taskId).catch(() => null);
       const config = await requireConfig().catch(() => null);
       const recovery = config?.active_recovery ?? config?.last_recovery;
       const parts: string[] = [
@@ -564,6 +564,22 @@ describe.skipIf(!SMOKE_ENABLED)('team restart e2e: fake claude workers through a
     expect(launch.args[resumeAt + 1], `${name} reopened another conversation`).toBe(sessions.get(name));
     expect(outcomeOf(name), `${name} outcome`).toBe('resumed');
     return launch;
+  }
+
+  // The worker is a live start of its own that reopened its conversation with --resume, and its pane is back with nobody parked. It reads no
+  // wake outcome, since a wake that gave the worker no work writes none for it.
+  async function expectBackSince(name: string, previousPid: number): Promise<void> {
+    const launch = await currentLaunchOf(name);
+    expect(launch.pid, `${name} was not started again`).not.toBe(previousPid);
+    expect(observeProcessIdentity({ pid: launch.pid, process_started_at: launch.processStartedAt }), `${name} provider is not alive`).toBe('matching');
+    const resumeAt = launch.args.indexOf('--resume');
+    expect(resumeAt, await diagnostics()).toBeGreaterThanOrEqual(0);
+    expect(launch.args[resumeAt + 1], `${name} reopened another conversation`).toBe(sessions.get(name));
+    const config = await requireConfig();
+    expect(config.sleep, 'the team still has a sleep record').toBeUndefined();
+    const info = config.workers.find(worker => worker.name === name);
+    expect(info?.parked, `${name} is still parked`).toBeUndefined();
+    expect(info?.pane_id, `${name} has no pane`).toEqual(expect.any(String));
   }
 
   async function expectTasksKept(): Promise<void> {
@@ -1013,6 +1029,7 @@ describe.skipIf(!SMOKE_ENABLED)('team restart e2e: fake claude workers through a
     const latestResumeAt = latest.args.indexOf('--resume');
     expect(latestResumeAt, await traceDiagnostics()).toBeGreaterThanOrEqual(0);
     expect(latest.args[latestResumeAt + 1], 'worker-1 did not reopen its original conversation').toBe(sessions.get(WORKER_ONE));
+    for (const name of [WORKER_ONE, WORKER_TWO]) await expectBackSince(name, second.get(name)!);
     await expectTasksKept();
     await expectRecordedServerAndSessionAnswer();
     await shutdownTeam();
@@ -1026,6 +1043,9 @@ describe.skipIf(!SMOKE_ENABLED)('team restart e2e: fake claude workers through a
     // The open task of worker-1 needs a recovery checkpoint before the recovery may reserve it, as a worker stopped by the runtime would leave.
     const checkpoints = await ensureRuntimeCheckpoints(teamName, WORKER_ONE, cwd, 'worker_stopped');
     expect(checkpoints.find(entry => entry.taskId === '1'), await diagnostics()).toMatchObject({ ok: true });
+    // The claim task 1 holds before the recovery. Its token must not reach a diagnostic output once the recovery has run.
+    const claimBefore = (await rawTask('1'))?.claim?.token;
+    if (claimBefore === undefined) throw new Error('task 1 has no claim before the recovery');
 
     // The recorded owner of the team's epoch runs the recovery: the team's own owner, or a recovery owner the client raised.
     // It is stopped once the recovery has its active record and worker-1 has a new start, so the recovery cannot finish before the restart.
@@ -1061,6 +1081,7 @@ describe.skipIf(!SMOKE_ENABLED)('team restart e2e: fake claude workers through a
     // The recovery client is ended before the restart.
     requesting.child.kill('SIGKILL');
     await requesting.done;
+    const beforeKill = await currentPids();
     const startedPaths = await killHost({ substituteForeignPid: false });
     await moveToOtherBoot(startedPaths);
 
@@ -1074,8 +1095,13 @@ describe.skipIf(!SMOKE_ENABLED)('team restart e2e: fake claude workers through a
     expect((await requireConfig()).active_recovery, 'the active recovery record is still there').toBeUndefined();
     expect(findPendingRecovery(cwd, teamName, WORKER_ONE, instanceId), 'a request is still waiting for its owner').toBeNull();
     expect(await recoveryOutcomeOf(requestId), 'the request the restart interrupted did not finish as a success').toMatchObject({ kind: 'final', outcome: 'succeeded' });
-    expect(outcomeOf(WORKER_ONE), 'worker-1 did not return').toMatch(/^(resumed|fresh)$/);
-    expect(outcomeOf(WORKER_TWO), 'worker-2 did not return').toMatch(/^(resumed|fresh)$/);
+    await recordConversations();
+    await expectResumed(WORKER_TWO, beforeKill.get(WORKER_TWO)!);
+    const returned = await currentLaunchOf(WORKER_ONE);
+    expect(returned.pid, 'worker-1 was not started again after the restart').not.toBe(beforeKill.get(WORKER_ONE));
+    expect(observeProcessIdentity({ pid: returned.pid, process_started_at: returned.processStartedAt }), 'worker-1 provider is not alive').toBe('matching');
+    await expectTasksKept();
+    expect(await diagnostics(), 'a diagnostic output holds the claim token from before the recovery').not.toContain(claimBefore);
     await expectServerAndSessionAnswer();
     await shutdownTeam();
   }, TEST_TIMEOUT_MS);
@@ -1120,6 +1146,11 @@ describe.skipIf(!SMOKE_ENABLED)('team restart e2e: fake claude workers through a
       else process.env.TMUX_PANE = savedPane;
     }
     expect(takeover.outcome, JSON.stringify(takeover)).toBe('taken_over');
+    expect(takeover.moved_panes, JSON.stringify(takeover)).toHaveLength(2);
+    expect(takeover.moved_panes).toEqual(expect.arrayContaining(config.workers.map(worker => worker.pane_id)));
+    const taken = await requireConfig();
+    expect(taken.leader_session_id, 'the config does not name the new leader session').toBe(sessionId);
+    expect(taken.leader_pane_id, 'the config does not name the new leader pane').toBe(paneId);
 
     // A helper dies, and the new leader recovers it.
     await crashProvider(WORKER_TWO);

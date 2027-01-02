@@ -11,8 +11,8 @@
 // Both mechanisms respect a sentinel file (.hook-paused in the worktree root) that
 // suppresses commits during rebase conflict resolution.
 
-import { existsSync, watch as fsWatch } from 'fs';
-import { readFile, writeFile, mkdir, unlink, lstat } from 'fs/promises';
+import { existsSync, unlinkSync, watch as fsWatch } from 'fs';
+import { readFile, writeFile, mkdir, lstat } from 'fs/promises';
 import { join, dirname, resolve } from 'path';
 import type { CliAgentType } from './model-contract.js';
 import { exec, execFileSync } from 'child_process';
@@ -332,11 +332,12 @@ export async function pauseHookViaSentinel(worktreePath: string): Promise<void> 
 /**
  * Removes `{worktreePath}/.hook-paused` to re-enable auto-commits.
  * Idempotent — no error if already absent.
+ * The removal is synchronous: the sentinel is gone when this function is called, even if the caller does not await it.
  */
 export async function resumeHookViaSentinel(worktreePath: string): Promise<void> {
   const sentinelPath = join(worktreePath, SENTINEL_FILENAME);
   try {
-    await unlink(sentinelPath);
+    unlinkSync(sentinelPath);
   } catch {
     // Already absent — idempotent.
   }

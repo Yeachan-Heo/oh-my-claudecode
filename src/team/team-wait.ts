@@ -22,6 +22,7 @@ import {
   STALL_GRACE_MS,
   deriveWorkerAttention,
   isWorkerDead,
+  openTasks,
   silenceStartMs,
   workableTaskIds,
   type WorkerAttention,
@@ -374,7 +375,7 @@ function isFreeWorker(
   // A worker whose remote link is down still works on its host: neither its pane nor its silence frees it.
   if (worker.remoteLink?.state === 'reconnecting') return false;
   // An ended link stops the sync, not necessarily the agent: until the worker is recovered, its open tasks keep it from counting as free.
-  if (worker.remoteLink?.state === 'ended' && hasOpenTask(worker, tasks)) return false;
+  if (worker.remoteLink?.state === 'ended' && openTasks(worker, tasks).length > 0) return false;
   // Held work that can start waits for a fix in the leader: the worker is not free, and recovering it would refuse its verdict.
   // The held record decides this, not the attention entry, because a blocked entry of the same worker hides it.
   // Open tasks that cannot start yet leave no held work to wait for, so the worker is judged like any other.
@@ -395,15 +396,6 @@ function isFreeWorker(
   }
   if (worker.paneState === 'idle' || worker.paneState === 'trust') return true;
   return workableTaskIds(worker, tasks).length === 0 && now - silenceStartMs(worker) >= DEFAULT_SILENCE_MS;
-}
-
-/** Whether the worker owns an open task, or an unowned one listed in its assignedTasks: the same tasks worker-attention counts as open. */
-function hasOpenTask(worker: SnapshotWorker, tasks: SnapshotTasks): boolean {
-  return tasks.items.some(
-    (task) =>
-      OPEN_TASK_STATUSES.has(task.status) &&
-      (task.owner ? task.owner === worker.name : worker.assignedTasks.includes(task.id)),
-  );
 }
 
 function countTasks(tasks: SnapshotTasks): TeamWaitTasks {
@@ -428,17 +420,19 @@ interface EndedRemoteWorker {
   held: boolean;
 }
 
-/** What the next step says about workers: the ended remote links, and the dead workers split into local and remote by name. */
+/** What the next step says about workers: the ended remote links, and the dead workers split into local and remote by name. `deadHeld` names the dead remote workers whose branch is held. */
 interface RemoteNext {
   ended: EndedRemoteWorker[];
   deadLocal: string[];
   deadRemote: string[];
+  deadHeld: string[];
 }
 
-/** The remote workers of one round: their names, and the command that closes the panel of each one that can be closed. */
+/** The remote workers of one round: their names, the command that closes the panel of each one that can be closed, and the names of those whose branch is held. */
 interface RemoteRound {
   names: ReadonlySet<string>;
   closeCommands: ReadonlyMap<string, string>;
+  held: ReadonlySet<string>;
 }
 
 /**
@@ -448,6 +442,7 @@ interface RemoteRound {
 function remoteRound(cfg: TeamConfig, snap: TeamSnapshotV2): RemoteRound {
   const names = new Set<string>();
   const closeCommands = new Map<string, string>();
+  const held = new Set(snap.workers.filter((worker) => worker.remoteLink?.held).map((worker) => worker.name));
   const alive = new Set(snap.workers.filter((worker) => worker.liveness === 'alive').map((worker) => worker.name));
   const socket = cfg.tmux_server_identity?.socket_path;
   for (const row of cfg.workers) {
@@ -456,7 +451,7 @@ function remoteRound(cfg: TeamConfig, snap: TeamSnapshotV2): RemoteRound {
     if (socket === undefined || row.pane_id === undefined || !TMUX_PANE_ID.test(row.pane_id) || !alive.has(row.name)) continue;
     closeCommands.set(row.name, `tmux -S ${shellQuote(socket)} kill-pane -t ${row.pane_id}`);
   }
-  return { names, closeCommands };
+  return { names, closeCommands, held };
 }
 
 /** The remote part of the next step, from the workers of the round. `endedLinks` maps each worker with an ended link to its held reason. */
@@ -479,6 +474,7 @@ function remoteNext(
       })),
     deadLocal: dead.filter((name) => !remote.names.has(name)),
     deadRemote: dead.filter((name) => remote.names.has(name)),
+    deadHeld: dead.filter((name) => remote.held.has(name)),
   };
 }
 
@@ -513,7 +509,7 @@ function endedSteps(team: string, ended: EndedRemoteWorker[]): string[] {
   return ended.map((entry) => {
     const input = JSON.stringify({ team_name: team, worker: entry.worker, request_id: randomUUID() });
     const cause = entry.held
-      ? "Remove the cause given in the worker's reason in this result first: the leader's worker branch does not take its commits.\n"
+      ? "Remove the cause given in the worker's reason in this result first, without committing on that branch: the leader's worker branch does not take its commits.\n"
       : '';
     const close = entry.closeCommand === undefined
       ? `Close the panel of ${entry.worker} in your terminal multiplexer.`
@@ -555,10 +551,14 @@ function reasonStep(
       return `Decide on ${blockedIds.length > 1 ? 'tasks' : 'task'} ${blockedIds.join(', ')}: read ${status}, then retry ${blockedIds.length > 1 ? 'them' : 'it'} with --override or drop ${blockedIds.length > 1 ? 'them' : 'it'}.`;
     case 'worker_dead': {
       const recover = formatOmcCliInvocation('team api recover-worker');
+      // The cause of a held branch comes first: recovering the worker before it is removed would be refused again.
+      const cause = remote.deadHeld.length > 0
+        ? `Remove the cause given in the worker's reason in this result first, without committing on that branch: the leader's worker branch does not take the commits of ${remote.deadHeld.join(', ')}.\n`
+        : '';
       if (remote.deadRemote.length === 0) return `Recover the worker with ${recover} or finish its tasks yourself, then run ${waitAgain()}.`;
       // A dead remote worker's agent may still run on its host, so its tasks are not handed to the leader to finish.
-      if (remote.deadLocal.length === 0) return `Recover the worker with ${recover}, then run ${waitAgain()}.`;
-      return `Recover the worker with ${recover}. You may finish the tasks of ${remote.deadLocal.join(', ')} yourself, but do not finish the tasks of ${remote.deadRemote.join(', ')} by hand, because their agents on the host may still be working. Then run ${waitAgain()}.`;
+      if (remote.deadLocal.length === 0) return `${cause}Recover the worker with ${recover}, then run ${waitAgain()}.`;
+      return `${cause}Recover the worker with ${recover}. You may finish the tasks of ${remote.deadLocal.join(', ')} yourself, but do not finish the tasks of ${remote.deadRemote.join(', ')} by hand, because their agents on the host may still be working. Then run ${waitAgain()}.`;
     }
     case 'worker_provider_error':
       return `Open the worker pane and check its provider limit or login, then run ${waitAgain()}.`;
@@ -636,7 +636,7 @@ export async function waitForTeam(
     blockedIds: string[] = [],
     sleepPhase?: TeamSleepState['phase'],
     endedLinks: ReadonlyMap<string, string | undefined> = new Map<string, string | undefined>(),
-    remote: RemoteRound = { names: new Set<string>(), closeCommands: new Map<string, string>() },
+    remote: RemoteRound = { names: new Set<string>(), closeCommands: new Map<string, string>(), held: new Set<string>() },
   ): TeamWaitResult => ({
     ok: true,
     team,

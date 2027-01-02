@@ -1027,6 +1027,7 @@ describe('team wait: remote links', () => {
     });
     expect(reported).toMatchObject({ next: expect.stringContaining('Do not merge its work by hand') });
     expect(reported.ok && reported.next).not.toContain('Remove the cause');
+    expect(reported.ok && reported.next).not.toContain('without committing on that branch');
   });
 
   it('tells the leader to remove the cause of a held branch before it recovers a worker whose ended link has been held for ten minutes', async () => {
@@ -1052,6 +1053,7 @@ describe('team wait: remote links', () => {
     const recover = reported.next.indexOf('recover-worker --input');
     expect(cause).toBeGreaterThanOrEqual(0);
     expect(cause).toBeLessThan(recover);
+    expect(reported.next).toContain('without committing on that branch');
     expect(reported.next).toContain('Close the panel of worker-1 by running this command:');
   });
 
@@ -1075,7 +1077,7 @@ describe('team wait: remote links', () => {
       workers: [{ worker: 'worker-1', kind: 'remote_work_held', reason: HELD }],
     });
     expect(result.next).toContain('The remote link of worker-1 has ended, so its sync is over and it will not fetch the commits by itself.');
-    expect(result.next).toContain("Remove the cause given in the worker's reason in this result first");
+    expect(result.next).toContain("Remove the cause given in the worker's reason in this result first, without committing on that branch: ");
     expect(result.next).toContain('Close the panel of worker-1 by running this command:');
     expect(result.next).toContain('Do not type /exit or Ctrl+C into its screen');
     expect(result.next).toContain(`recover-worker --input '{"team_name":"${TEAM}","worker":"worker-1","request_id":"`);
@@ -1190,6 +1192,7 @@ describe('team wait: remote links', () => {
     if (!result.ok) throw new Error('expected a reason');
     expect(result).toMatchObject({ reason: 'worker_dead', workers: [{ worker: 'worker-1' }] });
     expect(result.next).toContain('recover-worker');
+    expect(result.next).not.toContain('without committing on that branch');
     expect(result.next).not.toContain('finish its tasks yourself');
   });
 
@@ -1220,6 +1223,50 @@ describe('team wait: remote links', () => {
 
   const heldError = 'The leader\'s copy of the worker does not have omc-remote/w1 checked out';
   const heldLink = (since: number): NonNullable<SnapshotWorker['remoteLink']> => ({ ...link('connected', since), held: heldError });
+
+  it('tells the leader to remove the held cause before it recovers a dead remote worker, and names the cause in its reason', async () => {
+    const snap = snapshotOf(
+      [dead('worker-1', { remoteLink: heldLink(T0) }), worker('worker-2')],
+      [task('1', 'in_progress', 'worker-1')],
+    );
+    const rows = [configWorker('worker-1', { pane_id: '%3', remote: REMOTE }), configWorker('worker-2')];
+
+    const result = await runWait(cwd, { snapshot: () => snap, config: () => config(['worker-1', 'worker-2'], { workers: rows }) });
+
+    if (!result.ok) throw new Error('expected a reason');
+    expect(result).toMatchObject({
+      reason: 'worker_dead',
+      workers: [{ worker: 'worker-1', kind: 'dead', reason: `the worker process has exited; branch held: ${heldError}` }],
+    });
+    const cause = result.next.indexOf("Remove the cause given in the worker's reason in this result first");
+    const recover = result.next.indexOf('recover-worker');
+    expect(cause).toBeGreaterThanOrEqual(0);
+    expect(cause).toBeLessThan(recover);
+    expect(result.next).toContain('without committing on that branch');
+    expect(result.next).not.toContain('finish its tasks yourself');
+  });
+
+  it('keeps one dead key while the held branch of a dead worker changes its text, so the change does not alarm again', async () => {
+    seedWaitState({ reported: { 'dead:worker-1:1': iso(T0 + 10 * MINUTE) } });
+    const withHeld = (held: string): TeamSnapshotV2 => snapshotOf(
+      [dead('worker-1', { remoteLink: { ...heldLink(T0), held } }), worker('worker-2')],
+      [task('1', 'in_progress', 'worker-1'), task('2', 'in_progress', 'worker-2')],
+    );
+
+    const result = await runWait(cwd, {
+      snapshot: (at) => withHeld(at < T0 + 12 * MINUTE ? 'first error' : 'second error'),
+      start: T0 + 10 * MINUTE,
+      timeoutMinutes: 5,
+    });
+
+    expect(result).toMatchObject({
+      ok: true,
+      reason: 'timeout',
+      waited_ms: 5 * MINUTE,
+      workers: [{ worker: 'worker-1', kind: 'dead', new: false, reason: expect.stringContaining('second error') }],
+    });
+    expect(Object.keys(readWaitStateFile().reported)).toEqual(['dead:worker-1:1']);
+  });
 
   it('ends once with worker_remote_work_held for a held error, and stays quiet while that error is still reported', async () => {
     const held = snapshotOf([worker('worker-1', { remoteLink: heldLink(T0 - 5 * MINUTE) })], [task('1', 'in_progress', 'worker-1')]);

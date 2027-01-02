@@ -376,7 +376,8 @@ async function settle(
 
 /**
  * Records a helper that came back. A list the runtime reports checks its row. Without a list the row carries the variables the record does not
- * keep, unfiltered by this process's environment, and stays unchecked, so the report can say the helper may be without them.
+ * keep, unfiltered by this process's environment, and stays unchecked, so the report can say the helper may be without them. A configuration
+ * that cannot be read leaves the row with no candidates, and the outcome is recorded all the same.
  */
 async function settleReturned(
   run: WakeRun,
@@ -386,8 +387,14 @@ async function settleReturned(
   missingEnv: string[] | undefined,
 ): Promise<void> {
   if (missingEnv !== undefined) return settle(run, name, outcome, reason, missingEnv);
-  const record = (await currentConfig(run)).workers.find((worker) => worker.name === name);
-  return settle(run, name, outcome, reason, undefined, record?.launch_env_missing_names ?? []);
+  let candidates: string[] = [];
+  try {
+    const record = (await currentConfig(run)).workers.find((worker) => worker.name === name);
+    candidates = record?.launch_env_missing_names ?? [];
+  } catch {
+    // The outcome is recorded without candidates when the configuration cannot be read.
+  }
+  return settle(run, name, outcome, reason, undefined, candidates);
 }
 
 async function settleBack(run: WakeRun, name: string, result: RecoverDeadWorkerV2Success): Promise<void> {
@@ -398,8 +405,8 @@ async function settleBack(run: WakeRun, name: string, result: RecoverDeadWorkerV
 
 /**
  * Runs one recovery of a helper with the caller's conversation mode and the largest timeout. This process's environment is offered for the
- * helper's missing launch variables. Checkpoints are published first; a checkpoint that cannot be published is left to the recovery, which
- * reports it.
+ * helper's missing launch variables; only a new request records it, and joining a request that already exists does not. Checkpoints are
+ * published first; a checkpoint that cannot be published is left to the recovery, which reports it.
  */
 async function recover(
   run: WakeRun,

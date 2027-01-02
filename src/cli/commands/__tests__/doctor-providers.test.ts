@@ -429,7 +429,7 @@ describe('omc doctor providers on Windows', () => {
     expect(report.fixes.join('\n')).not.toContain('claude auth login');
     expect(vi.mocked(spawnSync)).toHaveBeenCalledWith(
       comSpec,
-      ['/d', '/s', '/c', `""${claudeCmd}" "auth" "status""`],
+      ['/d', '/s', '/c', `""${claudeCmd}" auth status"`],
       expect.objectContaining({ windowsVerbatimArguments: true, timeout: 3000 }),
     );
   });

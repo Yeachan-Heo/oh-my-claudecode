@@ -140,6 +140,41 @@ describe('PR flow: task instruction', () => {
   });
 });
 
+describe('PR flow: task lifecycle commands by worker shell', () => {
+  const realPlatform = Object.getOwnPropertyDescriptor(process, 'platform');
+  const setPlatform = (value: string): void => {
+    Object.defineProperty(process, 'platform', { value });
+  };
+  const instruction = (agentType: 'codex' | 'claude'): string => buildV2TaskInstruction(
+    'pr-team',
+    'worker-1',
+    { subject: 'Lifecycle', description: 'Change one file.' },
+    '1',
+    agentType,
+  );
+
+  afterEach(() => {
+    if (realPlatform) Object.defineProperty(process, 'platform', realPlatform);
+  });
+
+  it('gives a Windows worker whose agent is not Claude the PowerShell claim, completion and failure commands', () => {
+    setPlatform('win32');
+    const text = instruction('codex');
+    expect(text).not.toContain("<<'OMC_TEXT'");
+    expect(text).toContain(`'{"team_name":"pr-team","task_id":"1","worker":"worker-1"}' | omc team api claim-task --input - --json`);
+    expect(text).toContain(`'{"team_name":"pr-team","task_id":"1","from":"in_progress","to":"completed","claim_token":"<claim_token>","result":"Summary: <what changed>\\nVerification: <tests/checks run>\\nSubagent skip reason: worker protocol forbids nested subagents; completed focused probe in-session"}' | omc team api transition-task-status --input - --json`);
+    expect(text).toContain(`'{"team_name":"pr-team","task_id":"1","from":"in_progress","to":"failed","claim_token":"<claim_token>","error":"<why it failed, what you tried>"}' | omc team api transition-task-status --input - --json`);
+  });
+
+  it('keeps the bash claim, completion and failure commands for a Claude worker on Windows', () => {
+    setPlatform('win32');
+    const text = instruction('claude');
+    expect(text).toContain("team api claim-task --input '{\"team_name\":\"pr-team\",\"task_id\":\"1\",\"worker\":\"worker-1\"}' --json");
+    expect(text).toContain("<<'OMC_TEXT'");
+    expect(text).not.toContain('--input - --json');
+  });
+});
+
 describe('PR flow: worker overlay', () => {
   it('adds the publication step with gh pr create and the merge prohibition', () => {
     const overlay = generateWorkerOverlay({ ...baseParams, prFlowBaseBranch: 'main' });

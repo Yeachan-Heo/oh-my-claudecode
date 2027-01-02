@@ -560,6 +560,32 @@ describe('Ending a call whose id changes during the hangup', () => {
     expect(manager.get('call-1').hungUp).toBeFalsy();
   });
 
+  it('ends the call without an error when the webhook records the hangup while the failed request runs', async () => {
+    const provider: CallProvider = {
+      name: 'twilio',
+      initiate: async () => ({ providerCallId: 'CA1' }),
+      hangup: async () => {
+        // The Hangup webhook records the end of the call, then the hangup request is refused.
+        manager.setState('call-1', 'completed', { hungUp: true });
+        throw new Error('twilio request failed with HTTP 404');
+      },
+      say: async () => {},
+    };
+    const manager: CallManager = new CallManager({
+      provider,
+      store: new CallStore(join(root, 'calls.jsonl')),
+      defaultPolicy: 'none',
+      staleCallReaperSeconds: 600,
+      consult: async () => '',
+      now: () => NOW,
+      newId: () => 'call-1',
+    });
+    await manager.initiate({ to: '+48500000000', task: 'book an appointment' });
+
+    await expect(manager.end('call-1')).resolves.toMatchObject({ state: 'completed', hungUp: true });
+    expect(manager.get('call-1')).toMatchObject({ state: 'completed', hungUp: true, providerCallId: 'CA1' });
+  });
+
   it('hangs up a call once when the webhook binds the id the call already has', async () => {
     const hangups: string[] = [];
     const provider: CallProvider = {

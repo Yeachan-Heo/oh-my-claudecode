@@ -3370,10 +3370,12 @@ export async function scaleDownOwned(
             worktree_kept_reason: keptWorktree?.reason ?? null,
             returned_task_ids: returnedTaskIds,
           }, null, 2));
-        } catch {
+        } catch (error) {
+          // The persisted failure_reason keeps the bare code; the cause goes only into the returned error.
           const reason = `release_record_failed:${released.name}`;
           await markScaleDownFailed(reason);
-          return { ok: false, error: reason };
+          const cause = (error instanceof Error ? error.message : String(error)).replace(/\s+/g, " ").trim();
+          return { ok: false, error: `${reason}: ${cause || "unknown error"}` };
         }
         releaseOutcome = { returnedTaskIds, releaseRecordPath };
       }

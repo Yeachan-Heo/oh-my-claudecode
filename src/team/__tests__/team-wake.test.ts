@@ -244,7 +244,12 @@ describe('wakeTeam', () => {
 
       const result = await wakeTeam(teamName, cwd);
 
-      expect(result.report?.workers[0]).toMatchObject({ name: 'worker-1', outcome: 'resumed', missing_env: ['WAKE_TEST_CALLER_VAR'] });
+      expect(result.report?.workers[0]).toMatchObject({
+        name: 'worker-1',
+        outcome: 'resumed',
+        missing_env: ['WAKE_TEST_CALLER_VAR'],
+        missing_env_checked: true,
+      });
       expect(JSON.stringify(result.report)).not.toContain('held-here');
     } finally {
       delete process.env.WAKE_TEST_CALLER_VAR;
@@ -252,12 +257,25 @@ describe('wakeTeam', () => {
   });
 
   it('reports the launch variables a failed return names, and not the ones this process lacks', async () => {
-    writeConfig(baseConfig([worker('worker-1', 1, { parked: parked() })]));
+    writeConfig(baseConfig([worker('worker-1', 1, { parked: parked(), launch_env_missing_names: ['WAKE_TEST_ABSENT_VAR'] })]));
     answer = async (input) => ({ ...failed(input, 'launch_descriptor_unresolvable'), missing_env_names: ['WAKE_TEST_OWNER_VAR'] });
 
     const result = await wakeTeam(teamName, cwd);
 
     expect(result.report?.workers[0]).toMatchObject({ outcome: 'not_returned', missing_env: ['WAKE_TEST_OWNER_VAR'] });
+  });
+
+  it('records a helper that came back as resumed when the configuration cannot be read after its return', async () => {
+    writeConfig(baseConfig([worker('worker-1', 1, { parked: parked() })]));
+    answer = async (input) => {
+      rmSync(configPath(), { force: true });
+      return back(input);
+    };
+
+    const result = await wakeTeam(teamName, cwd);
+
+    expect(result.report?.workers[0]).toMatchObject({ name: 'worker-1', outcome: 'resumed', missing_env: [] });
+    expect(result.report?.workers[0]).not.toHaveProperty('missing_env_checked');
   });
 
   it('keeps the launch variables this process lacks as candidates when the runtime reports no list, unchecked', async () => {
@@ -308,6 +326,23 @@ describe('wakeTeam', () => {
     expect(calls[1]!.timeoutMs).toBe(TIMEOUT_MS);
     expect(result.code).toBe(0);
     expect(result.report?.workers[0]).toMatchObject({ name: 'worker-1', outcome: 'fresh', reason: 'conversation_resume_failed' });
+  });
+
+  it('replaces the candidates with an empty list when the second attempt reports that no launch variable is missing, and marks it checked', async () => {
+    writeConfig(baseConfig([worker('worker-1', 1, { parked: parked(), launch_env_missing_names: ['WAKE_TEST_ABSENT_VAR'] })]));
+    answer = async (input) => (input.resumeConversation
+      ? failed(input, 'worker_startup_not_ready', { conversation: 'resumed' })
+      : { ...back(input, 'fresh'), missing_env_names: [] });
+
+    const result = await wakeTeam(teamName, cwd);
+
+    expect(calls).toHaveLength(2);
+    expect(result.report?.workers[0]).toMatchObject({
+      outcome: 'fresh',
+      reason: 'conversation_resume_failed',
+      missing_env: [],
+      missing_env_checked: true,
+    });
   });
 
   it.each([

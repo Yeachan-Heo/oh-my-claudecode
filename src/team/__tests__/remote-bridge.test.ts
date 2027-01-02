@@ -635,6 +635,14 @@ function writeLink(fields: Record<string, unknown>): void {
   }));
 }
 
+/** Removes the launch attempt from the worker in the team config, as a worker that has not started yet has it. */
+function clearWorkerAttempt(): void {
+  const path = absPath(base, TeamPaths.config(TEAM));
+  const config = JSON.parse(readFileSync(path, 'utf8')) as { workers: Array<Record<string, unknown>> };
+  for (const worker of config.workers) delete worker.launch_attempt_id;
+  writeFileSync(path, JSON.stringify(config));
+}
+
 /** The bodies of the messages in the mailbox of the worker. */
 async function messageBodies(): Promise<string[]> {
   return (await teamListMailbox(TEAM, WORKER, base)).map((message) => message.body ?? '');
@@ -3203,6 +3211,44 @@ describe.skipIf(SKIP_ON_WINDOWS)('syncRemoteWorker', () => {
 
     expect(await syncRemoteWorker(writeSpec(), { cwd: base, clock })).toBe(0);
     expect(await readRemoteLink(TEAM, WORKER, base)).toMatchObject({ state: 'ended', removal_requested: true });
+  });
+
+  it('takes the attempt of the link when the sync names none, and keeps its held branch, exit and removal request', async () => {
+    writeLink({ held: 'the branch is held', run_exit: 'terminated', removal_requested: true });
+    clearWorkerAttempt();
+    hostLines([]);
+    const { clock } = manualClock();
+    const controller = stopSignal();
+
+    const run = syncRemoteWorker(writeSpec(), { cwd: base, clock, signal: controller.signal });
+    await until(() => linkRecord()?.state === 'reconnecting');
+    expect(linkRecord()).toMatchObject({
+      state: 'reconnecting',
+      launch_attempt_id: ATTEMPT,
+      held: 'the branch is held',
+      run_exit: 'terminated',
+      removal_requested: true,
+    });
+
+    controller.abort();
+    await expect(run).rejects.toMatchObject({ code: 'aborted' });
+  });
+
+  it('does not take the held branch, exit or removal request of the link for an explicit attempt of its own', async () => {
+    writeLink({ held: 'the branch is held', run_exit: 'terminated', removal_requested: true });
+    hostLines([]);
+    const { clock } = manualClock();
+    const controller = stopSignal();
+
+    const run = syncRemoteWorker(writeSpec(), { cwd: base, clock, signal: controller.signal, launchAttemptId: 'attempt-2' });
+    await until(() => linkRecord()?.state === 'reconnecting');
+    expect(linkRecord()).toMatchObject({ state: 'reconnecting', launch_attempt_id: 'attempt-2' });
+    expect(linkRecord()).not.toHaveProperty('held');
+    expect(linkRecord()).not.toHaveProperty('run_exit');
+    expect(linkRecord()).not.toHaveProperty('removal_requested');
+
+    controller.abort();
+    await expect(run).rejects.toMatchObject({ code: 'aborted' });
   });
 
   it('reads a link record that has no rejected_verdicts key', async () => {

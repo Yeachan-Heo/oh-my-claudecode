@@ -644,6 +644,52 @@ describe('team cli', () => {
     expect(message).not.toContain('Then remove the team state folder');
   });
 
+  it('gives the recover-worker step for the remote worker that holds an in_progress task when the shutdown gate blocks', async () => {
+    const { teamCommand } = await import('../commands/team.js');
+    const { remoteWorkerId } = await import('../../team/remote-protocol.js');
+    const errorSpy = vi.spyOn(console, 'error').mockImplementation(() => undefined);
+    const teamName = 'remote-gate-team';
+    const workerId = remoteWorkerId(teamName, 'worker-2', INSTANCE_ID);
+    const stateRoot = await writeTeamWithWorkers(teamName, [
+      { name: 'worker-1', index: 1, role: 'executor', pane_id: '%3', operational_state: 'active' },
+      { name: 'worker-2', index: 2, role: 'executor', pane_id: '%4', operational_state: 'active', remote: { host: 'build', workspace: '/srv/app', worker_id: workerId } },
+    ]);
+    mkdirSync(join(stateRoot, 'tasks'), { recursive: true });
+    writeFileSync(join(stateRoot, 'tasks', '1.json'), JSON.stringify({
+      id: '1', subject: 'demo', description: 'demo', status: 'in_progress', owner: 'worker-2', version: 1, created_at: new Date().toISOString(),
+    }));
+    mocks.shutdownTeamV2.mockRejectedValue(new Error('shutdown_gate_blocked:pending=0,blocked=0,in_progress=1,failed=0'));
+
+    await teamCommand(['shutdown', teamName]);
+
+    const message = errorSpy.mock.calls.map((call) => String(call[0])).join('\n');
+    expect(process.exitCode).toBe(1);
+    expect(message.startsWith('shutdown_gate_blocked:pending=0,blocked=0,in_progress=1,failed=0\n')).toBe(true);
+    expect(message).toContain(`Remote worker worker-2 on build still has in_progress task(s) 1. If its panel is not running, run: omc team api recover-worker --input '{"team_name":"${teamName}","worker":"worker-2"}' --json, then run omc team shutdown ${teamName} again.`);
+    expect(message).not.toContain('--force');
+  });
+
+  it('gives no next step for a shutdown gate block in a local team', async () => {
+    const { teamCommand } = await import('../commands/team.js');
+    const errorSpy = vi.spyOn(console, 'error').mockImplementation(() => undefined);
+    const teamName = 'local-gate-team';
+    const stateRoot = await writeTeamWithWorkers(teamName, [
+      { name: 'worker-1', index: 1, role: 'executor', pane_id: '%3', operational_state: 'active' },
+    ]);
+    mkdirSync(join(stateRoot, 'tasks'), { recursive: true });
+    writeFileSync(join(stateRoot, 'tasks', '1.json'), JSON.stringify({
+      id: '1', subject: 'demo', description: 'demo', status: 'in_progress', owner: 'worker-1', version: 1, created_at: new Date().toISOString(),
+    }));
+    mocks.shutdownTeamV2.mockRejectedValue(new Error('shutdown_gate_blocked:pending=0,blocked=0,in_progress=1,failed=0'));
+
+    await teamCommand(['shutdown', teamName]);
+
+    expect(process.exitCode).toBe(1);
+    expect(errorSpy.mock.calls.map((call) => String(call[0]))).toEqual([
+      'shutdown_gate_blocked:pending=0,blocked=0,in_progress=1,failed=0',
+    ]);
+  });
+
   it('finds a team whose name is longer than 30 characters under the slug the start stored it by, for status, release and shutdown', async () => {
     process.exitCode = 0;
     const { teamCommand } = await import('../commands/team.js');

@@ -1016,7 +1016,7 @@ describe('deriveWorkerAttention: remote link', () => {
       {
         worker: 'worker-1',
         kind: 'remote_disconnected',
-        reason: `the leader's worker branch does not take the worker's commits: ${error}; the remote link to build ended 10m ago and the worker still has open tasks; its agent on the host may still be working`,
+        reason: `branch held: ${error}; the remote link to build ended 10m ago and the worker still has open tasks; its agent on the host may still be working`,
         since: minutesAgo(10),
         task_ids: ['1'],
         key: 'remote_disconnected:worker-1',
@@ -1032,7 +1032,7 @@ describe('deriveWorkerAttention: remote link', () => {
     );
     const [entry] = deriveWorkerAttention(snapshot, { now: NOW });
     expect(formatWorkerAttention(entry, NOW)).toContain(
-      `reason="the leader's worker branch does not take the worker's commits: ${error.slice(0, 200)}`,
+      `reason="branch held: ${error.slice(0, 200)}`,
     );
   });
 
@@ -1111,6 +1111,36 @@ describe('deriveWorkerAttention: remote link', () => {
       [task('1', 'in_progress', { owner: 'worker-1' })],
     );
     expect(deriveWorkerAttention(snapshot, { now: NOW }).map((entry) => entry.kind)).toEqual(['dead']);
+  });
+
+  it('ends the reason of a dead worker with a held branch with the held error, under one key for every error text', () => {
+    const snapshotWith = (held: string) =>
+      snapshotOf(
+        [
+          worker({
+            name: 'worker-1',
+            liveness: 'dead',
+            providerLiveness: 'dead',
+            assignedTasks: ['1'],
+            unchangedSince: minutesAgo(5),
+            remoteLink: { ...link('ended', minutesAgo(5)), held },
+          }),
+        ],
+        [task('1', 'in_progress', { owner: 'worker-1' })],
+      );
+    const error = "The leader's copy of the worker does not have omc-remote/w1 checked out";
+    expect(deriveWorkerAttention(snapshotWith(error), { now: NOW })).toEqual([
+      {
+        worker: 'worker-1',
+        kind: 'dead',
+        reason: `the worker process has exited; branch held: ${error}`,
+        since: minutesAgo(5),
+        task_ids: ['1'],
+        key: 'dead:worker-1:1',
+      },
+    ]);
+    const [changed] = deriveWorkerAttention(snapshotWith('another error'), { now: NOW });
+    expect(changed.key).toBe('dead:worker-1:1');
   });
 
   it('gives no remote_work_held entry once the held error is cleared', () => {

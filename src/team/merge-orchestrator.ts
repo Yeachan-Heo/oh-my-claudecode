@@ -819,6 +819,8 @@ export async function startMergeOrchestrator(
   let paused = false;
   // Set by quiesce: no merge transition starts, while the running one keeps every step it has, unlike `stopped`.
   let quiescing = false;
+  // The workers a fan-out rebase did not reach because quiesce stopped it. resume finishes them under the mutex.
+  let fanOutOwed: { triggeringWorker: string; workerNames: ReadonlySet<string> } | undefined;
 
   // Notices of the previous owner for workers that have not registered here yet. Registration saves the state, so they
   // must stay in it until their own worker takes them over.
@@ -1523,10 +1525,16 @@ export async function startMergeOrchestrator(
     return 'unknown';
   }
 
-  async function fanOutRebase(triggeringWorker: string): Promise<void> {
+  async function fanOutRebase(triggeringWorker: string, owedWorkers?: ReadonlySet<string>): Promise<void> {
+    const reached = new Set<string>();
     for (const other of workers.values()) {
-      if (stopped || quiescing || !ownsService()) return;
-      if (other.workerName === triggeringWorker) continue;
+      if (stopped || !ownsService()) return;
+      if (quiescing) {
+        fanOutOwed = { triggeringWorker, workerNames: new Set(Array.from(workers.keys()).filter((name) => !reached.has(name))) };
+        return;
+      }
+      reached.add(other.workerName);
+      if (other.workerName === triggeringWorker || (owedWorkers && !owedWorkers.has(other.workerName))) continue;
       const wtPath = other.workerWorktreePath;
       const foreign = untrustedWorktreeGit(config.repoRoot, wtPath);
       if (foreign) {
@@ -1571,6 +1579,11 @@ export async function startMergeOrchestrator(
           if (!stateDir) {
             // git refused to start the rebase (e.g. dirty worktree): no conflict to report.
             const stderr = String((err as { stderr?: unknown }).stderr ?? '').trim();
+            // The sentinel goes before the event write, as on success: a quiesce bound passing during that write must not leave it behind.
+            if (pausedHere && canProcess(other)) {
+              await resumeHookViaSentinel(wtPath);
+              pausedHere = false;
+            }
             await logEvent({
               type: 'rebase_start_failed',
               worker: other.workerName,
@@ -1977,9 +1990,13 @@ export async function startMergeOrchestrator(
   // Undoes quiesce in this process: the handle the team still holds merges again, so the services can resume without a new one.
   function resume(): void {
     if (stopped || !quiescing) return;
-    quiescing = false;
+    // The lease comes first: when git refuses it, quiescing stays set and the next resume tries again.
     harnessLease = configureHarnessMergeAttributes(config.repoRoot);
+    quiescing = false;
     startPolling();
+    const owed = fanOutOwed;
+    fanOutOwed = undefined;
+    if (owed) void mutex(() => fanOutRebase(owed.triggeringWorker, owed.workerNames)).catch(() => undefined);
   }
   const quiesceHooks: QuiesceHooks = { quiesce, resume };
   quiescers.add(quiesceHooks);
@@ -2151,9 +2168,19 @@ export async function quiesceMergeOrchestrators(timeoutMs: number): Promise<bool
 
 /**
  * Lets the orchestrators this process quiesced merge again. Call it only after quiesceMergeOrchestrators resolved true.
+ * Every orchestrator is resumed even when one throws. The first error is rethrown at the end, and the ones that threw stay
+ * quiesced, so a later call resumes only them: a resumed orchestrator ignores the call.
  */
 export function resumeMergeOrchestrators(): void {
-  for (const hooks of quiescers) hooks.resume();
+  let failure: { error: unknown } | undefined;
+  for (const hooks of quiescers) {
+    try {
+      hooks.resume();
+    } catch (error) {
+      if (!failure) failure = { error };
+    }
+  }
+  if (failure) throw failure.error;
 }
 
 // ---------------------------------------------------------------------------

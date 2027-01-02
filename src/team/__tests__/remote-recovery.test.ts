@@ -120,7 +120,7 @@ import { executeRecoverDeadWorkerV2Owner } from '../runtime-v2.js';
 import { syncRemoteWorker } from '../remote-bridge.js';
 import { fetchRemoteBranch } from '../remote-branch.js';
 import { buildRemoteLaunchDescriptor, isRemoteLaunch, readRemoteSpec, remoteSpecPath, writeRemoteSpec } from '../remote-launch.js';
-import { writeRemoteLink, type RemoteLinkRecord } from '../remote-link.js';
+import { readRemoteLink, writeRemoteLink, type RemoteLinkRecord } from '../remote-link.js';
 import { remoteWorkerId, type RemoteLaunchSpec } from '../remote-protocol.js';
 import { transfer } from '../remote-transfer.js';
 import { absPath, TeamPaths } from '../state-paths.js';
@@ -739,5 +739,97 @@ describe('remote worker recovery asks a host that does not know the worker only 
     expect(configOnDisk().active_recovery).toBeUndefined();
     expect(readRecoveryOutcome(cwd, REQUEST_ID)).toMatchObject({ kind: 'final' });
     expect(spawned).toHaveLength(0);
+  });
+});
+
+describe('remote worker recovery keeps what the replaced link held', () => {
+  const REFUSED = { path: 'verdicts/review.json', sha256: 'e'.repeat(64), reason: 'remote_merge_failed: the branch cannot move' };
+  const REFUSED_TEXT = 'verdicts/review.json: remote_merge_failed: the branch cannot move';
+
+  it('reports the reasons of the verdicts the replaced link held, in the result, the choice and a retry of the request', async () => {
+    await setUpRemoteTeam();
+    hostState({ alive: false, drained: false, run: 2, head: '', launch_attempt_id: 'attempt-dead' });
+    vi.mocked(syncRemoteWorker).mockImplementation(async () => {
+      await writeRemoteLink(TEAM, WORKER, cwd, { ...linkOf(deadAttempt.attempt_id, 'ended', { lastError: 'remote_agent_ended' }), rejected_verdicts: [REFUSED] });
+      hostState({ alive: false, drained: true, run: 2, head: '', launch_attempt_id: 'attempt-dead' });
+      return 0;
+    });
+
+    await expect(recover()).resolves.toMatchObject({ outcome: 'recovered', committed: true, activation: 'active', unstored_verdicts: [REFUSED_TEXT] });
+    expect(JSON.parse(readFileSync(modePath(), 'utf8'))).toMatchObject({ mode: 'replace', unstored_verdicts: [REFUSED_TEXT] });
+    // The new panel wrote a new link, which no longer holds the verdict.
+    expect(await readRemoteLink(TEAM, WORKER, cwd)).not.toHaveProperty('rejected_verdicts');
+
+    const requests = stateRequests().length;
+    await expect(recover()).resolves.toMatchObject({ outcome: 'recovered', committed: true, unstored_verdicts: [REFUSED_TEXT] });
+    expect(stateRequests()).toHaveLength(requests);
+    expect(spawned).toHaveLength(1);
+  });
+
+  it('saves the fetched head into the link as it is then, so a verdict stored during the fetch stays and is reported', async () => {
+    await setUpRemoteTeam();
+    hostState({ alive: false, drained: false, run: 2, head: HEAD, launch_attempt_id: 'attempt-dead' });
+    vi.mocked(syncRemoteWorker).mockImplementation(async () => {
+      hostState({ alive: false, drained: true, run: 2, head: HEAD, launch_attempt_id: 'attempt-dead' });
+      return 0;
+    });
+    let linkAfterSave: RemoteLinkRecord | null = null;
+    vi.mocked(fetchRemoteBranch).mockImplementation(async (spec) => {
+      await writeRemoteLink(TEAM, WORKER, cwd, { ...linkOf(deadAttempt.attempt_id, 'ended', { lastError: 'remote_agent_ended' }), rejected_verdicts: [REFUSED] });
+      await spec.saveFetchedHead(HEAD);
+      linkAfterSave = await readRemoteLink(TEAM, WORKER, cwd);
+      return { fetched_head: HEAD };
+    });
+
+    await expect(recover()).resolves.toMatchObject({ outcome: 'recovered', committed: true, unstored_verdicts: [REFUSED_TEXT] });
+    expect(linkAfterSave).toMatchObject({ fetched_head: HEAD, rejected_verdicts: [REFUSED] });
+  });
+
+  it('fails the drain without a new panel when the link record is gone before the fetched head is saved', async () => {
+    const before = await setUpRemoteTeam();
+    hostState({ alive: false, drained: false, run: 2, head: HEAD, launch_attempt_id: 'attempt-dead' });
+    vi.mocked(syncRemoteWorker).mockImplementation(async () => {
+      hostState({ alive: false, drained: true, run: 2, head: HEAD, launch_attempt_id: 'attempt-dead' });
+      return 0;
+    });
+    vi.mocked(fetchRemoteBranch).mockImplementation(async (spec) => {
+      rmSync(join(absPath(cwd, TeamPaths.workerDir(TEAM, WORKER)), 'remote-link.json'));
+      await spec.saveFetchedHead(HEAD);
+      return { fetched_head: HEAD };
+    });
+
+    await expect(recover()).resolves.toMatchObject({
+      outcome: 'failed',
+      error: 'worker_liveness_unknown',
+      message: expect.stringContaining('the leader has no link record of the worker'),
+    });
+    expect(existsSync(modePath())).toBe(false);
+    expect(snapshot()).toEqual(before);
+    expect(spawned).toHaveLength(0);
+  });
+
+  it('reads a choice written before the unstored verdicts were kept, and recovers with it', async () => {
+    await setUpRemoteTeam();
+    mkdirSync(dirname(modePath()), { recursive: true });
+    writeFileSync(modePath(), JSON.stringify({ mode: 'replace', host_attempt_id: 'attempt-dead', previous_attempt_id: deadAttempt.attempt_id }));
+
+    const result = await recover();
+    expect(result).toMatchObject({ outcome: 'recovered', committed: true, activation: 'active', servicesSync: 'synced', recoveryId: RECOVERY_ID });
+    expect(result).not.toHaveProperty('unstored_verdicts');
+    expect(stateRequests()).toHaveLength(0);
+    expect(spawned).toHaveLength(1);
+    expect(spawned[0]!.expectAttemptId).toBeNull();
+  });
+
+  it('leaves the liveness unknown when the host does not know the worker and its link record is corrupt', async () => {
+    const before = await setUpRemoteTeam();
+    writeFileSync(join(absPath(cwd, TeamPaths.workerDir(TEAM, WORKER)), 'remote-link.json'), '{"host": ');
+    hostState({ alive: false, drained: true, missing: true, run: 0, head: '' });
+
+    await expect(recover()).resolves.toMatchObject({ outcome: 'failed', error: 'worker_liveness_unknown', recoveryId: RECOVERY_ID });
+    expect(snapshot()).toEqual(before);
+    expect(existsSync(modePath())).toBe(false);
+    expect(spawned).toHaveLength(0);
+    expect(tmuxMocks.splitTeamWorkerPaneWithEvidence).not.toHaveBeenCalled();
   });
 });

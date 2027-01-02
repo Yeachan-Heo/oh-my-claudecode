@@ -84,9 +84,9 @@ export const guide: GuideFile = {
       with: [],
     },
     'mcp-list-record': {
-      does: 'Each new Claude Code session notes which MCP servers it starts with. Later, omc mcp stale lists the open sessions whose server list now differs, so you see which of them still run with the old list.',
+      does: 'Each new Claude Code session notes which MCP servers it starts with. Later, omc mcp stale lists the open sessions whose server list differs. With --restart, it closes each idle one with a new or changed user, local or project server and restarts it with the same conversation.',
       when: 'You changed your MCP servers and want to know which open sessions still have the previous ones.',
-      after: 'Of each server only its name and a fingerprint are saved, never the values of env settings or headers. A file is deleted after 30 days. A compact start keeps the record of the session before it. omc mcp stale only reads: it starts and restarts no server, and it reports that recording is off while this is off.',
+      after: 'Of each server only its name and a fingerprint are saved, never its env or header values. Environment variable names are saved too, never their values. A file is deleted after 30 days. A compact start keeps the earlier record. Without --restart, omc mcp stale only reads and reports when recording is off.',
       with: [],
     },
     'mcp-call': {

@@ -695,6 +695,54 @@ describe('retryTeamTask', () => {
     expect(teamCommandErrorText('worker_busy', { team: TEAM, worker: WORKER, task: '5' })).toContain('recover-worker');
   });
 
+  describe('recover-worker instruction by platform', () => {
+    function onPlatform(platform: NodeJS.Platform, run: () => string): string {
+      const spy = vi.spyOn(process, 'platform', 'get').mockReturnValue(platform);
+      try {
+        return run();
+      } finally {
+        spy.mockRestore();
+      }
+    }
+
+    it('keeps the single bash command on Linux for a busy worker and a stopped worker that did not start', () => {
+      expect(onPlatform('linux', () => teamCommandErrorText('worker_busy', { team: TEAM, worker: WORKER, task: '5' }))).toBe(
+        `${WORKER} is working on task 5. Wait for it or pass --worker <name>. If ${WORKER} is stopped, run: `
+          + `omc team api recover-worker --input '{"team_name":"${TEAM}","worker":"${WORKER}"}' --json`,
+      );
+      expect(onPlatform('linux', () => teamCommandErrorText('worker_stopped_with_task', { team: TEAM, worker: WORKER, task: '5', code: 'spawn_failed' }))).toBe(
+        `${WORKER} is stopped and still owns task 5, but it did not start again: spawn_failed. Run: `
+          + `omc team api recover-worker --input '{"team_name":"${TEAM}","worker":"${WORKER}"}' --json`,
+      );
+    });
+
+    it('gives the bash and the PowerShell command on win32, each named by its shell', () => {
+      expect(onPlatform('win32', () => teamCommandErrorText('worker_busy', { team: TEAM, worker: WORKER, task: '5' }))).toBe(
+        `${WORKER} is working on task 5. Wait for it or pass --worker <name>. If ${WORKER} is stopped, run in bash: `
+          + `omc team api recover-worker --input '{"team_name":"${TEAM}","worker":"${WORKER}"}' --json; `
+          + `in PowerShell: '{"team_name":"${TEAM}","worker":"${WORKER}"}' | omc team api recover-worker --input - --json`,
+      );
+      expect(onPlatform('win32', () => teamCommandErrorText('worker_stopped_with_task', { team: TEAM, worker: WORKER, task: '5', code: 'spawn_failed' }))).toBe(
+        `${WORKER} is stopped and still owns task 5, but it did not start again: spawn_failed. Run in bash: `
+          + `omc team api recover-worker --input '{"team_name":"${TEAM}","worker":"${WORKER}"}' --json; `
+          + `in PowerShell: '{"team_name":"${TEAM}","worker":"${WORKER}"}' | omc team api recover-worker --input - --json`,
+      );
+    });
+
+    it('escapes an apostrophe in the worker name for each shell', () => {
+      const worker = "O'Brien";
+      expect(onPlatform('linux', () => teamCommandErrorText('worker_busy', { team: TEAM, worker, task: '5' }))).toBe(
+        `${worker} is working on task 5. Wait for it or pass --worker <name>. If ${worker} is stopped, run: `
+          + `omc team api recover-worker --input '{"team_name":"${TEAM}","worker":"O'\\''Brien"}' --json`,
+      );
+      expect(onPlatform('win32', () => teamCommandErrorText('worker_busy', { team: TEAM, worker, task: '5' }))).toBe(
+        `${worker} is working on task 5. Wait for it or pass --worker <name>. If ${worker} is stopped, run in bash: `
+          + `omc team api recover-worker --input '{"team_name":"${TEAM}","worker":"O'\\''Brien"}' --json; `
+          + `in PowerShell: '{"team_name":"${TEAM}","worker":"O''Brien"}' | omc team api recover-worker --input - --json`,
+      );
+    });
+  });
+
   it('says that the reasoning effort cannot change on a retry over ACP, and stops nothing', async () => {
     await writeFailedTask();
     await setConfig({
@@ -705,7 +753,7 @@ describe('retryTeamTask', () => {
     expect(result).toMatchObject({ ok: false, error: 'effort_unsupported', context: { worker: WORKER, provider: 'codex' } });
     if (result.ok) throw new Error('expected a refusal');
     expect(teamCommandErrorText(result.error, result.context)).toBe(
-      'reasoning effort cannot be changed on a retry over ACP.',
+      'Reasoning effort cannot be changed on a retry over ACP. Retry without an effort.',
     );
     expect(steps).toEqual([]);
     expect(readStatus('2')).toBe('failed');

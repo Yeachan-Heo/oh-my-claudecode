@@ -26,6 +26,12 @@ const INTERRUPT_SIGNALS = ['SIGINT', 'SIGTERM', 'SIGHUP'] as const;
 
 export type AccountSkipReason = 'resting' | 'missing_dir' | 'signed_out' | 'folder_untrusted';
 
+/**
+ * The answer of a sign-in probe. `interrupted` means omc was interrupted while the probe ran: the account is neither signed in nor
+ * signed out, so it is not judged at all.
+ */
+export type SignInAnswer = 'signed_in' | 'signed_out' | 'interrupted';
+
 export interface SkippedAccount {
   id: string;
   reason: AccountSkipReason;
@@ -54,17 +60,19 @@ export interface NextFreeAccountOptions {
 
 /**
  * Whether codex reports a sign-in for the Codex home: `codex login status` exits with 0. Its output and auth.json are not read.
- * Resolves false when codex cannot be started, exits otherwise, or does not exit within the time limit. On that timeout, and when
- * omc exits or is interrupted while the probe runs, the whole process tree of codex is ended. The handlers are removed once the
- * probe settles. An interrupt that no other listener handles is passed on, so omc exits as it would without the probe.
+ * Resolves `signed_out` when codex cannot be started, exits otherwise, or does not exit within the time limit; `signed_in` when it
+ * exits with 0. On that timeout, and when omc exits or is interrupted while the probe runs, the whole process tree of codex is ended.
+ * An interrupt resolves `interrupted`. Its listener is first in line, so the other listeners of the signal, once listeners included,
+ * still run. The handlers are removed once the probe settles. When no other listener is left for an interrupt, it is passed on, so
+ * omc exits as it would without the probe.
  */
-export function probeCodexSignIn(binary: string, dir: string): Promise<boolean> {
+export function probeCodexSignIn(binary: string, dir: string): Promise<SignInAnswer> {
   return new Promise((resolve) => {
     let child: ChildProcess;
     try {
       child = spawnCodex(binary, ['login', 'status'], { ...process.env, CODEX_HOME: dir });
     } catch {
-      resolve(false);
+      resolve('signed_out');
       return;
     }
     const endCodex = (): void => {
@@ -72,12 +80,16 @@ export function probeCodexSignIn(binary: string, dir: string): Promise<boolean> 
     };
     const onExit = (): void => endCodex();
     const onSignal = (signal: NodeJS.Signals): void => {
+      // This listener runs first, so the listeners counted here are those of other code, including once listeners not yet run.
+      const others = process.listenerCount(signal) - 1;
       endCodex();
-      settle(false);
-      // Other listeners of this signal have already run for it. With none left, raise it again so omc exits as it would without the probe.
-      if (process.listenerCount(signal) === 0) process.kill(process.pid, signal);
+      settle('interrupted');
+      if (others > 0) return;
+      // Windows cannot raise SIGHUP again, so omc exits with 129 (128 + SIGHUP) instead.
+      if (signal === 'SIGHUP' && process.platform === 'win32') process.exit(129);
+      else process.kill(process.pid, signal);
     };
-    const settle = (answer: boolean): void => {
+    const settle = (answer: SignInAnswer): void => {
       clearTimeout(timer);
       process.off('exit', onExit);
       for (const signal of INTERRUPT_SIGNALS) process.off(signal, onSignal);
@@ -85,12 +97,12 @@ export function probeCodexSignIn(binary: string, dir: string): Promise<boolean> 
     };
     const timer = setTimeout(() => {
       endCodex();
-      settle(false);
+      settle('signed_out');
     }, SIGN_IN_TIMEOUT_MS);
     process.on('exit', onExit);
-    for (const signal of INTERRUPT_SIGNALS) process.on(signal, onSignal);
-    child.once('error', () => settle(false));
-    child.once('exit', (code) => settle(code === 0));
+    for (const signal of INTERRUPT_SIGNALS) process.prependListener(signal, onSignal);
+    child.once('error', () => settle('signed_out'));
+    child.once('exit', (code) => settle(code === 0 ? 'signed_in' : 'signed_out'));
   });
 }
 
@@ -214,6 +226,7 @@ export function codexTrustsFolder(home: string, folders: readonly string[]): boo
  * account last and only when `allowCurrent` is set. An account is passed over when it rests, its directory is missing, codex
  * reports no sign-in or no signed-in account, or its config does not trust a folder that the current account trusts. A full usage
  * window rests the account until its latest reset, and the search goes on. An account whose limits codex does not report is taken.
+ * An interrupt during a sign-in probe ends the search, and that account is not judged.
  */
 export async function nextFreeAccount(options: NextFreeAccountOptions): Promise<TeamCliAccount | NoFreeAccount> {
   const { binary, folders, now } = options;
@@ -236,7 +249,10 @@ export async function nextFreeAccount(options: NextFreeAccountOptions): Promise<
       skipped.push({ id, reason: 'folder_untrusted' });
       continue;
     }
-    if (!(await probeCodexSignIn(binary, dir))) {
+    const answer = await probeCodexSignIn(binary, dir);
+    // An interrupt ends the search before this account is judged, so no later account is probed.
+    if (answer === 'interrupted') break;
+    if (answer === 'signed_out') {
       skipped.push({ id, reason: 'signed_out' });
       continue;
     }

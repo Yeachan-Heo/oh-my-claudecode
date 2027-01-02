@@ -1,3 +1,5 @@
+import { formatOmcTeamApiCommand } from '../utils/omc-cli-rendering.js';
+
 /** Values a team command error names. A text uses only the fields its code needs. */
 export interface TeamCommandErrorContext {
   team?: string;
@@ -22,6 +24,18 @@ export interface TeamCommandErrorContext {
 
 function oneLine(text: string): string {
   return text.replace(/\s+/g, ' ').trim();
+}
+
+/**
+ * The instruction to run recover-worker for the worker. Windows gets both forms, each named by its shell, so the user can
+ * paste the one that fits the shell in use. `lead` is the first word of the instruction.
+ */
+function recoverWorkerInstruction(lead: 'run' | 'Run', context: TeamCommandErrorContext): string {
+  const input = { team_name: context.team, worker: context.worker };
+  const bash = formatOmcTeamApiCommand('recover-worker', input, 'bash');
+  if (process.platform !== 'win32') return `${lead}: ${bash}`;
+  const powershell = formatOmcTeamApiCommand('recover-worker', input, 'powershell');
+  return `${lead} in bash: ${bash}; in PowerShell: ${powershell}`;
 }
 
 /** The code of a release refused for a worker with no pane whose stop is not proven. The worker list follows after a colon. */
@@ -73,7 +87,7 @@ export function teamCommandErrorText(code: string, context: TeamCommandErrorCont
     }
     case 'worker_busy':
       return `${context.worker} is working on task ${context.task}. Wait for it or pass --worker <name>. `
-        + `If ${context.worker} is stopped, run: omc team api recover-worker --input '{"team_name":"${context.team}","worker":"${context.worker}"}' --json`;
+        + `If ${context.worker} is stopped, ${recoverWorkerInstruction('run', context)}`;
     case 'worker_required':
       return `Task ${context.task} has no worker. Pass --worker <name>.`;
     case 'retry_refused_after_reopen':
@@ -82,7 +96,7 @@ export function teamCommandErrorText(code: string, context: TeamCommandErrorCont
         + `Status: omc team status ${context.team}.`;
     case 'worker_stopped_with_task':
       return `${context.worker} is stopped and still owns task ${context.task}, but it did not start again: ${context.code}. `
-        + `Run: omc team api recover-worker --input '{"team_name":"${context.team}","worker":"${context.worker}"}' --json`;
+        + recoverWorkerInstruction('Run', context);
     case 'team_mutation_busy':
       return 'Another change of this team is in progress. Nothing was stopped. Run the same command again in a minute.';
     case 'release_interrupted_after_stop':

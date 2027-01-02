@@ -121,41 +121,58 @@ export function configureHarnessMergeAttributes(repoRoot: string): string {
   const ledgerPath = join(commonDir, HARNESS_MERGE_LEDGER);
   harnessLeaseSeq += 1;
   const lease = `${process.pid}:${harnessLeaseSeq}`;
-  return withFileLockSync(join(commonDir, HARNESS_MERGE_LOCK), () => {
-    const stored = readHarnessMergeLedger(ledgerPath);
-    // A recorded ledger keeps the driver and lines from before OMC touched the repo, even when only dead leases remain. The current
-    // config is read only when nothing is recorded, because OMC has already overwritten it.
-    const ledger: HarnessMergeLedger = stored
-      ? { ...stored, leases: [...stored.leases.filter(isLiveLease), lease] }
-      : { leases: [lease], driver: readMergeOursDriver(repoRoot), lines: [] };
-    const attrPath = join(commonDir, 'info', 'attributes');
-    let existing = '';
-    try {
-      existing = readFileSync(attrPath, 'utf-8');
-    } catch {
-      // No attributes file yet — start fresh.
-    }
-    const existingLines = new Set(existing.split('\n').map((l) => l.trim()));
-    const missing = HARNESS_MERGE_PATHS.map((p) => `${p} merge=ours`).filter((line) => !existingLines.has(line));
-    ledger.lines = [...new Set([...ledger.lines, ...missing])];
-    // The record goes down before the repo changes, so a crash in between leaves it for the next run to restore.
-    atomicWriteJson(ledgerPath, ledger);
+  // Set once the lease is on record. Only a recorded lease is ours to take back when a later step fails.
+  let recorded = false;
+  try {
+    return withFileLockSync(join(commonDir, HARNESS_MERGE_LOCK), () => {
+      const stored = readHarnessMergeLedger(ledgerPath);
+      // A recorded ledger keeps the driver and lines from before OMC touched the repo, even when only dead leases remain. The current
+      // config is read only when nothing is recorded, because OMC has already overwritten it.
+      const ledger: HarnessMergeLedger = stored
+        ? { ...stored, leases: [...stored.leases.filter(isLiveLease), lease] }
+        : { leases: [lease], driver: readMergeOursDriver(repoRoot), lines: [] };
+      const attrPath = join(commonDir, 'info', 'attributes');
+      let existing = '';
+      try {
+        existing = readFileSync(attrPath, 'utf-8');
+      } catch {
+        // No attributes file yet — start fresh.
+      }
+      const existingLines = new Set(existing.split('\n').map((l) => l.trim()));
+      const missing = HARNESS_MERGE_PATHS.map((p) => `${p} merge=ours`).filter((line) => !existingLines.has(line));
+      ledger.lines = [...new Set([...ledger.lines, ...missing])];
+      // The record goes down before the repo changes, so a crash in between leaves it for the next run to restore.
+      atomicWriteJson(ledgerPath, ledger);
+      recorded = true;
 
-    // Register the trivial "ours" merge driver where the repo has none. `true` always succeeds and keeps the current version.
-    if (readMergeOursDriver(repoRoot) === null) {
-      execFileSync('git', ['config', '--local', 'merge.ours.driver', 'true'], {
-        cwd: repoRoot,
-        stdio: 'pipe',
-        windowsHide: true,
-      });
+      // Register the trivial "ours" merge driver where the repo has none. `true` always succeeds and keeps the current version.
+      if (readMergeOursDriver(repoRoot) === null) {
+        execFileSync('git', ['config', '--local', 'merge.ours.driver', 'true'], {
+          cwd: repoRoot,
+          stdio: 'pipe',
+          windowsHide: true,
+        });
+      }
+      if (missing.length > 0) {
+        mkdirSync(join(commonDir, 'info'), { recursive: true });
+        const prefix = existing.length > 0 && !existing.endsWith('\n') ? '\n' : '';
+        appendFileSync(attrPath, `${prefix}${missing.join('\n')}\n`, 'utf-8');
+      }
+      return lease;
+    }, HARNESS_MERGE_LOCK_OPTS);
+  } catch (error) {
+    if (!recorded) throw error;
+    // A failed step must not leave our lease, or the driver and lines OMC set, for good. Another team's lease keeps them.
+    try {
+      removeHarnessMergeAttributes(repoRoot, lease);
+    } catch (rollbackError) {
+      throw new AggregateError(
+        [error, rollbackError],
+        'Harness merge attributes could not be set, and the lease could not be released',
+      );
     }
-    if (missing.length > 0) {
-      mkdirSync(join(commonDir, 'info'), { recursive: true });
-      const prefix = existing.length > 0 && !existing.endsWith('\n') ? '\n' : '';
-      appendFileSync(attrPath, `${prefix}${missing.join('\n')}\n`, 'utf-8');
-    }
-    return lease;
-  }, HARNESS_MERGE_LOCK_OPTS);
+    throw error;
+  }
 }
 
 /**

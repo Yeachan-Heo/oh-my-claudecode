@@ -178,9 +178,24 @@ describe('delivered files', () => {
     });
   });
 
+  it('keeps the flag of a refusal the host made', () => {
+    mkdirSync(homeOf(), { recursive: true });
+    const entry = { sha256: 'b'.repeat(64), rejected: 'larger than 65536 bytes', host_refused: true as const };
+    recordDelivered(ID, { 'workers/w1/status.json': entry });
+    expect(readDelivered(ID)).toEqual({ 'workers/w1/status.json': entry });
+  });
+
   it('is refused when an entry has no sha256', () => {
     mkdirSync(homeOf(), { recursive: true });
     writeFileSync(join(homeOf(), 'delivered.json'), JSON.stringify({ 'workers/w1/files/out/a.pdf': {} }));
+    expect(errorOf(() => readDelivered(ID)).code).toBe('delivered_invalid');
+  });
+
+  it.each([['a string', 'yes'], ['false', false]])('is refused when host_refused is %s', (_label, value) => {
+    mkdirSync(homeOf(), { recursive: true });
+    writeFileSync(join(homeOf(), 'delivered.json'), JSON.stringify({
+      'workers/w1/status.json': { sha256: 'c'.repeat(64), rejected: 'larger than 65536 bytes', host_refused: value },
+    }));
     expect(errorOf(() => readDelivered(ID)).code).toBe('delivered_invalid');
   });
 });

@@ -1,5 +1,5 @@
 import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest';
-import { mkdtempSync, rmSync, existsSync, readFileSync, mkdirSync, writeFileSync, realpathSync } from 'fs';
+import { mkdtempSync, rmSync, existsSync, readFileSync, readdirSync, mkdirSync, writeFileSync, realpathSync } from 'fs';
 import { join } from 'path';
 import { readFile as readFileAsync, writeFile as writeFileAsync } from 'node:fs/promises';
 import { tmpdir } from 'os';
@@ -64,10 +64,17 @@ function autoCommitCommands(worktreePath: string): string[] {
     .filter((command) => command.includes('auto-commit by worker '));
 }
 
-/** Environment for real git and hook runs in temp repositories; commit identity comes from GIT_* variables only. */
+/**
+ * Environment for real git and hook runs in temp repositories. Inherited GIT_* variables (GIT_DIR, GIT_WORK_TREE, ...) are
+ * dropped so they cannot redirect git away from the temp repository; commit identity comes from GIT_AUTHOR_* and GIT_COMMITTER_* only.
+ */
 function gitEnv(): NodeJS.ProcessEnv {
+  const env: NodeJS.ProcessEnv = {};
+  for (const [key, value] of Object.entries(process.env)) {
+    if (!key.toUpperCase().startsWith('GIT_')) env[key] = value;
+  }
   return {
-    ...process.env,
+    ...env,
     GIT_AUTHOR_NAME: 'Test',
     GIT_AUTHOR_EMAIL: 'test@example.com',
     GIT_COMMITTER_NAME: 'Test',
@@ -260,6 +267,35 @@ describe('commit cadence hand-off while .hook-paused is present', () => {
 });
 
 // ---------------------------------------------------------------------------
+// 1c. Real git helpers ignore inherited GIT_* variables
+// ---------------------------------------------------------------------------
+
+describe('real git helpers ignore inherited GIT_* variables', () => {
+  it('commits into the temp repository even when GIT_DIR points at another repository', () => {
+    const foreign = realpathSync.native(mkdtempSync(join(tmpdir(), 'omc-cadence-foreign-')));
+    const repo = realpathSync.native(mkdtempSync(join(tmpdir(), 'omc-cadence-repo-')));
+    const previousGitDir = process.env.GIT_DIR;
+    try {
+      runGit(foreign, ['init', '-q']);
+      process.env.GIT_DIR = join(foreign, '.git');
+
+      runGit(repo, ['init', '-q']);
+      writeFileSync(join(repo, 'file.txt'), 'content\n', 'utf-8');
+      runGit(repo, ['add', 'file.txt']);
+      runGit(repo, ['commit', '-q', '-m', 'temp']);
+
+      expect(runGit(repo, ['rev-list', '--count', 'HEAD']).trim()).toBe('1');
+      expect(readdirSync(join(foreign, '.git', 'refs', 'heads'))).toEqual([]);
+    } finally {
+      if (previousGitDir === undefined) delete process.env.GIT_DIR;
+      else process.env.GIT_DIR = previousGitDir;
+      rmSync(foreign, { recursive: true, force: true });
+      rmSync(repo, { recursive: true, force: true });
+    }
+  });
+});
+
+// ---------------------------------------------------------------------------
 // 2. Sentinel pause / resume — idempotency
 // ---------------------------------------------------------------------------
 
@@ -288,6 +324,16 @@ describe('pauseHookViaSentinel / resumeHookViaSentinel', () => {
     expect(isHookPaused(worktreePath)).toBe(true);
 
     await resumeHookViaSentinel(worktreePath);
+
+    expect(existsSync(join(worktreePath, '.hook-paused'))).toBe(false);
+    expect(isHookPaused(worktreePath)).toBe(false);
+  });
+
+  it('resume removes the sentinel before the call returns, even without await', async () => {
+    await pauseHookViaSentinel(worktreePath);
+    expect(isHookPaused(worktreePath)).toBe(true);
+
+    void resumeHookViaSentinel(worktreePath);
 
     expect(existsSync(join(worktreePath, '.hook-paused'))).toBe(false);
     expect(isHookPaused(worktreePath)).toBe(false);

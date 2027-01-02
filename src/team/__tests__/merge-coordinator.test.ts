@@ -64,6 +64,41 @@ describe('harness merge ledger', () => {
     removeHarnessMergeAttributes(repoDir, lease);
     expect(localDriver()).toBe('user-driver');
   });
+
+  it('takes back its lease and its attribute lines when git config fails', () => {
+    const attributesPath = join(repoDir, '.git', 'info', 'attributes');
+    mkdirSync(join(repoDir, '.git', 'info'), { recursive: true });
+    writeFileSync(attributesPath, '*.png binary\n');
+    // A stale config lock makes the next `git config` write fail while reads keep working.
+    writeFileSync(join(repoDir, '.git', 'config.lock'), '');
+    try {
+      expect(() => configureHarnessMergeAttributes(repoDir)).toThrow();
+    } finally {
+      rmSync(join(repoDir, '.git', 'config.lock'));
+    }
+    expect(existsSync(ledgerPath())).toBe(false);
+    expect(localDriver()).toBeUndefined();
+    expect(attributesText()).toBe('*.png binary\n');
+  });
+
+  it('keeps another team lease and its attribute lines when a later git config fails', () => {
+    const teamA = configureHarnessMergeAttributes(repoDir);
+    // Without the driver, the next team has to write it, and the lock below makes that write fail.
+    execFileSync('git', ['config', '--local', '--unset', 'merge.ours.driver'], { cwd: repoDir, stdio: 'pipe' });
+    writeFileSync(join(repoDir, '.git', 'config.lock'), '');
+    try {
+      expect(() => configureHarnessMergeAttributes(repoDir)).toThrow();
+    } finally {
+      rmSync(join(repoDir, '.git', 'config.lock'));
+    }
+    expect(JSON.parse(readFileSync(ledgerPath(), 'utf-8')).leases).toEqual([teamA]);
+    expect(attributesText()).toContain('AGENTS.md merge=ours');
+    expect(localDriver()).toBeUndefined();
+
+    removeHarnessMergeAttributes(repoDir, teamA);
+    expect(existsSync(ledgerPath())).toBe(false);
+    expect(attributesText()).not.toContain('merge=ours');
+  });
 });
 
 describe('harness merge driver scope', () => {

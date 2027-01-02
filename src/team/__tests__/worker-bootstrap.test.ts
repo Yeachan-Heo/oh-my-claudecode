@@ -13,6 +13,7 @@ import {
   renderWorkerExitContract,
   renderWorkerMessageProtocol,
   getWorkerEnv,
+  workerCommandShell,
 } from '../worker-bootstrap.js';
 
 /** The bodies of the fenced bash blocks of a text, each one as a worker copies it. */
@@ -23,6 +24,12 @@ function bashBlocks(text: string): string[] {
 describe('worker-bootstrap', () => {
   const originalPluginRoot = process.env.CLAUDE_PLUGIN_ROOT;
   const originalPath = process.env.PATH;
+  const realPlatform = Object.getOwnPropertyDescriptor(process, 'platform');
+  // The command text depends on the platform: a Windows worker whose agent is not Claude gets PowerShell. Every test runs as Linux
+  // unless it fakes win32 itself.
+  function setPlatform(value: string): void {
+    Object.defineProperty(process, 'platform', { value });
+  }
   const baseParams = {
     teamName: 'test-team',
     workerName: 'worker-1',
@@ -34,6 +41,7 @@ describe('worker-bootstrap', () => {
   };
 
   beforeEach(() => {
+    setPlatform('linux');
     if (originalPluginRoot === undefined) {
       delete process.env.CLAUDE_PLUGIN_ROOT;
     } else {
@@ -47,6 +55,7 @@ describe('worker-bootstrap', () => {
   });
 
   afterEach(() => {
+    if (realPlatform) Object.defineProperty(process, 'platform', realPlatform);
     if (originalPluginRoot === undefined) {
       delete process.env.CLAUDE_PLUGIN_ROOT;
     } else {
@@ -531,17 +540,6 @@ describe('worker-bootstrap', () => {
   describe('free-text team API commands', () => {
     const SENTENCE = 'never write a line that is only OMC_TEXT inside the text';
     const SHELL_TEXT = "$(touch pwned) `id` it's \\bfoo";
-    const realPlatform = Object.getOwnPropertyDescriptor(process, 'platform');
-
-    function setPlatform(value: string): void {
-      Object.defineProperty(process, 'platform', { value });
-    }
-
-    beforeEach(() => setPlatform('linux'));
-
-    afterEach(() => {
-      if (realPlatform) Object.defineProperty(process, 'platform', realPlatform);
-    });
 
     it('keeps the text between the OMC_TEXT lines exactly as given', () => {
       const command = renderTeamApiTextCommand('codex', {
@@ -549,7 +547,7 @@ describe('worker-bootstrap', () => {
         input: { team_name: 'test-team', from_worker: 'worker-1', to_worker: 'leader-fixed', kind: 'report' },
         field: 'body',
         text: SHELL_TEXT,
-      }, 'ONE-LINE FORM');
+      });
       const lines = command.split('\n');
       expect(lines).toHaveLength(3);
       expect(lines[0]).toMatch(/^(omc|node "\$CLAUDE_PLUGIN_ROOT"\/bridge\/cli\.cjs) team api send-message --input '\{.*\}' --text-stdin body --json <<'OMC_TEXT'$/);
@@ -557,20 +555,54 @@ describe('worker-bootstrap', () => {
       expect(lines[2]).toBe('OMC_TEXT');
     });
 
-    it('gives a Windows worker whose agent is not Claude the one-line command and no here-document rule', () => {
+    it('gives a Windows worker whose agent is not Claude the PowerShell command and no here-document rule', () => {
       setPlatform('win32');
       const codex = renderWorkerMessageProtocol({ teamName: 'test-team', workerName: 'worker-1', agentType: 'codex' });
       expect(codex).not.toContain("<<'OMC_TEXT'");
       expect(codex).not.toContain(SENTENCE);
-      expect(codex).toContain('team api send-message --input "{\\"team_name\\":\\"test-team\\"');
+      expect(codex).toContain(`'{"team_name":"test-team","from_worker":"worker-1","to_worker":"leader-fixed","kind":"report","body":"<message>"}' | omc team api send-message --input - --json`);
       const recovery = renderRecoveryContinuationInstruction({ teamName: 'test-team', workerName: 'worker-1',
         taskId: '1', taskVersion: 7, claimToken: 'claim-token', sequence: 4, resumePayload: {}, agentType: 'codex' });
       expect(recovery).not.toContain("<<'OMC_TEXT'");
-      expect(recovery).toContain('\\"task_version\\":7');
+      expect(recovery).toContain(`'{"team_name":"test-team","task_id":"1","worker":"worker-1","claim_token":"claim-token","task_version":7,"sequence":<next_sequence>,"resume_payload":<safe_boundary_json>}' | omc team api write-task-checkpoint --input - --json`);
+      expect(recovery).toContain(`'{"team_name":"test-team","task_id":"1","claim_token":"claim-token","worker":"worker-1"}' | omc team api renew-task-claim --input - --json`);
 
       const claude = renderWorkerMessageProtocol({ teamName: 'test-team', workerName: 'worker-1', agentType: 'claude' });
       expect(claude).toContain("<<'OMC_TEXT'");
       expect(claude).toContain(SENTENCE);
+    });
+
+    it('writes every team API command of the overlay of a Windows worker whose agent is not Claude in the PowerShell form', () => {
+      setPlatform('win32');
+      const overlay = generateWorkerOverlay({ ...baseParams, agentType: 'codex', prFlowBaseBranch: 'main' });
+      expect(overlay).toContain(`'{"team_name":"test-team","task_id":"<id>","worker":"worker-1"}' | omc team api claim-task --input - --json`);
+      expect(overlay).toContain(`'{"team_name":"test-team","from_worker":"worker-1","to_worker":"leader-fixed","kind":"ack","body":"ACK: worker-1 initialized"}' | omc team api send-message --input - --json`);
+      expect(overlay).toContain(`'{"team_name":"test-team","task_id":"<id>"}' | omc team api read-task --input - --json`);
+      expect(overlay).toContain(`'{"team_name":"test-team","task_id":"<id>","claim_token":"<claim_token>","worker":"worker-1"}' | omc team api release-task-claim --input - --json`);
+      expect(overlay).toContain(`'{"team_name":"test-team","task_id":"<id>","claim_token":"<claim_token>","worker":"worker-1"}' | omc team api renew-task-claim --input - --json`);
+      expect(overlay).toContain(`'{"team_name":"test-team","task_id":"<id>","worker":"worker-1","claim_token":"<claim_token>","task_version":<current_task_version>,"sequence":<next_sequence>,"resume_payload":<safe_boundary_json>}' | omc team api write-task-checkpoint --input - --json`);
+      expect(overlay).toContain('"result":"Summary: <what changed>\\nVerification: <tests/checks run>');
+      expect(overlay).toContain('\\nPR: <url>"}\' | omc team api transition-task-status --input - --json');
+      expect(overlay).not.toMatch(/--input ["']\{/);
+    });
+
+    it('keeps the bash form of the overlay for a Claude worker on Windows', () => {
+      setPlatform('win32');
+      const overlay = generateWorkerOverlay({ ...baseParams, agentType: 'claude' });
+      expect(overlay).toContain('team api claim-task --input "{\\"team_name\\":\\"test-team\\"');
+      expect(overlay).toContain("<<'OMC_TEXT'");
+      expect(overlay).not.toContain("' | omc team api");
+    });
+
+    it.each([
+      ['win32', 'codex', 'powershell'],
+      ['win32', 'gemini', 'powershell'],
+      ['win32', 'claude', 'bash'],
+      ['linux', 'codex', 'bash'],
+      ['darwin', 'codex', 'bash'],
+    ] as const)('picks the command shell on %s for %s: %s', (platform, agentType, shell) => {
+      setPlatform(platform);
+      expect(workerCommandShell(agentType)).toBe(shell);
     });
 
     it('states the OMC_TEXT rule once in the overlay and prints each team API command as a bash block at the first column', () => {
@@ -669,11 +701,11 @@ describe('worker-bootstrap', () => {
         ]);
       });
 
-      it('gives a Windows worker whose agent is not Claude the one-line question', () => {
+      it('gives a Windows worker whose agent is not Claude the PowerShell question', () => {
         setPlatform('win32');
         const protocol = renderWorkerMessageProtocol({ teamName: 'test-team', workerName: 'worker-1', agentType: 'codex' });
         expect(protocol).not.toContain("<<'OMC_TEXT'");
-        expect(protocol).toContain('team api send-message --input "{\\"team_name\\":\\"test-team\\",\\"from_worker\\":\\"worker-1\\",\\"to_worker\\":\\"leader-fixed\\",\\"kind\\":\\"question\\",\\"body\\":\\"<question>\\"}" --json');
+        expect(protocol).toContain(`'{"team_name":"test-team","from_worker":"worker-1","to_worker":"leader-fixed","kind":"question","body":"<question>"}' | omc team api send-message --input - --json`);
       });
 
       it('names the mailbox in the poll of a prompt-mode worker, with delivered messages left out', () => {
@@ -682,12 +714,15 @@ describe('worker-bootstrap', () => {
         expect(poll!).toMatch(/^(omc|node "\$CLAUDE_PLUGIN_ROOT"\/bridge\/cli\.cjs) team api mailbox-list --input '\{"team_name":"test-team","worker":"worker-1","include_delivered":false\}' --json$/);
       });
 
-      it('gives a Windows worker whose agent is not Claude the poll in the double-quoted form that cmd.exe reads', () => {
+      it('gives a Windows worker whose agent is not Claude the poll and the mailbox commands in the PowerShell form', () => {
         setPlatform('win32');
         const protocol = renderWorkerMessageProtocol({ teamName: 'test-team', workerName: 'worker-1', agentType: 'gemini' });
         const [poll] = bashBlocks(protocol).filter(block => block.includes('include_delivered'));
-        expect(poll!).toMatch(/^(omc|node "\$CLAUDE_PLUGIN_ROOT"\/bridge\/cli\.cjs) team api mailbox-list --input "\{\\"team_name\\":\\"test-team\\",\\"worker\\":\\"worker-1\\",\\"include_delivered\\":false\}" --json$/);
+        expect(poll).toBe(`'{"team_name":"test-team","worker":"worker-1","include_delivered":false}' | omc team api mailbox-list --input - --json`);
+        expect(protocol).toContain(`'{"team_name":"test-team","worker":"worker-1"}' | omc team api mailbox-list --input - --json`);
+        expect(protocol).toContain(`'{"team_name":"test-team","worker":"worker-1","message_id":"<id>"}' | omc team api mailbox-mark-delivered --input - --json`);
         expect(protocol).not.toContain("--input '{");
+        expect(protocol).not.toContain('--input "{');
       });
 
       it('has a prompt-mode worker fail its task with the question after the poll limit', () => {
@@ -701,10 +736,10 @@ describe('worker-bootstrap', () => {
         ]);
       });
 
-      it('gives a Windows prompt-mode worker the one-line failure with the question as its error', () => {
+      it('gives a Windows prompt-mode worker the PowerShell failure with the question as its error', () => {
         setPlatform('win32');
         const protocol = renderWorkerMessageProtocol({ teamName: 'test-team', workerName: 'worker-1', agentType: 'gemini' });
-        expect(protocol).toContain('team api transition-task-status --input "{\\"team_name\\":\\"test-team\\",\\"task_id\\":\\"<id>\\",\\"from\\":\\"in_progress\\",\\"to\\":\\"failed\\",\\"claim_token\\":\\"<claim_token>\\",\\"error\\":\\"<question>\\"}" --json');
+        expect(protocol).toContain(`'{"team_name":"test-team","task_id":"<id>","from":"in_progress","to":"failed","claim_token":"<claim_token>","error":"<question>"}' | omc team api transition-task-status --input - --json`);
       });
 
       it('never tells a claude worker to fail its task', () => {

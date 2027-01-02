@@ -396,6 +396,13 @@ describe('monitorTeamV2 with the remote link state', () => {
     return monitorTeamV2('demo-team', cwd);
   }
 
+  async function setWorkerAttempt(attempt: string): Promise<void> {
+    const configPath = join(teamStateRoot(cwd, 'demo-team'), 'config.json');
+    const config = JSON.parse(await readFile(configPath, 'utf-8')) as { workers: Array<{ launch_attempt_id?: string }> };
+    config.workers[0]!.launch_attempt_id = attempt;
+    await writeFile(configPath, JSON.stringify(config, null, 2), 'utf-8');
+  }
+
   it('carries the link state of a remote worker in the snapshot', async () => {
     await startWorkerWithoutReports();
     await writeRemoteLink('demo-team', WORKER, cwd, link());
@@ -403,6 +410,18 @@ describe('monitorTeamV2 with the remote link state', () => {
     const snapshot = await monitor();
 
     expect(snapshot?.workers[0]?.remoteLink).toEqual(link());
+  });
+
+  it('drops an ended link of an earlier launch attempt and keeps the ended link of the current one', async () => {
+    await startWorkerWithoutReports();
+    await setWorkerAttempt('attempt-2');
+    await writeRemoteLink('demo-team', WORKER, cwd, link({ state: 'ended', launch_attempt_id: 'attempt-1' }));
+
+    expect((await monitor())?.workers[0]).not.toHaveProperty('remoteLink');
+
+    await writeRemoteLink('demo-team', WORKER, cwd, link({ state: 'ended', launch_attempt_id: 'attempt-2' }));
+
+    expect((await monitor())?.workers[0]?.remoteLink).toEqual(link({ state: 'ended', launch_attempt_id: 'attempt-2' }));
   });
 
   it('gives a reconnecting worker no stall and no not-reporting entry', async () => {

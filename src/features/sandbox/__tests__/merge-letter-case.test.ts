@@ -1,4 +1,4 @@
-import { existsSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'fs';
+import { existsSync, mkdtempSync, readFileSync, realpathSync, renameSync, rmSync, writeFileSync } from 'fs';
 import { tmpdir } from 'os';
 import { join } from 'path';
 import { afterEach, describe, expect, it } from 'vitest';
@@ -61,6 +61,22 @@ describe('omc sandbox merge of letter-case names', () => {
     expect(codeOf(() => mergeIntoMainTree(repo, sandbox.branch_isolation_id))).toBe('merge_unsupported_change');
     expect(messageOf(() => mergeIntoMainTree(repo, sandbox.branch_isolation_id))).toContain('A.txt');
     expect(messageOf(() => mergeIntoMainTree(repo, sandbox.branch_isolation_id))).toContain('in the source');
+    expect(git(repo, ['status', '--porcelain', '--ignored'])).toBe(statusBefore);
+    expect(provider.list().snapshots.length).toBe(snapshotsBefore);
+  });
+
+  it.runIf(CASE_INSENSITIVE)('refuses a rename made without git, names the new name, and writes nothing', () => {
+    const repo = newRepo();
+    const provider = createLocalWorktreeProvider(repo);
+    const snapshot = provider.snapshot(LOCAL_WORKTREE_HANDLE, { target_tier: 'filesystem_only' });
+    const sandbox = provider.fork(snapshot.snapshot_id);
+    renameSync(join(sandbox.location, 'a.txt'), join(sandbox.location, 'A.txt'));
+    const statusBefore = git(repo, ['status', '--porcelain', '--ignored']);
+    const snapshotsBefore = provider.list().snapshots.length;
+    expect(codeOf(() => mergeIntoMainTree(repo, sandbox.branch_isolation_id))).toBe('merge_unsupported_change');
+    expect(messageOf(() => mergeIntoMainTree(repo, sandbox.branch_isolation_id))).toContain('a.txt -> A.txt');
+    expect(messageOf(() => mergeIntoMainTree(repo, sandbox.branch_isolation_id))).toContain('in the source');
+    expect(readFileSync(join(repo, 'a.txt'), 'utf8')).toBe('original\n');
     expect(git(repo, ['status', '--porcelain', '--ignored'])).toBe(statusBefore);
     expect(provider.list().snapshots.length).toBe(snapshotsBefore);
   });

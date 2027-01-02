@@ -27,7 +27,7 @@ import type { PreflightExtra, PreflightFinding, PreflightWorker } from '../../te
 import type { WakeReport, WakeReportWorker, WakeWorkerOutcome } from '../../team/team-wake.js';
 import type { TeamWaitQuestion, TeamWaitResult } from '../../team/team-wait.js';
 import type { WorkerReadEntry, WorkerReadResult } from '../../team/worker-read.js';
-import { isValidTeamInstanceId, type TeamConfig, type TeamTaskDelegationPlan } from '../../team/types.js';
+import { isValidTeamInstanceId, type TeamConfig, type TeamTaskDelegationPlan, type WorkerInfo } from '../../team/types.js';
 import { loadConfig } from '../../config/loader.js';
 import { isKnownProvider, listKnownProviders } from '../../team/providers.js';
 import { spawn, type ChildProcess } from 'node:child_process';
@@ -40,13 +40,14 @@ import { quoteShellArg, tmuxExec } from '../tmux-utils.js';
 import { findWorkspaceRoot, getGitTopLevel, getOmcRoot } from '../../lib/worktree-paths.js';
 import { atomicWriteJsonSync } from '../../lib/atomic-write.js';
 import { getGlobalOmcStatePath } from '../../utils/paths.js';
+import { formatOmcTeamApiCommand } from '../../utils/omc-cli-rendering.js';
 import { createSwallowedErrorLogger } from '../../lib/swallowed-error.js';
 import { canonicalTeamOmcRoot, canonicalTeamStateRoot, teamOmcRoot, teamStateRoot } from '../../team/state-paths.js';
 import { replanStateAnchor } from '../../features/replan-hints/config.js';
 import { terminalText } from '../../lib/terminal-text.js';
 import { safeRealpath } from '../../lib/safe-realpath.js';
 import type { LocalTeam } from '../../team/local-teams.js';
-import type { ScaleError } from '../../team/scaling.js';
+import type { ScaleDownKeptWorktree, ScaleError } from '../../team/scaling.js';
 import { retryTeamTask } from '../../team/task-retry.js';
 import { teamCommandErrorText, type TeamCommandErrorContext } from '../../team/team-command-errors.js';
 import type { TeamClosedBy, TeamHistoryRecord } from '../../team/team-history.js';
@@ -69,19 +70,20 @@ const MIN_WORKER_COUNT = 1;
 const MAX_WORKER_COUNT = 20;
 const DEFAULT_TEAM_CLI_AGENT_TYPE: CliAgentType = 'claude';
 
-const PROVIDER_ERROR_HINTS: Record<string, string> = {
-  grok_not_signed_in:
-    'The grok CLI is not signed in for the worker shell. Run `grok login` (or set XAI_API_KEY in your login shell), '
-    + 'then run omc team again.',
-  grok_model_unavailable:
+// Each hint names the team. The login comes first and does not touch the team's tasks; the shutdown after it removes them.
+const PROVIDER_ERROR_HINTS: Record<string, (team: string) => string> = {
+  grok_not_signed_in: (team) =>
+    'The grok CLI is not signed in for the worker shell. Run `grok login` (or set XAI_API_KEY in your login shell). '
+    + `Then run omc team shutdown ${team} --force, which stops every worker of this start and removes the team's tasks. Then run omc team.`,
+  grok_model_unavailable: () =>
     'The grok CLI rejected the worker model. List valid ids with `grok models`, then fix the grok model '
     + '(team.roleRouting, externalModels.defaults.grokModel, OMC_EXTERNAL_MODELS_DEFAULT_GROK_MODEL, or OMC_GROK_DEFAULT_MODEL).',
 };
 
-function printProviderErrorHints(codes: Array<string | undefined>): void {
+function printProviderErrorHints(team: string, codes: Array<string | undefined>): void {
   for (const code of new Set(codes)) {
     const hint = code ? PROVIDER_ERROR_HINTS[code] : undefined;
-    if (hint) console.error(hint);
+    if (hint) console.error(hint(team));
   }
 }
 
@@ -134,7 +136,7 @@ Wake: omc team wake <team-name> returns each stopped worker to its conversation,
   Exit 0 all workers back, 2 refused, 4 some workers not back or still waking.
 
 Takeover: omc team takeover <team-name> makes this session the team's leader. Its worker panes move into this session's window. When the team is asleep, only the leader is recorded, and the next step is omc team wake.
-  When the team's tmux server is gone, it started on an earlier boot or a helper's earlier cleanup is pending, only the leader is recorded and omc team wake cannot bring the workers back yet.
+  When the team's tmux server is gone, it started on an earlier boot or a helper's earlier cleanup is pending, only the leader is recorded, and the next step is omc team wake, which moves the team and returns its workers.
   Exit 0 taken over, 2 refused, 3 the leader that is alive or unknown must be confirmed with --confirm <first 8 characters of its session id>, 4 some panes could not go back.
   A session that was replaced cannot sleep, wake or shut down the team any more; wake --report still reads the report.
 
@@ -402,7 +404,9 @@ function warnIfStoredAs(typed: string, stored: string): void {
 function refuseForceOnCutName(command: 'shutdown' | 'release', typed: string, name: string, force: boolean, operands: string[] = []): boolean {
   if (!force || name.length !== TEAM_NAME_STORED_MAX || typed.length <= TEAM_NAME_STORED_MAX) return false;
   const rerun = [name, ...operands].join(' ');
-  console.error(`Team "${typed}" is stored as "${name}": a name longer than ${TEAM_NAME_STORED_MAX} characters is cut to that length. ${command} --force refuses it; run: omc team ${command} ${rerun} --force`);
+  // A shutdown with --force removes the team's tasks; a release with --force only stops that worker.
+  const consequence = command === 'shutdown' ? ", which removes the team's tasks" : '';
+  console.error(`Team "${typed}" is stored as "${name}": a name longer than ${TEAM_NAME_STORED_MAX} characters is cut to that length. ${command} --force refuses it; run: omc team ${command} ${rerun} --force${consequence}`);
   process.exitCode = 1;
   return true;
 }
@@ -1112,7 +1116,12 @@ function workerApiKeyHint(env: NodeJS.ProcessEnv, workerTypes: string[]): string
   return 'Claude workers use their saved login: ANTHROPIC_API_KEY is set for the leader but is not passed to them. To pass it, add ANTHROPIC_API_KEY to OMC_TEAM_WORKER_ENV_PASSTHROUGH before starting the team; the value is not printed.';
 }
 
-type StartupFailureWorker = { name: string; working_dir?: string; remote?: { host: string; workspace: string } };
+type StartupFailureWorker = {
+  name: string;
+  working_dir?: string;
+  remote?: { host: string; workspace: string };
+  cli_home?: { dir: string };
+};
 
 // The folders the failing workers start in, each listed once.
 function workerFolders(
@@ -1162,8 +1171,38 @@ function workspaceTrustSentence(
   if (workspaceTrustRoot === undefined || folders.length === 0) return undefined;
   const plural = folders.length > 1;
   const named = `${plural ? 'Worker folders' : 'Worker folder'}: ${folders.join(', ')}. \`git worktree list\` does not show ${plural ? 'them' : 'it'}. `;
-  if (program === 'codex') return `${named}Run \`codex\` once in ${plural ? 'each of these folders' : 'this folder'}, `;
+  if (program === 'codex') return `${named}Run \`codex\` once in ${plural ? 'each of these folders' : 'this folder'}`;
   return `${named}Run \`claude\` once in ${workspaceTrustRoot}, which holds the worker folders of every team here, `;
+}
+
+// The failures of the workers that start on one remote host in one workspace.
+function failuresAt<T extends { worker: string }>(
+  failures: T[],
+  workers: ReadonlyArray<StartupFailureWorker>,
+  host: string,
+  workspace: string,
+): T[] {
+  return failures.filter((failure) => {
+    const remote = workers.find((worker) => worker.name === failure.worker)?.remote;
+    return remote !== undefined && remote.host === host && remote.workspace === workspace;
+  });
+}
+
+// The CODEX_HOME of the Codex workers in these failures. A worker with an account starts with its dir; one without an account uses the
+// default home, unless a login shell or OMC_TEAM_WORKER_ENV_PASSTHROUGH sets it. Codex keeps its trust in that home, so the run that answers
+// its question must use the same one. `run` goes before the comma of the run sentence, `note` is a sentence after it.
+function codexHomeHintOf(
+  failures: Array<{ worker: string }>,
+  workers: ReadonlyArray<StartupFailureWorker>,
+): { run: string; note: string } {
+  const homes = failures.map((failure) => workers.find((worker) => worker.name === failure.worker)?.cli_home?.dir);
+  const dirs = [...new Set(homes.filter((dir): dir is string => dir !== undefined))];
+  return {
+    run: dirs.map((dir) => ` with CODEX_HOME=${dir} set`).join(' and'),
+    note: homes.includes(undefined)
+      ? ' A worker without an account uses ~/.codex as CODEX_HOME, unless your login shell sets CODEX_HOME or OMC_TEAM_WORKER_ENV_PASSTHROUGH names it.'
+      : '',
+  };
 }
 
 // The host and workspace of each failing remote worker, each listed once: the place its first-run questions are answered.
@@ -1180,8 +1219,9 @@ function remoteStartsOf(
 }
 
 // Each hint answers a trust or first-run question that omc team does not answer for the user. A remote worker answers its own on
-// its host, in the workspace it starts in there.
+// its host, in the workspace it starts in there. After those answers the last hint gives the shutdown that removes the team's tasks.
 export function startupFailureHints(
+  team: string,
   failures: Array<{ worker: string; reason: string }>,
   workers: ReadonlyArray<StartupFailureWorker>,
   workspaceTrustRoot?: string,
@@ -1196,7 +1236,7 @@ export function startupFailureHints(
       'Claude Code has first-run screens that omc team does not answer for you. '
       + 'Run `claude --dangerously-skip-permissions` once in a terminal with the same CLAUDE_CONFIG_DIR, '
       + 'finish Claude Code\'s first-run setup, choose "Yes, I accept" on the Bypass Permissions warning, '
-      + 'exit Claude Code, then run omc team again.',
+      + 'exit Claude Code.',
     );
   }
   for (const { host, workspace } of remoteStartsOf(bypassFailures, workers)) {
@@ -1204,7 +1244,7 @@ export function startupFailureHints(
       'Claude Code has first-run screens that omc team does not answer for a remote worker. '
       + `On ${host}, run \`claude --dangerously-skip-permissions\` once in ${workspace}, `
       + 'finish Claude Code\'s first-run setup, choose "Yes, I accept" on the Bypass Permissions warning, '
-      + 'exit Claude Code, then run omc team again.',
+      + 'exit Claude Code.',
     );
   }
 
@@ -1217,34 +1257,40 @@ export function startupFailureHints(
         ?? (workerFolderSentence(localClaudeTrustFailures, workers)
           + 'Run `claude` once in the repository\'s main folder (a worktree uses the trust of the main checkout; `git worktree list` shows it first), '))
       + 'choose "Yes, I trust this folder", exit Claude Code. '
-      + 'A submodule is a separate repository with its own trust: for a worker in one, run `claude` once in that submodule\'s folder the same way, then run omc team again.',
+      + 'A submodule is a separate repository with its own trust: for a worker in one, run `claude` once in that submodule\'s folder the same way.',
     );
   }
   for (const { host, workspace } of remoteStartsOf(claudeTrustFailures, workers)) {
     hints.push(
       'Claude Code asks whether to trust the folder a remote worker starts in, and omc team does not answer that question for you. '
       + `On ${host}, run \`claude\` once in ${workspace}, `
-      + 'choose "Yes, I trust this folder", exit Claude Code, then run omc team again.',
+      + 'choose "Yes, I trust this folder", exit Claude Code.',
     );
   }
 
   const codexTrustFailures = failures.filter(failure => /codex_workspace_untrusted$/.test(failure.reason));
   const localCodexTrustFailures = localFailures(codexTrustFailures);
   if (localCodexTrustFailures.length > 0) {
+    const home = codexHomeHintOf(localCodexTrustFailures, workers);
     hints.push(
       'Codex asks whether to trust the folder a worker starts in, and omc team does not answer that question for you. '
       + (workspaceTrustSentence(localCodexTrustFailures, workers, workspaceTrustRoot, 'codex')
         ?? (workerFolderSentence(localCodexTrustFailures, workers)
-          + 'Run `codex` once in the project folder (with worktrees on, also in the worker worktree listed by `git worktree list`), '))
-      + 'choose to trust it, exit Codex, then run omc team again.',
+          + 'Run `codex` once in the project folder (with worktrees on, also in the worker worktree listed by `git worktree list`)'))
+      + `${home.run}, choose to trust it, exit Codex.`
+      + home.note,
     );
   }
   for (const { host, workspace } of remoteStartsOf(codexTrustFailures, workers)) {
+    const home = codexHomeHintOf(failuresAt(codexTrustFailures, workers, host, workspace), workers);
     hints.push(
       'Codex asks whether to trust the folder a remote worker starts in, and omc team does not answer that question for you. '
-      + `On ${host}, run \`codex\` once in ${workspace}, `
-      + 'choose to trust it, exit Codex, then run omc team again.',
+      + `On ${host}, run \`codex\` once in ${workspace}${home.run}, choose to trust it, exit Codex.`
+      + home.note,
     );
+  }
+  if (hints.length > 0) {
+    hints.push(`Once each answer above is given, run omc team shutdown ${team} --force, which stops every worker of this start and removes the team's tasks. Then run omc team.`);
   }
   return hints;
 }
@@ -1401,7 +1447,7 @@ async function handleTeamStart(parsed: ParsedTeamArgs, cwd: string): Promise<voi
       await releaseTeamStartOf(stateRoot, { teamStateRoot: launchStateRoot, teamName: launchTeamName, startId: spend.startId });
     }
     // A provider that exits before it reports started aborts the start; its error names a fixed code.
-    printProviderErrorHints([/\bprovider_error=([a-z0-9_]+)/.exec(String((error as Error)?.message ?? error))?.[1]]);
+    printProviderErrorHints(launchTeamName, [/\bprovider_error=([a-z0-9_]+)/.exec(String((error as Error)?.message ?? error))?.[1]]);
     throw error;
   }
 
@@ -1439,7 +1485,7 @@ async function handleTeamStart(parsed: ParsedTeamArgs, cwd: string): Promise<voi
   const workspaceTrustRoot = runtime.config.workspace_repos !== undefined
     ? workspaceTrustRootOf(cwd, runtime.config.workers)
     : undefined;
-  const hints = startupFailureHints(startupFailures, runtime.config.workers, workspaceTrustRoot);
+  const hints = startupFailureHints(runtime.teamName, startupFailures, runtime.config.workers, workspaceTrustRoot);
   const ok = startupFailures.length === 0 && autoMergeError === undefined;
   if (!ok) process.exitCode = 1;
   const snapshot = await monitorTeamV2(runtime.teamName, cwd, runtime.instanceId);
@@ -1486,7 +1532,7 @@ async function handleTeamStart(parsed: ParsedTeamArgs, cwd: string): Promise<voi
       const providerError = failure.providerError ? ` provider_error=${failure.providerError}` : '';
       console.error(`startup_failure worker=${failure.worker} reason=${failure.reason}${claimError}${providerError}`);
     }
-    printProviderErrorHints(startupFailures.map(failure => failure.providerError));
+    printProviderErrorHints(runtime.teamName, startupFailures.map(failure => failure.providerError));
     for (const hint of hints) console.error(hint);
     return;
   }
@@ -2281,9 +2327,14 @@ interface WakeAdviceContext {
  * passes with `-e`, is for a terminal: one line names all of them, so one terminal that holds them all can serve the wake, and it is given only
  * with `fromTerminal`. A name a container run does not pass is added to OMC_TEAM_CONTAINER_ENV instead, whatever the terminal; the team is then
  * shut down and started again from a terminal that has the name, since a live team cannot be started again. Helpers that came
- * back need a sleep first, and a sleep stops every helper; unchecked rows get no advice.
+ * back need a sleep first, and a sleep stops every helper; unchecked rows get no advice. A container name needs a shutdown, which removes the
+ * team's tasks, so that case gives one line with every name and replaces the sleep, wake and retry advice.
  */
-function missingEnvAdvice(team: string, workers: WakeReportWorker[], context: WakeAdviceContext): string[] {
+function missingEnvAdvice(
+  team: string,
+  workers: WakeReportWorker[],
+  context: WakeAdviceContext,
+): { lines: string[]; restart: boolean } {
   const checked = workers.filter((worker) => worker.missing_env_checked === true);
   const notPassed = (worker: WakeReportWorker, name: string): boolean => {
     const passed = context.containerRunNames.get(worker.name);
@@ -2296,6 +2347,16 @@ function missingEnvAdvice(team: string, workers: WakeReportWorker[], context: Wa
     })
     : [];
   const containerNames = [...new Set(checked.flatMap((worker) => worker.missing_env.filter((name) => notPassed(worker, name))))];
+  if (containerNames.length > 0) {
+    const names = [...new Set([...terminal.flatMap((entry) => entry.names), ...containerNames])].join(', ');
+    return {
+      lines: [
+        `To keep the team's tasks, let them finish and read their results before you run omc team shutdown ${team} --force, which stops every helper and removes the team's tasks. `
+        + `Then start the team again with ${containerNames.join(', ')} added to OMC_TEAM_CONTAINER_ENV, from a terminal that has ${names}.`,
+      ],
+      restart: true,
+    };
+  }
   const lines: string[] = [];
   if (terminal.length > 0) {
     const names = [...new Set(terminal.flatMap((entry) => entry.names))].join(', ');
@@ -2303,11 +2364,7 @@ function missingEnvAdvice(team: string, workers: WakeReportWorker[], context: Wa
       ? `Run omc team sleep ${team} (this stops every helper), then omc team wake ${team} from a terminal that has ${names} and every other variable your helpers use.`
       : `Run omc team wake ${team} from a terminal that has ${names}.`);
   }
-  if (containerNames.length > 0) {
-    const names = containerNames.join(', ');
-    lines.push(`Run omc team shutdown ${team} (this stops every helper), then start the team again with ${names} added to OMC_TEAM_CONTAINER_ENV, from a terminal that has ${names}.`);
-  }
-  return lines;
+  return { lines, restart: false };
 }
 
 function wakeReportLines(report: WakeReport, context: WakeAdviceContext): string[] {
@@ -2317,8 +2374,9 @@ function wakeReportLines(report: WakeReport, context: WakeAdviceContext): string
     ...report.workers.map(wakeWorkerLine),
     ...report.workers.flatMap((worker) => missingEnvLine(worker) ?? []),
   ];
-  lines.push(...missingEnvAdvice(report.team, report.workers, context));
-  if (back < report.workers.length) lines.push(`Retry the missing workers with: omc team wake ${report.team}`);
+  const advice = missingEnvAdvice(report.team, report.workers, context);
+  lines.push(...advice.lines);
+  if (back < report.workers.length && !advice.restart) lines.push(`Retry the missing workers with: omc team wake ${report.team}`);
   if (report.error !== null) lines.push(`Error: ${report.error}`);
   if (report.leader === 'waiting' || report.leader === 'unknown') lines.push('The leader may be waiting for an answer.');
   // The attach text has one command per line; printed as one line, the newline would be escaped and the command could not be copied.
@@ -2558,6 +2616,10 @@ async function handleTeamShutdown(teamName: string, cwd: string, force: boolean)
     force,
     timeoutMs: force ? 0 : 30_000,
     closedBy: 'command',
+  }).catch(async (error: unknown): Promise<never> => {
+    const message = error instanceof Error ? error.message : String(error);
+    const next = await blockedShutdownAdvice(message, config, teamName, cwd);
+    throw next === '' ? error : new Error(`${message}\n${next}`);
   });
   if (shutdown.outcome !== 'cleaned') {
     const detail = shutdown.outcome === 'preserved'
@@ -2567,6 +2629,27 @@ async function handleTeamShutdown(teamName: string, cwd: string, force: boolean)
     throw new Error(`Team shutdown ${shutdown.outcome}: ${detail}${advice}`);
   }
   console.log(`Team shutdown complete: ${teamName}`);
+}
+
+/**
+ * The next step when the task gate refuses a shutdown while a remote worker still holds an in_progress task. Its panel may have stopped,
+ * so recover-worker comes first and --force is not suggested. Empty for any other refusal and for a team with no such worker.
+ */
+async function blockedShutdownAdvice(message: string, config: TeamConfig, teamName: string, cwd: string): Promise<string> {
+  if (!message.startsWith('shutdown_gate_blocked:')) return '';
+  const remoteWorkers = config.workers.flatMap((worker) => worker.remote === undefined ? [] : [{ name: worker.name, host: worker.remote.host, agentType: worker.worker_cli }]);
+  if (remoteWorkers.length === 0) return '';
+  const { teamListTasks } = await import('../../team/team-ops.js');
+  const { workerCommandShell } = await import('../../team/worker-bootstrap.js');
+  const tasks = await teamListTasks(teamName, cwd);
+  const steps = remoteWorkers.flatMap((worker) => {
+    const ids = tasks.filter((task) => task.owner === worker.name && task.status === 'in_progress').map((task) => task.id);
+    if (ids.length === 0) return [];
+    const recover = formatOmcTeamApiCommand('recover-worker', { team_name: teamName, worker: worker.name }, workerCommandShell(worker.agentType));
+    return [`Remote worker ${worker.name} on ${worker.host} still has in_progress task(s) ${ids.join(', ')}. `
+      + `If its panel is not running, run: ${recover}, then run omc team shutdown ${teamName} again.`];
+  });
+  return terminalLines(steps.join('\n'));
 }
 
 const TEAM_RETRY_USAGE = 'Usage: omc team retry <team-name> <task-id> [--worker <name>] [--model <id>] [--effort <level>] [--override "<reason>"]';
@@ -2645,6 +2728,11 @@ const CLOSED_BY_TEXT: Record<TeamClosedBy, string> = {
 /** Prints through terminalText: names and records come from disk and may hold terminal controls. */
 function printSafe(line: string): void {
   console.log(terminalText(line));
+}
+
+/** Terminal-safe text that keeps its line breaks: terminalText escapes a line break too, so each line is made safe on its own. */
+function terminalLines(text: string): string {
+  return text.split('\n').map(terminalText).join('\n');
 }
 
 /**
@@ -2821,7 +2909,7 @@ async function handleTeamRelease(args: string[], cwd: string): Promise<void> {
   warnIfStoredAs(typedTeam, teamName);
   const context: TeamCommandErrorContext = { team: teamName, worker: workerName, command: 'release' };
   const refuse = (text: string): void => {
-    console.error(text);
+    console.error(terminalLines(text));
     process.exitCode = 1;
   };
 
@@ -2869,10 +2957,21 @@ async function handleTeamRelease(args: string[], cwd: string): Promise<void> {
   lines.push(...await returnedTaskLines(teamName, cwd, outcome.returnedTaskIds));
   for (const kept of outcome.keptWorktrees) {
     lines.push(`Kept its worktree with unsaved work: ${kept.path} (${kept.reason})`);
-    if (kept.branch) lines.push(`Its branch ${kept.branch} holds that work. Merge it by hand.`);
+    lines.push(...keptWorktreeAdvice(kept));
   }
   lines.push(`Record: ${outcome.releaseRecordPath}`);
-  console.log(lines.join('\n'));
+  console.log(terminalLines(lines.join('\n')));
+}
+
+/**
+ * The next step for a kept worktree. Only unmerged commits are work on a branch to merge; the other reasons keep unsaved changes in the
+ * folder itself, so the branch does not hold them.
+ */
+function keptWorktreeAdvice(kept: ScaleDownKeptWorktree): string[] {
+  if (kept.reason !== 'worktree_unmerged') {
+    return ['Its unsaved changes are only in that folder. Commit them there or copy them out.'];
+  }
+  return kept.branch === undefined ? [] : [`Its branch ${kept.branch} holds that work. Merge it by hand.`];
 }
 
 /** The text for a refused release. An unknown code comes back from teamCommandErrorText as itself. */
@@ -2895,6 +2994,7 @@ function releaseRefusalText(teamName: string, workerName: string, code: string):
 async function returnedTaskLines(teamName: string, cwd: string, taskIds: string[]): Promise<string[]> {
   if (taskIds.length === 0) return [];
   const { readTeamConfig } = await import('../../team/monitor.js');
+  const { workerCommandShell } = await import('../../team/worker-bootstrap.js');
   const liveWorker = await firstLiveWorker(await readTeamConfig(teamName, cwd), teamName, cwd);
   const lines: string[] = [];
   for (const taskId of taskIds) {
@@ -2902,26 +3002,26 @@ async function returnedTaskLines(teamName: string, cwd: string, taskIds: string[
       lines.push(`Task ${taskId} has no worker now, and no running worker can take it.`);
       continue;
     }
-    const input = JSON.stringify({
+    const send = formatOmcTeamApiCommand('send-message', {
       team_name: teamName,
       from_worker: 'leader-fixed',
-      to_worker: liveWorker,
+      to_worker: liveWorker.name,
       body: `Claim task ${taskId} and do it.`,
-    });
+    }, workerCommandShell(liveWorker.worker_cli));
     lines.push(
-      `Task ${taskId} has no worker now. Give it to ${liveWorker} with:`,
-      `  omc team api send-message --input '${input}' --json`,
+      `Task ${taskId} has no worker now. Give it to ${liveWorker.name} with:`,
+      `  ${send}`,
     );
   }
   return lines;
 }
 
 /** The first remaining worker whose provider is proven alive, or undefined when none is. */
-async function firstLiveWorker(config: TeamConfig | null, teamName: string, cwd: string): Promise<string | undefined> {
+async function firstLiveWorker(config: TeamConfig | null, teamName: string, cwd: string): Promise<WorkerInfo | undefined> {
   if (!config) return undefined;
   const { getWorkerProviderLiveness } = await import('../../team/worker-provider-liveness.js');
   for (const worker of config.workers) {
-    if (await getWorkerProviderLiveness(teamName, cwd, config.instance_id, worker) === 'alive') return worker.name;
+    if (await getWorkerProviderLiveness(teamName, cwd, config.instance_id, worker) === 'alive') return worker;
   }
   return undefined;
 }

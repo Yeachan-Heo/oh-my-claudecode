@@ -29,6 +29,7 @@ import {
 import { aliasActiveRecoveryRequest, canonicalRecoveryPayloadHash, readRecoveryOutcome, reserveRecoveryRequest, writeRecoveryFinal } from '../recovery-request-store.js';
 import { absPath, TeamPaths } from '../state-paths.js';
 import { reserveTeamInstance } from '../team-instance.js';
+import { leaderInboxPath } from '../leader-inbox.js';
 import { currentProcessStartIdentity } from '../team-owner-epoch.js';
 import type { RecoveryCallerEnvironment, RecoveryIntentRecord, RecoveryRaiserIdentity } from '../runtime-owner-client.js';
 
@@ -1858,15 +1859,37 @@ describe('detached recovery owner yields to a caller that holds a missing launch
 
   it('exits without serving the caller when the exit cleanup does not finish', async () => {
     const cwd = realpathSync.native(mkdtempSync(join(tmpdir(), 'runtime-cli-yield-unsettled-')));
+    const { child, caller } = spawnLiveCaller([HELD_NAME]);
     try {
       await seedOwnedTeam(cwd);
-      const intentPath = await seedCallerIntent(cwd, 'caller-recovery', { caller: liveCaller() });
-      const { result, execute, processIntents, settleBeforeYield } = await runOwnerOnce(cwd, null, vi.fn(async () => false));
+      const intentPath = await seedCallerIntent(cwd, 'caller-recovery', { caller });
+      const settleBeforeYield = vi.fn(async () => {
+        child.kill();
+        await new Promise<void>((resolve) => { child.once('exit', () => resolve()); });
+        return false;
+      });
+      const { result, execute, processIntents } = await runOwnerOnce(cwd, null, settleBeforeYield);
       expect(settleBeforeYield).toHaveBeenCalledTimes(1);
       expect(result).toBe('yielded');
       expect(execute.mock.calls.map(([input]) => input.requestId)).toEqual(['owner-request']);
       expect(processIntents).not.toHaveBeenCalled();
       expect(existsSync(intentPath)).toBe(true);
+    } finally {
+      child.kill();
+      rmSync(cwd, { recursive: true, force: true });
+    }
+  });
+
+  it('asks the leader to retry the wake when the exit cleanup does not finish', async () => {
+    const cwd = realpathSync.native(mkdtempSync(join(tmpdir(), 'runtime-cli-yield-unsettled-inbox-')));
+    try {
+      await seedOwnedTeam(cwd);
+      await seedCallerIntent(cwd, 'caller-recovery', { caller: liveCaller() });
+      const { result } = await runOwnerOnce(cwd, null, vi.fn(async () => false));
+      expect(result).toBe('yielded');
+      const inbox = readFileSync(leaderInboxPath(TEAM, cwd), 'utf-8');
+      expect(inbox).toContain('## Recovery owner exited before its cleanup finished');
+      expect(inbox).toContain('Retry the wake, or run recover-worker for worker-1, to resume them.');
     } finally {
       rmSync(cwd, { recursive: true, force: true });
     }
@@ -1905,8 +1928,14 @@ describe('detached recovery owner yields to a caller that holds a missing launch
     }
   });
 
+  /** Faults injected into the hand-off: `mergeResumes` makes that many merge resumes throw, `callerCheck` fails the next instance assertion. */
+  interface ResumeFaults {
+    mergeResumes: number;
+    callerCheck: boolean;
+  }
+
   /** Loads runtime-cli with the merge resume and the commit cadence resume recorded into calls. */
-  async function loadRuntimeCliRecordingResumes(calls: string[]) {
+  async function loadRuntimeCliRecordingResumes(calls: string[], faults: ResumeFaults = { mergeResumes: 0, callerCheck: false }) {
     vi.resetModules();
     vi.doMock('../runtime-v2.js', async (importOriginal) => ({
       ...(await importOriginal<typeof import('../runtime-v2.js')>()),
@@ -1914,14 +1943,34 @@ describe('detached recovery owner yields to a caller that holds a missing launch
     }));
     vi.doMock('../merge-orchestrator.js', async (importOriginal) => ({
       ...(await importOriginal<typeof import('../merge-orchestrator.js')>()),
-      resumeMergeOrchestrators: () => { calls.push('resume-merges'); },
+      resumeMergeOrchestrators: () => {
+        calls.push('resume-merges');
+        if (faults.mergeResumes > 0) {
+          faults.mergeResumes -= 1;
+          throw new Error('merge resume failed in test');
+        }
+      },
     }));
+    vi.doMock('../team-instance.js', async (importOriginal) => {
+      const actual = await importOriginal<typeof import('../team-instance.js')>();
+      return {
+        ...actual,
+        assertTeamInstanceUnderLock: async (input: Parameters<typeof actual.assertTeamInstanceUnderLock>[0]) => {
+          if (faults.callerCheck) {
+            faults.callerCheck = false;
+            throw new Error('caller state unreadable in test');
+          }
+          return actual.assertTeamInstanceUnderLock(input);
+        },
+      };
+    });
     return import('../runtime-cli.js');
   }
 
   function unloadRuntimeCliResumeSpies(): void {
     vi.doUnmock('../runtime-v2.js');
     vi.doUnmock('../merge-orchestrator.js');
+    vi.doUnmock('../team-instance.js');
     vi.resetModules();
   }
 
@@ -1994,6 +2043,110 @@ describe('detached recovery owner yields to a caller that holds a missing launch
       rmSync(cwd, { recursive: true, force: true });
     }
   });
+
+  it('resumes the commit cadence and the merges when the caller state cannot be read after the cleanup', async () => {
+    const cwd = realpathSync.native(mkdtempSync(join(tmpdir(), 'runtime-cli-yield-caller-unknown-')));
+    const calls: string[] = [];
+    const faults: ResumeFaults = { mergeResumes: 0, callerCheck: false };
+    let settledOnce = false;
+    try {
+      await seedOwnedTeam(cwd);
+      await seedCallerIntent(cwd, 'caller-recovery', { caller: liveCaller() });
+      const settleBeforeYield = vi.fn(async () => {
+        calls.push('settle');
+        // The first cleanup is followed by an unreadable caller state; later cleanups see a readable one.
+        if (!settledOnce) {
+          settledOnce = true;
+          faults.callerCheck = true;
+        }
+        return true;
+      });
+      const { runPersistentRecoveryOwnerLoop: runLoop } = await loadRuntimeCliRecordingResumes(calls, faults);
+      const result = await runLoop({
+        teamName: TEAM, cwd, workerName: 'worker-1', requestId: 'owner-request', instanceId: INSTANCE_ID,
+      }, {
+        expectedEpoch: 1, execute: vi.fn(), processIntents: vi.fn(async () => undefined),
+        reconcileServices: vi.fn(async () => 'synced' as const), monitor: async () => null,
+        verifyFence: () => true, shouldContinue: iteration => iteration < 1, sleep: async () => undefined, settleBeforeYield,
+      });
+      // An unreadable caller state is no hand-over: both resumes run and the owner serves on, until the next pass hands over.
+      expect(calls).toEqual(['settle', 'resume-merges', `resume-cadence:${TEAM}`, 'settle']);
+      expect(result).toBe('yielded');
+    } finally {
+      unloadRuntimeCliResumeSpies();
+      rmSync(cwd, { recursive: true, force: true });
+    }
+  });
+
+  it('retries a failed merge resume on the next pass, and lifts the commit cadence right after the failure', async () => {
+    const cwd = realpathSync.native(mkdtempSync(join(tmpdir(), 'runtime-cli-yield-merge-retry-')));
+    const { child, caller } = spawnLiveCaller([HELD_NAME]);
+    const calls: string[] = [];
+    const faults: ResumeFaults = { mergeResumes: 1, callerCheck: false };
+    try {
+      await seedOwnedTeam(cwd);
+      const intentPath = await seedCallerIntent(cwd, 'caller-recovery', { caller, requestId: 'caller-request' });
+      const settleBeforeYield = vi.fn(async () => {
+        calls.push('settle');
+        child.kill();
+        await new Promise<void>((resolve) => { child.once('exit', () => resolve()); });
+        return true;
+      });
+      const { runPersistentRecoveryOwnerLoop: runLoop } = await loadRuntimeCliRecordingResumes(calls, faults);
+      const reconcileServices = vi.fn(async () => {
+        calls.push('reconcile');
+        return 'synced' as const;
+      });
+      const result = await runLoop({
+        teamName: TEAM, cwd, workerName: 'worker-1', requestId: 'owner-request', instanceId: INSTANCE_ID,
+      }, {
+        expectedEpoch: 1, execute: vi.fn(), processIntents: vi.fn(async () => undefined), reconcileServices,
+        monitor: async () => null, verifyFence: () => true, shouldContinue: iteration => iteration < 1,
+        sleep: async () => undefined, settleBeforeYield,
+      });
+      expect(result).toBeUndefined();
+      // The failed resume does not hold back the cadence. The next pass, which keeps serving, resumes the merges before it reconciles.
+      expect(calls).toEqual(['settle', 'resume-merges', `resume-cadence:${TEAM}`, 'resume-merges', 'reconcile']);
+      expect(existsSync(intentPath)).toBe(true);
+    } finally {
+      child.kill();
+      unloadRuntimeCliResumeSpies();
+      rmSync(cwd, { recursive: true, force: true });
+    }
+  });
+
+  it('runs the default exit cleanup, the commit cadence stop and then the merge quiesce, before it hands over', async () => {
+    const cwd = realpathSync.native(mkdtempSync(join(tmpdir(), 'runtime-cli-yield-default-cleanup-')));
+    const calls: string[] = [];
+    vi.resetModules();
+    vi.doMock('../runtime-v2.js', async (importOriginal) => ({
+      ...(await importOriginal<typeof import('../runtime-v2.js')>()),
+      stopTeamCadenceForHandOff: async (teamName: string) => { calls.push(`cadence:${teamName}`); },
+    }));
+    vi.doMock('../merge-orchestrator.js', async (importOriginal) => ({
+      ...(await importOriginal<typeof import('../merge-orchestrator.js')>()),
+      quiesceMergeOrchestrators: async (timeoutMs: number) => { calls.push(`quiesce:${timeoutMs}`); return true; },
+    }));
+    try {
+      await seedOwnedTeam(cwd);
+      const intentPath = await seedCallerIntent(cwd, 'caller-recovery', { caller: liveCaller() });
+      const { runPersistentRecoveryOwnerLoop: runLoop } = await import('../runtime-cli.js');
+      const result = await runLoop({
+        teamName: TEAM, cwd, workerName: 'worker-1', requestId: 'owner-request', instanceId: INSTANCE_ID,
+      }, {
+        expectedEpoch: 1, execute: vi.fn(), processIntents: vi.fn(), reconcileServices: vi.fn(async () => 'synced' as const),
+        monitor: async () => null, verifyFence: () => true, shouldContinue: iteration => iteration < 1, sleep: async () => undefined,
+      });
+      expect(result).toBe('yielded');
+      expect(calls).toHaveLength(2);
+      expect(calls[0]).toBe(`cadence:${TEAM}`);
+      expect(calls[1]).toMatch(/^quiesce:\d+$/);
+      expect(existsSync(intentPath)).toBe(true);
+    } finally {
+      unloadRuntimeCliResumeSpies();
+      rmSync(cwd, { recursive: true, force: true });
+    }
+  });
 });
 
 describe('recovery owner exit cleanup', () => {
@@ -2010,7 +2163,7 @@ describe('recovery owner exit cleanup', () => {
     vi.useRealTimers();
   });
 
-  it('stops the commit cadence before it waits for the merges, and reports nothing when both finish', async () => {
+  it('starts the commit cadence stop before the merge quiesce, and reports nothing when both finish', async () => {
     const calls: string[] = [];
     await settleRecoveryOwnerBeforeExit('exit-team', 1000, {
       stopCadence: async (teamName) => { calls.push(`cadence:${teamName}`); },
@@ -2030,29 +2183,30 @@ describe('recovery owner exit cleanup', () => {
     expect(stderr).toHaveBeenCalledWith(expect.stringContaining('commit cadence was not stopped: hook file is locked'));
   });
 
-  it('gives the merge wait only the time the cadence stop left of the shared bound', async () => {
+  it('gives the merge wait the full shared bound while the cadence stop is still running', async () => {
     const quiesce = vi.fn(async (_timeoutMs: number) => true);
     const settled = settleRecoveryOwnerBeforeExit('exit-team', 1000, {
       stopCadence: () => new Promise<void>((resolve) => { setTimeout(resolve, 400); }),
       quiesce,
     });
+    expect(quiesce).toHaveBeenCalledWith(1000);
     await vi.advanceTimersByTimeAsync(400);
-    await settled;
-    expect(quiesce).toHaveBeenCalledWith(600);
+    await expect(settled).resolves.toBe(true);
   });
 
-  it('exits at the shared bound when the cadence stop hangs, without waiting for the merges', async () => {
+  it('still quiesces the merges when the cadence stop hangs, and exits at the shared bound', async () => {
     const quiesce = vi.fn(async (_timeoutMs: number) => true);
     let done = false;
     const settled = settleRecoveryOwnerBeforeExit('exit-team', 1000, {
       stopCadence: () => new Promise<void>(() => undefined),
       quiesce,
-    }).then(() => { done = true; });
+    }).then((settledResult) => { done = settledResult === false; });
+    expect(quiesce).toHaveBeenCalledWith(1000);
     await vi.advanceTimersByTimeAsync(999);
     expect(done).toBe(false);
     await vi.advanceTimersByTimeAsync(1);
     await settled;
-    expect(quiesce).not.toHaveBeenCalled();
+    expect(done).toBe(true);
     expect(stderr).toHaveBeenCalledWith(expect.stringContaining('exits before its cleanup finished'));
   });
 

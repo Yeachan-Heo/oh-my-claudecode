@@ -31,6 +31,8 @@ const MINUTE_MS = 60_000;
 const REASON_MAX_LENGTH = 300;
 const OPEN_STATUSES: ReadonlySet<string> = new Set(['pending', 'blocked', 'in_progress']);
 const REMOTE_DISCONNECTED_MS = 10 * MINUTE_MS;
+/** Labels the held-branch text in a reason. */
+const HELD_PREFIX = 'branch held: ';
 
 /** A worker stopped on purpose by a sleep or a parked record is not dead, whatever its provider reports. */
 export function isWorkerDead(worker: SnapshotWorker): boolean {
@@ -39,7 +41,7 @@ export function isWorkerDead(worker: SnapshotWorker): boolean {
 }
 
 /** The worker's open tasks: owned by it, or unowned and listed in its assignedTasks. */
-function openTasks(worker: SnapshotWorker, tasks: SnapshotTasks): SnapshotTask[] {
+export function openTasks(worker: SnapshotWorker, tasks: SnapshotTasks): SnapshotTask[] {
   return tasks.items.filter(
     (task) =>
       OPEN_STATUSES.has(task.status) &&
@@ -117,10 +119,12 @@ function attentionFor(
   const providerState = worker.providerState;
 
   if (isWorkerDead(worker) && open.length > 0) {
+    // A held branch ends the reason: the leader removes its cause before the worker is recovered.
+    const held = textOrNull(worker.remoteLink?.held);
     return {
       worker: worker.name,
       kind: 'dead',
-      reason: 'the worker process has exited',
+      reason: held === null ? 'the worker process has exited' : `the worker process has exited; ${HELD_PREFIX}${held}`,
       since: unchangedSince,
       task_ids: open,
       key: `dead:${worker.name}:${open.join(',')}`,
@@ -196,7 +200,7 @@ function attentionFor(
     const minutes = Math.floor((now - Date.parse(link.since)) / MINUTE_MS);
     const held =
       link.state === 'ended' && link.held !== undefined
-        ? `the leader's worker branch does not take the worker's commits: ${link.held}; `
+        ? `${HELD_PREFIX}${link.held}; `
         : '';
     return {
       worker: worker.name,

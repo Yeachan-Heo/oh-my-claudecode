@@ -10,7 +10,7 @@ import { createInterface } from 'node:readline';
 import { execFileSync } from 'node:child_process';
 import { setTimeout as sleep } from 'node:timers/promises';
 import { currentStrictProcessStartIdentity } from '../../team-owner-epoch.ts';
-import { commandAt } from './team-command.mjs';
+import { inboxCommands } from './team-command.mjs';
 
 const SHUTDOWN_POLL_MS = 100;
 const SESSION_ID = 'fake-acp-team-session';
@@ -66,14 +66,7 @@ function update(sessionId, text) {
 }
 
 function lifecycleCommands(inboxPath) {
-  const lines = readFileSync(inboxPath, 'utf8').split('\n');
-  const commands = [];
-  for (let index = 0; index < lines.length; index++) {
-    if (!/\bteam api \S/.test(lines[index])) continue;
-    const command = commandAt(lines, index);
-    commands.push(command);
-    index += command.split('\n').length - 1;
-  }
+  const commands = inboxCommands(readFileSync(inboxPath, 'utf8').split('\n'));
   const claimCommand = commands.find(command => /\bteam api claim-task\b/.test(command));
   const completeCommand = commands.find(command => /\bteam api transition-task-status\b/.test(command) && command.includes('"to":"completed"'));
   if (!claimCommand || !completeCommand) throw new Error('inbox_lifecycle_commands_missing');

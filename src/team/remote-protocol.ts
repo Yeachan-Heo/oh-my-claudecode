@@ -82,10 +82,14 @@ export interface RemoteStart {
   resume_session_id?: string;
 }
 
-/** One entry of delivered.json: the sha256 of the file version the leader has, or null for a removed file. rejected names why the host refused it. */
+/**
+ * One entry of delivered.json: the sha256 of the file version the leader has, or null for a removed file. rejected names why the host refused it.
+ * host_refused marks a refusal the host made, which it announces again on a later connection when it skips the file; a leader's refusal lacks it.
+ */
 export interface DeliveredEntry {
   sha256: string | null;
   rejected?: string;
+  host_refused?: true;
 }
 
 const HOST_STATUS_FILES = new Set([

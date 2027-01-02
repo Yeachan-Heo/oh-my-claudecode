@@ -399,6 +399,7 @@ function isValidRecoveryResult(value: unknown): value is RecoverDeadWorkerV2Resu
     || (result.conversation_reason !== undefined && typeof result.conversation_reason !== 'string')) return false;
   if (result.missing_env_names !== undefined && (!isStringArray(result.missing_env_names)
     || !result.missing_env_names.every(name => WORKER_LAUNCH_ENV_NAME_PATTERN.test(name)))) return false;
+  if (result.unstored_verdicts !== undefined && !isStringArray(result.unstored_verdicts)) return false;
   if (result.outcome === 'recovered' || result.outcome === 'already_running') {
     if (result.committed !== true || (typeof result.oldPaneId !== 'string' && result.oldPaneId !== null)
       || typeof result.newPaneId !== 'string' || !result.newPaneId.trim()

@@ -243,6 +243,64 @@ describe.skipIf(!isWindows)('cli-detection native Windows integration', () => {
     expect(canonicalWindowsPath(result.path!)).toBe(canonicalWindowsPath(batch));
   });
 
+  it('probes an npm package bin through node and never starts its .cmd shim', () => {
+    const prefix = join(fixtureRoot!, 'npm-prefix');
+    const packageDir = join(prefix, 'node_modules', 'omc-npm-bin');
+    const launchLog = join(fixtureRoot!, 'shim-launch.txt');
+    mkdirSync(join(packageDir, 'bin'), { recursive: true });
+    writeFileSync(
+      join(packageDir, 'package.json'),
+      JSON.stringify({ name: 'omc-npm-bin', version: '1.0.0', bin: { 'omc-npm-bin': 'bin/omc-npm-bin.js' } }),
+      'utf8',
+    );
+    writeFileSync(
+      join(packageDir, 'bin', 'omc-npm-bin.js'),
+      [
+        "if (process.argv[2] !== '--version') process.exit(17);",
+        "process.stdout.write('omc-npm-bin 1.0.0\\n');",
+        '',
+      ].join('\n'),
+      'utf8',
+    );
+
+    // The shim as npm writes it beside node_modules. It logs its own start, so a probe that runs the shim leaves a trace.
+    const shim = join(prefix, 'omc-npm-bin.cmd');
+    writeFileSync(
+      shim,
+      [
+        '@ECHO off',
+        'GOTO start',
+        ':find_dp0',
+        'SET dp0=%~dp0',
+        'EXIT /b',
+        ':start',
+        'SETLOCAL',
+        'CALL :find_dp0',
+        '',
+        '>>"%OMC_CLI_DETECTION_EXPECTED_LAUNCH%" echo shim-started',
+        'IF EXIST "%dp0%\\node.exe" (',
+        '  SET "_prog=%dp0%\\node.exe"',
+        ') ELSE (',
+        '  SET "_prog=node"',
+        '  SET PATHEXT=%PATHEXT:;.JS;=;%',
+        ')',
+        '',
+        'endLocal & goto #_undefined_# 2>NUL || title %COMSPEC% & "%_prog%"  "%dp0%\\node_modules\\omc-npm-bin\\bin\\omc-npm-bin.js" %*',
+        '',
+      ].join('\r\n'),
+      'utf8',
+    );
+    process.env.OMC_CLI_DETECTION_EXPECTED_LAUNCH = launchLog;
+    process.env.PATH = `${prefix}${delimiter}${originalPath ?? ''}`;
+
+    const result = probeCli('omc-npm-bin');
+
+    // The version comes from the bin script, and the shim never starts, so the probe ran node on the script directly.
+    expect(result).toMatchObject({ found: true, version: 'omc-npm-bin 1.0.0' });
+    expect(canonicalWindowsPath(result.path!)).toBe(canonicalWindowsPath(shim));
+    expect(existsSync(launchLog)).toBe(false);
+  });
+
   it('does not execute unsafe candidate names or create an injection sentinel', () => {
     const unsafeNames = ['unsafe%provider', 'unsafe!provider', 'unsafe^provider', 'unsafe&provider', 'unsafe|provider', 'unsafe<provider', 'unsafe>provider', 'unsafe(provider)', 'unsafe"provider', 'unsafe\nprovider'];
 

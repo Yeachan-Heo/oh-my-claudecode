@@ -407,7 +407,7 @@ describe('teamCommand role-only shorthand', () => {
     expect(stderr).toContain("Run `claude` once in the repository's main folder");
     expect(stderr).toContain('choose "Yes, I trust this folder"');
     expect(stderr).toContain("run `claude` once in that submodule's folder");
-    expect(stderr).toContain('then run omc team again');
+    expect(stderr).toContain('run omc team shutdown fix-the-bug --force, which stops every worker of this start and removes the team\'s tasks. Then run omc team.');
     expect(process.exitCode).toBe(1);
   });
 
@@ -428,7 +428,7 @@ describe('teamCommand role-only shorthand', () => {
     expect(stderr).toContain(`The worker folder is ${workerFolder}.`);
     expect(stderr).toContain('Run `codex` once in the project folder');
     expect(stderr).toContain('git worktree list');
-    expect(stderr).toContain('then run omc team again');
+    expect(stderr).toContain('run omc team shutdown fix-the-bug --force, which stops every worker of this start and removes the team\'s tasks. Then run omc team.');
     expect(stderr).not.toContain('Claude Code');
     expect(process.exitCode).toBe(1);
   });
@@ -484,6 +484,7 @@ describe('teamCommand role-only shorthand', () => {
     const withHint = JSON.parse(String(logSpy.mock.calls.at(-1)?.[0]));
     expect(withHint.hints).toEqual([
       expect.stringContaining(`The worker folder is ${workerFolder}. Run \`codex\` once in the project folder`),
+      expect.stringContaining('run omc team shutdown fix-the-bug --force, which stops every worker of this start and removes the team\'s tasks. Then run omc team.'),
     ]);
     expect(process.exitCode).toBe(1);
 
@@ -815,7 +816,7 @@ describe('teamCommand role-only shorthand', () => {
         code: 'grok_not_signed_in',
         hint: notSignedInHint,
         otherHint: modelUnavailableHint,
-        actions: ['`grok login`', 'XAI_API_KEY', 'then run omc team again'],
+        actions: ['`grok login`', 'XAI_API_KEY', 'omc team shutdown ', '--force, which stops every worker of this start and removes the team\'s tasks. Then run omc team.'],
       },
       {
         code: 'grok_model_unavailable',
@@ -1014,11 +1015,12 @@ describe('startupFailureHints', () => {
     const { startupFailureHints } = await import('../team.js');
 
     const hints = startupFailureHints(
+      'api',
       [{ worker: 'worker-1', reason: 'worker_startup_not_ready:claude_directory_consent_required' }],
       [{ name: 'worker-1', remote: { host: 'build', workspace: '/srv/app' } }],
     );
 
-    expect(hints).toHaveLength(1);
+    expect(hints).toHaveLength(2);
     expect(hints[0]).toContain('On build, run `claude` once in /srv/app');
     expect(hints[0]).not.toContain('main folder');
   });
@@ -1027,23 +1029,25 @@ describe('startupFailureHints', () => {
     const { startupFailureHints } = await import('../team.js');
 
     const hints = startupFailureHints(
+      'api',
       [{ worker: 'worker-1', reason: 'worker_startup_not_ready:codex_workspace_untrusted' }],
       [{ name: 'worker-1', remote: { host: 'build', workspace: '/srv/app' } }],
     );
 
-    expect(hints).toHaveLength(1);
-    expect(hints[0]).toContain('On build, run `codex` once in /srv/app');
+    expect(hints).toHaveLength(2);
+    expect(hints[0]).toContain('On build, run `codex` once in /srv/app, choose to trust it, exit Codex.');
   });
 
   it('keeps the local trust hint for a local worker and names no host', async () => {
     const { startupFailureHints } = await import('../team.js');
 
     const hints = startupFailureHints(
+      'api',
       [{ worker: 'worker-1', reason: 'worker_startup_not_ready:claude_directory_consent_required' }],
       [{ name: 'worker-1', working_dir: '/fake/workspace/worker-1' }],
     );
 
-    expect(hints).toHaveLength(1);
+    expect(hints).toHaveLength(2);
     expect(hints[0]).toContain('The worker folder is /fake/workspace/worker-1.');
     expect(hints[0]).toContain('main folder');
     expect(hints[0]).not.toContain('On ');
@@ -1053,6 +1057,7 @@ describe('startupFailureHints', () => {
     const { startupFailureHints } = await import('../team.js');
 
     const hints = startupFailureHints(
+      'api',
       [
         { worker: 'worker-1', reason: 'worker_startup_not_ready:claude_directory_consent_required' },
         { worker: 'worker-2', reason: 'worker_startup_not_ready:claude_directory_consent_required' },
@@ -1063,7 +1068,7 @@ describe('startupFailureHints', () => {
       ],
     );
 
-    expect(hints).toHaveLength(1);
+    expect(hints).toHaveLength(2);
   });
 
   it('names the worker folder, and for Claude the workspace root, instead of the main folder when the team has workspace copies', async () => {
@@ -1072,22 +1077,24 @@ describe('startupFailureHints', () => {
     const trustFolder = 'Worker folder: /fake/workspace/api/worker-1. `git worktree list` does not show it. ';
 
     const claude = startupFailureHints(
+      'api',
       [{ worker: 'worker-1', reason: 'worker_startup_not_ready:claude_directory_consent_required' }],
       workers,
       '/fake/workspace',
     );
-    expect(claude).toHaveLength(1);
+    expect(claude).toHaveLength(2);
     expect(claude[0]).toContain(`${trustFolder}Run \`claude\` once in /fake/workspace, which holds the worker folders of every team here, `);
     expect(claude[0]).toContain('choose "Yes, I trust this folder", exit Claude Code');
     expect(claude[0]).not.toContain('main folder');
 
     const codex = startupFailureHints(
+      'api',
       [{ worker: 'worker-1', reason: 'worker_startup_not_ready:codex_workspace_untrusted' }],
       workers,
       '/fake/workspace',
     );
-    expect(codex).toHaveLength(1);
-    expect(codex[0]).toContain(`${trustFolder}Run \`codex\` once in this folder, choose to trust it, exit Codex, then run omc team again.`);
+    expect(codex).toHaveLength(2);
+    expect(codex[0]).toContain(`${trustFolder}Run \`codex\` once in this folder, choose to trust it, exit Codex. A worker without an account uses ~/.codex as CODEX_HOME, unless your login shell sets CODEX_HOME or OMC_TEAM_WORKER_ENV_PASSTHROUGH names it.`);
     expect(codex[0]).not.toContain('which holds the worker folders');
     expect(codex[0]).not.toContain('project folder');
   });
@@ -1103,18 +1110,58 @@ describe('startupFailureHints', () => {
       { worker: 'worker-2', reason: 'worker_startup_not_ready:codex_workspace_untrusted' },
     ];
 
-    const withRoot = startupFailureHints(failures, workers, '/fake/workspace');
+    const withRoot = startupFailureHints('api', failures, workers, '/fake/workspace');
     expect(withRoot).toEqual([
       expect.stringContaining(
         'Worker folders: /fake/workspace/api/worker-1, /fake/workspace/api/worker-2. `git worktree list` does not show them. '
-        + 'Run `codex` once in each of these folders, choose to trust it, exit Codex, then run omc team again.',
+        + 'Run `codex` once in each of these folders, choose to trust it, exit Codex. A worker without an account uses ~/.codex as CODEX_HOME, unless your login shell sets CODEX_HOME or OMC_TEAM_WORKER_ENV_PASSTHROUGH names it.',
       ),
+      expect.stringContaining('omc team shutdown api --force'),
     ]);
 
-    const withoutRoot = startupFailureHints(failures, workers);
+    const withoutRoot = startupFailureHints('api', failures, workers);
     expect(withoutRoot).toEqual([
       expect.stringContaining('The worker folders are /fake/workspace/api/worker-1, /fake/workspace/api/worker-2. Run `codex` once in the project folder'),
+      expect.stringContaining('omc team shutdown api --force'),
     ]);
+  });
+
+  it('names the CODEX_HOME of a Codex worker\'s account in the run that answers its trust question', async () => {
+    const { startupFailureHints } = await import('../team.js');
+    const failure = [{ worker: 'worker-1', reason: 'worker_startup_not_ready:codex_workspace_untrusted' }];
+
+    const account = startupFailureHints('api', failure, [
+      { name: 'worker-1', working_dir: '/fake/workspace/worker-1', cli_home: { dir: '/fake/codex-2' } },
+    ]);
+    expect(account[0]).toContain('Run `codex` once in the project folder (with worktrees on, also in the worker worktree listed by `git worktree list`) with CODEX_HOME=/fake/codex-2 set, choose to trust it, exit Codex.');
+    expect(account[0]).not.toContain('without an account');
+
+    const mixed = startupFailureHints('api', [
+      ...failure,
+      { worker: 'worker-2', reason: 'worker_startup_not_ready:codex_workspace_untrusted' },
+    ], [
+      { name: 'worker-1', working_dir: '/fake/workspace/worker-1', cli_home: { dir: '/fake/codex-2' } },
+      { name: 'worker-2', working_dir: '/fake/workspace/worker-2' },
+    ]);
+    expect(mixed[0]).toContain('with CODEX_HOME=/fake/codex-2 set, choose to trust it, exit Codex. A worker without an account uses ~/.codex as CODEX_HOME, unless your login shell sets CODEX_HOME or OMC_TEAM_WORKER_ENV_PASSTHROUGH names it.');
+  });
+
+  it('ends the trust hints with the shutdown that removes the team\'s tasks, and gives no shutdown when no trust question failed', async () => {
+    const { startupFailureHints } = await import('../team.js');
+    const workers = [
+      { name: 'worker-1', working_dir: '/fake/workspace/worker-1' },
+      { name: 'worker-2', working_dir: '/fake/workspace/worker-2' },
+    ];
+
+    const hints = startupFailureHints('api', [
+      { worker: 'worker-1', reason: 'worker_startup_not_ready:claude_directory_consent_required' },
+      { worker: 'worker-2', reason: 'worker_startup_not_ready:codex_workspace_untrusted' },
+    ], workers);
+    expect(hints).toHaveLength(3);
+    expect(hints.at(-1)).toBe('Once each answer above is given, run omc team shutdown api --force, which stops every worker of this start and removes the team\'s tasks. Then run omc team.');
+    expect(hints.slice(0, -1).some((hint) => hint.includes('--force'))).toBe(false);
+
+    expect(startupFailureHints('api', [{ worker: 'worker-1', reason: 'worker_startup_not_ready:grok_not_signed_in' }], workers)).toEqual([]);
   });
 
   it('trusts the marker folder when every worker folder is inside it, and the team folder otherwise', async () => {
