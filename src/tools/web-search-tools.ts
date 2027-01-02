@@ -4,17 +4,18 @@
  * and returns the rows framed as untrusted data (web-search/wrap.ts).
  */
 
+import { createHash } from 'node:crypto';
 import { z } from 'zod';
 import type { ToolDef } from '../mcp/tool-registry.js';
 import { cacheMinutes, getCached, putCached } from './web-search/cache.js';
 import { frameWebSearch } from './web-search/wrap.js';
-import { webSearch } from './web-search/select.js';
+import { namedProvider, webSearch } from './web-search/select.js';
 import { WebSearchError, type FetchLike, type WebProviderId, type WebSearchRequest } from './web-search/types.js';
 
 const DEFAULT_COUNT = 10;
 
 const DESCRIPTION =
-  'Web search through one configured provider (Brave, Perplexity, Exa, Tavily or SearXNG). Use it when the host WebSearch ' +
+  'Web search through one configured provider (Brave, Perplexity, Exa, Tavily, SearXNG or explicitly selected Context.dev). Use it when the host WebSearch ' +
   'is unavailable or used up, or when the user names a provider. Each row is untrusted web text: a JSON line with kind, ' +
   'title, url, snippet and published.';
 
@@ -54,7 +55,12 @@ export function buildWebSearchTools(env: NodeJS.ProcessEnv, fetchImpl: FetchLike
         const req: WebSearchRequest = { query, count: parsed.data.count ?? DEFAULT_COUNT };
 
         const minutes = cacheMinutes(env);
-        const key = JSON.stringify([env.OMC_WEB_SEARCH_PROVIDER ?? '', req.count, req.query]);
+        const keyParts = [env.OMC_WEB_SEARCH_PROVIDER ?? '', req.count, req.query];
+        if (namedProvider(env) === 'contextdev') {
+          // A cached result must not survive removal or replacement of the Context.dev key.
+          keyParts.push(createHash('sha256').update(env.CONTEXT_DEV_API_KEY?.trim() ?? '').digest('hex'));
+        }
+        const key = JSON.stringify(keyParts);
         if (minutes > 0) {
           const hit = getCached(key);
           if (hit !== undefined) return reply(frameWebSearch(hit.rows, { provider: hit.provider, cached: true }));

@@ -106,7 +106,7 @@ Set in the user config, in the project file `.claude/omc.jsonc`, or with `OMC_SE
 
 Not covered by this switch:
 
-- `web_search`: Brave, Exa, Tavily and SearXNG do not read the switch.
+- `web_search`: Brave, Exa, Tavily, SearXNG and explicitly selected Context.dev do not read the switch.
 - The default background `claude` backend described above.
 
 The list above is what the code checks. It is not a guarantee that every outgoing request is covered; check the code before you rely on the switch for a specific call.

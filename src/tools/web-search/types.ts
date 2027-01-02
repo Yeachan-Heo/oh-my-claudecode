@@ -17,7 +17,7 @@ export interface WebRow {
   status?: number;
 }
 
-export type WebProviderId = 'brave' | 'perplexity' | 'exa' | 'tavily' | 'searxng';
+export type WebProviderId = 'brave' | 'perplexity' | 'exa' | 'tavily' | 'searxng' | 'contextdev';
 
 export type WebEnv = NodeJS.ProcessEnv;
 
