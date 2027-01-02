@@ -13,7 +13,7 @@
  * worker changes.
  */
 
-import { existsSync, lstatSync, realpathSync, readFileSync, readdirSync, readlinkSync, rmdirSync, rmSync, statSync, symlinkSync, unlinkSync, writeFileSync } from 'node:fs';
+import { existsSync, lstatSync, realpathSync, readFileSync, readdirSync, readlinkSync, renameSync, rmdirSync, rmSync, statSync, symlinkSync, unlinkSync, writeFileSync } from 'node:fs';
 import { basename, dirname, isAbsolute, join, relative, resolve, sep } from 'node:path';
 import { execFileSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
@@ -369,6 +369,21 @@ function isWorktreeDirtyExcept(wtPath: string, ignoredRootPaths: string[] = []):
   }
 }
 
+/**
+ * Whether git holds the worktree's root AGENTS.md exactly as committed, with no modified, untracked or ignored copy. An install
+ * writes text that differs from the committed file, so git reports it; a file git reports as unchanged holds no unsaved work.
+ */
+function rootAgentsUnchangedInGit(wtPath: string): boolean {
+  // A folder without its own .git is not a worktree: git would read the repository it sits in.
+  if (!existsSync(join(wtPath, '.git'))) return false;
+  try {
+    // --no-optional-locks: the check reads the status and does not rewrite the index.
+    return execFileSync('git', ['--no-optional-locks', 'status', '--porcelain', '--ignored', '--', 'AGENTS.md'], { cwd: wtPath, encoding: 'utf-8', stdio: 'pipe', windowsHide: true }).trim() === '';
+  } catch {
+    return false;
+  }
+}
+
 /** Get worktree metadata path. */
 function getMetadataPath(repoRoot: string, teamName: string): string {
   return join(teamOmcRoot(repoRoot), 'state', 'team', sanitizeName(teamName), 'worktrees.json');
@@ -445,8 +460,10 @@ function resolvesInside(path: string, base: string): boolean {
  * Install the generated worker overlay into the root of a native worker worktree.
  * Existing root AGENTS.md content is backed up under leader-owned state so cleanup
  * can safely restore it. Reinstalling preserves the first original backup instead
- * of treating an older managed overlay as user content. The file holds the overlay
- * followed by the original, so the worker still gets the repository rules.
+ * of treating an older managed overlay as user content. A copy left by an earlier
+ * worktree, whose root AGENTS.md git holds unchanged, blocks nothing: it is set aside
+ * under a new name and the install starts from the file in this worktree. The file
+ * holds the overlay followed by the original, so the worker still gets the repository rules.
  */
 export function installWorktreeRootAgents(
   teamName: string,
@@ -466,7 +483,11 @@ export function installWorktreeRootAgents(
   validateResolvedPath(backupPath, omcRoot);
   ensureDirWithMode(getWorkerStateDir(repoRoot, teamName, workerName));
 
-  const previous = readRootAgentsBackup(repoRoot, teamName, workerName);
+  const copy = readRootAgentsBackup(repoRoot, teamName, workerName);
+  // A copy with no unsaved change in its root AGENTS.md describes an earlier worktree: an earlier team's folder that went away,
+  // or an install stopped before the file was written. It is kept aside, never deleted, and the install starts from the file here.
+  const orphaned = copy !== null && rootAgentsUnchangedInGit(worktreePath);
+  const previous = orphaned ? null : copy;
   // A link is judged by its own target before validateResolvedPath and any read, which both follow it. A link moved off the
   // target saved at install is a change, even when the new target is missing; without a backup, a link must stay in the worktree.
   const linkTarget = lstatSync(agentsPath, { throwIfNoEntry: false })?.isSymbolicLink()
@@ -499,6 +520,11 @@ export function installWorktreeRootAgents(
       installedContent: composed,
       installedAt: new Date().toISOString(),
     };
+  if (orphaned) {
+    const keptPath = `${backupPath}.orphan-${Date.now()}`;
+    renameSync(backupPath, keptPath);
+    process.stderr.write(`[omc] warning: kept the root AGENTS backup of an earlier worktree at ${keptPath}\n`);
+  }
   atomicWriteJson(backupPath, backup);
   // Never write through a symlinked AGENTS.md (e.g. one pointing at the user's CLAUDE.md):
   // drop the link first so the composed file is written to the worktree file itself.
