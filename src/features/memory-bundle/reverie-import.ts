@@ -24,16 +24,17 @@
  * A new page takes the owner's origin with `asOwner` only when the preview listed its text (`shown`), and the origin of a page is kept by
  * every later import. With `approve`, the pages written with the sums in `shown` are approved in one write of the approvals file, after the
  * states are set, and only those whose state is the one the database gives. Without `approve` a page gets no new approval; a page approved before
- * keeps it when a link write changes its bytes (see the links below).
+ * keeps it when the run changes only its states or links (see the end of this comment).
  *
  * The links of the database (memory edges and legacy fact links) are relations of their source page, with the source `reverie` and no
  * quote, since the database has none. They are written after every page of the run, and only on pages this run keeps in sync or that left the database. A
  * link is kept only while the database holds it: a link that is gone is removed, and a relation with any other source is never touched.
  * A kind that is not a relation name (for example one with a space, or RELATED_TO) is not linked; it stays in `imported_from.edges` and
  * is counted in `links.notLinked.unknownKind`. An entry that left the database loses the links of the database; its other links stay.
- * Relations are library fields, so they do not change the digest of the imported text. A page approved as it stands before its links are
- * written keeps the approval: the approval names the bytes, so it is given to the bytes the link write leaves. A page changed by hand is not
- * linked, and a page that was not approved gets no approval from a link.
+ * Relations are library fields, so they do not change the digest of the imported text. A page approved before the run keeps its approval
+ * when the run changes its states or links and nothing else: the approval names the bytes, so it is given to the bytes the run leaves.
+ * That needs the page to be active, its imported text to be the one it had, and the approval to still name the bytes it had before the run,
+ * so an approval revoked during the run does not come back. A page changed by hand is not linked, and gets no approval from a link.
  */
 import { createHash } from 'node:crypto';
 import { existsSync, mkdirSync, readFileSync } from 'node:fs';
@@ -68,7 +69,7 @@ import {
   writePageUnsafe,
 } from '../../hooks/wiki/storage.js';
 import type { WikiImportedFrom, WikiPage, WikiPageFrontmatter, WikiRelation } from '../../hooks/wiki/types.js';
-import { approveGlobalEntries, type EntryApproval, isGlobalApproved } from '../memory/approvals.js';
+import { approveGlobalEntries, approvedHashesUnder, type EntryApproval, GLOBAL_STORAGE_KEY } from '../memory/approvals.js';
 import { globalWikiOf } from '../memory/global.js';
 import { listProjects } from '../memory/projects.js';
 import { memoryWriteRefusal } from '../memory/write-gate.js';
@@ -196,8 +197,10 @@ export interface ReverieImportReport {
   failures: Array<{ id: string; action: string; reason: string }>;
   /** The pages this run writes with the sha256 of each: what the preview shows for --approve. A sum marked `held` is not approved by this run. */
   sums: ReverieSum[];
-  /** Pages this run approved: the pages written with the sums in `shown`, and the approvals moved to the bytes a link write gave a page. */
+  /** Pages this run approved with --approve: the pages written with the sums in `shown`. */
   approved: number;
+  /** Approvals of active pages given to the bytes this run left: the run changed their states or links, not their imported text. */
+  approvalsKept: number;
   /** True when this run updates a page or sets a state, or finishes an interrupted state change: each of those needs OMC_WIKI_HISTORY=1. */
   historyRequired: boolean;
   /** The links of the database and what became of each. `source` equals `linked` plus every count in `notLinked`. */
@@ -1200,6 +1203,67 @@ function approveWritten(
   return approvals.length;
 }
 
+/** A page of the plan that is approved before the run: the sha256 its approval names, and the digest of its imported text. */
+interface ApprovedBefore {
+  filename: string;
+  sha256: string;
+  digest: string;
+}
+
+/** The sha256 of a page file as it stands, or null when the library has no such file. */
+function fileSha256(root: GlobalWiki, filename: string): string | null {
+  const path = join(getWikiDir(root), filename);
+  return existsSync(path) ? sha256Of(readFileSync(path)) : null;
+}
+
+/**
+ * The pages of the plan that are approved as they stand now. The run reads them before it writes anything: a state or a link write changes
+ * the bytes of a page, and the approval names the bytes. Read only.
+ */
+function approvedBeforeOf(root: GlobalWiki, plan: Plan): ApprovedBefore[] {
+  const approved = approvedHashesUnder(GLOBAL_STORAGE_KEY);
+  const files = new Set(plan.items.flatMap((item) => (item.file === null ? [] : [item.file])));
+  const pages: ApprovedBefore[] = [];
+  for (const filename of files) {
+    if (!approved.has(filename)) continue;
+    const sha256 = fileSha256(root, filename);
+    const page = sha256 === null ? null : readPage(root, filename);
+    if (sha256 !== null && page !== null && approved.get(filename) === sha256) {
+      pages.push({ filename, sha256, digest: ownDigest(page) });
+    }
+  }
+  return pages;
+}
+
+/**
+ * Gives each page approved before the run the approval of the bytes it has now, when the run changed only its states or links. The page must
+ * still be active, its imported text must be the one it had, and its approval must still name the bytes it had before the run: an approval
+ * revoked during the run does not come back. Returns how many approvals were given to new bytes. A refused write is listed as a failure.
+ */
+function keepApprovals(
+  root: GlobalWiki,
+  before: ApprovedBefore[],
+  failures: Array<{ id: string; action: string; reason: string }>,
+): number {
+  const approved = approvedHashesUnder(GLOBAL_STORAGE_KEY);
+  const moved: EntryApproval[] = [];
+  for (const page of before) {
+    if (approved.get(page.filename) !== page.sha256) continue;
+    const fresh = readPage(root, page.filename);
+    if (fresh === null || !isActivePage(fresh) || ownDigest(fresh) !== page.digest) continue;
+    const sha256 = fileSha256(root, page.filename);
+    if (sha256 !== null && sha256 !== page.sha256) moved.push({ entryId: page.filename, sha256 });
+  }
+  if (moved.length === 0) return 0;
+  try {
+    approveGlobalEntries(moved);
+  } catch (error) {
+    failures.push({ id: '-', action: 'approve', reason: errorMessage(error) });
+    return 0;
+  }
+  return moved.length;
+}
+
 /** One link of the database as the rows give it: the two ids and the kind the database gives it. */
 interface LinkRow {
   from: string;
@@ -1315,14 +1379,9 @@ interface LinkWrites {
   created: number;
   removed: number;
   failed: number;
-  /** Pages whose approval moved to the bytes a link write gave them. */
-  approved: number;
 }
 
-/**
- * Sets one page's links. A page that cannot take them counts its links as failed, and the run goes on. A page approved as it stood before
- * the write is added to `moving`: its approval is given to the bytes the write leaves.
- */
+/** Sets one page's links. A page that cannot take them counts its links as failed, and the run goes on. */
 function linkFile(
   root: GlobalWiki,
   file: string,
@@ -1330,7 +1389,6 @@ function linkFile(
   apply: boolean,
   writes: LinkWrites,
   failures: Array<{ id: string; action: string; reason: string }>,
-  moving: string[],
 ): void {
   const total = wish.wanted.size;
   try {
@@ -1340,12 +1398,10 @@ function linkFile(
     if (unreadable !== undefined) throw new Error(unreadable);
     const merged = mergeLinks(page?.frontmatter.relations ?? [], wish);
     if (apply && page !== null && (merged.added > 0 || merged.removed > 0)) {
-      const approved = isGlobalApproved(file, sha256Of(readFileSync(join(getWikiDir(root), file))));
       const frontmatter: WikiPageFrontmatter = { ...page.frontmatter };
       if (merged.relations.length > 0) frontmatter.relations = merged.relations;
       else delete frontmatter.relations;
       writePageUnsafe(root, { ...page, frontmatter }, { op: 'import' });
-      if (approved) moving.push(file);
     }
     writes.linked += total;
     writes.created += merged.added;
@@ -1353,24 +1409,6 @@ function linkFile(
   } catch (error) {
     writes.failed += total;
     if (apply) failures.push({ id: file, action: 'link', reason: errorMessage(error) });
-  }
-}
-
-/**
- * Gives each page its approval back for the bytes it has now. The page was approved as it stood before its links were written, and only
- * its links changed since. A page that cannot be approved is listed as a failure.
- */
-function moveApprovals(
-  root: GlobalWiki,
-  files: string[],
-  writes: LinkWrites,
-  failures: Array<{ id: string; action: string; reason: string }>,
-): void {
-  try {
-    approveGlobalEntries(files.map((entryId) => ({ entryId, sha256: sha256Of(readFileSync(join(getWikiDir(root), entryId))) })));
-    writes.approved += files.length;
-  } catch (error) {
-    failures.push({ id: '-', action: 'approve', reason: errorMessage(error) });
   }
 }
 
@@ -1384,14 +1422,12 @@ function syncLinks(
   apply: boolean,
   failures: Array<{ id: string; action: string; reason: string }>,
 ): LinkWrites {
-  const writes: LinkWrites = { linked: 0, created: 0, removed: 0, failed: 0, approved: 0 };
+  const writes: LinkWrites = { linked: 0, created: 0, removed: 0, failed: 0 };
   const entries = [...pages];
   for (let start = 0; start < entries.length; start += REVERIE_IMPORT_BATCH_ITEMS) {
     const batch = entries.slice(start, start + REVERIE_IMPORT_BATCH_ITEMS);
     const each = (): void => {
-      const moving: string[] = [];
-      for (const [file, wish] of batch) linkFile(root, file, wish, apply, writes, failures, moving);
-      if (moving.length > 0) moveApprovals(root, moving, writes, failures);
+      for (const [file, wish] of batch) linkFile(root, file, wish, apply, writes, failures);
     };
     if (apply) withWikiLock(root, each);
     else each();
@@ -1471,6 +1507,7 @@ export async function importReverieDb(options: ReverieImportOptions): Promise<Re
     failures: [],
     sums: sumsOf(preview, presence),
     approved: 0,
+    approvalsKept: 0,
     historyRequired: needsHistory(preview) || store.data.pending !== null,
     links: linkReportOf(linkPlan, syncLinks(root, linkPlan.pages, false, [])),
   };
@@ -1493,20 +1530,22 @@ export async function importReverieDb(options: ReverieImportOptions): Promise<Re
     const blocked: Array<{ from: string; reason: string }> = [];
     let applied = 0;
     let completed = false;
+    // Read before the first write: the approval of a page names its bytes, and the states and links below change them.
+    const approvedBefore = approvedBeforeOf(root, executed);
     try {
       writePages(root, executed, store, counts, options.batchItems ?? REVERIE_IMPORT_BATCH_ITEMS, options.afterBatch, failures);
       applied = applyStates(root, executed, store, blocked, failures);
-      // The links come after every page and state of the run, and before the approval: the approval names the file as it stands.
+      // The links come after every page and state of the run.
       const writtenLinks = planLinks(snapshot, mapping, executed.items);
       const linkWrites = syncLinks(root, writtenLinks.pages, true, failures);
-      report.approved += linkWrites.approved;
       report.links = linkReportOf(writtenLinks, linkWrites);
       completed = true;
     } finally {
-      // Approved last, and also when the run stops: a replacement writes the back link into the replacing page, so the sum is taken after
-      // the states are set. Only a page whose state the plan after the run holds as the database gives is approved.
+      // Settled last, and also when the run stops: a replacement writes the back link into the replacing page, so the approvals are given to
+      // the bytes the states and links leave. Only a page whose state the plan after the run holds as the database gives is approved.
       // An error here must not hide the error that stops the run. A plan that cannot be read approves nothing.
       try {
+        report.approvalsKept = keepApprovals(root, approvedBefore, failures);
         final = planNow();
         const approvable = approvableFilesOf(final, presence);
         report.approved += options.approve === true

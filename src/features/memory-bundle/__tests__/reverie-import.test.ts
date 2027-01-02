@@ -29,7 +29,7 @@ import { RECEIPTS_DIR, readReceipt, runWikiLifecycle, type WikiLifecycleInput } 
 import { linkPage } from '../../../hooks/wiki/relations.js';
 import { globalIndexPath, searchGlobalLibrary } from '../../../hooks/wiki/memory-index.js';
 import { WIKI_SCHEMA_VERSION, type WikiPage } from '../../../hooks/wiki/types.js';
-import { approvedHashesUnder, GLOBAL_STORAGE_KEY, isGlobalApproved } from '../../memory/approvals.js';
+import { approvedHashesUnder, GLOBAL_STORAGE_KEY, isGlobalApproved, revokeGlobalApproval } from '../../memory/approvals.js';
 import { globalWikiOf } from '../../memory/global.js';
 import {
   type ReverieEntity,
@@ -1344,6 +1344,130 @@ function shaOfLibraryFile(filename: string): string {
   return createHash('sha256').update(readFileSync(join(getWikiDir(libraryRoot()), filename))).digest('hex');
 }
 
+/** Imports the source and approves its pages, as the preview of the source shows them. */
+async function approveAll(source: ReverieSnapshot): Promise<void> {
+  const preview = await run(source);
+  await run(source, { apply: true, approve: true, shown: preview.sums });
+}
+
+describe('omc memory import --from reverie: approvals through a replacement', () => {
+  beforeEach(() => {
+    process.env.OMC_WIKI_HISTORY = '1';
+  });
+
+  /** Fact a1 is replaced by x1: the source holds both, and a1 names x1 as the fact that replaces it. */
+  function replacing(): ReverieSnapshot {
+    return snapshot([a1To('x1'), x1()], [{ from: 'a1', to: 'x1' }]);
+  }
+
+  it('without --approve, the page replaced to keeps its approval for the bytes the replacement leaves', async () => {
+    await approveAll(snapshot([a1(), x1()]));
+    const target = pageById('x1').filename;
+    const before = shaOfLibraryFile(target);
+    expect(approvedHashesUnder(GLOBAL_STORAGE_KEY).get(target)).toBe(before);
+
+    const report = await run(replacing(), { apply: true });
+
+    expect(supersedesOf('x1')).toEqual([pageById('a1').filename]);
+    expect(shaOfLibraryFile(target)).not.toBe(before);
+    expect(isGlobalApproved(target, shaOfLibraryFile(target))).toBe(true);
+    // The replaced page is no longer active, so its approval is not given on: the one it had names bytes it no longer has.
+    const replacedFile = pageById('a1').filename;
+    expect(isGlobalApproved(replacedFile, shaOfLibraryFile(replacedFile))).toBe(false);
+    expect(report.approvalsKept).toBe(1);
+    expect(report.approved).toBe(0);
+    expect(report.failures).toEqual([]);
+  });
+
+  it('with --approve, the page replaced to keeps its approval, and only the page approved as shown counts as approved', async () => {
+    await approveAll(snapshot([a1(), x1()]));
+    const target = pageById('x1').filename;
+    const source = snapshot([a1To('x1'), x1(), a2()], [{ from: 'a1', to: 'x1' }]);
+    const preview = await run(source);
+
+    const report = await run(source, { apply: true, approve: true, shown: preview.sums });
+
+    expect(supersedesOf('x1')).toEqual([pageById('a1').filename]);
+    expect(isGlobalApproved(target, shaOfLibraryFile(target))).toBe(true);
+    expect(isGlobalApproved(pageById('a2').filename, shaOfLibraryFile(pageById('a2').filename))).toBe(true);
+    expect(report.approved).toBe(1);
+    expect(report.approvalsKept).toBe(1);
+    expect(report.failures).toEqual([]);
+  });
+
+  it('undoing the replacement gives the approval back to the page it replaced to, for the bytes the undo leaves', async () => {
+    await approveAll(snapshot([a1(), x1()]));
+    const target = pageById('x1').filename;
+    await run(replacing(), { apply: true });
+    const replaced = shaOfLibraryFile(target);
+
+    const report = await run(snapshot([a1(), x1()]), { apply: true });
+
+    expect(actionOf(report, 'a1')).toBe('restore');
+    expect(supersedesOf('x1')).toEqual([]);
+    expect(shaOfLibraryFile(target)).not.toBe(replaced);
+    expect(isGlobalApproved(target, shaOfLibraryFile(target))).toBe(true);
+    expect(report.approvalsKept).toBe(1);
+    expect(report.failures).toEqual([]);
+  });
+
+  it('an approval revoked before the replacement does not come back', async () => {
+    await approveAll(snapshot([a1(), x1()]));
+    const target = pageById('x1').filename;
+    expect(revokeGlobalApproval(target)).toBe(true);
+
+    const report = await run(replacing(), { apply: true });
+
+    expect(supersedesOf('x1')).toEqual([pageById('a1').filename]);
+    expect(approvedHashesUnder(GLOBAL_STORAGE_KEY).has(target)).toBe(false);
+    expect(report.approvalsKept).toBe(0);
+  });
+
+  it('an approval revoked while the run writes does not come back with the replacement', async () => {
+    await approveAll(snapshot([a1(), x1()]));
+    const target = pageById('x1').filename;
+    const source = snapshot([a1To('x1'), x1(), a2()], [{ from: 'a1', to: 'x1' }]);
+
+    const report = await run(source, {
+      apply: true,
+      // The page batch is written before the states are set, so the approval is revoked between the two.
+      afterBatch: () => {
+        revokeGlobalApproval(target);
+      },
+    });
+
+    expect(supersedesOf('x1')).toEqual([pageById('a1').filename]);
+    expect(approvedHashesUnder(GLOBAL_STORAGE_KEY).has(target)).toBe(false);
+    expect(report.approvalsKept).toBe(0);
+    expect(report.failures).toEqual([]);
+  });
+
+  it('a page whose imported text this run changes gets no approval from the replacement', async () => {
+    await approveAll(snapshot([a1(), x1()]));
+    const target = pageById('x1').filename;
+    const revised = snapshot([a1To('x1'), x1('Target rule revised')], [{ from: 'a1', to: 'x1' }]);
+
+    const report = await run(revised, { apply: true });
+
+    expect(actionOf(report, 'x1')).toBe('update');
+    expect(supersedesOf('x1')).toEqual([pageById('a1').filename]);
+    expect(isGlobalApproved(target, shaOfLibraryFile(target))).toBe(false);
+    expect(report.approvalsKept).toBe(0);
+  });
+
+  it('a page changed by hand after its approval gets no approval from the replacement', async () => {
+    await approveAll(snapshot([a1(), x1()]));
+    const target = pageById('x1').filename;
+    const path = join(getWikiDir(libraryRoot()), target);
+    writeFileSync(path, readFileSync(path, 'utf8').replace('Target rule text', 'Hand edited rule'));
+
+    const report = await run(replacing(), { apply: true });
+
+    expect(isGlobalApproved(target, shaOfLibraryFile(target))).toBe(false);
+    expect(report.approvalsKept).toBe(0);
+  });
+});
+
 describe('links of the database', () => {
   type Edge = ReverieSnapshot['edges'][number];
 
@@ -1554,12 +1678,6 @@ describe('links of the database', () => {
     return { ...snapshot([a1()]), edges: [edge('a1', 'a2', 'supports')] };
   }
 
-  /** Imports the source and approves its pages, as the preview of the source shows them. */
-  async function approveAll(source: ReverieSnapshot): Promise<void> {
-    const preview = await run(source);
-    await run(source, { apply: true, approve: true, shown: preview.sums });
-  }
-
   it('a link added by a repeat import keeps the approval of an approved page, given to the bytes the link leaves', async () => {
     await approveAll(sourceWithoutTarget());
     const file = pageById('a1').filename;
@@ -1571,7 +1689,8 @@ describe('links of the database', () => {
     expect(relationsOf('a1')).toEqual([expect.objectContaining({ rel: 'SUPPORTS', to: pageById('a2').filename })]);
     expect(shaOfLibraryFile(file)).not.toBe(approvedBefore);
     expect(isGlobalApproved(file, shaOfLibraryFile(file))).toBe(true);
-    expect(report.approved).toBe(1);
+    expect(report.approved).toBe(0);
+    expect(report.approvalsKept).toBe(1);
     expect(report.failures).toEqual([]);
   });
 
@@ -1588,7 +1707,8 @@ describe('links of the database', () => {
     expect(report.links).toMatchObject({ removed: 1 });
     expect(shaOfLibraryFile(file)).not.toBe(approvedBefore);
     expect(isGlobalApproved(file, shaOfLibraryFile(file))).toBe(true);
-    expect(report.approved).toBe(1);
+    expect(report.approved).toBe(0);
+    expect(report.approvalsKept).toBe(1);
     expect(report.failures).toEqual([]);
   });
 

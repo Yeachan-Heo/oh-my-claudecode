@@ -1,5 +1,5 @@
 import { execFileSync, spawnSync } from 'node:child_process';
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -921,6 +921,7 @@ describe('observation queue of two folders outside git', () => {
       if (name.startsWith('OMC_')) delete env[name];
     }
     delete env.CLAUDE_PLUGIN_ROOT;
+    delete env.CLAUDE_PROJECT_DIR;
     return {
       ...env,
       OMC_OBSERVATIONS: '1',
@@ -974,7 +975,7 @@ describe('observation queue of two folders outside git', () => {
     }
 
     const runModel = vi.fn(async () => answer(observationXml(1)));
-    const resultA = await runObserver({ omcRoot: await resolveOmcStateRoot(folderA), directory: folderA, env: observerEnv, runModel, isOff: noOff });
+    const resultA = await runObserver({ omcRoot: await resolveOmcStateRoot(folderA), directory: folderA, env: { ...observerEnv, OMC_STATE_DIR: sharedState }, runModel, isOff: noOff });
 
     expect(resultA).toMatchObject({ status: 'done', observations: 1 });
     expect(runModel).toHaveBeenCalledTimes(1);
@@ -982,7 +983,7 @@ describe('observation queue of two folders outside git', () => {
     expect(titlesIn(memoryA, 'a1')).toEqual(['Choice 0']);
 
     // Folder B has no queue of its own, so its observer reads nothing and folder A's observation stays in folder A.
-    const resultB = await runObserver({ omcRoot: await resolveOmcStateRoot(folderB), directory: folderB, env: observerEnv, runModel, isOff: noOff });
+    const resultB = await runObserver({ omcRoot: await resolveOmcStateRoot(folderB), directory: folderB, env: { ...observerEnv, OMC_STATE_DIR: sharedState }, runModel, isOff: noOff });
 
     expect(resultB).toMatchObject({ status: 'idle' });
     expect(runModel).toHaveBeenCalledTimes(1);
@@ -995,5 +996,110 @@ describe('observation queue of two folders outside git', () => {
 
     expect(pendingIn(join(sharedState, 'non-git'), 'a1')).toBe(1);
     expect(existsSync(join(folderA, '.omc'))).toBe(false);
+  });
+
+  // Marks a session ended in its queue, so that its observer takes the events of the session as those of a closed one.
+  function endSession(omc: string, session: string): void {
+    const db = openEvents(omc, { create: false })!;
+    try {
+      markSessionEnded(db, session);
+    } finally {
+      closeEvents(db);
+    }
+  }
+
+  it('under OMC_MEMORY=1 an event from a subfolder is observed in the folder of CLAUDE_PROJECT_DIR', async () => {
+    const sub = join(folderA, 'sub');
+    mkdirSync(sub);
+    const projectEnv = { CLAUDE_PROJECT_DIR: folderA };
+    const memoryA = (await memoryOmcRoot(folderA))!;
+    // The subfolder is outside git as well: the hook run there queues the event where the project folder's observer reads it.
+    runHook(sub, 'a2', { ...hookEnv(true), ...projectEnv });
+
+    expect(pendingIn(memoryA, 'a2')).toBe(1);
+    expect(existsSync(join(sub, '.omc'))).toBe(false);
+    endSession(memoryA, 'a2');
+
+    // The observer of the subfolder reads the same queue and stores the observation in the same folder.
+    const runModel = vi.fn(async () => answer(observationXml(1)));
+    const result = await runObserver({
+      omcRoot: await resolveOmcStateRoot(sub),
+      directory: sub,
+      env: { ...observerEnv, ...projectEnv, OMC_STATE_DIR: sharedState },
+      runModel,
+      isOff: noOff,
+    });
+
+    expect(result).toMatchObject({ status: 'done', observations: 1 });
+    expect(runModel).toHaveBeenCalledTimes(1);
+    expect(pendingIn(memoryA, 'a2')).toBe(0);
+    expect(titlesIn(memoryA, 'a2')).toEqual(['Choice 0']);
+    expect(existsSync(join(sub, '.omc'))).toBe(false);
+  });
+
+  describe('under a home directory that is a git repository', () => {
+    let savedHome: string | undefined;
+    let savedUserProfile: string | undefined;
+    // Creating a symlink needs a privilege on Windows, so the symlink case is skipped there.
+    const itWithSymlink = process.platform === 'win32' ? it.skip : it;
+
+    // The folders sit inside the home directory, which is a repository. Each folder is outside git of its own, and both share the state
+    // root of the repository: that shared queue is read by neither folder.
+    async function keepsFoldersApart(): Promise<void> {
+      const memoryA = (await memoryOmcRoot(folderA))!;
+      const memoryB = (await memoryOmcRoot(folderB))!;
+      const repositoryQueue = await resolveOmcStateRoot(folderA);
+      runHook(folderA, 'a1', hookEnv(true));
+
+      expect(pendingIn(memoryA, 'a1')).toBe(1);
+      expect(pendingIn(repositoryQueue, 'a1')).toBe(0);
+      endSession(memoryA, 'a1');
+
+      const runModel = vi.fn(async () => answer(observationXml(1)));
+      const env = { ...observerEnv, OMC_STATE_DIR: sharedState };
+      const resultA = await runObserver({ omcRoot: await resolveOmcStateRoot(folderA), directory: folderA, env, runModel, isOff: noOff });
+
+      expect(resultA).toMatchObject({ status: 'done', observations: 1 });
+      expect(titlesIn(memoryA, 'a1')).toEqual(['Choice 0']);
+
+      const resultB = await runObserver({ omcRoot: await resolveOmcStateRoot(folderB), directory: folderB, env, runModel, isOff: noOff });
+
+      expect(resultB).toMatchObject({ status: 'idle' });
+      expect(runModel).toHaveBeenCalledTimes(1);
+      expect(titlesIn(memoryB, 'a1')).toEqual([]);
+    }
+
+    beforeEach(() => {
+      savedHome = process.env.HOME;
+      savedUserProfile = process.env.USERPROFILE;
+      const home = join(base, 'home');
+      mkdirSync(home);
+      execFileSync('git', ['init', '-q'], { cwd: home, stdio: 'ignore' });
+      process.env.HOME = home;
+      process.env.USERPROFILE = home;
+      folderA = join(home, 'folder-a');
+      folderB = join(home, 'folder-b');
+      mkdirSync(folderA);
+      mkdirSync(folderB);
+    });
+
+    afterEach(() => {
+      if (savedHome === undefined) delete process.env.HOME;
+      else process.env.HOME = savedHome;
+      if (savedUserProfile === undefined) delete process.env.USERPROFILE;
+      else process.env.USERPROFILE = savedUserProfile;
+    });
+
+    it('under OMC_MEMORY=1 each folder queues and observes its own events', () => keepsFoldersApart());
+
+    itWithSymlink('keeps the folders apart when the home directory is reached through a symlink', () => {
+      const link = join(base, 'home-link');
+      symlinkSync(join(base, 'home'), link);
+      process.env.HOME = link;
+      process.env.USERPROFILE = link;
+      folderA = join(link, 'folder-a');
+      folderB = join(link, 'folder-b');
+      return keepsFoldersApart();
+    });
   });
 });

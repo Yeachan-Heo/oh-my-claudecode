@@ -762,14 +762,14 @@ describe("plugin session-start.mjs with OMC_MEMORY=1", () => {
   it("keeps the pages that fit at a small budget, counts the rest, and keeps the plan", () => {
     writeBranchPlan();
     const env = { OMC_MEMORY: "1", CLAUDE_PLUGIN_ROOT: REPO_ROOT };
-    const baseContext = runHook(scriptWithBridge(answeringBridge(emptyAnswer(), join(base, "pages-base"))), project, home, env);
+    const baseContext = runHook(answeringScript(emptyAnswer(), join(base, "pages-base")), project, home, env);
     expect(baseContext).toContain("PLAN-TAIL-MARK");
     // About three of the eight pages fit beside the start without them.
     const budget = baseContext.length + 4 * 180;
     const marker = join(base, "pages-small");
     // The small start is a later session: the first session has already been offered the plan.
     const context = runHook(
-      scriptWithBridge(answeringBridge(pagesAnswer(PAGE_LINES), marker)),
+      answeringScript(pagesAnswer(PAGE_LINES), marker),
       project,
       home,
       { ...env, OMC_SESSION_START_CONTEXT_BUDGET: String(budget) },
@@ -791,14 +791,14 @@ describe("plugin session-start.mjs with OMC_MEMORY=1", () => {
   it("keeps the checkpoint restore at a small budget, and the pages that fit beside it", () => {
     writeCheckpoint("checkpoint-base", SESSION_ID);
     const env = { OMC_MEMORY: "1", CLAUDE_PLUGIN_ROOT: REPO_ROOT };
-    const baseContext = runHook(scriptWithBridge(answeringBridge(emptyAnswer(), join(base, "checkpoint-base"))), project, home, env, "compact");
+    const baseContext = runHook(answeringScript(emptyAnswer(), join(base, "checkpoint-base")), project, home, env, "compact");
     expect(baseContext).toContain("[PRECOMPACT CHECKPOINT RESTORED]");
     const budget = baseContext.length + 4 * 180;
     const marker = join(base, "checkpoint-small");
     // The small start is a later session with its own checkpoint: the first session has already restored its checkpoint.
     writeCheckpoint("checkpoint-small-budget", LATER_SESSION_ID);
     const context = runHook(
-      scriptWithBridge(answeringBridge(pagesAnswer(PAGE_LINES), marker)),
+      answeringScript(pagesAnswer(PAGE_LINES), marker),
       project,
       home,
       { ...env, OMC_SESSION_START_CONTEXT_BUDGET: String(budget) },
@@ -816,7 +816,7 @@ describe("plugin session-start.mjs with OMC_MEMORY=1", () => {
 
   it("shows every approved page, with no count, at the default budget", () => {
     const marker = join(base, "pages-large");
-    const context = runHook(scriptWithBridge(answeringBridge(pagesAnswer(PAGE_LINES), marker)), project, home, {
+    const context = runHook(answeringScript(pagesAnswer(PAGE_LINES), marker), project, home, {
       OMC_MEMORY: "1",
       CLAUDE_PLUGIN_ROOT: REPO_ROOT,
     });

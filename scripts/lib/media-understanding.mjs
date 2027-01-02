@@ -241,7 +241,7 @@ export async function mediaContext(data, maxChars = Infinity) {
   try {
     // Decided before any recording is looked at: a prompt that starts `omc: off-record` is off-record from its first read, while
     // the marker that the keyword detector writes for the same prompt may not exist yet.
-    const offRecord = isOffRecordEgress({ sessionId: data.session_id, prompt: data.prompt });
+    const offRecord = isOffRecordEgress({ sessionId: data.session_id || data.sessionId, prompt: data.prompt });
     const project = data.cwd || process.cwd();
     const items = findMediaPaths(data.prompt, project);
     if (items.length === 0) return null;

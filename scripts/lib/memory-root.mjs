@@ -6,7 +6,7 @@
 
 import { realpathSync } from 'node:fs';
 import { homedir } from 'node:os';
-import { dirname, join, resolve } from 'node:path';
+import { dirname, isAbsolute, join, relative, resolve, sep } from 'node:path';
 import { createMemoryEgress } from './memory-egress.mjs';
 import { memoryProjectOf } from './memory-project.mjs';
 import { memorySwitch } from './memory-switch.cjs';
@@ -123,10 +123,25 @@ function isSharedStateRoot(omcRoot, env) {
   return resolve(omcRoot) === resolve(shared);
 }
 
+// The folder that owns the observations of a directory, and whether it is a folder outside git. A folder outside git that lies in
+// CLAUDE_PROJECT_DIR, itself a folder outside git, is owned by that folder, so a session that changes into a subfolder queues its events
+// where its project's observer reads them. Every other directory owns its own observations.
+function observationOwnerOf(directory, env) {
+  const project = projectOf(directory);
+  if (project.state !== 'folder') return { dir: directory, folder: false };
+  if (!env.CLAUDE_PROJECT_DIR) return { dir: project.root, folder: true };
+  const owner = projectOf(env.CLAUDE_PROJECT_DIR);
+  if (owner.state !== 'folder') return { dir: project.root, folder: true };
+  const inside = relative(owner.root, project.root);
+  const within = inside === '' || (inside !== '..' && !inside.startsWith(`..${sep}`) && !isAbsolute(inside));
+  return { dir: within ? owner.root : project.root, folder: true };
+}
+
 /**
  * The .omc directory that holds the observation queue (the events database) of a directory. Without OMC_MEMORY=1 it is `omcRoot`. Under
- * OMC_MEMORY=1 it is the memory location of the directory when `omcRoot` is the state root shared by all folders outside git and the memory
- * location is another directory; otherwise `omcRoot`. A refused memory location gives null: nothing is queued there.
+ * OMC_MEMORY=1 a folder outside git queues in its memory location, or in the memory location of CLAUDE_PROJECT_DIR when the folder lies in it
+ * (observationOwnerOf). Any other directory queues in its memory location when `omcRoot` is the state root shared by all folders outside git
+ * and the memory location is another directory; otherwise `omcRoot`. A refused memory location gives null: nothing is queued there.
  *
  * @param {string} directory - Directory the hook or the observer runs for
  * @param {string} omcRoot - The .omc state root of the directory (resolveOmcStateRoot)
@@ -135,9 +150,23 @@ function isSharedStateRoot(omcRoot, env) {
  */
 export async function observationQueueRoot(directory, omcRoot, env = process.env) {
   if (!memorySwitch('memory', env)) return omcRoot;
-  const memoryRoot = await memoryOmcRoot(directory);
+  const owner = observationOwnerOf(directory, env);
+  const memoryRoot = await memoryOmcRoot(owner.dir);
   if (memoryRoot === null) return null;
+  if (owner.folder) return memoryRoot;
   return memoryRoot !== omcRoot && isSharedStateRoot(omcRoot, env) ? memoryRoot : omcRoot;
+}
+
+/**
+ * The .omc directory that holds the memory the observations of a directory are stored in under OMC_MEMORY=1: the memory location of the folder
+ * that owns them (observationOwnerOf), the one observationQueueRoot queues them in.
+ *
+ * @param {string} directory - Directory the observer runs for
+ * @param {NodeJS.ProcessEnv} [env] - Environment the switches and CLAUDE_PROJECT_DIR are read from
+ * @returns {Promise<string | null>} Absolute path of the .omc directory of the store, or null when the location is refused
+ */
+export async function observationMemoryRoot(directory, env = process.env) {
+  return memoryOmcRoot(observationOwnerOf(directory, env).dir);
 }
 
 /**

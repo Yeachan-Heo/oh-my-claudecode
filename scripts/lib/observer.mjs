@@ -8,7 +8,7 @@ import { appendFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { acquireLease, newLeaseOwner, releaseLease, renewLease } from './auto-memory-store.mjs';
 import { offRecordEverSync, offRecordMarkedSync } from './off-record-gate.mjs';
-import { memoryOmcRoot, observationQueueRoot } from './memory-root.mjs';
+import { observationMemoryRoot, observationQueueRoot } from './memory-root.mjs';
 import { memorySwitch } from './memory-switch.cjs';
 import { explicitMode, languageLine, resolveMode } from './memory-modes.mjs';
 import { providerLib } from './provider-lib.mjs';
@@ -302,11 +302,12 @@ export async function runObserver({
   if (!observationsOn(env)) return { status: 'off' };
   const reason = observationStoreUnavailableReason();
   if (reason) return { status: 'unavailable', reason };
-  // Under OMC_MEMORY=1 the observations, the summaries and the session records go to the memory location of the directory, which outlives a
-  // worktree. The event queue stays in omcRoot, except for a folder outside git: the state root of such a folder is shared by all of them and
-  // its queue cannot be split by folder, so the queue of that folder is its memory location. Every batch then reaches only its own folder.
-  // Without the switch both are one database.
-  const storeRoot = memorySwitch('memory', env) ? await memoryOmcRoot(directory) : omcRoot;
+  // Under OMC_MEMORY=1 the observations, the summaries and the session records go to the memory location of the folder that owns them
+  // (observationMemoryRoot), which outlives a worktree. The event queue stays in omcRoot, except for a folder outside git: the state root of
+  // such a folder is shared by all of them and its queue cannot be split by folder, so the queue of that folder is its memory location. A
+  // folder outside git inside CLAUDE_PROJECT_DIR (itself outside git) shares that folder's queue and store. Every batch then reaches only its
+  // own folder. Without the switch both are one database.
+  const storeRoot = memorySwitch('memory', env) ? await observationMemoryRoot(directory, env) : omcRoot;
   if (storeRoot === null) return { status: 'unavailable', reason: 'the memory location of this directory is refused' };
   const queueRoot = await observationQueueRoot(directory, omcRoot, env);
   let db;
