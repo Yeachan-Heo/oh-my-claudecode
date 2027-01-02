@@ -488,7 +488,7 @@ Steps 1 to 4 run on the machine that holds the platform tokens (the connector). 
 
    Hooks that send notifications print nothing when a send fails, so use this command to find the cause. `omc relay status` shows only the queue counts and does not check the connector.
 
-10. Check the queue: `omc relay status` prints the counts (queued, corrupt, expired). Nothing is queued unless `OMC_NOTIFY_OUTBOX=1` is set; the rules are in [Outbox](#outbox). A send with a missing `url` or without enrollment is not queued.
+10. Check the queue: `omc relay status` prints the counts (queued, corrupt, expired). Nothing is queued unless `OMC_NOTIFY_OUTBOX=1` is set; the rules are in [Outbox](#outbox). A send with a missing `url` or without enrollment is not queued. An HTTP 400 answer (the connector refused the send) is not queued either, and sending it again gets the same answer.
 
 ### Limits
 

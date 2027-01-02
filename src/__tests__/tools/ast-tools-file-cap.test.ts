@@ -112,6 +112,39 @@ describe('ast_grep_search time budget reporting', () => {
     expect(text).not.toContain('time limit reached');
   });
 
+  it('yields to the event loop during a long search and keeps the result', async () => {
+    writeMany(60, 'export const value = 1;\n');
+    // Counts the event-loop turns that run while the search works. The first turn is queued before the search starts.
+    let turns = 0;
+    let searching = true;
+    const turn = (): void => {
+      turns += 1;
+      if (searching) setImmediate(turn);
+    };
+    setImmediate(turn);
+    // Every clock read of the search, including the reads of the file walk, which is synchronous.
+    const turnsAtRead: number[] = [];
+    let text = '';
+    try {
+      const result = await astGrepSearchTool.handler(
+        { pattern: 'eval($X)', language: 'typescript', path: project, context: 0 },
+        {
+          now: () => {
+            turnsAtRead.push(turns);
+            return Date.now();
+          },
+        },
+      );
+      text = result.content[0]?.text ?? '';
+    } finally {
+      searching = false;
+    }
+
+    expect(new Set(turnsAtRead).size).toBeGreaterThan(1);
+    expect(text).toContain('No matches found for pattern: eval($X)');
+    expect(text).toContain(`Searched 60 typescript file(s) in ${project}`);
+  });
+
   it('marks a result cut by maxResults as incomplete without claiming a time limit', async () => {
     writeMany(25, 'export const one = foo(1);\n');
 
