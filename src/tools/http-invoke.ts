@@ -13,7 +13,7 @@ import { createServer, type IncomingMessage, type OutgoingHttpHeaders, type Serv
 import { TOOL_CATEGORIES } from '../constants/index.js';
 import { DEFAULT_ON_GROUPS, OPT_IN_GROUPS } from '../../scripts/lib/tool-groups.mjs';
 import { getEnabledTools, type ToolDef } from '../mcp/tool-registry.js';
-import { isOffRecordEgress } from '../../scripts/lib/off-record-gate.mjs';
+import { isOffRecordEgress, isOffRecordEgressTool } from '../../scripts/lib/off-record-gate.mjs';
 import { memorySwitch } from '../../scripts/lib/memory-switch.cjs';
 
 /** Read-only tools reachable by default; their handlers set no readOnlyHint. */
@@ -25,15 +25,6 @@ const HARD_DENY_TOOL_NAMES: ReadonlySet<string> = new Set(['python_repl', 'exter
 /** External memory tools are opt-in by configuration and read a remote service: each needs an explicit allow entry. */
 const ALLOW_ONLY_TOOL_NAMES: ReadonlySet<string> = new Set(['external_memory_search', 'external_memory_get']);
 const HARD_DENY_CATEGORIES: ReadonlySet<string> = new Set(['secrets']);
-/**
- * Refused in an off-record session whatever the allow list says: the PreToolUse hook refuses the same calls in that session
- * (OFF_RECORD_EGRESS_TOOLS in scripts/pre-tool-enforcer.mjs, and every hindsight_ tool).
- */
-const OFF_RECORD_REFUSED_TOOL_NAMES: ReadonlySet<string> = new Set([
-  'telegram_send_file', 'message_channel', 'room_send', 'artifact_publish', 'semantic_search',
-  'external_memory_search', 'external_memory_get', 'external_memory_forget', 'acp_run', 'effect_commit', 'ha_call_service',
-  'generate_image', 'x_read', 'video_generate', 'music_generate', 'generate_music', 'remote_task', 'github_publish', 'gitlab_write', 'voice_call', 'tts', 'a2a_send', 'a2a_status', 'a2a_cancel',
-]);
 /**
  * Memory write tools, refused in an off-record session while OMC_MEMORY=1. The list mirrors MEMORY_WRITE_TOOLS in
  * scripts/pre-tool-enforcer.mjs, and the actions below mirror MEMORY_READ_ACTIONS there.
@@ -236,7 +227,8 @@ export async function invokeTool(body: unknown, policy: InvokePolicy): Promise<I
     return { status: 403, body: { ok: false, error: `tool is not reachable over HTTP: ${tool.name}` } };
   }
   const memoryWrite = memorySwitch('memory', process.env) && isMemoryWriteCall(tool.name, request.args);
-  if ((OFF_RECORD_REFUSED_TOOL_NAMES.has(tool.name) || tool.name.startsWith('hindsight_') || memoryWrite) && isOffRecordEgress({ sessionId: process.env.CLAUDE_CODE_SESSION_ID })) {
+  // Refused whatever the allow list says: the PreToolUse hook refuses the same calls in that session.
+  if ((isOffRecordEgressTool(tool.name) || memoryWrite) && isOffRecordEgress({ sessionId: process.env.CLAUDE_CODE_SESSION_ID })) {
     return { status: 403, body: { ok: false, error: `tool is refused in an off-record session: ${tool.name}` } };
   }
   const enabled = getEnabledTools(policy.disableEnv, [tool]).length > 0;

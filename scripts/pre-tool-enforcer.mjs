@@ -15,7 +15,7 @@ import { execFileSync } from 'child_process';
 import { fileURLToPath, pathToFileURL } from 'url';
 import { createRequire } from 'module';
 import { getClaudeConfigDir } from './lib/config-dir.mjs';
-import { offRecordMarkedSync, offRecordSwitchOn } from './lib/off-record-gate.mjs';
+import { isOffRecordEgressTool, offRecordMarkedSync, offRecordSwitchOn } from './lib/off-record-gate.mjs';
 import { memorySwitch } from './lib/memory-switch.cjs';
 import { dispatchNotificationAndHandOver } from './lib/notify-background.mjs';
 import { privatePathEntries, privatePathMask } from './lib/jev-private-paths.mjs';
@@ -4814,15 +4814,13 @@ function evaluateAcpRunGuard(toolName, data, stateDir) {
   };
 }
 
-// The egress tools an off-record session refuses (docs/JEV.md, "Off-record sessions"). An MCP tool name is mcp__<server>__<tool>:
-// the tool is the part after the last "__". Hindsight has three tools, all with the hindsight_ prefix.
-const OFF_RECORD_EGRESS_TOOLS = new Set(['telegram_send_file', 'message_channel', 'room_send', 'artifact_publish', 'semantic_search', 'external_memory_search', 'external_memory_get', 'external_memory_forget', 'acp_run', 'effect_commit', 'ha_call_service', 'generate_image', 'x_read', 'video_generate', 'music_generate', 'generate_music', 'remote_task', 'github_publish', 'gitlab_write', 'voice_call', 'tts', 'a2a_send', 'a2a_status', 'a2a_cancel']);
 // The memory write tools an off-record session refuses while OMC_MEMORY=1 (memorySwitch('memory')). These write on every call.
 // The list mirrors MEMORY_WRITE_TOOL_NAMES in src/tools/http-invoke.ts.
 const MEMORY_WRITE_TOOLS = new Set(['memory_feedback', 'project_memory_write', 'project_memory_add_directive', 'project_memory_remove_directive', 'notepad_write_priority', 'notepad_write_working', 'notepad_write_manual', 'notepad_prune', 'wiki_ingest', 'wiki_add', 'wiki_delete', 'wiki_lifecycle', 'shared_memory_write', 'shared_memory_delete', 'shared_memory_cleanup']);
 // The tools that also read: a call reads only when its action is one of the listed ones, so a missing or unknown action writes.
 // Tools whose write depends on another argument are in isMemoryWriteCall. The list mirrors MEMORY_READ_ACTIONS in src/tools/http-invoke.ts.
 const MEMORY_READ_ACTIONS = new Map([['memory_entry', ['show', 'list', 'history', 'neighbors']], ['memory_conflicts', ['list']], ['memory_blacklist', ['list']], ['wiki_claim', ['get']]]);
+// An MCP tool name is mcp__<server>__<tool>: the tool is the part after the last "__".
 function offRecordEgressToolName(toolName) {
   const name = String(toolName || '');
   return name.startsWith('mcp__') ? name.slice(name.lastIndexOf('__') + 2) : name;
@@ -4856,7 +4854,7 @@ function offRecordEgressRefusal(data) {
   const tool = offRecordEgressToolName(data?.tool_name ?? data?.toolName);
   const toolInput = data?.tool_input ?? data?.toolInput;
   const memoryWrite = memorySwitch('memory') && isMemoryWriteCall(tool, toolInput);
-  if (!memoryWrite && !OFF_RECORD_EGRESS_TOOLS.has(tool) && !tool.startsWith('hindsight_')) return undefined;
+  if (!memoryWrite && !isOffRecordEgressTool(tool)) return undefined;
   if (tool === 'voice_call' && endsOrReadsVoiceCall(toolInput)) return undefined;
   const sessionId = typeof data?.session_id === 'string' ? data.session_id : typeof data?.sessionId === 'string' ? data.sessionId : '';
   // A marker that cannot be read counts as present, as in every other gate: the call is refused.

@@ -164,6 +164,30 @@ export function setOffRecord({ sessionId, offRecord }, env = process.env) {
   return true;
 }
 
+// The tools that send data out, so an off-record session refuses them (docs/JEV.md, "Off-record sessions").
+const OFF_RECORD_EGRESS_TOOLS = new Set([
+  // messages and published files
+  "telegram_send_file", "message_channel", "room_send", "artifact_publish",
+  // search and memory at a remote service
+  "semantic_search", "external_memory_search", "external_memory_get", "external_memory_forget",
+  // work handed to another agent or machine
+  "acp_run", "remote_task", "a2a_send", "a2a_status", "a2a_cancel",
+  // actions at a service
+  "effect_commit", "ha_call_service", "github_publish", "gitlab_write",
+  // X
+  "x_read",
+  // images, video, music and speech
+  "generate_image", "video_generate", "music_generate", "generate_music", "voice_call", "tts",
+]);
+
+/**
+ * Whether an off-record session refuses the tool, by its name without the `mcp__<server>__` prefix. The PreToolUse hook and the
+ * HTTP endpoint (src/tools/http-invoke.ts) both ask here. Every Hindsight tool counts, by its hindsight_ prefix.
+ */
+export function isOffRecordEgressTool(name) {
+  return OFF_RECORD_EGRESS_TOOLS.has(name) || name.startsWith("hindsight_");
+}
+
 /**
  * Whether an event of this session must send nothing: the switch is on and the session is off-record, or the
  * prompt that starts the event is the off-record command. The `on` command itself is not off-record.
