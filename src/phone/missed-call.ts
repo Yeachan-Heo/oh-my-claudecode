@@ -3,10 +3,10 @@
  * owner is called back by the phone's own session MISSED_CALL_DELAY_MS later. Every other call, a hidden number included,
  * gets the busy reject and nothing else.
  *
- * `enableMissedCall` checks the number, starts the receiver, checks the public address with a good and a bad signature,
- * copies the number's voice settings, and only then points the number at the receiver. A number that a Twilio application
- * answers is refused. `disableMissedCall` puts the copy back and stops the receiver. Twilio and the receiver process are
- * injected, so the tests run without either.
+ * `enableMissedCall` refuses while incomingCall is on. Otherwise it checks the number, starts the receiver, checks the public
+ * address with a good and a bad signature, copies the number's voice settings, and only then points the number at the
+ * receiver. A number that a Twilio application answers is refused. `disableMissedCall` puts the copy back and stops the
+ * receiver. Twilio and the receiver process are injected, so the tests run without either.
  */
 import { spawn, type ChildProcess } from 'node:child_process';
 import { closeSync, mkdirSync, openSync, readFileSync, rmSync } from 'node:fs';
@@ -45,6 +45,7 @@ const HINT_ALREADY_ON = 'The missed call is already on. Run omc phone missed-cal
 const HINT_NOT_SET = 'The missed call needs the Twilio account, the number and the owner number. Run omc phone setup first.';
 const HINT_ADDRESS = 'The public address must be https://, or http:// on 127.0.0.1 or localhost, with no query or fragment.';
 const HINT_APP = 'A Twilio application answers this number, so the missed call cannot take it. Remove the application first.';
+const HINT_INCOMING = 'The incoming calls are on, and they cannot be on with the missed call. Set phone.incomingCall to false in calls.json, then run omc phone missed-call on again.';
 
 /** The voice settings of the number as Twilio holds them. */
 export interface NumberSettings {
@@ -83,6 +84,7 @@ export type MissedCallRefusal =
   | 'address'
   | 'number'
   | 'app_managed'
+  | 'incoming_call'
   | 'receiver'
   | 'probe'
   | 'twilio'
@@ -113,6 +115,7 @@ interface Accepted {
 /** Turns the missed call on. Nothing of the number changes unless every earlier step passed. */
 export async function enableMissedCall(publicBaseUrl: string, deps: MissedCallDeps): Promise<MissedCallOutcome> {
   const before = readPhoneConfig();
+  if (before.incomingCall) return refuse('incoming_call', HINT_INCOMING);
   if (before.missedCall) return refuse('already_on', HINT_ALREADY_ON);
   if (before.accountId === '' || before.from === '' || before.ownerNumber === '') return refuse('not_set', HINT_NOT_SET);
   const address = publicAddressOf(publicBaseUrl);

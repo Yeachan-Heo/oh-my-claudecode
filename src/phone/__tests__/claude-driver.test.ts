@@ -235,6 +235,7 @@ const CONFIG: PhoneConfig = {
   pronunciation: {},
   storeText: true,
   missedCall: false,
+  incomingCall: false,
   callNote: false,
 };
 

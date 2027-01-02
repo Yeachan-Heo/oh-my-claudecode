@@ -219,6 +219,7 @@ describe('phone install files', () => {
       pronunciation: {},
       storeText: true,
       missedCall: false,
+      incomingCall: false,
       callNote: false,
     };
     const file = phonePaths().runtimeFile;

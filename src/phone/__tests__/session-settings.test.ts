@@ -44,6 +44,8 @@ const ctx: DriverContext = {
     pronunciation: {},
     storeText: true,
     missedCall: false,
+    incomingCall: false,
+    callNote: false,
   },
   env: {},
   purpose: 'call',

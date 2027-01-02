@@ -1,4 +1,4 @@
-import { existsSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
@@ -176,6 +176,30 @@ describe('enabling the missed call', () => {
 
     expect(await enableMissedCall('http://127.0.0.1:8080/', deps)).toMatchObject({ ok: true });
     expect(readPhoneConfig().publicBaseUrl).toBe('http://127.0.0.1:8080');
+  });
+
+  it('refuses while incomingCall is on, and leaves the number, the saved copy and the receiver as they were', async () => {
+    writePhoneConfig({ incomingCall: true });
+    mkdirSync(phonePaths().runDir, { recursive: true });
+    writeFileSync(copyPath(), JSON.stringify({ sid: SID, voiceUrl: OLD_URL, voiceMethod: 'GET' }));
+    const copyBefore = readFileSync(copyPath(), 'utf8');
+    const log: string[] = [];
+    const { deps, find, update, stop, isUp } = fakes(log);
+    await deps.receiver.start();
+    log.length = 0;
+
+    const outcome = await enableMissedCall(PUBLIC, deps);
+
+    expect(outcome).toMatchObject({ ok: false, reason: 'incoming_call' });
+    expect(outcome.hint).toContain('phone.incomingCall');
+    expect(log).toEqual([]);
+    expect(find).not.toHaveBeenCalled();
+    expect(update).not.toHaveBeenCalled();
+    expect(stop).not.toHaveBeenCalled();
+    expect(isUp()).toBe(true);
+    expect(readFileSync(copyPath(), 'utf8')).toBe(copyBefore);
+    expect(readPhoneConfig()).toMatchObject({ incomingCall: true, missedCall: false });
+    expect(readPhoneConfig().publicBaseUrl).toBeUndefined();
   });
 
   it('refuses when the missed call is already on', async () => {
