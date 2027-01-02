@@ -95,7 +95,7 @@ export const areWordless = (lines: string[]): boolean => lines.some((line) => li
 const SEPARATOR = /^([^\p{L}\p{N}\s])\1{2,}$/u;
 
 /** What a line assigns: `enableFast();` of `const handle = enableFast();`. */
-const assignedIn = (line: string): string => line.replace(/^(?:(?:const|let|var)\s+)?[^=()"'`]+=(?![=>])\s*/, '');
+const assignedIn = (line: string): string => line.replace(/^(?:(?:const|let|var)\s+)?[^=()"'`]+=(?![=>])\s*(?:[\p{L}_$][\p{L}\p{N}_$.]*\s*=(?![=>])\s*)*/u, '');
 
 /** A line that gives something a name or imports one. Another line of the same form then names another thing. */
 const isNaming = (line: string): boolean => (
@@ -160,9 +160,51 @@ const longLineHasCall = (code: string): boolean => CALL_IN_LONG_LINE.test(code.r
 const hasTaggedTemplate = (code: string): boolean => Array.from(code.matchAll(TAGGED))
   .some(({ index, 1: name }) => !KEYWORDS.has(name!) && code.slice(0, index).split('`').length % 2 === 1);
 
+/**
+ * Whether a line is code and not a text, by its end, its first sign or word, or an operator that no text has. In code, a name that does not follow
+ * another word and has a bracket after it is called, also with a space between them. `- slow (old)` and `[slow (old)](link)` can be a text.
+ */
+const CODE_LINE = new RegExp(`^(?![-*+>#]\\s|\\d+[.)]\\s)(?:${[
+  '.*[;{}]\\s*$', '(?:[{}).?:,&]|\\[(?!.*\\]\\()|<\\p{L})', '(?:if|for|while)\\s*\\(', '(?:const|export|let|readonly|return|static|throw|var)\\s', 'case\\s.*:$',
+  '[\\p{Ll}_$"\'][\\p{L}\\p{N}_$]*["\']?:\\s.*\\),$', '.*(?:=>|===|!==|&&|\\|\\||\\?\\?|\\$\\{)',
+].join('|')})`, 'u');
+/** What comes before a value in code: no word, no end of another value, or a word such as `in`. */
+const BEFORE_VALUE = '(?:^|[^\\p{L}\\p{N}_$\\s)\\]"\'`@]|\\b(?:await|case|default|delete|do|else|extends|in|instanceof|new|of|return|throw|typeof|void|yield)\\s|^(?:\\}?\\s*else\\s+)?(?:if|for|while)\\s*\\(.*\\))\\s*';
+/** Words that can have a bracket after them without a call. */
+const NO_NAMES = [...KEYWORDS, 'and', 'catch', 'extends', 'foreach', 'infer', 'keyof', 'not', 'of', 'or', 'with'];
+const NO_KEYWORD = `(?!(?:${NO_NAMES.join('|')})(?![\\p{L}\\p{N}_$]))`;
+/** Calls in a line of code that the patterns for any line do not find: with a space before the bracket, of an expression, or a constructor without brackets. */
+const CALL_IN_CODE = new RegExp(
+  `${BEFORE_VALUE}(?:(${NO_KEYWORD}NAME(?:\\??\\.NAME|(?:\\?\\.|!)?\\[(?:[^[\\]]|\\[[^[\\]]*\\])*\\])*)(?:\\?\\.|!)?(?:<(?:[^()]|\\((?:[^()]|\\([^()]*\\))*\\))*(?<!=)>)?\\s+\\(|new\\s+NAME(?:\\.NAME)*\\s*(?:[;,)\\]}]|$)|\\(${CONDITION}\\)\\s+\\()`
+    .replaceAll('NAME', '[\\p{L}_$][\\p{L}\\p{N}_$]*'), 'gu',
+);
+/** The same in a long line, for a name with a space before its bracket. */
+const CALL_IN_LONG_CODE = /[^\p{L}\p{N}_$\s)\]"'`@]\s?([\p{L}_$][\p{L}\p{N}_$.]*)\s\(/gu;
+/** A name that no ordinary word looks like, such as `enableSlow`. With a dot it can be the name of a file. */
+const isCodeName = (name: string): boolean => /^[\p{Ll}_$]/u.test(name) && /[\p{Ll}\p{N}]\p{Lu}|[_$[]/u.test(name.split('.')[0]!) && !/\.\p{L}+$/u.test(name);
+
+/** A line with its texts left out: `""` for one in quotes or a regular expression, and only the values of a template. One can go on below. */
+const withoutTexts = (code: string): string => {
+  const left = code.replace(new RegExp(TEXT, 'gu'), (text) => (
+    text.startsWith('`') && text.includes('${') ? `\`${(text.match(/\$\{[^{}]*\}/g) ?? []).join('')}\`` : '""'
+  ));
+  const open = left.split('`').length % 2 === 0 ? left.lastIndexOf('`') : -1;
+  return open < 0 || left.includes('${', open) ? left : left.slice(0, open);
+};
+
+/** Whether a line calls something where only code, or a name of code, tells it from a text. `isValue`: the line gives the code a name. */
+const hasCallInCode = (whole: string, isValue: boolean): boolean => {
+  const code = whole.length > LONG_LINE ? whole : withoutTexts(whole);
+  const isCode = isValue || CODE_LINE.test(code);
+  if (code.length > LONG_LINE) return isCode && Array.from(code.matchAll(CALL_IN_LONG_CODE)).some(([, name]) => !NO_NAMES.includes(name!));
+  return (isCode && /\)(?:\?\.|!)?\(/.test(code)) || Array.from(code.matchAll(CALL_IN_CODE)).some(({ 0: all, 1: name, index }) => (
+    isCode || (name !== undefined && isCodeName(name) && !(index === 0 && /^[-*+]\s/.test(all)))
+  ));
+};
+
 /** What can come before the name of a template with a space between them: the start of a statement or of a value. The name can have elements and type arguments. */
 const BEFORE_SPACED_TEMPLATE = new RegExp(
-  '(^|=>|&&|\\|\\||[(!{;?:,=[])\\s*((?:(?:await|else|return|throw|typeof|void|yield)\\s+)*)(NAME(?:\\??\\.NAME|(?:\\?\\.)?\\[[^[\\]]*\\])*)(?:<[^()]*>)?\\s+$'
+  '(^|=>|&&|\\|\\||\\?\\?|[(!{;?:,=[+*/%^~<>}-]|\\.\\.\\.|\\b(?:case|default|delete|do|extends|in|instanceof|of)\\s|^(?:\\}?\\s*else\\s+)?(?:if|for|while)\\s*\\(.*\\))\\s*((?:(?:await|else|return|throw|typeof|void|yield)\\s+)*)(NAME(?:\\??\\.NAME|(?:\\?\\.)?\\[[^[\\]]*\\])*)(?:<[^()]*>)?\\s+$'
     .replaceAll('NAME', '[\\p{L}_$][\\p{L}\\p{N}_$]*'), 'u',
 );
 /** As much of the text on either side of a backtick as is read here. */
@@ -174,7 +216,9 @@ const NEAR = 200;
  * the code a name, which a text does not.
  */
 const hasSpacedTemplate = (code: string, isValue: boolean): boolean => {
-  const texts = code.replace(/\\`/g, '').split('`');
+  const isCodeLine = CODE_LINE.test(code) && !/^\p{Lu}/u.test(code);
+  // In code, a backtick in quotes begins no template.
+  const texts = (isCodeLine ? code.replace(/"(?:[^"\\]|\\.)*"|'(?:[^'\\]|\\.)*'/g, '""') : code).replace(/\\`/g, '').split('`');
   return texts.slice(0, -1).some((text, i) => {
     if (i % 2 === 1 || !/\s$/.test(text)) return false;
     // A sign that is no start stands for what comes before.
@@ -183,7 +227,7 @@ const hasSpacedTemplate = (code: string, isValue: boolean): boolean => {
     const [, before, words, name] = found;
     if (KEYWORDS.has(name!)) return false;
     const after = texts[i + 2]?.slice(0, NEAR);
-    const isCode = words !== '' || ['=>', '&&', '||', '='].includes(before!) || (isValue && i === 0 && before === '')
+    const isCode = words !== '' || isCodeLine || ['=>', '&&', '||', '='].includes(before!) || (isValue && i === 0 && before === '')
       || /[\p{Ll}\p{N}]\p{Lu}|[_$.[]/u.test(name!);
     if (after === undefined) return isCode || texts[i + 1] === '';
     return isCode ? !/^(?:\s*[\p{L}\p{N}(]|\.(?:\s|$))/u.test(after) : /^(?:\s*[)\]}]*;[\s}]*$|\.[\p{L}_$][\p{L}\p{N}_$]*\()/u.test(after);
@@ -200,8 +244,9 @@ export const hasCall = (line: string): boolean => {
   const code = assignedIn(whole);
   if (isNaming(code)) return false;
   if (hasSpacedTemplate(code, code !== whole)) return true;
-  if (code.length > LONG_LINE) return longLineHasCall(code);
+  if (code.length > LONG_LINE) return longLineHasCall(code) || hasCallInCode(code.replace(/\s+/g, ' '), code !== whole);
   if (METHOD.test(code) && !CONTROL.test(code)) return false;
+  if (!whole.startsWith('* ') && hasCallInCode(code, code !== whole)) return true;
   return hasTaggedTemplate(code) || ELEMENT_CALL.test(code) || OTHER_CALL.test(code) || NEW_CALL.test(code)
     || Array.from(code.matchAll(CALLED)).some(([, first, name]) => !KEYWORDS.has(first ?? name!) && !/^(?:foreach|with)$/.test(first ?? name!))
     || Array.from(code.matchAll(SPACED_CALL)).some(([, first, name]) => !KEYWORDS.has(first ?? name!) && !/^(?:foreach|with|catch)$/.test(first ?? name!));
