@@ -1723,7 +1723,7 @@ Opt-in group `telegram`. It uses the Telegram notification settings (`OMC_TELEGR
 
 #### `telegram_send_file`
 
-Sends a project file to the Telegram chat, without compression. By default it goes as a document. The optional `kind` names another upload: `file` (the default, a document), `auto` (a photo for a PNG or JPEG, otherwise a document), `image` (a PNG or JPEG, sent as a photo), `video` (an MP4, sent as a video) or `voice` (an Ogg file, sent as a voice note). The bytes must match the kind, or the call is refused and nothing is sent. The path must lie inside the project; files under `.git`, `.omc` and `.claude`, `.env*` files, `*.pem` and `id_rsa*` are refused. Other secret files, such as `.npmrc`, `.netrc`, `*.key`, `*.p12` or `terraform.tfstate`, are not refused: the list above is the whole refusal. Files over 50 MiB are refused. The bot token never appears in the result.
+Sends a project file to the Telegram chat, without compression. By default it goes as a document. The optional `kind` names another upload: `file` (the default, a document), `auto` (a photo for a PNG or JPEG, otherwise a document), `image` (a PNG or JPEG, sent as a photo), `video` (an MP4, sent as a video) or `voice` (an Ogg file, sent as a voice note). The bytes must match the kind, or the call is refused and nothing is sent. The path must lie inside the project; files under `.git`, `.omc` and `.claude`, `.env*` files, `*.pem` and `id_rsa*` are refused. Other secret files, such as `.npmrc`, `.netrc`, `*.key`, `*.p12` or `terraform.tfstate`, are not refused. Files over 50 MiB are refused. The bot token never appears in the result.
 
 ## SQLite
 
@@ -1817,7 +1817,7 @@ document_read(path="reports/q4.docx")
 
 Publishes a folder of files to a public URL through a provider. Opt-in group `artifact`: register it with `OMC_ENABLE_TOOLS=artifact`. Every artifact is public: anyone with the link can open it, so `artifact_publish` needs `confirm_public: true`.
 
-A publish refuses, before anything is sent: a `.env*`, `*.pem` or `id_rsa*` file, a UTF-8 text file in which a credential-shaped token is found (a file in another encoding, such as UTF-16, or a binary file is published without this check), a symbolic link, a file over 25 MiB, a folder over 100 MiB, a `dir` that is a Markdown file, and any capability the provider does not host. The list of refusals is not exhaustive: review a folder before you publish it. A publish that fails midway can leave objects or a project behind that no receipt lists, and `artifact_delete` cannot remove them. A retry with the same ID adopts the Vercel project or Cloudflare resource that the earlier attempt created, and rewrites the S3 objects under the same keys. Each artifact gets a receipt in `.omc/artifacts/<id>.json` that pins its provider and destination; an update or delete against another destination is refused.
+A publish refuses, before anything is sent: a `.env*`, `*.pem` or `id_rsa*` file, a UTF-8 text file in which a private key block or a credential-shaped token is found (a file in another encoding, such as UTF-16, or a binary file is published without this check), a symbolic link, a file over 25 MiB, a folder over 100 MiB, a `dir` that is a Markdown file, and any capability the provider does not host. The list of refusals is not exhaustive: review a folder before you publish it. A publish that fails midway can leave objects or a project behind that no receipt lists, and `artifact_delete` cannot remove them. A retry with the same ID adopts the Vercel project or Cloudflare resource that the earlier attempt created, and rewrites the S3 objects under the same keys. Each artifact gets a receipt in `.omc/artifacts/<id>.json` that pins its provider and destination; an update or delete against another destination is refused.
 
 ### Providers
 
@@ -2003,7 +2003,7 @@ Runs one named task on a cheaper model of the profile. The worker reads the proj
 - `digest`: a file with command output and a question. Names, numbers, paths and error lines are kept as written. The tool runs no shell command; the agent writes the output to a file with its own shell tool.
 - `generate`: a template in `files`, a specification in `text`, and the file to write in `target`. The file is written atomically; the answer is `wrote <target> (<n> lines)`.
 
-Paths must lie inside the project root. Components `.git`, `.claude` and `.omc`, and key files (`.env*`, `*.pem`, `id_rsa*`), are refused.
+Paths must lie inside the project root. Components `.git`, `.claude` and `.omc`, and key files (`.env*`, `*.pem`, `id_rsa*`), are refused. Files such as `credentials.json`, `.npmrc` and `*.key` are not refused.
 
 A call with a `target` is judged by the OMC write guards like a `Write` of that file (freeze, planner and plan phase write guards, generated-file guard, TDD guard, file locks; see `docs/HOOKS.md`).
 

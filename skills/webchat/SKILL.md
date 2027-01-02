@@ -18,6 +18,6 @@ Use `omc webchat` when the model you work with is a web chat with no access to t
 ## Rules
 
 - Paste the package into the chat and copy the answer back by hand.
-- Paths must stay inside the repository. `.git`, `.claude`, `.omc`, `.env*`, keys and credential files are refused. Symbolic links that leave the repository are refused; writes through any symbolic link are refused.
+- Paths must stay inside the repository, also through symbolic links. `.git`, `.claude`, `.omc`, `.env*`, `*.pem`, `id_rsa*` and writes through any symbolic link are refused. Files such as `server.key` are not.
 - Secrets in the package are masked; a SEARCH text that spans a masked value will not match.
 - `OMC_WEBCHAT_COPY_CMD` and `OMC_WEBCHAT_PASTE_CMD` replace the clipboard tool with a shell command.
