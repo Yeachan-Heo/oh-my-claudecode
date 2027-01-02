@@ -287,6 +287,22 @@ describe('Windows owner tree classification and recovery', () => {
       ['2147483641|1|3000|3000|other.exe|', '2147483640|2147483641|||sh.exe|sh -c hook C:\\team-repo\\.git\\hooks\\post-checkout'], [2_147_483_640]],
     ['goes on with an unreadable process with a team path whose parent is older than the owner',
       ['2147483641|1|500|500|explorer.exe|', '2147483640|2147483641|||code.exe|code C:\\team-repo'], null],
+    ['goes on with a GnuPG agent with its home in a team path',
+      ['2147483640|2147483641|3000|3000|gpg-agent.exe|"C:\\Program Files\\Git\\usr\\bin\\gpg-agent.exe" --homedir C:\\team-repo\\.gnupg --daemon'], null],
+    ['goes on with one whose start time cannot be read',
+      ['2147483640|2147483641|||GPG-Agent.exe|gpg-agent --homedir C:\\team-repo\\.gnupg --daemon'], null],
+    ['goes on with the file monitor of Git', [
+      '2147483640|2147483641|3000|3000|git.exe|"C:\\Program Files\\Git\\mingw64\\bin\\git.exe" fsmonitor--daemon run --detach C:\\team-repo',
+      '2147483639|2147483641|3000|3000|git.exe|C:\\Program Files\\Git\\mingw64\\bin\\git.exe fsmonitor--daemon run --detach C:\\team-repo'], null],
+    ['goes on with the credential cache of Git', [
+      '2147483640|2147483641|3000|3000|git.exe|git credential-cache--daemon C:\\team-repo\\.cache\\socket',
+      '2147483639|2147483641|3000|3000|git-credential-cache--daemon.exe|git-credential-cache--daemon C:\\team-repo\\.cache\\socket'], null],
+    ['waits for a hook beside such an agent', [
+      '2147483641|2147483642|3000|3000|gpg-agent.exe|gpg-agent --homedir C:\\team-repo\\.gnupg --daemon',
+      '2147483640|2147483643|3000|3000|sh.exe|sh C:\\team-repo\\.git\\hooks\\post-checkout'], [2_147_483_640]],
+    ['waits for a Git process and a shell that only name an agent', [
+      '2147483640|2147483641|3000|3000|git.exe|git -C C:\\team-repo commit -m "git fsmonitor--daemon run"',
+      '2147483639|2147483641|3000|3000|sh.exe|sh -c "gpg-agent --daemon; C:\\team-repo\\.git\\hooks\\post-checkout"'], [2_147_483_639, 2_147_483_640]],
     ['goes on with an unreadable orphan without a team path', ['2147483640|2147483641|||sh.exe|sh -c hook'], null],
     ['waits for a process with a team path below an orphan without one',
       ['2147483642|2147483643|3000|3000|node.exe|node helper.js', '2147483641|2147483642|3500|3500|cmd.exe|cmd', '2147483640|2147483641|4000|4000|git.exe|git -C C:\\team-repo update-ref'], [2_147_483_640]],

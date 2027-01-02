@@ -4,6 +4,7 @@ import { join } from 'node:path';
 import { promisify } from 'node:util';
 
 import { readWindowsProcessTableSync } from '../platform/windows-process-table.js';
+import { isWindowsAgent } from './git-agents.js';
 import { uniquePids } from './scale-up-descendants.js';
 import { teamOmcRoot } from './state-paths.js';
 import { isValidStrictProcessStartIdentity } from './team-owner-epoch.js';
@@ -232,7 +233,8 @@ export function windowsOwnerStartTicks(
  * tie is best-effort: a hook whose command line does not name the repository or
  * one of its worktrees cannot be distinguished from an unrelated orphan from
  * the available data and is therefore not refused. Unrelated orphans that do
- * not name the team remain ignored so an ordinary Windows shutdown still works.
+ * not name the team remain ignored so an ordinary Windows shutdown still works,
+ * and so does a shared agent such as `gpg-agent`, which outlives its Git.
  */
 export function readWindowsOwnerTree(
   pid: number,
@@ -357,7 +359,8 @@ export function readWindowsOwnerTree(
     for (const [candidatePid, entry] of table) {
       if (candidatePid <= 1 || candidatePid === pid || seen.has(candidatePid)
         || selfAndAncestors.has(candidatePid)) continue;
-      if (!windowsCommandLineNamesTeam(entry.commandLine, teamPaths) || !isBelowOrphan(candidatePid)) continue;
+      if (!windowsCommandLineNamesTeam(entry.commandLine, teamPaths) || isWindowsAgent(entry.name, entry.commandLine)
+        || !isBelowOrphan(candidatePid)) continue;
       orphanPids.add(candidatePid);
     }
   }
