@@ -3,7 +3,9 @@
  * echo a key in an error body; the key value is replaced before the text is shown or returned.
  */
 
-export const KEY_VARS = ['BRAVE_API_KEY', 'PERPLEXITY_API_KEY', 'OPENROUTER_API_KEY', 'EXA_API_KEY', 'TAVILY_API_KEY'] as const;
+export const KEY_VARS = ['BRAVE_API_KEY', 'PERPLEXITY_API_KEY', 'OPENROUTER_API_KEY', 'EXA_API_KEY', 'TAVILY_API_KEY', 'CONTEXT_DEV_API_KEY'] as const;
+
+export const CONTEXT_DEV_KEY_PATTERN = /^\s*[!-~]+\s*$/;
 
 /** The text with every configured key value replaced by [redacted]. */
 export function maskSecrets(text: string, env: NodeJS.ProcessEnv): string {

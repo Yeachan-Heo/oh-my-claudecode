@@ -106,7 +106,7 @@ Set in the user config, in the project file `.claude/omc.jsonc`, or with `OMC_SE
 
 Not covered by this switch:
 
-- `web_search`: Brave, Exa, Tavily and SearXNG do not read the switch.
+- `web_search`: Brave, Exa, Tavily, SearXNG and explicitly selected Context.dev do not read the switch.
 - The default background `claude` backend described above.
 - The provider tools under `scripts/provider/` and the `offload_task` tool, which runs `scripts/provider/provider-offload.cjs`. They run with the switch on too; most of them call the endpoint that a profile in `providers.jsonc` names.
 
