@@ -4,6 +4,7 @@ import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { editedLinesOf, editsBinary, editsSpaces, samePlace, wordlessEditsOf, wordsOf } from './line-edits.js';
+import { tookBack } from './given-back.js';
 import { blobHunksOf, hasEditedLineOf, linesSince, parseHunks, setsTheSame, takenBackSince, type Place } from './line-history.js';
 
 const MAX_BUFFER = 256 * 1024 * 1024;
@@ -584,25 +585,6 @@ const keepsOpaqueFile = (repoRoot: string, commit: string, path: string, added: 
       && linesSince(repoRoot, commit, path, new Map(), tip, name) !== undefined;
   })
 );
-
-/**
- * Whether the worker's own commits up to `tip` gave this file one of these contents again, after it had the one of `commit`. A merge of the
- * leader brings in commits that did so as well: they are behind the second parent. In a tip that joins two histories of the worker, that is its later one.
- */
-function tookBack(repoRoot: string, commit: string, tip: string, name: string, contents: string[]): boolean {
-  const gaveBack = (range: string): boolean => git(
-    repoRoot, '--literal-pathspecs', 'log', '--first-parent', '--diff-merges=first-parent', '--format=', '--raw', '--no-abbrev', '--no-renames', '--ignore-submodules=none', range, '--', name,
-  ).toString('utf-8').split('\n').some((line) => contents.includes(line.split(' ')[3] ?? ''));
-  for (let at = tip; ;) {
-    const [parents, subject] = git(repoRoot, 'log', '-1', '--no-show-signature', '--format=%P%n%s', at).toString('utf-8').split('\n');
-    const [saved, later] = parents!.split(' ');
-    if (subject !== JOINED_HISTORY || !saved || !later) return gaveBack(`${commit}..${at}`);
-    // The worker got the commit after the earlier history, which cannot have given anything of it back.
-    if (git(repoRoot, 'rev-list', '--max-count=1', commit, `^${saved}`).length > 0) return gaveBack(`${commit}..${later}`);
-    if (gaveBack(`${saved}..${later}`)) return true;
-    at = saved;
-  }
-}
 
 /**
  * Whether `tip` still has a submodule or symlink that this commit added or changed, also one that the worker pointed somewhere else since. A worker
