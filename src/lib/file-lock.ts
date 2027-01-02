@@ -312,8 +312,18 @@ function isLockStale(
   }
 }
 
+/** True when the path is a directory. False when it is missing or cannot be statted. */
+function isDirectoryPath(filePath: string): boolean {
+  try {
+    return statSync(filePath).isDirectory();
+  } catch {
+    return false;
+  }
+}
+
 /**
  * Remove a stale lock file. EACCES, EPERM and EROFS reach the caller: a stale lock that cannot be removed must not look held.
+ * A directory at the lock path stays in place: macOS refuses to unlink it with EPERM and Linux with EISDIR, and both read as held.
  * On win32 EACCES and EPERM mean another process has the file open, so they are swallowed there. Any other error (ENOENT: another
  * process already reaped it) is swallowed.
  */
@@ -322,6 +332,7 @@ function unlinkStaleLock(lockPath: string): void {
     unlinkSync(lockPath);
   } catch (err: unknown) {
     const code = err && typeof err === "object" && "code" in err ? (err as { code: string }).code : undefined;
+    if (code === "EPERM" && isDirectoryPath(lockPath)) return;
     const readOnly = code === "EROFS" || ((code === "EACCES" || code === "EPERM") && process.platform !== "win32");
     if (readOnly) throw err;
   }

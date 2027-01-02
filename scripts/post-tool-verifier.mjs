@@ -31,6 +31,7 @@ import { pruningExcerpt } from './lib/jev-private-paths.mjs';
 import { atomicWriteFileSync } from './lib/atomic-write.mjs';
 import { clearFailureSeriesOnSuccess } from './lib/jev-failure-series.mjs';
 import { matchesOmcCliSubcommand } from './lib/omc-cli-match.mjs';
+import { isEditFileTool } from './lib/edit-file-targets.mjs';
 import { initializeRalphStateForSkill } from './lib/ralph-startup.mjs';
 import { JEV_POINTS } from './lib/jev-points.mjs';
 import { loadContextText } from './lib/context-text-loader.mjs';
@@ -2185,8 +2186,9 @@ async function main() {
     const rawResponse = data.tool_response || data.toolOutput || '';
     const structuredWriteSuccess =
       (toolName === 'Write' || toolName === 'Edit') && hasStructuredWriteSuccess(rawResponse, toolName);
+    // edit_file, with or without its MCP server prefix, reports a refused edit with the same isError envelope as Write and Edit.
     const structuredWriteFailure =
-      (toolName === 'Write' || toolName === 'Edit') && hasStructuredWriteFailure(rawResponse);
+      (toolName === 'Write' || toolName === 'Edit' || isEditFileTool(toolName)) && hasStructuredWriteFailure(rawResponse);
     // The stored secrets (secret-mask.mjs) are masked before anything is cut from the output: a cut can split a value, and a split value
     // is no longer a literal. The analysis and the messages read only this masked text.
     const rawOutput = typeof rawResponse === 'string' ? rawResponse : JSON.stringify(rawResponse);
