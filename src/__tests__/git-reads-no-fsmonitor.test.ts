@@ -48,7 +48,7 @@ function makeRepo(): { dir: string; marker: string } {
 describe('code simplifier copies ask git not to run core.fsmonitor', () => {
   it.each(['scripts/code-simplifier.mjs', 'templates/hooks/code-simplifier.mjs'])('%s', (file) => {
     const source = readFileSync(new URL(`../../${file}`, import.meta.url), 'utf8');
-    expect(source).toContain("['-c', 'core.fsmonitor=false', 'diff', 'HEAD', '--name-only']");
+    expect(source).toContain("['-c', 'core.fsmonitor=false', '-c', 'core.quotepath=false', 'diff', 'HEAD', '--name-only', '--diff-filter=d']");
   });
 });
 
