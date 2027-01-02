@@ -1,11 +1,12 @@
 /**
- * Merges memory search results from several groups into one ordered list. Pure: it reads no files, so the caller decides
- * which candidates are passed in, and only consented projects may appear in the other-project group.
+ * Merges memory results from several groups into one ordered list. Pure: it reads no files and calls no ranking, so the caller
+ * passes in each candidate's score from memory-rank.ts and decides which candidates are read at all. Only consented projects
+ * may appear in the other-project group.
  */
 
 import type { WikiLifecycle, WikiOrigin } from '../../hooks/wiki/types.js';
 
-/** Where a result sits in the search order. The groups are given in this order: own project first, then the rest. */
+/** Where a result sits in the search order. The order of the groups in the input does not change the result. */
 export type MemoryScope = 'project' | 'team' | 'global' | 'other-project' | 'session';
 
 /**
@@ -14,8 +15,11 @@ export type MemoryScope = 'project' | 'team' | 'global' | 'other-project' | 'ses
  */
 export type MemorySource = 'wiki' | 'team' | 'native' | 'session';
 
-/** A wiki page is active, superseded or withdrawn. `replaced`: a Claude note replaced while its saved hash still matches. */
-export type MemoryState = WikiLifecycle | 'replaced';
+/**
+ * A wiki page is active, superseded or withdrawn. `replaced`: a Claude note replaced while its saved hash still matches. `unknown`: a
+ * wiki page whose lifecycle value this version does not know; it is never active.
+ */
+export type MemoryState = WikiLifecycle | 'replaced' | 'unknown';
 
 export interface MemoryCandidate {
   /** Identifier inside its store: the wiki file name, the team copy's file name, the native note file name or the session identifier */
@@ -26,17 +30,26 @@ export interface MemoryCandidate {
   /** Branch whose wiki holds the page; null for the main wiki and for the other stores */
   branch: string | null;
   title: string;
-  /** Day of the decision, YYYY-MM-DD */
+  /** Day the decision starts, YYYY-MM-DD; empty when it is not known */
   date: string;
   origin: WikiOrigin | 'session';
   state: MemoryState;
   /** sha256 of the content; a candidate with the same content as a shown one is not shown again */
   sha256: string;
+  /**
+   * Order score: memory-rank.ts's score with the origin weight. Set for a candidate the ranking admitted; a candidate without one
+   * orders as 0.
+   */
+  score?: number;
+  /** Whether query words admitted the candidate, not its similarity alone. Absent counts as admitted by words. */
+  byWords?: boolean;
+  /** Whether the owner approved this exact text on this computer. Absent or null for a store that takes no approval. */
+  approved?: boolean | null;
 }
 
 export interface MemoryGroup {
   scope: MemoryScope;
-  /** Candidates in the order the caller ranked them */
+  /** Candidates that take part in the copy check; the ones in a state other than active only hide their copies */
   entries: readonly MemoryCandidate[];
 }
 
@@ -48,40 +61,45 @@ export interface MemoryResult extends MemoryCandidate {
 
 /** Most results from other projects, whatever the limit. */
 export const MAX_OTHER_PROJECT_RESULTS = 2;
+/**
+ * A result whose score is at least this share of the best score left forms one window with it; a window is ordered newest first.
+ * Starting value; the measurement sets it.
+ */
+export const WINDOW_SHARE = 0.85;
+/** The score factor of a result from this project. Starting value; the measurement sets it. */
+export const PROJECT_ADVANTAGE = 1.05;
+
+/** The order of the scopes, used to break every tie: the same order whatever the order of the groups. */
+const SCOPE_ORDER: readonly MemoryScope[] = ['project', 'team', 'global', 'other-project', 'session'];
 
 interface Candidate {
-  groupIndex: number;
   scope: MemoryScope;
   entry: MemoryCandidate;
 }
 
 /**
- * Returns at most `limit` results in group order, then in the order of each group. Only active candidates are shown.
- * A decision or content that appears more than once is shown once. Copies are compared in priority order: a wiki page of
- * this project, its branches, the team or the global library first, then a Claude note of this project, then other
- * projects and sessions. Inside a tier the group order decides, then a wiki page beats a Claude note and the main wiki
- * beats a branch. A superseded or withdrawn copy hides the others but is never shown itself.
+ * Returns at most `limit` results. Copies are checked in priority order: a wiki page of this project, its branches, the team or the
+ * global library first, then a Claude note of this project, then other projects and sessions; the copy that comes first is kept, and
+ * a decision or content that appears more than once is shown once. A superseded or withdrawn copy hides the others but is never shown
+ * itself. The shown results are ordered as windows: the best score left and every score from WINDOW_SHARE of it form one window,
+ * newest day first inside it. Results that words admitted come before results that only the similarity admitted, and results from
+ * other projects or sessions come last.
  */
 export function mergeMemoryResults(groups: readonly MemoryGroup[], limit: number): MemoryResult[] {
   if (!Number.isSafeInteger(limit) || limit < 0) {
     throw new RangeError(`limit must be a non-negative integer, got ${limit}`);
   }
 
-  const candidates: Candidate[] = [];
-  groups.forEach((group, groupIndex) => {
-    for (const entry of group.entries) candidates.push({ groupIndex, scope: group.scope, entry });
-  });
-
-  // Array.prototype.sort is stable, so candidates that tie keep the order the caller gave them.
-  const byPriority = [...candidates].sort(
-    (a, b) => tierOf(a) - tierOf(b) || a.groupIndex - b.groupIndex || rankOf(a.entry) - rankOf(b.entry),
-  );
+  const candidates: Candidate[] = groups.flatMap((group) => group.entries.map((entry) => ({ scope: group.scope, entry })));
 
   // Every candidate takes part in the copy check, inactive ones included: a superseded or withdrawn decision
   // blocks its copies in other stores, but is never shown itself.
+  const byPriority = [...candidates].sort(
+    (a, b) => tierOf(a) - tierOf(b) || scopeRank(a.scope) - scopeRank(b.scope) || rankOf(a.entry) - rankOf(b.entry) || orderScore(b) - orderScore(a) || tieBreak(a, b),
+  );
   const seenKeys = new Set<string>();
   const seenHashes = new Set<string>();
-  const kept = new Set<Candidate>();
+  const shown: Candidate[] = [];
   let otherProjectCount = 0;
   for (const item of byPriority) {
     // The key names the store, so a Claude note, a wiki page and a team copy with the same file name are not taken for one decision.
@@ -94,16 +112,65 @@ export function mergeMemoryResults(groups: readonly MemoryGroup[], limit: number
     }
     seenKeys.add(key);
     seenHashes.add(item.entry.sha256);
-    if (active) kept.add(item);
+    if (active) shown.push(item);
   }
 
-  const results: MemoryResult[] = [];
-  for (const item of candidates) {
-    if (!kept.has(item)) continue;
-    if (results.length === limit) break;
-    results.push({ ...item.entry, scope: item.scope, label: labelOf(item) });
+  const ordered = [0, 1, 2, 3].flatMap((bucket) => windowsOf(shown.filter((item) => bucketOf(item) === bucket)));
+  return ordered.slice(0, limit).map(({ scope, entry }) => ({ ...entry, scope, label: labelOf({ scope, entry }) }));
+}
+
+/**
+ * The order class of a shown result, lower first: found by words of this search, found by the similarity alone, another project, a
+ * session.
+ */
+function bucketOf({ scope, entry }: Candidate): number {
+  if (scope === 'other-project') return 2;
+  if (scope === 'session') return 3;
+  return entry.byWords === false ? 1 : 0;
+}
+
+/** The score a result is ordered by: its score, with the small advantage of this project. */
+function orderScore({ scope, entry }: Candidate): number {
+  const score = entry.score ?? 0;
+  return scope === 'project' ? score * PROJECT_ADVANTAGE : score;
+}
+
+/**
+ * Orders results in windows. The best score left and every score at least WINDOW_SHARE of it form the next window; inside a window the
+ * newest day comes first, then the higher score, then the tie-break. Every comparison is total, so the order depends on the results only.
+ */
+function windowsOf(items: readonly Candidate[]): Candidate[] {
+  const pool = [...items].sort((a, b) => orderScore(b) - orderScore(a) || tieBreak(a, b));
+  const ordered: Candidate[] = [];
+  while (pool.length > 0) {
+    const floor = orderScore(pool[0]) * WINDOW_SHARE;
+    let end = 1;
+    while (end < pool.length && orderScore(pool[end]) >= floor) end += 1;
+    const window = pool.splice(0, end);
+    window.sort((a, b) => compareText(b.entry.date, a.entry.date) || orderScore(b) - orderScore(a) || tieBreak(a, b));
+    ordered.push(...window);
   }
-  return results;
+  return ordered;
+}
+
+/** A stable order of two candidates that no other field of the input can change: scope, project, source, identifier, branch, content. */
+function tieBreak(a: Candidate, b: Candidate): number {
+  return (
+    scopeRank(a.scope) - scopeRank(b.scope) ||
+    compareText(a.entry.project, b.entry.project) ||
+    compareText(a.entry.source, b.entry.source) ||
+    compareText(a.entry.id, b.entry.id) ||
+    compareText(a.entry.branch ?? '', b.entry.branch ?? '') ||
+    compareText(a.entry.sha256, b.entry.sha256)
+  );
+}
+
+function scopeRank(scope: MemoryScope): number {
+  return SCOPE_ORDER.indexOf(scope);
+}
+
+function compareText(a: string, b: string): number {
+  return a < b ? -1 : a > b ? 1 : 0;
 }
 
 // Lower wins within a tier and group: a wiki page or a team copy before a Claude note, the main wiki before a branch.

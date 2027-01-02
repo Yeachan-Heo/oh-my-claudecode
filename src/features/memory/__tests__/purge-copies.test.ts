@@ -99,6 +99,26 @@ describe('omc memory copies of one entry', () => {
     expect(listCopies(project, 'alpha.md').removable).toEqual([]);
   });
 
+  it('lists a library entry of the home directory, which is in no project, and creates no .omc there', () => {
+    const home = join(base, 'home');
+
+    const list = listCopies(home, 'alpha.md', 'global');
+
+    expect(list.removable).toEqual([]);
+    expect(list.outOfReach.map((copy) => copy.kind)).toEqual(['claude-note', 'conversation', 'remote', 'published']);
+    expect(existsSync(join(home, '.omc'))).toBe(false);
+  });
+
+  it('still refuses a project entry of the home directory', () => {
+    expect(() => listCopies(join(base, 'home'), 'alpha.md')).toThrow(PurgeError);
+  });
+
+  it('refuses a library entry of the home directory without OMC_MEMORY=1, as before', () => {
+    vi.stubEnv('OMC_MEMORY', '0');
+
+    expect(() => listCopies(join(base, 'home'), 'alpha.md', 'global')).toThrow(PurgeError);
+  });
+
   it('removes the text of the entry from the snapshots, keeps the other entries, the header and a snapshot without the entry', () => {
     writePage(project, wikiPage('beta.md', 'BETA-BODY\n'));
     const without = runMemoryBackup({ projectRoot: project, now: at(0) });

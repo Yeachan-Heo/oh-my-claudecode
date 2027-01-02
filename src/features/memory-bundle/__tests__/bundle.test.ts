@@ -13,7 +13,7 @@ import { runWikiLifecycle } from '../../../hooks/wiki/lifecycle.js';
 import { readHistoryRows, readSnapshotBytes, sha256Hex } from '../../../hooks/wiki/history.js';
 import { deletePage, getWikiDir, parseFrontmatter, readAllPages, readPage, writePage } from '../../../hooks/wiki/storage.js';
 import { getOmcRoot } from '../../../lib/worktree-paths.js';
-import { elementsOf, KIND_DIR, parseDocument, refreshBundleIndex, renderConcept, rootIndexData, sha256 } from '../bundle.js';
+import { elementsOf, KIND_DIR, parseDocument, refreshBundleIndex, renderConcept, rootIndexData, sha256, writeBundleDir } from '../bundle.js';
 import { importMemoryBundle } from '../import.js';
 import { readBundleDir } from '../index.js';
 import { note, tempDir, writeProjectMemory, writeText } from './test-helpers.js';
@@ -822,6 +822,15 @@ describe('omc memory export, lint and import', () => {
     expect(logged.join('\n')).toContain('removed 0');
     expect(errored.join('\n')).toContain('skill .omc/skills/deploy.md was not removed: the bundle holds its location in another letter case');
     expect(readFileSync(join(dest, '.omc', 'skills', 'deploy.md'), 'utf8')).toBe('# deploy\n');
+  });
+
+  it.skipIf(CASE_INSENSITIVE)('keeps a file of the folder that the bundle does not name, when it differs in case only', () => {
+    // Only a name the file system reads as the bundle's own is removed; a file that differs in case on a case-sensitive one is kept.
+    const dir = tempDir('omc-bundle-foreign-');
+    writeFileSync(join(dir, 'Log.md'), 'foreign\n');
+    writeBundleDir(dir, new Map([['log.md', '# log\n']]));
+    expect(readFileSync(join(dir, 'Log.md'), 'utf8')).toBe('foreign\n');
+    expect(readFileSync(join(dir, 'log.md'), 'utf8')).toBe('# log\n');
   });
 
   it.skipIf(!CASE_INSENSITIVE)('on a case-insensitive file system, keeps the file the bundle names in another case, since both names are one file', async () => {

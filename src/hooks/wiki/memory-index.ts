@@ -6,21 +6,22 @@
  * it sends no text to the embedding provider.
  *
  * The index is read only when the index switch is on (memorySwitch('index'): OMC_MEMORY_INDEX=1, or OMC_MEMORY=1 with it unset).
- * It is rebuilt when the source
- * files change (name, size and mtime of each file), into a temporary file that
- * then replaces the old one. Vectors are filled on every open, so a missing vector
- * is retried, not only at a rebuild. Nothing runs in the background, and reads
+ * There is one index per project (its own pages, notes and notepad) and one for the global library. A search reads the
+ * indexes of the scopes it asks for and ranks their documents together. A changed source updates its index in place, in one
+ * transaction. Vectors are filled under a separate lock, outside that transaction, on every open, so a missing vector is retried. Nothing runs in the background, and reads
  * never write to log.md.
  */
 
 import { createHash, randomBytes } from 'crypto';
-import { existsSync, readFileSync, readdirSync, renameSync, rmdirSync, rmSync, statSync } from 'fs';
+import { existsSync, mkdirSync, readFileSync, readdirSync, renameSync, rmdirSync, rmSync, statSync, writeFileSync } from 'fs';
 import { basename, dirname, join } from 'path';
 import { getOmcRoot } from '../../lib/worktree-paths.js';
+import { acquireFileLock, acquireFileLockSync, releaseFileLockSync } from '../../lib/file-lock.js';
 import { legacyProjectMemoryPath, resolveMemoryLocation } from '../../lib/memory-location.js';
 import { memorySwitch } from '../../../scripts/lib/memory-switch.cjs';
 import { nativeMemoryDir } from '../../../scripts/lib/native-memory-dir.mjs';
-import { getLegacyOmcDir } from '../../utils/paths.js';
+import { sqliteErrorCode } from '../../../scripts/lib/sqlite-engine.mjs';
+import { getGlobalWikiDir } from '../../utils/paths.js';
 import { FtsUnavailableError, openFtsDatabase, openFtsDatabaseReadOnly, type FtsDatabase } from '../../lib/fts-store.js';
 import {
   embedTexts,
@@ -37,14 +38,24 @@ import { listEntries } from '../../features/memory/entries.js';
 import { readModelThreshold } from '../../features/memory/calibration-store.js';
 import { readNativeMemoryEntries } from '../../features/memory/native-source.js';
 import { historyEnabled } from './history.js';
-import { type MemoryRankCandidate, type MemoryRankKind, type MemoryRankReason, rankMemory } from './memory-rank.js';
+import {
+  type MemoryRankCandidate,
+  type MemoryRankKind,
+  type MemoryRankReason,
+  rankMemory,
+  searchedTagsOf,
+} from './memory-rank.js';
 import { insertTrigrams, searchTrigrams, type TrigramDoc } from './memory-trigram.js';
 import { getWikiDir, isActivePage, isPageFilename, parseFrontmatter, readAllPages } from './storage.js';
 import { utilityEnabled } from '../../lib/memory-utility/observations.js';
 import { utilityEffects } from '../../lib/memory-utility/projection.js';
 import type { WikiOrigin, WikiPage } from './types.js';
 
-/** Bump when the table layout, the search tokens or a stored value changes; a stored index with another version is rebuilt. */
+/**
+ * Bump when the table layout, the search tokens or a stored value changes; a stored index with another version is rebuilt.
+ * Changing which tag words are searched does not bump it: an index that still holds the words of type tags finds no hit by them,
+ * because memory-rank.ts drops those tags from the words of an entry.
+ */
 export const MEMORY_INDEX_SCHEMA_VERSION = 12;
 
 /**
@@ -144,6 +155,10 @@ export interface MemoryWikiMatch {
   doc: MemoryDoc;
   /** Order score: the memory-rank.ts score, with the origin weight and the utility factor. */
   score: number;
+  /** Vector similarity of the query to the page, when the query vector was computed. memory-rank.ts ranks with it. */
+  meaning?: number;
+  /** Multiplier of the score from the memory utility (OMC_MEMORY_UTILITY=1); 1 when no utility factor applies. */
+  factor?: number;
   /** The query words and trigram fragments that admitted the document, from memory-rank.ts. */
   reasons: MemoryRankReason;
   preview: MemoryPreview;
@@ -183,6 +198,11 @@ export interface MemoryWikiOptions {
    * calibrated with (see readModelThreshold): with no calibrated threshold, a vector alone never makes a hit.
    */
   meaningMin?: number;
+  /**
+   * The query vector, embedded once by the caller for every search of one call (see sharedQueryVector). Without it the search embeds the
+   * query itself.
+   */
+  queryVector?: () => Promise<Float32Array | null>;
   limit: number;
   /**
    * Masks the page text before the preview window and the citation are cut out of it, so a secret that the cut would
@@ -197,6 +217,12 @@ export interface MemoryWikiSearch {
   searched: number;
   /** True when the endpoint or the model no longer matches the stored vectors; run `omc memory index --force`. */
   vectorPaused: boolean;
+  /** The vector similarity an entry needed to be a hit without a word match, or null when the model has no calibrated threshold. */
+  meaningMin: number | null;
+  /** True when the query vector was asked for and the endpoint failed: the hits are keyword hits only. Absent otherwise. */
+  queryVectorFailed?: true;
+  /** The scopes asked for that did not answer (the index could not be opened, built or read), so their hits are missing. Absent when every scope answered. */
+  unanswered?: MemoryScope[];
 }
 
 /** Vector state of the index, for `omc memory status`. */
@@ -211,8 +237,16 @@ export interface MemoryVectorState {
 }
 
 export function memoryVectorState(root: string, egress?: MemoryEgress): MemoryVectorState {
+  return vectorStateAt(memoryIndexPath(root), egress);
+}
+
+/** Vector state of the library's index, for `omc memory status`. */
+export function libraryVectorState(egress?: MemoryEgress): MemoryVectorState {
+  return vectorStateAt(globalIndexPath(), egress);
+}
+
+function vectorStateAt(dbPath: string, egress: MemoryEgress | undefined): MemoryVectorState {
   const config = configuredEmbedding(egress);
-  const dbPath = memoryIndexPath(root);
   if (!config) return { state: 'off', model: null, configuredModel: null };
   if (!existsSync(dbPath)) return { state: 'empty', model: null, configuredModel: config.model };
   let store: FtsDatabase;
@@ -302,8 +336,7 @@ export function memoryScopes(): MemoryScope[] {
 
 /** The read-only global library: `$OMC_HOME/global-memory/wiki`, or `~/.omc/global-memory/wiki` without OMC_HOME. */
 export function globalWikiDir(): string {
-  const home = process.env.OMC_HOME?.trim() || getLegacyOmcDir();
-  return join(home, 'global-memory', 'wiki');
+  return getGlobalWikiDir();
 }
 
 /**
@@ -320,6 +353,16 @@ function memoryOmcRoot(root: string): string {
 /** Path of the derived database for a project root. */
 export function memoryIndexPath(root: string): string {
   return join(memoryOmcRoot(root), 'state', 'index', 'memory.db');
+}
+
+/** Directory of the library's index: the state folder of the global library, beside its pages. */
+export function globalIndexDir(): string {
+  return join(dirname(globalWikiDir()), 'state', 'index');
+}
+
+/** Path of the library's index. The schema version is in the name, so two OMC versions never share a file. */
+export function globalIndexPath(): string {
+  return join(globalIndexDir(), `memory.db.v${MEMORY_INDEX_SCHEMA_VERSION}`);
 }
 
 /**
@@ -399,7 +442,7 @@ const WIKI_ORIGIN: Record<WikiOrigin, MemoryOrigin> = {
  * Index origin of a wiki page: its `origin` field when it has one, else `imported` for a page with the imported tag (the importers
  * write no origin field), else `unknown` for an auto-captured page, else `stated`.
  */
-function wikiOriginOf(fm: WikiPage['frontmatter']): MemoryOrigin {
+export function wikiOriginOf(fm: WikiPage['frontmatter']): MemoryOrigin {
   if (fm.origin) return WIKI_ORIGIN[fm.origin];
   if (fm.tags.includes('imported')) return 'imported';
   return fm.tags.includes('auto-captured') ? 'unknown' : 'stated';
@@ -572,11 +615,16 @@ async function projectMemoryDocs(root: string): Promise<MemoryDoc[]> {
   return docs;
 }
 
-/** Every document the index holds for a project root. */
-export async function collectMemoryDocs(root: string): Promise<MemoryDoc[]> {
+/** The documents of a project's own memory: what the project index holds. */
+async function projectIndexDocuments(root: string): Promise<MemoryDoc[]> {
   const wikiDir = getWikiDir(root);
   const wiki = readAllPages(root).filter(isActivePage).map(page => wikiDoc(wikiDir, page, 'project'));
-  return [...wiki, ...globalWikiDocs(), ...(await projectMemoryDocs(root)), ...notepadDoc(root), ...nativeMemoryDocs(root)];
+  return [...wiki, ...(await projectMemoryDocs(root)), ...notepadDoc(root), ...nativeMemoryDocs(root)];
+}
+
+/** Every document a project can see, the library's included, for lookups by id. Each index holds its own part. */
+export async function collectMemoryDocs(root: string): Promise<MemoryDoc[]> {
+  return [...(await projectIndexDocuments(root)), ...globalWikiDocs()];
 }
 
 /**
@@ -680,13 +728,12 @@ function nativeNoteFiles(root: string): string[] {
 }
 
 /**
- * Files whose change makes the index stale: both wiki directories, the project memory, the notepad and, under OMC_MEMORY=1,
- * the Claude Code notes.
+ * Files whose change makes the project index stale: the project's wiki pages, the project memory, the notepad and, under
+ * OMC_MEMORY=1, the Claude Code notes. The library's pages are covered by the library index's fingerprint (globalFingerprintOf).
  */
 function sourceFiles(root: string): string[] {
   return [
     ...pageFilesIn(getWikiDir(root)),
-    ...pageFilesIn(globalWikiDir()),
     ...(projectMemoryIsOwn(root) ? [readableMemoryPath(root)] : []),
     getNotepadPath(root),
     ...nativeNoteFiles(root),
@@ -698,13 +745,22 @@ function sourceFiles(root: string): string[] {
  * edits and a copy restored with an older mtime all change it, which a count and the newest mtime do not. The switch
  * is in it because it decides which pages are active, so the same files index differently with it on or off.
  */
-function fingerprintOf(root: string): string {
-  const parts = sourceFiles(root).sort().map((file) => {
+function fingerprintOfFiles(files: string[]): string {
+  const parts = files.sort().map((file) => {
     const stat = statSync(file);
     return `${file}\n${stat.size}\n${stat.mtimeMs}`;
   });
   parts.unshift(`history:${historyEnabled() ? 1 : 0}`);
   return sha256Hex(parts.join('\n'));
+}
+
+function fingerprintOf(root: string): string {
+  return fingerprintOfFiles(sourceFiles(root));
+}
+
+/** Fingerprint of the library's pages, which the library index is kept against. */
+function globalFingerprintOf(): string {
+  return fingerprintOfFiles(pageFilesIn(globalWikiDir()));
 }
 
 /** Weight of an origin: the default, or the OMC_MEMORY_WEIGHT_<ORIGIN> value when it is a finite number >= 0. */
@@ -745,7 +801,7 @@ export function cosine(a: ArrayLike<number>, b: ArrayLike<number>): number {
 
 /** The text a document is embedded from; built from a stored row too, so a fill needs no source file. */
 function embeddingText(doc: { title: string; aliases: string[]; tags: string[]; content: string }): string {
-  return [doc.title, doc.aliases.join(' '), doc.tags.join(' '), doc.content].join('\n');
+  return [doc.title, doc.aliases.join(' '), searchedTagsOf(doc.tags).join(' '), doc.content].join('\n');
 }
 
 const SCHEMA_STATEMENTS = [
@@ -776,6 +832,24 @@ interface IndexState {
   fingerprint: string | null;
 }
 
+/** The index is busy: another process holds its file, or its build lock, for longer than this process waits. */
+export class IndexBusyError extends Error {
+  constructor(message: string) {
+    super(message);
+    this.name = 'IndexBusyError';
+  }
+}
+
+/** A busy or locked database, as SQLite names it: another process holds the file. */
+function isBusy(error: unknown): boolean {
+  return /^SQLITE_(BUSY|LOCKED)/.test(sqliteErrorCode(error));
+}
+
+/** A file that is not a database, or a damaged one: a build replaces it. */
+function isDamage(error: unknown): boolean {
+  return /^SQLITE_(CORRUPT|NOTADB)/.test(sqliteErrorCode(error));
+}
+
 /** Open the derived index in rollback-journal mode: one file, no -wal or -shm to pair with a replaced file. */
 function openIndexDatabase(path: string): FtsDatabase {
   return openFtsDatabase(path, 'DELETE');
@@ -788,7 +862,8 @@ function openIndexDatabaseReadOnly(path: string): FtsDatabase {
 
 /**
  * The stored version and fingerprint, or null when there is no index or the file is not a usable database. With `readOnly`
- * the file is opened without writes.
+ * the file is opened without writes. A busy or locked file throws IndexBusyError: another process holds it, so it is not taken
+ * for a missing or damaged index, which a build would replace.
  */
 function readState(dbPath: string, readOnly = false): IndexState | null {
   if (!existsSync(dbPath)) return null;
@@ -797,6 +872,8 @@ function readState(dbPath: string, readOnly = false): IndexState | null {
     store = readOnly ? openIndexDatabaseReadOnly(dbPath) : openIndexDatabase(dbPath);
   } catch (error) {
     if (error instanceof FtsUnavailableError) throw error;
+    if (isBusy(error)) throw new IndexBusyError(errorText(error));
+    warnUnrecoveredJournal(dbPath, readOnly, error);
     return null;
   }
   try {
@@ -805,11 +882,23 @@ function readState(dbPath: string, readOnly = false): IndexState | null {
       | { value: string }
       | undefined;
     return { version, fingerprint: row?.value ?? null };
-  } catch {
+  } catch (error) {
+    if (isBusy(error)) throw new IndexBusyError(errorText(error));
+    warnUnrecoveredJournal(dbPath, readOnly, error);
     return null;
   } finally {
     store.close();
   }
+}
+
+/**
+ * A read-only open cannot roll back the journal a killed build left, so the index reads as missing until a writable open rolls it back.
+ * Logged once per process.
+ */
+function warnUnrecoveredJournal(dbPath: string, readOnly: boolean, error: unknown): void {
+  if (!readOnly || !existsSync(`${dbPath}-journal`)) return;
+  if (!/^SQLITE_(READONLY|CANTOPEN)/.test(sqliteErrorCode(error))) return;
+  warnOnce('hot-journal', '[omc] a memory index has a journal of an interrupted build, which a read-only search cannot roll back');
 }
 
 function metaValue(db: FtsDatabase['db'], key: string): string | null {
@@ -857,7 +946,7 @@ function insertDocs(db: FtsDatabase['db'], docs: MemoryDoc[]): void {
       insertFts.run(
         ftsTextOf(doc.title),
         ftsTextOf(doc.aliases.join(' ')),
-        ftsTextOf(doc.tags.join(' ')),
+        ftsTextOf(searchedTagsOf(doc.tags).join(' ')),
         ftsTextOf(doc.content),
         doc.key,
       );
@@ -999,16 +1088,6 @@ function removeIndexFiles(path: string): void {
 /** Temporary files older than this are removed even when their process may still exist. */
 const STALE_TEMP_MS = 60 * 60_000;
 
-/** Copy an index with SQLite's own VACUUM INTO, which reads a consistent snapshot while another process writes. */
-function copyIndex(from: string, to: string): void {
-  const store = openIndexDatabase(from);
-  try {
-    store.db.prepare('VACUUM INTO ?').run(to);
-  } finally {
-    store.close();
-  }
-}
-
 /** Whether a process with this id exists; EPERM means it exists under another user. */
 function processAlive(pid: number): boolean {
   if (!Number.isInteger(pid) || pid <= 0) return false;
@@ -1044,96 +1123,342 @@ function removeStaleTempFiles(dbPath: string): void {
   }
 }
 
-/**
- * Build the index into a temporary file and move it over the old one. A same-version index is copied
- * first, so its vector cache survives a rebuild; a forced build starts from nothing, which also drops the
- * vectors. When the old file cannot be replaced (another process has it open, as on Windows), the old
- * index stays in use, with one warning.
- */
-async function buildIndex(
-  root: string,
-  fingerprint: string,
-  force: boolean,
-  localOnly: boolean,
-  egress: MemoryEgress | undefined,
-  signal?: AbortSignal,
-): Promise<void> {
+/** The file and the sources of one index: what it holds and how it is kept current. */
+interface IndexSource {
+  dbPath: string;
+  /** Fingerprint of the sources as they are now. Read before the documents, so a change made meanwhile is seen by the next open. */
+  fingerprint: () => string;
+  documents: () => MemoryDoc[] | Promise<MemoryDoc[]>;
+  /** Hands the library's vectors over before an index of this schema is rebuilt. Only the project index has one. */
+  handOver?: (search: boolean) => Promise<void>;
+}
+
+/** Options of opening an index: a forced rebuild, the cancel signal, no vector request, and the egress that allows one. */
+export interface MemoryIndexOpenOptions {
+  force?: boolean;
+  signal?: AbortSignal;
+  localOnly?: boolean;
+  egress?: MemoryEgress;
+  /** Opened for a search: a readable index of this schema is answered with at once, and a missing one is waited for until lockDeadline. */
+  search?: boolean;
+  /** Epoch ms after which a build lock is no longer waited for. A search sets one deadline for all its opens (SEARCH_LOCK_WAIT_MS). */
+  lockDeadline?: number;
+}
+
+function projectSource(root: string): IndexSource {
   const dbPath = memoryIndexPath(root);
-  const docs = await collectMemoryDocs(root);
-  removeStaleTempFiles(dbPath);
-  const previous = force ? null : readState(dbPath);
-  let reusable = previous !== null && previous.version === MEMORY_INDEX_SCHEMA_VERSION;
-  const tmp = `${dbPath}.${process.pid}.${randomBytes(4).toString('hex')}.tmp`;
+  return {
+    dbPath,
+    fingerprint: () => fingerprintOf(root),
+    documents: () => projectIndexDocuments(root),
+    handOver: search => handOverLibraryVectors(dbPath, search),
+  };
+}
+
+function librarySource(): IndexSource {
+  return {
+    dbPath: globalIndexPath(),
+    fingerprint: globalFingerprintOf,
+    documents: () => globalWikiDocs(),
+  };
+}
+
+/** Lock of the vector fill of an index: one process fills the vectors of an index at a time. */
+function vectorLockPath(dbPath: string): string {
+  return `${dbPath}.vectors.lock`;
+}
+
+/** Lock of replacing the file of an index, so one process at a time builds and moves it. */
+function buildLockPath(dbPath: string): string {
+  return `${dbPath}.build.lock`;
+}
+
+/**
+ * How long a build waits for the build lock of its index when a caller needs the index now: an explicit `omc memory index`, or a refresh.
+ * A lock whose owner has died is taken over after the default stale age of file locks (30 s); a live owner keeps its lock, however long
+ * its build or fill runs.
+ */
+const BUILD_LOCK_WAIT_MS = 5_000;
+
+/**
+ * How long one search waits, in all, for the build locks of the indexes it has no readable copy of. The wait is async and stays within the
+ * recall budget (PROMPT_BUDGET_MS, 4 s, memory-recall/bridge.ts). A readable copy is never waited for: see openIndexAt.
+ */
+const SEARCH_LOCK_WAIT_MS = 2_000;
+
+/**
+ * The library's derived files stay out of git: the state folder of the library holds a `.gitignore` with `*`, written once.
+ */
+function writeLibraryIgnore(): void {
+  const stateDir = join(dirname(globalWikiDir()), 'state');
+  const ignore = join(stateDir, '.gitignore');
+  if (existsSync(ignore)) return;
+  mkdirSync(stateDir, { recursive: true });
+  writeFileSync(ignore, '*\n');
+}
+
+/**
+ * Replaces the documents of an index of this schema in place, in one immediate transaction. Vectors and refusals stay: they are
+ * keyed by the text, so a page that did not change keeps its vector. Nothing is written when another process has stored this
+ * fingerprint meanwhile.
+ */
+function writeInPlace(dbPath: string, docs: MemoryDoc[], fingerprint: string): void {
+  const store = openIndexDatabase(dbPath);
   try {
-    if (reusable) {
-      try {
-        copyIndex(dbPath, tmp);
-      } catch {
-        // An index that cannot be copied is not reused: the build starts from nothing.
-        removeIndexFiles(tmp);
-        reusable = false;
-      }
-    }
-    const store = openIndexDatabase(tmp);
-    try {
-      const db = store.db;
-      db.exec(reusable
-        ? 'DROP TABLE IF EXISTS documents; DROP TABLE IF EXISTS memory_fts; DROP TABLE IF EXISTS memory_trigram;'
-        : 'DROP TABLE IF EXISTS documents; DROP TABLE IF EXISTS memory_fts; DROP TABLE IF EXISTS memory_trigram; DROP TABLE IF EXISTS meta; DROP TABLE IF EXISTS vectors; DROP TABLE IF EXISTS rejected;');
+    const db = store.db;
+    db.transaction(() => {
+      if (metaValue(db, 'fingerprint') === fingerprint) return;
+      db.exec('DROP TABLE IF EXISTS documents; DROP TABLE IF EXISTS memory_fts; DROP TABLE IF EXISTS memory_trigram;');
       for (const statement of SCHEMA_STATEMENTS) db.exec(statement);
       insertDocs(db, docs);
-      // The trigram rows are appended, so they go in the one transaction that makes them; an engine without the tokenizer writes none.
-      db.transaction(() => insertTrigrams(db, docs.map(trigramDocOf)))();
-      db.exec('DELETE FROM vectors WHERE text_sha256 NOT IN (SELECT text_sha256 FROM documents); DELETE FROM rejected WHERE text_sha256 NOT IN (SELECT text_sha256 FROM documents);');
-      if (!localOnly) await fillVectors(db, egress, signal);
+      insertTrigrams(db, docs.map(trigramDocOf));
       setMeta(db, 'fingerprint', fingerprint);
-      db.pragma(`user_version = ${MEMORY_INDEX_SCHEMA_VERSION}`);
-    } finally {
-      store.close();
-    }
-  } catch (error) {
-    removeIndexFiles(tmp);
-    throw error;
-  }
-  try {
-    renameSync(tmp, dbPath);
-  } catch (error) {
-    removeIndexFiles(tmp);
-    if (!reusable) throw error;
-    warnOnce('index-replace', `[omc] memory index was not replaced, the previous one is used: ${errorText(error)}`);
+    }).immediate();
+  } finally {
+    store.close();
   }
 }
 
 /**
- * Open the index for a root, rebuilding it first when the sources changed or
- * `force` is set, and fill any vectors still missing. Throws FtsUnavailableError
- * when better-sqlite3 or FTS5 is missing. With `localOnly` no vector is requested, neither filled nor, in a build, stored. Without
- * `egress` no vector is requested either; with it, the egress decides whether the remote endpoint may be called (see readEmbedConfig).
+ * Brings the file of an index up to date under its build lock, and reads its state again once the lock is held. A file of this
+ * schema that another process stored meanwhile with the same fingerprint is kept as it is; one with another fingerprint is updated
+ * in place, so its vectors stay. Only a missing, older or damaged file, or a forced build (which starts from nothing and drops the
+ * vectors), is built in a temporary file and moved over `dbPath`. When the lock is not free within lockWaitMs,
+ * IndexBusyError is thrown and the search keeps its other stores. When the old file cannot be replaced (another process has it
+ * open, as on Windows), the error is thrown.
  */
-export async function openMemoryIndex(
-  root: string,
-  options: { force?: boolean; signal?: AbortSignal; localOnly?: boolean; egress?: MemoryEgress } = {},
-): Promise<FtsDatabase> {
-  const dbPath = memoryIndexPath(root);
-  const fingerprint = fingerprintOf(root);
-  const egress = options.egress;
-  if (!options.force) {
-    const state = readState(dbPath);
-    if (state && state.version === MEMORY_INDEX_SCHEMA_VERSION && state.fingerprint === fingerprint) {
-      const store = openIndexDatabase(dbPath);
-      if (!options.localOnly) {
-        try {
-          await fillVectors(store.db, egress, options.signal);
-        } catch (error) {
-          store.close();
-          throw error;
-        }
+async function writeIndexFile(
+  dbPath: string,
+  docs: MemoryDoc[],
+  fingerprint: string,
+  force: boolean,
+  lockWaitMs: number,
+): Promise<void> {
+  mkdirSync(dirname(dbPath), { recursive: true });
+  const lock = await acquireFileLock(buildLockPath(dbPath), { timeoutMs: lockWaitMs });
+  if (!lock) throw new IndexBusyError('the index is being rebuilt by another process');
+  try {
+    // Under the lock, before the file is read: a temporary copy of a dead build goes whether the file is replaced or updated in place.
+    removeStaleTempFiles(dbPath);
+    const state = force ? null : readState(dbPath);
+    if (state?.version === MEMORY_INDEX_SCHEMA_VERSION) {
+      if (state.fingerprint === fingerprint) return;
+      try {
+        writeInPlace(dbPath, docs, fingerprint);
+        return;
+      } catch (error) {
+        // A damaged file is built again below; any other error is the caller's.
+        if (!isDamage(error)) throw error;
       }
-      return store;
+    }
+    const tmp = `${dbPath}.${process.pid}.${randomBytes(4).toString('hex')}.tmp`;
+    try {
+      const store = openIndexDatabase(tmp);
+      try {
+        const db = store.db;
+        for (const statement of SCHEMA_STATEMENTS) db.exec(statement);
+        insertDocs(db, docs);
+        // The trigram rows are appended, so they go in the one transaction that makes them; an engine without the tokenizer writes none.
+        db.transaction(() => insertTrigrams(db, docs.map(trigramDocOf)))();
+        setMeta(db, 'fingerprint', fingerprint);
+        db.pragma(`user_version = ${MEMORY_INDEX_SCHEMA_VERSION}`);
+      } finally {
+        store.close();
+      }
+      renameSync(tmp, dbPath);
+    } catch (error) {
+      removeIndexFiles(tmp);
+      throw error;
+    }
+  } finally {
+    releaseFileLockSync(lock);
+  }
+}
+
+/**
+ * Removes the vectors and refusals whose text no document holds, but only when they outnumber the documents: two processes that
+ * index different page sets would otherwise delete each other's vectors.
+ */
+function pruneOrphans(db: FtsDatabase['db']): void {
+  const documents = (db.prepare('SELECT COUNT(*) AS n FROM documents').get() as { n: number }).n;
+  for (const table of ['vectors', 'rejected']) {
+    const orphans = `FROM ${table} WHERE text_sha256 NOT IN (SELECT text_sha256 FROM documents)`;
+    const count = (db.prepare(`SELECT COUNT(*) AS n ${orphans}`).get() as { n: number }).n;
+    if (count > documents) db.prepare(`DELETE ${orphans}`).run();
+  }
+}
+
+/**
+ * Fills the missing vectors of an index under its vector lock, with no wait: a process that does not get the lock searches by words
+ * and by the vectors already stored. The request to the model runs outside every transaction (see fillVectors).
+ */
+async function fillVectorsLocked(
+  store: FtsDatabase,
+  dbPath: string,
+  egress: MemoryEgress | undefined,
+  signal?: AbortSignal,
+): Promise<void> {
+  if (!configuredEmbedding(egress) || signal?.aborted) return;
+  const lock = acquireFileLockSync(vectorLockPath(dbPath));
+  if (!lock) return;
+  try {
+    pruneOrphans(store.db);
+    await fillVectors(store.db, egress, signal);
+  } finally {
+    releaseFileLockSync(lock);
+  }
+}
+
+/** The vectors and refusals of the library's pages that the project index holds, with the model and dimension they were made with. */
+interface HandedOver {
+  model: string | null;
+  dim: string | null;
+  vectors: Array<{ text_sha256: string; model: string; dim: number; vec: Buffer }>;
+  rejected: Array<{ text_sha256: string; model: string }>;
+}
+
+/** The library's rows in the project index, or null when it holds none. Read only. */
+function readHandedOver(projectDbPath: string): HandedOver | null {
+  const old = openIndexDatabaseReadOnly(projectDbPath);
+  try {
+    const shas = (old.db.prepare("SELECT DISTINCT text_sha256 AS sha FROM documents WHERE scope = 'global'").all() as Array<{ sha: string }>)
+      .map(row => row.sha);
+    if (shas.length === 0) return null;
+    const marks = shas.map(() => '?').join(', ');
+    return {
+      model: metaValue(old.db, 'embed_model'),
+      dim: metaValue(old.db, 'embed_dim'),
+      vectors: old.db.prepare(`SELECT text_sha256, model, dim, vec FROM vectors WHERE text_sha256 IN (${marks})`).all(...shas) as HandedOver['vectors'],
+      rejected: old.db.prepare(`SELECT text_sha256, model FROM rejected WHERE text_sha256 IN (${marks})`).all(...shas) as HandedOver['rejected'],
+    };
+  } finally {
+    old.close();
+  }
+}
+
+/**
+ * Writes the handed-over rows into the library index. Vectors go in only when the library has no model yet, or the same model and
+ * dimension; otherwise they are counted again. Refusals are kept whatever the model, as each is keyed by its model.
+ */
+function keepHandedOver(db: FtsDatabase['db'], handed: HandedOver): void {
+  const model = metaValue(db, 'embed_model');
+  const dim = metaValue(db, 'embed_dim');
+  if (handed.model !== null && (model === null || model === handed.model) && (dim === null || handed.dim === null || dim === handed.dim)) {
+    const insertVector = db.prepare('INSERT OR IGNORE INTO vectors (text_sha256, model, dim, vec) VALUES (?, ?, ?, ?)');
+    for (const row of handed.vectors) insertVector.run(row.text_sha256, row.model, row.dim, row.vec);
+    if (model === null) setMeta(db, 'embed_model', handed.model);
+    if (dim === null && handed.dim !== null) setMeta(db, 'embed_dim', handed.dim);
+  }
+  const insertRejected = db.prepare('INSERT OR IGNORE INTO rejected (text_sha256, model) VALUES (?, ?)');
+  for (const row of handed.rejected) insertRejected.run(row.text_sha256, row.model);
+}
+
+/**
+ * Hands the library's vectors from the project index to the library index, before the project index is rebuilt without them. It runs
+ * first, so the library keeps the vectors its pages already had; a page the library does not have yet is counted again by the library.
+ */
+async function handOverLibraryVectors(projectDbPath: string, search: boolean): Promise<void> {
+  const handed = readHandedOver(projectDbPath);
+  if (handed === null) return;
+  // A search does not wait for the library's build lock to hand over: a library that cannot be written now counts its vectors again.
+  const library = await openGlobalIndex({ localOnly: true, search, lockDeadline: search ? Date.now() : undefined });
+  try {
+    library.db.transaction(() => keepHandedOver(library.db, handed)).immediate();
+  } finally {
+    library.close();
+  }
+}
+
+/**
+ * Opens the index of a source, bringing it up to date first: a file whose fingerprint differs, a forced rebuild, a missing file or one
+ * of another schema. A file of this schema is updated in place; the vectors are then filled under their lock, unless localOnly is set.
+ */
+async function openIndexAt(source: IndexSource, options: MemoryIndexOpenOptions): Promise<FtsDatabase> {
+  const fingerprint = source.fingerprint();
+  const state = readState(source.dbPath);
+  const usable = state?.version === MEMORY_INDEX_SCHEMA_VERSION ? state : null;
+  if (usable === null || usable.fingerprint !== fingerprint || options.force === true) {
+    // A search answers from a readable index of this schema as it is, even when it is stale: its refresh does not wait for the build
+    // lock, and a refresh that cannot run now is tried at the next open. Without such an index, or for a forced build, it waits until
+    // the search's lockDeadline.
+    const serveReadable = options.search === true && usable !== null && options.force !== true;
+    const lockWaitMs = serveReadable ? 0
+      : options.lockDeadline === undefined ? BUILD_LOCK_WAIT_MS
+      : Math.max(0, options.lockDeadline - Date.now());
+    try {
+      await refreshIndexFile(source, fingerprint, usable !== null, options, lockWaitMs);
+    } catch (error) {
+      if (!serveReadable) throw error;
+      warnOnce('refresh-later', `[omc] memory index refresh is left to the next open: ${errorText(error)}`);
     }
   }
-  await buildIndex(root, fingerprint, options.force === true, options.localOnly === true, egress, options.signal);
-  return openIndexDatabase(dbPath);
+  const store = openIndexDatabase(source.dbPath);
+  if (options.localOnly) return store;
+  try {
+    await fillVectorsLocked(store, source.dbPath, options.egress, options.signal);
+  } catch (error) {
+    if (isBusy(error)) {
+      // Another process writes the vectors now: the index is answered without the ones that were not stored.
+      warnOnce('vectors-busy', `[omc] memory index vectors are being written by another process: ${errorText(error)}`);
+      return store;
+    }
+    store.close();
+    // Damaged pages under a current meta: one forced build replaces them. The forced open does not come back here, so it cannot loop.
+    if (isDamage(error) && options.force !== true) return openIndexAt(source, { ...options, force: true });
+    throw error;
+  }
+  return store;
+}
+
+/**
+ * Brings the file of a source up to date: hands the library's vectors over first (a project index of the previous layout), reads the
+ * documents, and writes the file under its build lock, waiting lockWaitMs for the lock. A busy file or lock is an IndexBusyError.
+ */
+async function refreshIndexFile(
+  source: IndexSource,
+  fingerprint: string,
+  hasReadable: boolean,
+  options: MemoryIndexOpenOptions,
+  lockWaitMs: number,
+): Promise<void> {
+  if (hasReadable && source.handOver) {
+    try {
+      await source.handOver(options.search === true);
+    } catch (error) {
+      // The vectors are a cache: without the hand-over the library counts them again.
+      warnOnce('hand-over', `[omc] library vectors were not handed over: ${errorText(error)}`);
+    }
+  }
+  const docs = await source.documents();
+  try {
+    await writeIndexFile(source.dbPath, docs, fingerprint, options.force === true, lockWaitMs);
+  } catch (error) {
+    if (isBusy(error)) throw new IndexBusyError(errorText(error));
+    throw error;
+  }
+}
+
+/**
+ * Opens the index of a project, bringing it up to date first (see openIndexAt). Throws FtsUnavailableError when better-sqlite3 or
+ * FTS5 is missing. With `localOnly` no vector is requested, neither filled nor stored. Without `egress` no vector is requested
+ * either; with it, the egress decides whether the remote endpoint may be called (see readEmbedConfig).
+ */
+export async function openMemoryIndex(root: string, options: MemoryIndexOpenOptions = {}): Promise<FtsDatabase> {
+  return openIndexAt(projectSource(root), options);
+}
+
+/**
+ * Opens the index of the global library, which holds the library's pages only. It is built on its first open; a project index built
+ * before the library index existed hands its library vectors over (see handOverLibraryVectors).
+ */
+export async function openGlobalIndex(options: MemoryIndexOpenOptions = {}): Promise<FtsDatabase> {
+  try {
+    writeLibraryIgnore();
+  } catch (error) {
+    // The ignore file keeps the derived files out of git; the index works without it.
+    warnOnce('library-ignore', `[omc] the library's .gitignore was not written: ${errorText(error)}`);
+  }
+  return openIndexAt(librarySource(), options);
 }
 
 /**
@@ -1142,15 +1467,34 @@ export async function openMemoryIndex(
  * no vector request is made without one, and none to a remote endpoint under a forbidden one.
  */
 export async function refreshIndex(root: string, egress?: MemoryEgress): Promise<void> {
-  (await openMemoryIndex(root, { egress })).close();
+  try {
+    (await openMemoryIndex(root, { egress })).close();
+  } finally {
+    // The library is refreshed with the project when the scope asks for it. Its failure is logged and does not fail the project.
+    if (memoryScopes().includes('global') && existsSync(globalWikiDir())) {
+      try {
+        await refreshGlobalIndex(egress);
+      } catch (error) {
+        logIndexFailure(error);
+      }
+    }
+  }
 }
 
 /**
- * The index of a root as it is on disk: no build, no refresh and no write, whatever its sources. Null when there is no index of
+ * Build or refresh the index of the global library. A failure throws to the caller; refreshIndex logs it instead, so a project
+ * refresh does not fail because of its library.
+ */
+export async function refreshGlobalIndex(egress?: MemoryEgress): Promise<void> {
+  const library = await openGlobalIndex({ egress });
+  library.close();
+}
+
+/**
+ * The index at a path as it is on disk: no build, no refresh and no write, whatever its sources. Null when there is no index of
  * this schema version. Its fingerprint is not compared, so an index older than its sources is searched as it is.
  */
-function existingIndex(root: string): FtsDatabase | null {
-  const dbPath = memoryIndexPath(root);
+function existingIndexAt(dbPath: string): FtsDatabase | null {
   const state = readState(dbPath, true);
   if (!state || state.version !== MEMORY_INDEX_SCHEMA_VERSION) return null;
   return openIndexDatabaseReadOnly(dbPath);
@@ -1216,6 +1560,8 @@ function docFromRow(row: DocumentRow): MemoryDoc {
 interface RankCandidate {
   doc: MemoryDoc;
   rank: number;
+  /** Vector similarity of the query to the document, when known. */
+  meaning?: number;
   /** Admitted by the query words, not by the vector alone: it is picked before any vector-only candidate. */
   byWords: boolean;
   reasons: MemoryRankReason;
@@ -1246,12 +1592,10 @@ export function rankMatches(
     factorOf?: (doc: MemoryDoc) => number;
   },
 ): MemoryWikiMatch[] {
-  const scored = candidates.map(c => ({
-    ...c,
-    score: c.rank
-      * originWeight(c.doc.origin)
-      * (options.factorOf?.(c.doc) ?? 1),
-  }));
+  const scored = candidates.map(c => {
+    const factor = options.factorOf?.(c.doc) ?? 1;
+    return { ...c, factor, score: c.rank * originWeight(c.doc.origin) * factor };
+  });
   scored.sort((a, b) => b.score - a.score);
 
   const picked: typeof scored = [];
@@ -1284,6 +1628,8 @@ export function rankMatches(
       reasons: c.reasons,
       preview: previewOf(text, hit, c.doc.content.length),
       citation: citationOf(c.doc, text, hit),
+      ...(c.meaning === undefined ? {} : { meaning: c.meaning }),
+      ...(options.factorOf === undefined ? {} : { factor: c.factor }),
     };
   });
 }
@@ -1336,47 +1682,58 @@ export async function findMemoryDoc(root: string, id: string): Promise<MemoryDoc
   return docs.find(doc => doc.id === id && (doc.expiresAt === null || doc.expiresAt > now)) ?? null;
 }
 
-interface QueryVector {
-  vector: Float32Array | null;
-  paused: boolean;
-  model: string | null;
+/**
+ * Whether the vectors of one index cannot answer for this model: it holds another model, or its vector size is latched as paused.
+ * With a query vector, a stored size that differs from the query's pauses the index too; the size is latched unless `readOnly`.
+ */
+function vectorsPaused(db: FtsDatabase['db'], model: string, query: Float32Array | null, readOnly: boolean): boolean {
+  const storedModel = metaValue(db, 'embed_model');
+  if (storedModel !== null && storedModel !== model) return true;
+  if (metaValue(db, DIM_PAUSED_KEY) !== null) return true;
+  const storedDim = metaValue(db, 'embed_dim');
+  if (query === null || storedDim === null || Number(storedDim) === query.length) return false;
+  if (!readOnly) setMeta(db, DIM_PAUSED_KEY, String(query.length));
+  return true;
 }
 
 /**
- * Embed the query for vector search. Paused when the stored model or dimension
- * differs from the configured one; a failed request gives no vector, with one warning.
- * With `readOnly` the index is not written: a size that differs from the stored one is reported as paused but not latched.
+ * Whether a store takes no query vector, judged before the search loop. A store whose meta cannot be read counts as paused here: the
+ * loop judges it again and leaves it out when it is busy or damaged.
  */
-async function embedQuery(
-  db: FtsDatabase['db'],
-  egress: MemoryEgress | undefined,
-  queryText: string,
-  signal?: AbortSignal,
-  readOnly = false,
-): Promise<QueryVector> {
-  const config = configuredEmbedding(egress);
-  if (!config) return { vector: null, paused: false, model: null };
-  if (signal?.aborted) return { vector: null, paused: false, model: config.model };
-  const storedModel = metaValue(db, 'embed_model');
-  if (storedModel !== null && storedModel !== config.model) {
-    return { vector: null, paused: true, model: config.model };
-  }
-  if (metaValue(db, DIM_PAUSED_KEY) !== null) return { vector: null, paused: true, model: config.model };
-  let vector: number[];
+function pausedForQuery(db: FtsDatabase['db'], model: string): boolean {
   try {
-    [vector] = await embedTexts(config, [queryText], signal);
+    return vectorsPaused(db, model, null, true);
+  } catch {
+    return true;
+  }
+}
+
+/** The query vector of the configured model, or null when the endpoint fails (one warning). */
+async function embedQuery(config: EmbedConfig, queryText: string, signal?: AbortSignal): Promise<Float32Array | null> {
+  try {
+    const [vector] = await embedTexts(config, [queryText], signal);
+    return Float32Array.from(vector);
   } catch (error) {
     if (!signal?.aborted) {
       warnOnce('embed-request', `[omc] embedding endpoint unavailable, using keyword results: ${errorText(error)}`);
     }
-    return { vector: null, paused: false, model: config.model };
+    return null;
   }
-  const storedDim = metaValue(db, 'embed_dim');
-  if (storedDim !== null && Number(storedDim) !== vector.length) {
-    if (!readOnly) setMeta(db, DIM_PAUSED_KEY, String(vector.length));
-    return { vector: null, paused: true, model: config.model };
-  }
-  return { vector: Float32Array.from(vector), paused: false, model: config.model };
+}
+
+/**
+ * The query vector of one call, embedded by the first search that asks for it and shared by the rest (see MemoryWikiOptions.queryVector).
+ * The egress must be the one the searches of the call take.
+ */
+export function sharedQueryVector(queryText: string, egress: MemoryEgress | undefined): () => Promise<Float32Array | null> {
+  let pending: Promise<Float32Array | null> | undefined;
+  return () => {
+    pending ??= (async () => {
+      const config = configuredEmbedding(egress);
+      return config === null ? null : embedQuery(config, queryText);
+    })();
+    return pending;
+  };
 }
 
 /** What a search may return: kinds, scopes, the category and tags filters, and the expiry of directives at `now`. */
@@ -1424,11 +1781,12 @@ function vectorsFor(
   filter: SearchFilter,
 ): Map<string, { cos: number; vector: Float32Array }> {
   const where = filterSql(filter);
+  // The size is checked too: a vector of another size cannot be compared with the query.
   const rows = db.prepare(`
     SELECT d.key AS key, v.vec AS vec
     FROM documents d JOIN vectors v ON v.text_sha256 = d.text_sha256 AND v.model = ?
-    WHERE ${where.sql}
-  `).all(model, ...where.params) as Array<{ key: string; vec: Buffer }>;
+    WHERE v.dim = ? AND ${where.sql}
+  `).all(model, query.length, ...where.params) as Array<{ key: string; vec: Buffer }>;
   const result = new Map<string, { cos: number; vector: Float32Array }>();
   for (const row of rows) {
     const vector = decodeVector(row.vec);
@@ -1437,9 +1795,10 @@ function vectorsFor(
   return result;
 }
 
-/** UTC day, YYYY-MM-DD, of an epoch time: the day memory-rank.ts compares. */
+/** UTC day, YYYY-MM-DD, of an epoch time: the day memory-rank.ts compares. A time Date cannot show gives the epoch day. */
 function utcDay(ms: number): string {
-  return new Date(ms).toISOString().slice(0, 10);
+  const date = new Date(ms);
+  return Number.isNaN(date.getTime()) ? '1970-01-01' : date.toISOString().slice(0, 10);
 }
 
 /** The memory-rank.ts kind of each document kind. A Claude Code note is a `claude` entry there. */
@@ -1469,7 +1828,7 @@ function rankCandidateOf(doc: MemoryDoc, project: string, meaning: number | unde
 
 /** The text the trigram table holds for a document: its fields, one per line. */
 function trigramDocOf(doc: MemoryDoc): TrigramDoc {
-  return { key: doc.key, text: [doc.title, doc.aliases.join(' '), doc.tags.join(' '), doc.content].join('\n') };
+  return { key: doc.key, text: [doc.title, doc.aliases.join(' '), searchedTagsOf(doc.tags).join(' '), doc.content].join('\n') };
 }
 
 /**
@@ -1525,14 +1884,208 @@ function meaningThreshold(model: string, dimension: number, floor: number | unde
 
 /** The result of a search over nothing: no index, or no memory location to index. */
 function emptySearch(): MemoryWikiSearch {
-  return { matches: [], vectorPaused: false, searched: 0 };
+  return { matches: [], vectorPaused: false, searched: 0, meaningMin: null };
 }
 
 /**
- * Search wiki pages through the index. Returns null when the index cannot be
- * used (no SQLite engine with FTS5); the caller then keeps the
- * keyword search, and the one-line warning is printed once per process.
- * The hits are the documents memory-rank.ts admits for the query; with OMC_EMBED_URL set, the cosine of the vectors orders them.
+ * A store a search reads: the scope of the documents it holds, and how to build its index again when its data is damaged (null for a
+ * read-only search, which builds nothing).
+ */
+interface OpenedIndex {
+  scope: MemoryScope;
+  store: FtsDatabase;
+  rebuild: (() => Promise<FtsDatabase>) | null;
+}
+
+function closeAll(opened: readonly OpenedIndex[]): void {
+  for (const { store } of opened) store.close();
+}
+
+/** A store that cannot be opened or built: the reason is logged once, and the search goes on without that store. */
+function logIndexFailure(error: unknown): void {
+  const missing = error instanceof FtsUnavailableError;
+  warnOnce(missing ? 'unavailable' : 'index-open', `[omc] memory index unavailable, using keyword search: ${errorText(error)}`);
+}
+
+/**
+ * Ranks the documents of the opened indexes together: the candidates of every store go through one rankMemory and one MMR. `root`
+ * is the project the search runs for, or null for the library alone, which belongs to no project. `unanswered` names the scopes that
+ * did not answer before this call.
+ */
+async function rankOpenedIndexes(
+  root: string | null,
+  opened: OpenedIndex[],
+  queryText: string,
+  options: MemoryWikiOptions,
+  unanswered: readonly MemoryScope[],
+  canRebuild = true,
+): Promise<MemoryWikiSearch | null> {
+  const queryTokens = tokensOf(queryText);
+  const mode = options.mode ?? 'any';
+  const match = matchExpression(queryTokens, mode);
+  const poolSize = Math.max(options.limit * 5, CANDIDATE_MINIMUM);
+  // The query is embedded once, with the configured model, and only when some index can take its vector: an index with another
+  // model or a latched size gets no request (see vectorsPaused).
+  const config = options.localOnly ? null : configuredEmbedding(options.egress);
+  const embedQueryNow = config !== null && options.signal?.aborted !== true
+    && opened.some(({ store }) => !pausedForQuery(store.db, config.model));
+  const queryVector = embedQueryNow ? await (options.queryVector ? options.queryVector() : embedQuery(config, queryText, options.signal)) : null;
+  if (options.signal?.aborted) return null;
+
+  const now = options.now ?? Date.now();
+  // A vector makes a hit on its own only when the model has a calibrated threshold, and only in the any-word mode: the all and
+  // phrase modes keep requiring their words, so a stricter search stays stricter.
+  const meaningMin = queryVector && config && mode === 'any'
+    ? meaningThreshold(config.model, queryVector.length, options.meaningMin)
+    : null;
+  const docs: MemoryDoc[] = [];
+  const vectorOf = new Map<string, { cos: number; vector: Float32Array }>();
+  let searched = 0;
+  let vectorPaused = false;
+  // A store is judged on its own: a store whose data is damaged is left out, and the others still answer.
+  const damaged: OpenedIndex[] = [];
+  const busy: OpenedIndex[] = [];
+  for (const entry of opened) {
+    const { scope, store } = entry;
+    try {
+      const filter: SearchFilter = {
+        kinds: options.kinds && options.kinds.length > 0 ? options.kinds : ['wiki'],
+        scopes: [scope],
+        category: options.category,
+        tags: options.tags,
+        about: options.about,
+        now,
+      };
+      const where = filterSql(filter);
+      const passing = (store.db.prepare(`SELECT COUNT(*) AS n FROM documents d WHERE ${where.sql}`)
+        .get(...where.params) as { n: number }).n;
+      // Each index is judged on its own, so a paused library is reported even when the project index answers the query.
+      const paused = config !== null && vectorsPaused(store.db, config.model, queryVector, options.readOnly === true);
+      if (paused) vectorPaused = true;
+      const vectors = queryVector && config && !paused
+        ? vectorsFor(store.db, config.model, queryVector, filter)
+        : null;
+      const meaningKeys = vectors && meaningMin !== null
+        ? [...vectors]
+          .filter(([, found]) => found.cos >= meaningMin)
+          .sort((a, b) => b[1].cos - a[1].cos)
+          .slice(0, poolSize)
+          .map(([key]) => key)
+        : [];
+      for (const [key, found] of vectors ?? []) vectorOf.set(key, found);
+      docs.push(...poolOf(store.db, { text: queryText, match, mode }, where, poolSize, meaningKeys).map(docFromRow));
+      searched += passing;
+    } catch (error) {
+      if (isBusy(error)) {
+        busy.push(entry);
+        continue;
+      }
+      if (!isDamage(error)) throw error;
+      warnOnce('damaged', `[omc] memory index holds damaged data: ${errorText(error)}`);
+      damaged.push(entry);
+    }
+  }
+  const missing: MemoryScope[] = [...unanswered];
+  if (busy.length > 0) {
+    // Another process holds a store busy after it was opened: this search leaves that scope out and names it. A project left out gives null.
+    for (const entry of busy) {
+      entry.store.close();
+      opened.splice(opened.indexOf(entry), 1);
+      missing.push(entry.scope);
+    }
+    if (opened.length === 0 || busy.some(entry => entry.scope === 'project')) return null;
+  }
+  if (damaged.length > 0) {
+    for (const entry of damaged) {
+      entry.store.close();
+      opened.splice(opened.indexOf(entry), 1);
+    }
+    // A damaged index is built again, once, and the search runs over the rebuilt stores; the ones that cannot be built are left out.
+    const rebuilt: OpenedIndex[] = [];
+    if (canRebuild) {
+      for (const entry of damaged) {
+        if (entry.rebuild === null) continue;
+        try {
+          rebuilt.push({ scope: entry.scope, store: await entry.rebuild(), rebuild: entry.rebuild });
+        } catch (error) {
+          logIndexFailure(error);
+        }
+      }
+    }
+    opened.push(...rebuilt);
+    // A damaged index that is not rebuilt leaves its scope out of the answer, and the scope is named.
+    missing.push(...damaged.map(entry => entry.scope).filter(scope => !rebuilt.some(item => item.scope === scope)));
+    // A project index that stays damaged gives null, as a project that cannot be opened does: the keyword search answers with its pages.
+    if (damaged.some(entry => entry.scope === 'project') && !rebuilt.some(entry => entry.scope === 'project')) return null;
+    if (rebuilt.length > 0) {
+      // The query vector is embedded already, and the search over the rebuilt stores takes it as it is: the endpoint is not asked again.
+      const again = embedQueryNow ? { ...options, queryVector: async () => queryVector } : options;
+      return rankOpenedIndexes(root, opened, queryText, again, missing, false);
+    }
+    if (opened.length === 0) return null;
+  }
+  const hits = rankMemory(
+    {
+      text: queryText,
+      project: root ?? '',
+      today: utcDay(now),
+      ...(meaningMin === null ? {} : { meaningMin }),
+    },
+    docs.map(doc => rankCandidateOf(doc, root ?? '', vectorOf.get(doc.key)?.cos)),
+  );
+  const docById = new Map(docs.map(doc => [doc.id, doc]));
+  const candidates: RankCandidate[] = [];
+  for (const hit of hits) {
+    const doc = docById.get(hit.candidate.id);
+    if (!doc) continue;
+    candidates.push({
+      doc,
+      rank: hit.score,
+      byWords: hit.byWords,
+      reasons: hit.reason,
+      tokens: new Set(tokensOf(`${doc.title} ${doc.content}`)),
+      meaning: vectorOf.get(doc.key)?.cos,
+      vector: vectorOf.get(doc.key)?.vector,
+    });
+  }
+  const effects = root !== null && utilityEnabled() ? utilityEffects(resolveMemoryUtilityRoot(root)) : null;
+  const matches = rankMatches(candidates, {
+    limit: options.limit,
+    mmr: process.env.OMC_MEMORY_MMR !== '0',
+    tokens: queryTokens,
+    mask: options.mask,
+    factorOf: effects ? doc => effects.get(doc.id)?.factor ?? 1 : undefined,
+  });
+  return {
+    matches,
+    vectorPaused,
+    searched,
+    meaningMin,
+    ...(embedQueryNow && queryVector === null ? { queryVectorFailed: true as const } : {}),
+    ...(missing.length > 0 ? { unanswered: missing } : {}),
+  };
+}
+
+/**
+ * The open options of a search: its signal, vector policy and egress, and the search policy of openIndexAt. Every open of one search
+ * takes the same lockDeadline, so the locks of all its indexes share one wait of SEARCH_LOCK_WAIT_MS.
+ */
+function searchOpenOptions(options: MemoryWikiOptions): MemoryIndexOpenOptions {
+  return {
+    signal: options.signal,
+    localOnly: options.localOnly,
+    egress: options.egress,
+    search: true,
+    lockDeadline: Date.now() + SEARCH_LOCK_WAIT_MS,
+  };
+}
+
+/**
+ * Search wiki pages through the indexes of the scopes asked for (OMC_MEMORY_SCOPE when not given): the project's index for `project`,
+ * the library's for `global`. A scope whose index cannot be used (no SQLite engine with FTS5, a build that failed, a busy file) is
+ * logged once and left out, so the other scope still answers; a project that cannot be used, a project index whose data is damaged and
+ * not built again, or no scope at all, gives null, and the caller then keeps the keyword search. The hits are the documents memory-rank.ts admits for the query; with OMC_EMBED_URL set, the cosine
+ * of the vectors orders them.
  */
 export async function searchMemoryWiki(
   root: string,
@@ -1542,92 +2095,73 @@ export async function searchMemoryWiki(
   if (options.signal?.aborted) return null;
   // Under OMC_MEMORY=1 a directory with no memory location (a home directory, a filesystem root) has no memory to search.
   if (memorySwitch('memory', process.env) && !resolveMemoryLocation(root, process.env).ok) return emptySearch();
-  let opened: FtsDatabase | null;
+  const scopes = options.scopes ?? memoryScopes();
+  const openOptions = searchOpenOptions(options);
+  const opened: OpenedIndex[] = [];
+  const unanswered: MemoryScope[] = [];
+  // Each scope opens on its own: a store that fails is logged and named, and the other scope still answers. A project that was asked for and
+  // fails gives null: the keyword search answers with the project's pages, which the library alone cannot stand in for.
+  const openScope = async (
+    scope: MemoryScope,
+    open: () => Promise<FtsDatabase | null>,
+    rebuild: (() => Promise<FtsDatabase>) | null,
+  ): Promise<boolean> => {
+    try {
+      const store = await open();
+      if (store !== null) opened.push({ scope, store, rebuild });
+      return true;
+    } catch (error) {
+      unanswered.push(scope);
+      logIndexFailure(error);
+      return false;
+    }
+  };
+  if (scopes.includes('project')) {
+    const opensProject = await openScope(
+      'project',
+      async () => options.readOnly ? existingIndexAt(memoryIndexPath(root)) : openMemoryIndex(root, openOptions),
+      options.readOnly ? null : () => openMemoryIndex(root, { ...openOptions, force: true }),
+    );
+    if (!opensProject) return null;
+  }
+  if (scopes.includes('global')) {
+    await openScope(
+      'global',
+      async () => options.readOnly ? existingIndexAt(globalIndexPath()) : openGlobalIndex(openOptions),
+      options.readOnly ? null : () => openGlobalIndex({ ...openOptions, force: true }),
+    );
+  }
+  if (opened.length === 0) return unanswered.length > 0 ? null : emptySearch();
   try {
-    opened = options.readOnly
-      ? existingIndex(root)
-      : await openMemoryIndex(root, { signal: options.signal, localOnly: options.localOnly, egress: options.egress });
+    return await rankOpenedIndexes(root, opened, queryText, options, unanswered);
+  } finally {
+    closeAll(opened);
+  }
+}
+
+/**
+ * Search the global library alone, from no project: a directory that is no project, or a caller that wants the library's pages only. It
+ * reads the library's index and nothing of a project. The result carries the vector threshold the search used. Null as in searchMemoryWiki.
+ */
+export async function searchGlobalLibrary(queryText: string, options: MemoryWikiOptions): Promise<MemoryWikiSearch | null> {
+  if (options.signal?.aborted) return null;
+  const openOptions = searchOpenOptions(options);
+  const opened: OpenedIndex[] = [];
+  try {
+    const store = options.readOnly ? existingIndexAt(globalIndexPath()) : await openGlobalIndex(openOptions);
+    if (store === null) return emptySearch();
+    opened.push({
+      scope: 'global',
+      store,
+      rebuild: options.readOnly ? null : () => openGlobalIndex({ ...openOptions, force: true }),
+    });
   } catch (error) {
-    // Any failure to open or build the index falls back to keyword search; the reason is logged once.
-    const missing = error instanceof FtsUnavailableError;
-    warnOnce(missing ? 'unavailable' : 'index-open', `[omc] memory index unavailable, using keyword search: ${errorText(error)}`);
+    logIndexFailure(error);
     return null;
   }
-  if (opened === null) return emptySearch();
-  const store = opened;
   try {
-    if (options.signal?.aborted) return null;
-    const queryTokens = tokensOf(queryText);
-    const match = matchExpression(queryTokens, options.mode ?? 'any');
-    const poolSize = Math.max(options.limit * 5, CANDIDATE_MINIMUM);
-    const query: QueryVector = options.localOnly
-      ? { vector: null, paused: false, model: null }
-      : await embedQuery(store.db, options.egress, queryText, options.signal, options.readOnly === true);
-    if (options.signal?.aborted) return null;
-
-    const now = options.now ?? Date.now();
-    const filter: SearchFilter = {
-      kinds: options.kinds && options.kinds.length > 0 ? options.kinds : ['wiki'],
-      scopes: options.scopes ?? memoryScopes(),
-      category: options.category,
-      tags: options.tags,
-      about: options.about,
-      now,
-    };
-    const where = filterSql(filter);
-    const searched = store.db.prepare(`SELECT COUNT(*) AS n FROM documents d WHERE ${where.sql}`)
-      .get(...where.params) as { n: number };
-    const mode = options.mode ?? 'any';
-    const vectors = query.vector && query.model
-      ? vectorsFor(store.db, query.model, query.vector, filter)
-      : null;
-    // A vector makes a hit on its own only when the model has a calibrated threshold, and only in the any-word mode: the all and
-    // phrase modes keep requiring their words, so a stricter search stays stricter.
-    const meaningMin = query.vector && query.model && mode === 'any'
-      ? meaningThreshold(query.model, query.vector.length, options.meaningMin)
-      : null;
-    const meaningKeys = vectors && meaningMin !== null
-      ? [...vectors]
-        .filter(([, found]) => found.cos >= meaningMin)
-        .sort((a, b) => b[1].cos - a[1].cos)
-        .slice(0, poolSize)
-        .map(([key]) => key)
-      : [];
-    const pool = poolOf(store.db, { text: queryText, match, mode }, where, poolSize, meaningKeys);
-    const docs = pool.map(docFromRow);
-    const hits = rankMemory(
-      {
-        text: queryText,
-        project: root,
-        today: utcDay(now),
-        ...(meaningMin === null ? {} : { meaningMin }),
-      },
-      docs.map(doc => rankCandidateOf(doc, root, vectors?.get(doc.key)?.cos)),
-    );
-    const docById = new Map(docs.map(doc => [doc.id, doc]));
-    const candidates: RankCandidate[] = [];
-    for (const hit of hits) {
-      const doc = docById.get(hit.candidate.id);
-      if (!doc) continue;
-      candidates.push({
-        doc,
-        rank: hit.score,
-        byWords: hit.byWords,
-        reasons: hit.reason,
-        tokens: new Set(tokensOf(`${doc.title} ${doc.content}`)),
-        vector: vectors?.get(doc.key)?.vector,
-      });
-    }
-    const effects = utilityEnabled() ? utilityEffects(resolveMemoryUtilityRoot(root)) : null;
-    const matches = rankMatches(candidates, {
-      limit: options.limit,
-      mmr: process.env.OMC_MEMORY_MMR !== '0',
-      tokens: queryTokens,
-      mask: options.mask,
-      factorOf: effects ? doc => effects.get(doc.id)?.factor ?? 1 : undefined,
-    });
-    return { matches, vectorPaused: query.paused, searched: searched.n };
+    return await rankOpenedIndexes(null, opened, queryText, options, []);
   } finally {
-    store.close();
+    closeAll(opened);
   }
 }

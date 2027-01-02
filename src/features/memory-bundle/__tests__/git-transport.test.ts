@@ -134,10 +134,14 @@ describe('omc memory git transport', () => {
     return `${git(projectRoot, 'for-each-ref')}\n${git(projectRoot, 'ls-files', '--stage')}`;
   }
 
-  /** Puts a `gh` that prints `output` and exits with `status` first on the PATH, so no GitHub call leaves the machine. */
-  function fakeGh(body: string): void {
+  /**
+   * Puts a `gh` that prints `stdout` and exits with `status` first on the PATH, so no GitHub call leaves the machine. On Windows it is a
+   * gh.cmd, the shape of an installed command file; the product finds it by its PATHEXT name.
+   */
+  function fakeGh(stdout: string, status: number): void {
     const bin = scratch('omc-git-gh-');
-    writeFileSync(join(bin, 'gh'), `#!/bin/sh\n${body}\n`, { mode: 0o755 });
+    writeFileSync(join(bin, 'gh'), `#!/bin/sh\necho ${stdout}\nexit ${status}\n`, { mode: 0o755 });
+    writeFileSync(join(bin, 'gh.cmd'), `@echo off\r\necho ${stdout}\r\nexit /b ${status}\r\n`);
     vi.stubEnv('PATH', `${bin}${delimiter}${process.env.PATH ?? ''}`);
   }
 
@@ -278,7 +282,7 @@ describe('omc memory git transport', () => {
     });
 
     it('refuses a public GitHub repository without allowNonPrivate', async () => {
-      fakeGh('echo false');
+      fakeGh('false', 0);
       const local = project();
 
       const report = await syncMemoryGit({
@@ -292,7 +296,7 @@ describe('omc memory git transport', () => {
     });
 
     it('refuses an address whose gh check fails, and keeps the credentials out of the report', async () => {
-      fakeGh('exit 1');
+      fakeGh('', 1);
       const local = project();
 
       const report = await syncMemoryGit({
@@ -367,7 +371,7 @@ describe('omc memory git transport', () => {
     let base: string;
 
     beforeEach(() => {
-      base = realpathSync(mkdtempSync(join(tmpdir(), 'omc-git-linked-')));
+      base = realpathSync.native(mkdtempSync(join(tmpdir(), 'omc-git-linked-')));
       mkdirSync(join(base, 'home'));
       vi.stubEnv('OMC_MEMORY', '1');
       vi.stubEnv('OMC_STATE_DIR', '');

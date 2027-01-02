@@ -15,7 +15,9 @@ const DETAIL_CHARS = 240;
 // One FTS5 table with the trigram tokenizer (the store's substring index) and one with porter (its word index), in memory.
 const FTS5_PROBE = "CREATE VIRTUAL TABLE omc_probe_trigram USING fts5(text, tokenize = 'trigram');"
   + " CREATE VIRTUAL TABLE omc_probe_porter USING fts5(text, tokenize = 'porter unicode61');";
-const PRIMARY_CODES = new Map([[5, 'SQLITE_BUSY'], [11, 'SQLITE_CORRUPT'], [26, 'SQLITE_NOTADB']]);
+const PRIMARY_CODES = new Map([
+  [5, 'SQLITE_BUSY'], [6, 'SQLITE_LOCKED'], [8, 'SQLITE_READONLY'], [11, 'SQLITE_CORRUPT'], [14, 'SQLITE_CANTOPEN'], [26, 'SQLITE_NOTADB'],
+]);
 const MESSAGE_CODES = [
   [/database disk image is malformed/, 'SQLITE_CORRUPT'],
   [/file is not a database/, 'SQLITE_NOTADB'],
@@ -62,8 +64,9 @@ function probeEngine(requireFts5) {
 }
 
 /**
- * The error code of a SQLite error as better-sqlite3 names it (`SQLITE_CORRUPT`, `SQLITE_NOTADB`, `SQLITE_BUSY`), or ''.
- * node:sqlite reports the primary result code and the text instead of the name; both are read here.
+ * The SQLite error code of an error, or ''. better-sqlite3 names it, and that name is returned as it is (`SQLITE_BUSY_SNAPSHOT` too).
+ * node:sqlite reports the primary result code and the text instead: the code maps to one of the PRIMARY_CODES (`SQLITE_BUSY`,
+ * `SQLITE_LOCKED`, `SQLITE_READONLY`, `SQLITE_CORRUPT`, `SQLITE_CANTOPEN`, `SQLITE_NOTADB`), and the text to one of MESSAGE_CODES.
  */
 export function sqliteErrorCode(error) {
   const code = String(error?.code ?? '');

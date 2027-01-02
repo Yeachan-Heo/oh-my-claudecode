@@ -5,7 +5,7 @@
  * since synchronous reads of the wiki cannot be interrupted. The hook must never block the prompt.
  */
 
-import { preCompactText, postCompactClear, runRecall } from './recall.js';
+import { preCompactText, postCompactClear, recordShownApproved, runRecall, type ShownPage } from './recall.js';
 import { isNoRecallTurn, isUserPrompt, recallMode } from './gate.js';
 import {
   cancelRecallWorker, deliverRecallAnswer, isRecallWorker, recallAsyncOn, recallHandlePath, recallWaitMs, runRecallWorker,
@@ -18,7 +18,9 @@ import { captureRemoteEvent, refusedKeyNameNotice, remoteSpoolPath } from '../..
 import { resolveMemoryUtilityRoot, resolveSessionMemoryRoot } from '../project-memory/root.js';
 import { refreshIndex } from '../wiki/memory-index.js';
 import { memoryEgress } from '../../lib/external-policy.js';
-import { recordUserRequest } from '../../features/memory/confirmation.js';
+import { isRememberRequest, recordLibraryRequest, recordUserRequest } from '../../features/memory/confirmation.js';
+import { noProjectOf } from '../../lib/memory-location.js';
+import { composeMemoryContext, type MemoryContext } from '../memory-context/index.js';
 import { memorySwitch } from '../../../scripts/lib/memory-switch.cjs';
 
 /** The internal budget of one prompt turn; the hook entry in hooks/hooks.json allows 8 s. */
@@ -191,6 +193,44 @@ export function sessionStartExternal(input: { cwd: string; env?: NodeJS.ProcessE
   return within(externalSessionStartText(input.cwd, input.env ?? process.env, input.budgetMs), input.budgetMs, null);
 }
 
+/** The input of a session start: the payload's directory and session, and the SessionStart source (startup, resume, compact or clear). */
+export interface SessionStartMemoryInput {
+  cwd: string;
+  sessionId: string;
+  source?: string;
+  env?: NodeJS.ProcessEnv;
+}
+
+export type SessionStartMemory = MemoryContext;
+
+/**
+ * The memory blocks of a session start (composeMemoryContext). The caller runs it in a child process with a time limit. Nothing is
+ * recorded here: the caller calls commitSessionStartMemory once it has written the blocks out. A valid answer is always an object,
+ * also one with no blocks. Null means the module failed, so the caller must not read it as an empty context.
+ */
+export async function sessionStartMemory(input: SessionStartMemoryInput): Promise<SessionStartMemory | null> {
+  try {
+    return await composeMemoryContext({ cwd: input.cwd, sessionId: input.sessionId, source: input.source, env: input.env });
+  } catch {
+    // Fail-open: the start goes on without memory, and the caller sees the failure as null.
+    return null;
+  }
+}
+
+/**
+ * Records the pages a session start wrote out as shown, so the prompts of the session do not repeat them within the dedupe window.
+ * Only with OMC_MEMORY=1. Fail-open: a state file that cannot be written leaves the dedupe as it was.
+ */
+export function commitSessionStartMemory(input: { cwd: string; sessionId: string; source?: string; shown: ShownPage[] }): void {
+  if (!memorySwitch('memory', process.env)) return;
+  try {
+    const root = hookMemoryRoot(input.cwd);
+    if (root !== null) recordShownApproved(root, input.sessionId, input.shown, input.source === 'compact');
+  } catch {
+    // Fail-open: a store that cannot be written leaves the dedupe as it was.
+  }
+}
+
 /** The list of items injected in this session, for the summary before a compaction. Only with OMC_MEMORY_RECALL=on. */
 export async function recallPreCompact(target: HookTarget): Promise<string> {
   if (recallMode() !== 'on') return '';
@@ -217,12 +257,20 @@ const NO_SESSION_ID = 'unknown';
 
 /**
  * Makes the remember-request mark of a prompt, or ends the session's mark when the prompt is not a request. Only with OMC_MEMORY=1:
- * the mark is the approval of the next save in this session, and the prompt text is not stored. Fail-open: a store that cannot be
- * read grants no mark and the prompt goes on.
+ * the mark is the approval of the next save in this session, and the prompt text is not stored. A remember request in a directory in no
+ * project (the home directory, a filesystem root, a folder outside git) makes the library mark, and that one mark approves a save to the
+ * library or to the folder's own memory. A remember request in a project makes its project mark. Every other prompt ends the library mark
+ * of the session. A directory whose location is refused makes no mark. Fail-open: a store that cannot be read grants no mark and the
+ * prompt goes on.
  */
 export function recordRememberRequest(target: HookTarget & { prompt: string }): void {
   if (!memorySwitch('memory', process.env) || target.sessionId === NO_SESSION_ID) return;
   try {
+    // A plain prompt is not checked against the location, so it costs no git call.
+    const noProject = isRememberRequest(target.prompt) ? noProjectOf(target.cwd) : null;
+    // One turn holds one mark. A directory in no project makes only the library mark; anywhere else the library mark of the session ends.
+    recordLibraryRequest(target.sessionId, noProject === null ? '' : target.prompt);
+    if (noProject !== null) return;
     const root = hookMemoryRoot(target.cwd);
     if (root !== null) recordUserRequest(root, target.sessionId, target.prompt);
   } catch {

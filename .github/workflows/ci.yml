@@ -489,9 +489,17 @@ jobs:
           src/hooks/__tests__/precompact-session-modes.test.ts
           src/__tests__/session-start-precompact-restore.test.ts
 
-      # Each SQLite engine the memory stores use, on every runner: better-sqlite3, node:sqlite (Node 22.13+) and none.
-      - name: Run memory flow tests on each SQLite engine
-        run: npx vitest run tests/memory-eval/platform.test.ts
+      # The memory tests on every runner: each SQLite engine the memory stores use (better-sqlite3, node:sqlite and none), the
+      # memory register against the stores and the writers, and the memory comparison load.
+      - name: Run memory tests
+        run: >-
+          npx vitest run
+          tests/memory-eval/platform.test.ts
+          tests/lint/memory-stores.test.ts
+          tests/integration/memory-stores.test.ts
+          tests/memory-compare/load.test.ts
+          src/features/memory-bundle/__tests__
+          src/features/memory/__tests__/team.test.ts
 
       # Runs on all three systems. The letter-case branches of the file checks run only where the file system ignores case, so
       # the host test is filtered to its letter-case test.

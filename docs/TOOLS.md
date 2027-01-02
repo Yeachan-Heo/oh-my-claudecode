@@ -230,7 +230,7 @@ Use for progress tracking, next steps, and information discovered during work.
 
 #### `notepad_write_manual`
 
-Deprecated: use Claude Code auto memory or a manual edit of the notepad file. It still runs and is removed in the next major.
+Deprecated: use `memory_save`, or Claude Code auto memory when `memory_save` is not available. It still runs and is removed in the next major.
 
 Manually saves a note at a specific location.
 
@@ -902,7 +902,7 @@ Set `OMC_MEMORY_GUARD=1` when the MCP server starts. Every memory write (`wiki_i
 
 With the guard on, `memory_conflicts {action: list}` lists the open conflicts, and `memory_conflicts {action: resolve, id, other?, resolution}` settles one: `confirm` keeps `id` and replaces the other side, `contract` withdraws `id`, `revise` rewrites `id` with `content` (a wiki page also needs a `title`), and `allow` keeps both for these exact texts (`.omc/memory/conflict-allowlist.json` holds their sha256). `other` may be left out when `id` has one open conflict. The session start summary shows the open count. Resolving a wiki page needs `OMC_WIKI_HISTORY=1`.
 
-With the guard on, `memory_blacklist {action: add, pattern, kind: substring|regex, sweep?}` refuses every later memory write (notes, directives, wiki pages, the project memory as a whole, a `memory_conflicts` revise) and restore whose text contains the pattern; the `<remember>` tags that the output hooks store and the automatic project learning are not checked (case-insensitive for a substring; a regex is at most 256 characters and must pass safe-regex). The refusal names the entry as `BLACKLISTED:<id>`. `sweep: true` also deletes the stored pages, notes and directives that match. `list` shows the entries (`.omc/memory/blacklist.json`); `remove {id}` deletes one.
+With the guard on, `memory_blacklist {action: add, pattern, kind: substring|regex, sweep?}` refuses every later memory write (notes, directives, wiki pages, the project memory as a whole, a `memory_conflicts` revise) and restore whose text contains the pattern; the `<remember>` tags that the output hooks store and the automatic project learning are not checked (case-insensitive for a substring; a regex is at most 256 characters and must pass safe-regex). The refusal names the entry as `BLACKLISTED:<id>`. `sweep: true` also deletes the stored pages, notes and directives that match. `scope` picks the list: `project` (the default) is the project's list (`.omc/memory/blacklist.json`), and `scope: global` is the global library's own list (`global-memory/blacklist.json` beside the library wiki), which library writes are checked against. With `scope: global`, `sweep: true` deletes only the matching library pages, and the project's notes, directives and pages stay. `list` shows the entries of the chosen list; `remove {id}` deletes one from it. A refusal from the library list names that file and the way out: `memory_blacklist` remove with `scope: global`.
 
 The native memory check runs inside the PreToolUse hook `scripts/pre-tool-enforcer.mjs` on Write, Edit and MultiEdit (its logic is in `scripts/memory-write-guard.mjs`) and judges the same way the native memory files that Claude Code writes itself: only `<config dir>/projects/<project>/memory/<name>.md`, at exactly that depth (the config dir is `CLAUDE_CONFIG_DIR`, else `~/.claude`). A text that matches a blacklist entry is denied with `BLACKLISTED:<id>`; a text that conflicts with a stored wiki page asks for confirmation. `OMC_MEMORY_GUARD=1` must be set in the environment of the hook process; the `OMC_MEMORY_CONFLICT_POLICY` setting does not apply to this hook. The hook loads the built modules under `dist/`, so it needs a build; without them only the blacklist is checked, and a message goes to stderr. A blacklist or allowlist file that is not a JSON array makes the hook ask instead of allowing. The check runs for every Write, Edit and MultiEdit and returns at once while the switch is off; with the switch on it starts git once per write to find the project root.
 
@@ -1030,7 +1030,7 @@ One query over the context stores. Registered only when `OMC_RECALL_SEARCH=1` is
 
 #### `recall_search`
 
-Hits for `query` (at most `limit`, 1 to 10, default 5). A reply is at most 3 000 bytes. Takes:
+Hits for `query` (at most `limit`, 1 to 10, default 5). A reply is at most 3 000 bytes (16 000 under `OMC_MEMORY=1`, see below). Takes:
 
 - `query`: the words to find. A keyword hit needs at least half of them.
 - `scopes`: the stores to search; default all six.
@@ -1053,6 +1053,8 @@ Each hit starts with a line such as `[1] scope=wiki ref=wiki:cache-ttl label=pro
 - `project:<id>`: a page of another project that gave consent.
 
 Hits are ordered by scope rank: notepad 0, shared memory and outputs 10, session history 20, and an output below half of the query words 30. Under `OMC_MEMORY=1` a memory hit and a Claude Code note have a tier instead, which is compared first: this project's wiki and its branch wiki 0, Claude Code notes and project memory 1, team 2, global library 3, other projects 4. Within a tier the order is the merged list, then the score. Other projects are searched only when they gave consent (`omc memory projects allow`); at most two of their hits are shown. Without consent the reply says only that other projects were not searched.
+
+Under `OMC_MEMORY=1` a reply is at most 16 000 bytes, and each hit keeps its whole text while the reply fits. A hit that does not fit is cut at a whole character. A hit of a wiki page, team entry, note or directive then ends with `[truncated; full text: memory_entry show id=<ref>]`; any other hit ends with `[truncated]`. The `ref` of a memory hit is the ref that `memory_entry show` opens (see the `memory_entry` section). With `OMC_PRIVATE_TAGS=1` the private blocks are left out of the hit texts.
 
 ```
 recall_search(query="blue green deploy")
@@ -2752,34 +2754,32 @@ Saves a decision or a conclusion as a wiki entry, or shows what a save would do.
 - `decided_at`: the day of the decision, as `YYYY-MM-DD`, not later than today. It becomes the entry's `valid_from`; the save date is kept as `created`.
 - `about`: files, issue numbers or components the entry is about. Matched exactly.
 - `evidence`: a short quote or link the entry rests on.
-- `preview`: when `true`, nothing is written. The reply has `status: "needs_choice"` and a `preview` object with `place` (the wiki directory the entry would go to), `title`, `content` and `similar`, up to three similar entries. Each similar entry has `id`, `source` (`wiki` or `native`), `title`, `revision`, `sha256` and `reason` (the query words and fragments it matched). A global preview also has `preview_token`.
+- `preview`: when `true`, nothing is written. The reply has `status: "needs_choice"` and a `preview` object with `place` (the wiki directory the entry would go to), `title`, `content` and `similar`, up to three similar entries, and `reason` when the directory is in no project. Each similar entry has `id`, `source` (`wiki` or `native`), `scope` (`project` or `global`: the store it is in), `title`, `revision`, `sha256` and `reason` (the query words and fragments it matched).
 - `replaces`: the `id` of an entry this one replaces. A replaced wiki entry keeps its history and is marked superseded; searches return the new one. A Claude Code note is not changed or deleted. OMC keeps its path and hash, and hides it from results while its text stays the same.
 - `keep_both`: `true` saves the new entry next to a similar one; neither replaces the other.
 - `expected_revision`: the `revision` of the wiki entry named in `replaces`, as the preview showed it. A change since the preview gives `stale_preview`. Do not give it when the replaced entry is a Claude Code note.
 - `expected_sha256`: the 64-character `sha256` the preview showed. It is required when `replaces` names a Claude Code note; a change to the note since the preview gives `stale_preview`. For a wiki entry it is an extra check of the page file, when given.
-- `scope`: `project` (the default) or `global`. A global entry goes to the global library, which every project reads. It needs a preview first: call with `scope: "global"` and `preview: true`, then repeat the same call, with the same `title` and `content`, and the `preview_token` that the preview returned. Without a matching token the save is refused and nothing is written.
-- `preview_token`: the 64-character token of a global preview, given with `scope: "global"`. A project save does not check it.
+- `scope`: `project` or `global`. Without `scope` the entry goes to the project, or to the global library when `OMC_ONLY_TOOLS=memory` is set. With `OMC_MEMORY=1`, a directory in no project (the home directory, a filesystem root, or a folder outside git) sends an entry without `scope` to the global library, and the reply gives the `reason`. `scope: "project"` is refused in the home directory and a filesystem root, and in a folder outside git it saves to the folder's own memory. `scope: "global"` saves to the global library, which every project reads, at once; no preview is needed.
 
 The reply has a `status`:
 
-- `saved`: the entry is written. The reply has `id`, `path`, `replaces` (`{ source, id }` of the entry it replaced, or `null`) and `approved`. Unless the user asked for it in this session (a remember request), `approved` is `false`: the entry waits for the user's approval on this computer and is not offered in automatic hints until then. A global entry always has `approved: false`, and its reply has `scope: "global"`.
+- `saved`: the entry is written. The reply has `id`, `path`, `place` (the wiki directory), `content`, `replaces` (`{ source, id }` of the entry it replaced, or `null`), `unchanged`, `approved`, `commands` (the `approve` and `revoke` commands of the entry, with `--global` for the library) and, for the library, `scope: "global"`, and `reason` in a directory in no project. `unchanged: true` means an identical active entry already held the text, so nothing was written. `approved` is `true` when the entry is already approved as it is, even with `unchanged: true` and without a remember request, or when the remember request of this session marks the save and the entry reads back with the title and text that were written and with a recall summary, if it has one, equal to that text. An already approved entry keeps its approval when its recall summary differs from the text, because the approval names the file as it is. Otherwise `approved` is `false`: the entry waits for the user's approval on this computer and is not offered in automatic hints until then. A save to the library is approved the same way when the directory has a project; a directory with no project approves nothing. If the approval store fails after the entry is written, the reply also has `approval_error`.
 - `needs_choice`: a similar entry exists, so nothing is written. The reply lists the similar entries. Call again with `replaces` set to one of them, or with `keep_both: true`. When the choice is unclear, ask the user first.
 - `stale_preview`: the entry being replaced, or a similar entry, changed after the preview, so nothing is written. The reply gives a new preview; decide again from it.
 
-A save refuses when the project cannot be told apart: a home directory, a drive root, or a directory that cannot be read. While the session is off-record (`omc: off-record` on the first line of a prompt, with `OMC_OFF_RECORD=1`, or `OMC_MEMORY=1` with `OMC_OFF_RECORD` unset), saves are refused with a message that says how to return: `omc: on-record` on the first line of a prompt. `preview` still works.
+The home directory and a filesystem root have no project memory: a save there goes to the global library alone, with or without `preview` or `scope: "global"`, and the reply names the `reason`; `scope: "project"` is refused. In a folder outside git a save without `scope` is compared with the folder's own entries as well: one similar to them gives `needs_choice`, with that entry in `preview.similar` as `scope: "project"`, and nothing is written to the folder's memory. A call whose `workingDirectory` is a foreign repository is refused. While the session is off-record (`omc: off-record` on the first line of a prompt, with `OMC_OFF_RECORD=1`, or `OMC_MEMORY=1` with `OMC_OFF_RECORD` unset), saves are refused with a message that says how to return: `omc: on-record` on the first line of a prompt. `preview` still works.
 
-A global entry is previewed, then saved with the token of that preview:
+A global entry is saved in one call:
 
 ```
-memory_save(title="Commit messages", content="...", scope="global", preview=true)
-memory_save(title="Commit messages", content="...", scope="global", preview_token="<64-character token from the preview>")
+memory_save(title="Commit messages", content="...", scope="global")
 ```
 
 #### `memory_entry`
 
 Shows and changes one wiki entry. `action` is one of:
 
-- `show`: the title, `id`, state (`active`, `superseded` or `withdrawn`), `revision`, the `valid from` and `valid until` days when set, the entry that replaced it, then the text.
+- `show`: the title, `id`, state (`active`, `superseded` or `withdrawn`), `revision`, the `valid from` and `valid until` days when set, the entry that replaced it, then the text. `id` may also be a ref that `recall_search` prints in its `ref=` field: `project:<slug>` (a page of this project), `branch:<branch>:<slug>` (a page of the linked worktree that checks out `<branch>`; a name that more than one linked worktree answers to opens nothing), `library:<slug>` (the global library), `team:<slug>` (the team folder), `other:<project>:<slug>` (an active page of another project, while its consent stays on), `note:<id>` and `directive:<id>` (a note or directive of the project memory), and `claude-note:<id>` (a note of the Claude Code memory). A ref names its source, so `scope` is not read. An `id` with a `:` is read as a ref and refused with `Not a memory ref` when the ref grammar does not accept it. With `OMC_PRIVATE_TAGS=1` the private blocks are left out of the text `show` returns.
 - `list`: the project's entries with their `id`, title, state and revision.
 - `history`: the stored versions, newest first.
 - `edit`: writes a new version of the same entry with `content` and `reason`. The title and `id` stay. `expected_revision` must match the current revision; otherwise nothing is written and the call is refused.
@@ -2792,7 +2792,7 @@ Shows and changes one wiki entry. `action` is one of:
 
 Other arguments:
 
-- `id`: the entry's file name, as `list` shows it (for example `cache-ttl.md`). Needed by `show`, `history`, `edit`, `withdraw`, `link` and `unlink`.
+- `id`: the entry's file name, as `list` shows it (for example `cache-ttl.md`), or for `show` a ref from `recall_search`. Needed by `show`, `history`, `edit`, `withdraw`, `link` and `unlink`.
 - `scope`: `project` (the default, this project's entries) or `global` (the global library that every project reads, the one `memory_save` with `scope: "global"` writes to). `link` and `unlink` refuse `global`: relations live in one project wiki.
 
 There is no action that deletes an entry for good. `edit`, `withdraw`, `undo`, `link` and `unlink` are refused in an off-record session, as `memory_save` is; `show`, `list` and `history` still work.

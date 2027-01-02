@@ -5,10 +5,10 @@
  * Text leaves the project masked: private blocks are removed and the known credential shapes are replaced. An element's id is derived
  * from its masked text, so the same element has the same id on every device and in every import.
  */
-import { createHash } from 'node:crypto';
 import { type Dirent, existsSync, lstatSync, readdirSync, readFileSync, readlinkSync, statSync } from 'node:fs';
 import { dirname, join, relative, resolve, sep } from 'node:path';
 import { directiveId } from '../../hooks/project-memory/directive-lifecycle.js';
+import { noteId } from '../../hooks/project-memory/note-id.js';
 import { resolveSessionMemoryRoot } from '../../hooks/project-memory/root.js';
 import { loadProjectMemory } from '../../hooks/project-memory/storage.js';
 import type { CustomNote, UserDirective } from '../../hooks/project-memory/types.js';
@@ -71,14 +71,6 @@ export function isoOf(value: unknown): string {
 /** The text as it leaves the project: private blocks removed, then the known credential shapes masked. */
 export function maskBundleText(text: string): string {
   return maskSpecific(stripPrivate(String(text ?? '')));
-}
-
-/**
- * A note's id is derived from its time, category and text, so two notes never share an id. A changed note is a new element; an import
- * with prune removes the old one.
- */
-export function noteId(entry: Pick<CustomNote, 'timestamp' | 'category' | 'content'>): string {
-  return `note-${sha256(`${entry.timestamp}\n${entry.category}\n${entry.content}`).slice(0, 12)}`;
 }
 
 /** The id of a note as the bundle sees it: derived from its masked text. */

@@ -78,14 +78,20 @@ export function onSessionStart(data: { cwd?: string }): { additionalContext?: st
       return notices.length > 0 ? { additionalContext: notices.join('\n') } : {};
     }
 
+    // Under OMC_MEMORY=1 the memory context of the session start lists the approved pages, so the index titles are not shown here.
+    const indexLines = memorySwitch('memory', process.env)
+      ? []
+      : [
+        '',
+        // First 30 lines of index; with the recall hook on, also at most 4000 characters
+        recallMode() === 'off' ? index.split('\n').slice(0, 30).join('\n') : capLabelIndex(index.split('\n').slice(0, 30).join('\n')),
+      ];
     const summary = [
       `[LLM Wiki: ${pages.length} pages at .omc/wiki/]`,
       ...notices,
       '',
       'Use wiki_query to search, wiki_list to browse, wiki_read to view pages.',
-      '',
-      // First 30 lines of index; with the recall hook on, also at most 4000 characters
-      recallMode() === 'off' ? index.split('\n').slice(0, 30).join('\n') : capLabelIndex(index.split('\n').slice(0, 30).join('\n')),
+      ...indexLines,
     ].join('\n');
 
     return { additionalContext: summary };

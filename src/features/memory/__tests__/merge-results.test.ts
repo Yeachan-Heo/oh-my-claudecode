@@ -1,6 +1,6 @@
 /**
- * Merging of memory results: order by group, labels, copies of one decision shown once, hidden states and the limits.
- * The inputs are invented and no file is read.
+ * Merging of memory results: order in windows of score, newest day first inside a window, the same order whatever the input order,
+ * copies of one decision shown once, hidden states, labels, approvals and the limits. The inputs are invented and no file is read.
  */
 
 import { describe, expect, it } from 'vitest';
@@ -9,6 +9,8 @@ import {
   type MemoryCandidate,
   type MemoryGroup,
   mergeMemoryResults,
+  PROJECT_ADVANTAGE,
+  WINDOW_SHARE,
 } from '../merge-results.js';
 
 function candidate(overrides: Partial<MemoryCandidate> & Pick<MemoryCandidate, 'id'>): MemoryCandidate {
@@ -29,23 +31,91 @@ function ids(results: readonly { id: string }[]): string[] {
   return results.map(result => result.id);
 }
 
+/** Every order of the items, so that a test can show the result does not depend on the input order. */
+function permutations<T>(items: readonly T[]): T[][] {
+  if (items.length <= 1) return [[...items]];
+  return items.flatMap((item, index) => permutations([...items.slice(0, index), ...items.slice(index + 1)]).map(rest => [item, ...rest]));
+}
+
 describe('mergeMemoryResults', () => {
-  it('puts the own project before global, other-project and session results, whatever their dates', () => {
+  it('keeps a window of results whose scores are within WINDOW_SHARE of the best, newest day first inside it', () => {
+    const items = [
+      candidate({ id: 'best.md', date: '2026-01-01', score: 1 }),
+      candidate({ id: 'close.md', date: '2026-03-01', score: 0.9 }),
+      candidate({ id: 'behind.md', date: '2026-02-01', score: 0.8 }),
+    ];
+    expect(WINDOW_SHARE).toBe(0.85);
+
+    for (const order of permutations(items)) {
+      expect(ids(mergeMemoryResults([{ scope: 'project', entries: order }], 10))).toEqual(['close.md', 'best.md', 'behind.md']);
+    }
+  });
+
+  it('gives the same order for the same results whatever the order of the groups and the entries', () => {
+    const own = [candidate({ id: 'a.md', score: 0.5 }), candidate({ id: 'b.md', score: 0.7 })];
+    const library = [candidate({ id: 'g.md', project: 'global', score: 0.9 })];
+    const groupsA: MemoryGroup[] = [{ scope: 'project', entries: own }, { scope: 'global', entries: library }];
+    const groupsB: MemoryGroup[] = [{ scope: 'global', entries: library }, { scope: 'project', entries: [...own].reverse() }];
+
+    // The library entry (0.9) is alone in the first window: the own entries (0.525 and 0.735 with the advantage) are below 0.765.
+    expect(ids(mergeMemoryResults(groupsA, 10))).toEqual(['g.md', 'b.md', 'a.md']);
+    expect(ids(mergeMemoryResults(groupsB, 10))).toEqual(['g.md', 'b.md', 'a.md']);
+  });
+
+  it('breaks an exact tie by the identifier, whatever the input order', () => {
+    const items = [candidate({ id: 'y.md', score: 0.5 }), candidate({ id: 'x.md', score: 0.5 })];
+
+    for (const order of permutations(items)) {
+      expect(ids(mergeMemoryResults([{ scope: 'project', entries: order }], 10))).toEqual(['x.md', 'y.md']);
+    }
+  });
+
+  it('puts a day that is not known after the dated ones in a window', () => {
+    const items = [
+      candidate({ id: 'undated.md', date: '', score: 0.5 }),
+      candidate({ id: 'old.md', date: '2026-01-01', score: 0.5 }),
+      candidate({ id: 'new.md', date: '2026-02-01', score: 0.5 }),
+    ];
+
+    expect(ids(mergeMemoryResults([{ scope: 'project', entries: items }], 10))).toEqual(['new.md', 'old.md', 'undated.md']);
+  });
+
+  it('puts the words of the search before an entry that only the similarity admitted, whatever their scores', () => {
     const groups: MemoryGroup[] = [
-      { scope: 'project', entries: [candidate({ id: 'own.md', date: '2025-01-01' })] },
-      { scope: 'team', entries: [candidate({ id: 'team.md', project: 'alpha', source: 'team', origin: 'team', date: '2026-03-01' })] },
-      { scope: 'global', entries: [candidate({ id: 'global.md', project: 'global', date: '2026-03-02' })] },
-      { scope: 'other-project', entries: [candidate({ id: 'foreign.md', project: 'beta', date: '2026-03-03' })] },
       {
-        scope: 'session',
-        entries: [candidate({ id: 'session-1', project: 'alpha', source: 'session', origin: 'session' })],
+        scope: 'project',
+        entries: [
+          candidate({ id: 'meaning.md', date: '2026-03-01', score: 1, byWords: false }),
+          candidate({ id: 'words.md', date: '2026-01-01', score: 0.3, byWords: true }),
+        ],
       },
     ];
 
-    const results = mergeMemoryResults(groups, 10);
+    expect(ids(mergeMemoryResults(groups, 10))).toEqual(['words.md', 'meaning.md']);
+  });
 
-    expect(results.map(result => result.scope)).toEqual(['project', 'team', 'global', 'other-project', 'session']);
-    expect(ids(results)).toEqual(['own.md', 'team.md', 'global.md', 'foreign.md', 'session-1']);
+  it('gives the own project a small advantage in its score', () => {
+    expect(PROJECT_ADVANTAGE).toBeGreaterThan(1);
+    const groups: MemoryGroup[] = [
+      { scope: 'project', entries: [candidate({ id: 'own.md', score: 0.88 })] },
+      { scope: 'global', entries: [candidate({ id: 'library.md', project: 'global', score: 0.9 })] },
+    ];
+
+    // The own score 0.88 is below the library's 0.9; the advantage lifts it to 0.924, so it comes first. Both share one window and date.
+    expect(ids(mergeMemoryResults(groups, 10))).toEqual(['own.md', 'library.md']);
+  });
+
+  it('puts the library entry in the first three when five weaker project entries match', () => {
+    const groups: MemoryGroup[] = [
+      {
+        scope: 'project',
+        entries: [1, 2, 3, 4, 5].map(n => candidate({ id: `project-${n}.md`, date: '2026-03-01', score: 0.5 })),
+      },
+      { scope: 'global', entries: [candidate({ id: 'library.md', project: 'global', date: '2025-01-01', score: 1 })] },
+    ];
+
+    expect(ids(mergeMemoryResults(groups, 10)).slice(0, 3)).toContain('library.md');
+    expect(ids(mergeMemoryResults(groups, 10))[0]).toBe('library.md');
   });
 
   it('shows the main wiki copy of a decision and hides the branch copy, whatever the input order', () => {
@@ -153,6 +223,15 @@ describe('mergeMemoryResults', () => {
     expect(ids(mergeMemoryResults(groups, 10))).toEqual(['current.md']);
   });
 
+  it('never shows an entry whose state this version does not know, and it hides the copies of its text', () => {
+    const groups: MemoryGroup[] = [
+      { scope: 'project', entries: [candidate({ id: 'future.md', state: 'unknown', sha256: 'same' })] },
+      { scope: 'team', entries: [candidate({ id: 'copy.md', source: 'team', origin: 'team', sha256: 'same' })] },
+    ];
+
+    expect(mergeMemoryResults(groups, 10)).toEqual([]);
+  });
+
   it.each(['superseded', 'withdrawn'] as const)(
     'hides a %s decision whose copies sit in a branch and in the team',
     state => {
@@ -252,18 +331,19 @@ describe('mergeMemoryResults', () => {
     expect(mergeMemoryResults(groups, 10).map(result => [result.id, result.label])).toEqual([['pricing.md', 'project']]);
   });
 
-  it('shows at most two other-project results and does not let a hidden duplicate use a slot', () => {
+  it('puts other projects and sessions after the words and the similarity, and shows at most two other projects by score', () => {
     const groups: MemoryGroup[] = [
-      { scope: 'project', entries: [candidate({ id: 'same.md', sha256: 'shared' })] },
+      { scope: 'project', entries: [candidate({ id: 'same.md', sha256: 'shared', score: 1 })] },
       {
         scope: 'other-project',
         entries: [
-          candidate({ id: 'copy.md', project: 'beta', sha256: 'shared' }),
-          candidate({ id: 'one.md', project: 'beta' }),
-          candidate({ id: 'two.md', project: 'gamma' }),
-          candidate({ id: 'three.md', project: 'delta' }),
+          candidate({ id: 'copy.md', project: 'beta', sha256: 'shared', score: 0.95 }),
+          candidate({ id: 'one.md', project: 'beta', score: 0.6 }),
+          candidate({ id: 'two.md', project: 'gamma', score: 0.9 }),
+          candidate({ id: 'three.md', project: 'delta', score: 0.5 }),
         ],
       },
+      { scope: 'session', entries: [candidate({ id: 'session-1', project: 'alpha', source: 'session', origin: 'session', score: 0.99 })] },
     ];
 
     const results = mergeMemoryResults(groups, 10);
@@ -271,8 +351,9 @@ describe('mergeMemoryResults', () => {
     expect(MAX_OTHER_PROJECT_RESULTS).toBe(2);
     expect(results.map(result => [result.id, result.label])).toEqual([
       ['same.md', 'project'],
-      ['one.md', 'project:beta'],
       ['two.md', 'project:gamma'],
+      ['one.md', 'project:beta'],
+      ['session-1', 'session'],
     ]);
   });
 
@@ -305,5 +386,26 @@ describe('mergeMemoryResults', () => {
   it('returns nothing for empty groups', () => {
     expect(mergeMemoryResults([], 5)).toEqual([]);
     expect(mergeMemoryResults([{ scope: 'project', entries: [] }], 5)).toEqual([]);
+  });
+
+  it('passes the approval state of each result through, and null or absent means no approval applies', () => {
+    const groups: MemoryGroup[] = [
+      {
+        scope: 'project',
+        entries: [
+          candidate({ id: 'a.md', approved: false }),
+          candidate({ id: 'b.md', approved: true }),
+          candidate({ id: 'c.md', approved: null }),
+          candidate({ id: 'd.md' }),
+        ],
+      },
+    ];
+
+    expect(mergeMemoryResults(groups, 10).map(result => [result.id, result.approved])).toEqual([
+      ['a.md', false],
+      ['b.md', true],
+      ['c.md', null],
+      ['d.md', undefined],
+    ]);
   });
 });

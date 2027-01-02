@@ -1,7 +1,7 @@
 /**
  * Memory status of a project: the switches, the places the memory lives in, the counts, and what is missing with the effect
  * of each gap. It only reads: it creates no file, directory or lock. It never returns a storage key, a digest, an embedding
- * key or entry text; an entry waiting for consent is named by its file name.
+ * key or entry text; a wiki page waiting for consent is named by its file name, any other entry by its kind.
  *
  * The switches and the runtime markers (CLAUDE_PLUGIN_ROOT, CLAUDE_CODE_SESSION_ID) come from `env`. The places follow the
  * rules of the commands, which read OMC_HOME and OMC_STATE_DIR from the process environment.
@@ -16,18 +16,20 @@ import {
   type MemorySwitchName,
   type RecallMode,
 } from '../../../scripts/lib/memory-switch.cjs';
-import { servablePage, wikiFilesOf } from '../../hooks/memory-recall/candidates.js';
+import { eligibleItemsOf, wikiFilesOf, type WikiFile } from '../../hooks/memory-recall/candidates.js';
 import { globalWikiDir, memoryIndexPath } from '../../hooks/wiki/memory-index.js';
 import { getWikiDir, listPages } from '../../hooks/wiki/storage.js';
 import { resolveMemoryLocation } from '../../lib/memory-location.js';
 import { getClaudeConfigDir } from '../../utils/config-dir.js';
-import { approvalStorePath, approvedHashesOf } from './approvals.js';
+import { approvalStorePath, approvedHashesOf, type ApprovedHashes } from './approvals.js';
+import { globalWikiOf } from './global.js';
 import { listProjects, projectRegistryPath, type ProjectEntry } from './projects.js';
+import { notReviewedListGapOf } from './transition.js';
 
 // The switches in the order of SWITCH_VARIABLES, which lists the variable of each switch in the order of memory-switch.cjs.
 const SWITCH_NAMES: readonly MemorySwitchName[] = ['memory', 'index', 'recall', 'recallSearch', 'history', 'offRecord', 'capture'];
 
-export type MemoryGapId = 'location' | 'switch' | 'sqlite' | 'index' | 'plugin' | 'session' | 'registry' | 'approvals';
+export type MemoryGapId = 'location' | 'switch' | 'sqlite' | 'index' | 'plugin' | 'session' | 'registry' | 'approvals' | 'library' | 'not-reviewed';
 
 /** A missing piece: what is missing, and what that does to the memory. */
 export interface MemoryGap {
@@ -58,8 +60,15 @@ export interface MemoryCounts {
   readonly wikiPages: number | null;
   readonly projects: number | null;
   readonly consentedProjects: number | null;
-  /** File names of the wiki pages that automatic prompts could show and that no approval of this computer covers. Null when the approvals cannot be read. */
+  /**
+   * The items automatic prompts could show under OMC_MEMORY=1 that no approval of this computer covers: a wiki page by its file name,
+   * any other item by its kind (claim, directive or note). The list eligibleItemsOf gives. Null when the approvals cannot be read.
+   */
   readonly waitingForConsent: string[] | null;
+  /** Pages of the global library; null when OMC_MEMORY is off or the directory has no memory location. */
+  readonly globalWikiPages: number | null;
+  /** The library pages waiting for consent, by file name: a library page waits until its approval names its current bytes. */
+  readonly waitingForConsentGlobal: string[] | null;
 }
 
 export interface MemoryStatus {
@@ -79,15 +88,15 @@ function isBlank(value: string | undefined): boolean {
 }
 
 /**
- * The wiki pages that automatic prompts could show under OMC_MEMORY=1 and that no approval of this computer covers, by file name.
- * The same pages the recall hook considers, so a page that memory_save wrote and nobody approved is listed.
+ * The items automatic prompts could show under OMC_MEMORY=1 that no approval of this computer covers, by name: a page by its file name,
+ * any other item by its kind. The list is the one eligibleItemsOf gives, the same one the session start and the recall use.
  */
-function waitingForConsent(root: string): string[] {
-  const approved = approvedHashesOf(root).project;
-  const waiting: string[] = [];
-  for (const file of wikiFilesOf(root)) {
-    if (!servablePage(file.page, Date.now()) || approved.get(file.filename) === file.sha256) continue;
-    waiting.push(file.filename);
+async function waitingForConsentOf(root: string, approved: ApprovedHashes): Promise<{ project: string[]; global: string[] }> {
+  const waiting = { project: [] as string[], global: [] as string[] };
+  for (const item of await eligibleItemsOf(root, Date.now())) {
+    const hashes = item.scope === 'global' ? approved.global : approved.project;
+    if (hashes.get(item.approvable.entryId) === item.approvable.sha256) continue;
+    waiting[item.scope].push(item.approvable.kind === 'page' ? item.approvable.entryId : item.approvable.kind);
   }
   return waiting;
 }
@@ -132,7 +141,7 @@ function pluginStateOf(root: string, env: NodeJS.ProcessEnv): PluginState {
  * The memory status of the project at `root`. Each missing piece is a gap with its effect; a piece that cannot be read is a
  * gap too, so the status is returned whatever the state of the files.
  */
-export function memoryStatus(root: string, env: NodeJS.ProcessEnv = process.env): MemoryStatus {
+export async function memoryStatus(root: string, env: NodeJS.ProcessEnv = process.env): Promise<MemoryStatus> {
   const gaps: MemoryGap[] = [];
   const switches: MemorySwitchStatus[] = SWITCH_NAMES.map((name, index) => {
     const variable = SWITCH_VARIABLES[index];
@@ -210,16 +219,46 @@ export function memoryStatus(root: string, env: NodeJS.ProcessEnv = process.env)
     });
   }
 
+  // The library is read under OMC_MEMORY=1 only, like the consent of its pages. A library that cannot be read is a gap of its
+  // own: its counts stay unknown, and the rest of the status is still returned.
+  let globalWikiPages: number | null = null;
+  let libraryFiles: WikiFile[] | null = null;
+  if (memoryOn && resolvable) {
+    try {
+      const library = globalWikiOf(root);
+      globalWikiPages = listPages(library).length;
+      libraryFiles = wikiFilesOf(library);
+    } catch (error) {
+      gaps.push({
+        id: 'library',
+        detail: errorText(error),
+        effect: 'The global library cannot be read: its page count and the pages waiting for consent in it are unknown, and its pages are not offered until it is repaired.',
+      });
+    }
+  }
+  // The not-reviewed list is read under OMC_MEMORY=1 only, like the consent it shows. A list that cannot be read or written is a gap.
+  if (memoryOn && resolvable) {
+    const list = notReviewedListGapOf();
+    if (list !== null) gaps.push({ id: 'not-reviewed', ...list });
+  }
   let waiting: string[] | null = null;
+  let waitingGlobal: string[] | null = null;
   if (resolvable) {
     try {
-      // Consent is asked only under OMC_MEMORY=1: without it the recall hook shows no page that waits for one.
-      waiting = memoryOn ? waitingForConsent(root) : [];
+      // Consent is asked only under OMC_MEMORY=1: without it the recall hook shows no item that waits for one.
+      if (memoryOn) {
+        const pending = await waitingForConsentOf(root, approvedHashesOf(root));
+        waiting = pending.project;
+        waitingGlobal = libraryFiles === null ? null : pending.global;
+      } else {
+        waiting = [];
+        waitingGlobal = [];
+      }
     } catch (error) {
       gaps.push({
         id: 'approvals',
         detail: errorText(error),
-        effect: 'Approvals cannot be read: no entry is shown as approved until the approval store is repaired or removed.',
+        effect: 'Approvals or the memory entries cannot be read: the waiting entries are unknown, and no entry is shown as approved until they are repaired or removed.',
       });
     }
   }
@@ -240,6 +279,8 @@ export function memoryStatus(root: string, env: NodeJS.ProcessEnv = process.env)
       projects: projects === null ? null : projects.length,
       consentedProjects: projects === null ? null : projects.filter((project) => project.consent).length,
       waitingForConsent: waiting,
+      globalWikiPages,
+      waitingForConsentGlobal: waitingGlobal,
     },
     gaps,
   };

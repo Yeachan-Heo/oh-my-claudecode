@@ -95,7 +95,7 @@ describe('omc memory backup', () => {
   const at = (minutes: number) => new Date(T0 + minutes * 60_000);
 
   beforeEach(async () => {
-    project = tempDir('omc-backup-project-');
+    project = realpathSync.native(tempDir('omc-backup-project-'));
     omcRoot = getOmcRoot(project);
     await writeProjectMemory(project, [note('first note')]);
     writeText(join(project, '.omc', 'skills', 'review.md'), 'skill v1\n');

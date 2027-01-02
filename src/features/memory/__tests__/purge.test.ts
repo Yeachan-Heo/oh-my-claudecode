@@ -18,6 +18,7 @@ import { basename, dirname, join, resolve, sep } from 'path';
 import { copyName } from '../../memory-bundle/import.js';
 import { sha256Hex } from '../../../hooks/wiki/history.js';
 import { runWikiLifecycle } from '../../../hooks/wiki/lifecycle.js';
+import { globalWikiDir } from '../../../hooks/wiki/memory-index.js';
 import { type Claim, writeClaimUnsafe } from '../../../hooks/wiki/claims.js';
 import { withWikiLock } from '../../../hooks/wiki/storage.js';
 import { clearWorktreeCache } from '../../../lib/worktree-paths.js';
@@ -443,6 +444,88 @@ describe('purge of a memory entry', () => {
     expect(readFileSync(join(stateOf(other), 'memory-recall.json'), 'utf8')).not.toContain(`global:${stem(libraryId)}`);
     expect(filesContaining(base, ALPHA)).toEqual([]);
     expect(requireEntry(dir, projectId).title).toBe('Port rule');
+  });
+
+  it('removes the library index files with a global entry, and leaves them for a project entry', () => {
+    const dir = project('library-index');
+    const libraryId = createEntry(globalWikiOf(dir), { title: 'Gateway rule', body: `Gateway token rotates quarterly. ${ALPHA}` }).id;
+    const projectId = createEntry(dir, { title: 'Project rule', body: 'Project keeps port 8080.' }).id;
+    const libraryIndex = join(process.env.OMC_HOME as string, 'global-memory', 'state', 'index');
+    for (const name of ['memory.db.v12', 'memory.db.v12-journal']) writeText(join(libraryIndex, name), `${ALPHA} library index\n`);
+    writeText(join(libraryIndex, 'notes.txt'), 'kept\n');
+
+    const projectPlan = planPurge(dir, projectId);
+    expect(projectPlan.items.filter(item => item.path.startsWith(libraryIndex))).toEqual([]);
+
+    const plan = planPurge(dir, libraryId, 'global');
+    expect(plan.items.filter(item => item.kind === 'index-db' && item.path.startsWith(libraryIndex)).map(item => basename(item.path)).sort())
+      .toEqual(['memory.db.v12', 'memory.db.v12-journal']);
+    purgeEntry(plan);
+
+    expect(existsSync(join(libraryIndex, 'memory.db.v12'))).toBe(false);
+    expect(existsSync(join(libraryIndex, 'memory.db.v12-journal'))).toBe(false);
+    expect(readFileSync(join(libraryIndex, 'notes.txt'), 'utf8')).toBe('kept\n');
+    expect(requireEntry(dir, projectId).title).toBe('Project rule');
+  });
+
+  it('removes the library index database with a global entry, and leaves its lock files', () => {
+    const dir = project('library-lock');
+    const libraryId = createEntry(globalWikiOf(dir), { title: 'Gateway rule', body: `Gateway token rotates quarterly. ${ALPHA}` }).id;
+    const libraryIndex = join(process.env.OMC_HOME as string, 'global-memory', 'state', 'index');
+    const locks = ['memory.db.v12.build.lock', 'memory.db.v12.vectors.lock'];
+    for (const name of ['memory.db.v12', ...locks]) writeText(join(libraryIndex, name), `${ALPHA} library index\n`);
+
+    const plan = planPurge(dir, libraryId, 'global');
+    expect(plan.items.filter(item => locks.includes(basename(item.path)))).toEqual([]);
+    purgeEntry(plan);
+
+    expect(existsSync(join(libraryIndex, 'memory.db.v12'))).toBe(false);
+    for (const name of locks) expect(existsSync(join(libraryIndex, name))).toBe(true);
+  });
+
+  it('purges a library entry of the home directory, which is in no project, and creates no .omc there', () => {
+    const home = process.env.HOME as string;
+    const libraryId = createEntry(globalWikiOf(home), { title: 'Home rule', body: `Home keeps the shared rule. ${ALPHA}` }).id;
+    const librarySha = readEntry(globalWikiOf(home), libraryId)?.sha256 ?? '';
+    approveGlobalEntry(libraryId, librarySha);
+
+    const plan = planPurge(home, libraryId, 'global');
+    expect(plan.root).toBe(home);
+    expect(plan.stateRoot).toBeNull();
+    expect(plan.items.map(item => item.kind)).toEqual(expect.arrayContaining(['page', 'approval']));
+    expect(purgeEntry(plan).remaining).toEqual([]);
+
+    expect(readEntry(globalWikiOf(home), libraryId)).toBeNull();
+    expect(isGlobalApproved(libraryId, librarySha)).toBe(false);
+    expect(filesContaining(base, ALPHA)).toEqual([]);
+    expect(existsSync(join(home, '.omc'))).toBe(false);
+  });
+
+  it('records the deletion marker of a library entry of the home directory beside the library', () => {
+    const home = process.env.HOME as string;
+    const libraryId = createEntry(globalWikiOf(home), { title: 'Home rule', body: `Home keeps the shared rule. ${ALPHA}` }).id;
+
+    purgeEntry(planPurge(home, libraryId, 'global'));
+
+    const markers = JSON.parse(readFileSync(join(dirname(globalWikiDir()), 'deleted.json'), 'utf8')) as { entries: Array<{ key: string }> };
+    expect(markers.entries.map(entry => entry.key)).toEqual([`global:wiki:${stem(libraryId)}`]);
+    expect(filesContaining(base, ALPHA)).toEqual([]);
+    expect(existsSync(join(home, '.omc'))).toBe(false);
+  });
+
+  it('refuses a project entry of the home directory, and leaves its library entry and the home directory as they were', () => {
+    const home = process.env.HOME as string;
+    const libraryId = createEntry(globalWikiOf(home), { title: 'Home rule', body: `Home keeps the shared rule. ${ALPHA}` }).id;
+
+    expect(() => planPurge(home, libraryId)).toThrow(PurgeError);
+    expect(readEntry(globalWikiOf(home), libraryId)).not.toBeNull();
+    expect(existsSync(join(home, '.omc'))).toBe(false);
+  });
+
+  it('without OMC_MEMORY=1 the home directory is refused for a library entry, as before', () => {
+    delete process.env.OMC_MEMORY;
+
+    expect(() => planPurge(process.env.HOME as string, 'home-rule.md', 'global')).toThrow(PurgeError);
   });
 
   it('removes the team copy of an entry, and leaves no copy for the next run', () => {

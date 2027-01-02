@@ -47,7 +47,7 @@ export function ingestKnowledge(root: string, input: WikiIngestInput): WikiInges
     const links = extractWikiLinks(root, input.content);
     const existing = readPage(root, slug);
     if (existing && !isActivePage(existing)) {
-      throw new Error(`${slug} is ${existing.frontmatter.lifecycle}, not active; ingest refused`);
+      throw new Error(`${slug} is ${existing.frontmatter.lifecycle ?? 'of an unknown lifecycle'}, not active; ingest refused`);
     }
     // A page file whose frontmatter does not parse reads as null: creating a page over it would replace the user's text.
     if (!existing && pageFileExists(root, slug)) {

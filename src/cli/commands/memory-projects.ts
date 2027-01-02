@@ -1,20 +1,27 @@
 /**
  * `omc memory projects list|allow|deny|remove`: the projects whose memory this computer may read, and whether each one is allowed.
  * A project is named by its identifier or its name, or by a directory of it with --project. Each command returns its exit code.
+ * Under OMC_MEMORY=1 the Claude Code notes folders are listed as well, named by their folder name (for example -root), and
+ * `allow --all` allows every listed project and notes folder after one question. A notes folder is named with --notes when a
+ * project has the same name.
  */
 import { resolve } from 'node:path';
 import { createInterface } from 'node:readline';
 import type { Command } from 'commander';
+import { memorySwitch } from '../../../scripts/lib/memory-switch.cjs';
 import { removeProjectAndApprovals } from '../../features/memory/approvals.js';
 import {
   grantProjectConsent,
+  listNotesFolders,
   listProjects,
+  type NotesFolder,
   ProjectRegistryError,
   projectStorageKey,
+  type ProjectEntry,
   registerProject,
   resolveProject,
   revokeProjectConsent,
-  type ProjectEntry,
+  setNotesConsent,
 } from '../../features/memory/projects.js';
 import { stripAnsi } from '../../utils/string-width.js';
 
@@ -22,14 +29,27 @@ import { stripAnsi } from '../../utils/string-width.js';
 export interface MemoryProjectSelection {
   name?: string | undefined;
   project?: string | undefined;
+  /** The name is a Claude Code notes folder, not a project. Needs OMC_MEMORY=1 and takes no --project. */
+  notes?: boolean | undefined;
 }
 
 export interface MemoryProjectsAllowOptions extends MemoryProjectSelection {
   /** Allow without asking. Needed when there is no terminal to ask in. */
   yes?: boolean | undefined;
+  /** Allow every listed project and notes folder. Takes no name, directory or --notes, and needs OMC_MEMORY=1. */
+  all?: boolean | undefined;
 }
 
 type Confirm = (question: string) => Promise<boolean>;
+
+/** A registered project or a notes folder that a name selects. */
+type Target = { readonly kind: 'project'; readonly entry: ProjectEntry } | { readonly kind: 'notes'; readonly folder: NotesFolder };
+
+/** One line of `allow --all` that allows something when the answer is yes. */
+interface Grant {
+  readonly label: string;
+  readonly apply: () => void;
+}
 
 function errorMessage(error: unknown): string {
   return error instanceof Error ? error.message : String(error);
@@ -40,12 +60,36 @@ function terminalText(value: string): string {
   return stripAnsi(value).replace(/[\x00-\x1f\x7f-\x9f]/g, '');
 }
 
+// The notes folders are listed and named only under OMC_MEMORY=1. Without it the command works as it did before.
+function notesEnabled(): boolean {
+  return memorySwitch('memory', process.env);
+}
+
 function labelOf(selection: MemoryProjectSelection): string {
   return selection.project !== undefined ? `directory ${resolve(selection.project)}` : `"${selection.name}"`;
 }
 
 function describeEntry(entry: ProjectEntry): string {
   return `${terminalText(entry.name)} (${terminalText(entry.id)})`;
+}
+
+function describeFolder(folder: NotesFolder): string {
+  return `notes ${terminalText(folder.name)}`;
+}
+
+function notesState(folder: NotesFolder): string {
+  const parts = [folder.consent ? 'allowed' : 'not allowed'];
+  if (folder.recorded && !folder.consent) parts.push('earlier allowance no longer applies');
+  if (folder.linked) parts.push('symbolic link');
+  if (!folder.present) parts.push('not on disk');
+  return parts.join(', ');
+}
+
+// The reason a notes folder cannot be allowed, or null when it can.
+function notesRefusal(folder: NotesFolder): string | null {
+  if (!folder.present) return 'it is not on disk';
+  if (folder.linked) return 'it is a symbolic link';
+  return null;
 }
 
 function ambiguity(selection: MemoryProjectSelection, matches: readonly ProjectEntry[]): string {
@@ -78,12 +122,49 @@ function onlyEntry(selection: MemoryProjectSelection, matches: readonly ProjectE
   return matches[0];
 }
 
+// The notes folder that --notes names: by its name only, and only under OMC_MEMORY=1.
+function notesFolderNamed(selection: MemoryProjectSelection): NotesFolder {
+  if (selection.name === undefined || selection.project !== undefined) {
+    throw new Error('--notes takes the name of a notes folder, and no --project');
+  }
+  if (!notesEnabled()) throw new Error('--notes needs OMC_MEMORY=1');
+  const folder = listNotesFolders().find((candidate) => candidate.name === selection.name);
+  if (folder === undefined) throw new Error(`no notes folder is named "${selection.name}"`);
+  return folder;
+}
+
+// The notes folders with this name. When a project has the same name, a folder that cannot be read is a warning: the project is
+// still named, and the warning says the notes were not looked at.
+function namedNotesFolders(name: string, projectNamed: boolean): NotesFolder[] {
+  try {
+    return listNotesFolders().filter((folder) => folder.name === name);
+  } catch (error) {
+    if (!projectNamed || !(error instanceof ProjectRegistryError)) throw error;
+    console.error(`warning: the notes folders were not read, so only the project is named: ${errorMessage(error)}`);
+    return [];
+  }
+}
+
 /**
- * A directory the registry still places in this project's storage. With --project it is that directory. By name it is a recorded
- * checkout that still exists and still belongs to the storage: a moved or removed checkout is not used, so the user names a directory.
+ * The project or notes folder the selection names. A name that matches both a project and a notes folder is refused: the project is
+ * then named by its directory with --project, and the folder with --notes.
  */
-function directoryOf(entry: ProjectEntry, selection: MemoryProjectSelection): string {
-  if (selection.project !== undefined) return resolve(selection.project);
+function targetOf(selection: MemoryProjectSelection, register: boolean): Target {
+  if (selection.notes === true) return { kind: 'notes', folder: notesFolderNamed(selection) };
+  const projects = matchingEntries(selection, register);
+  const folders =
+    selection.name !== undefined && notesEnabled() ? namedNotesFolders(selection.name, projects.length > 0) : [];
+  if (projects.length > 0 && folders.length > 0) {
+    throw new Error(
+      `${labelOf(selection)} matches a project and a notes folder; name the project with --project <dir>, or the folder with --notes`,
+    );
+  }
+  if (folders.length > 0) return { kind: 'notes', folder: folders[0] };
+  return { kind: 'project', entry: onlyEntry(selection, projects) };
+}
+
+/** A checkout of the project that is still there and still belongs to its storage, or null when none is. */
+function liveCheckoutOf(entry: ProjectEntry): string | null {
   const storage = projectStorageKey(entry);
   for (const checkout of entry.paths) {
     try {
@@ -93,7 +174,30 @@ function directoryOf(entry: ProjectEntry, selection: MemoryProjectSelection): st
       if (!(error instanceof ProjectRegistryError)) throw error;
     }
   }
-  throw new Error(`no recorded checkout of ${describeEntry(entry)} is still there; name its directory with --project <dir>`);
+  return null;
+}
+
+// Allows the storage of the entry through this directory. The directory is checked again, because it may have been replaced or
+// moved into another storage while the question was open: then nothing is allowed.
+function grantStorage(entry: ProjectEntry, directory: string): void {
+  const current = resolveProject(directory);
+  if (current === null || projectStorageKey(current) !== projectStorageKey(entry)) {
+    throw new Error(`${terminalText(directory)} no longer belongs to ${describeEntry(entry)}; nothing was allowed`);
+  }
+  grantProjectConsent(directory);
+}
+
+/**
+ * A directory the registry still places in this project's storage. With --project it is that directory. By name it is a recorded
+ * checkout that still exists and still belongs to the storage: a moved or removed checkout is not used, so the user names a directory.
+ */
+function directoryOf(entry: ProjectEntry, selection: MemoryProjectSelection): string {
+  if (selection.project !== undefined) return resolve(selection.project);
+  const directory = liveCheckoutOf(entry);
+  if (directory === null) {
+    throw new Error(`no recorded checkout of ${describeEntry(entry)} is still there; name its directory with --project <dir>`);
+  }
+  return directory;
 }
 
 // Asks on the terminal. Without one nothing can be confirmed, so the command refuses and the user passes --yes.
@@ -117,25 +221,38 @@ async function askConfirm(question: string): Promise<boolean> {
 export function memoryProjectsListCommand(options: { json?: boolean | undefined }): number {
   try {
     const projects = listProjects();
+    const folders = notesEnabled() ? listNotesFolders() : [];
     if (options.json === true) {
       console.log(
-        JSON.stringify(
-          projects.map((entry) => ({
+        JSON.stringify([
+          ...projects.map((entry) => ({
             id: entry.id,
             name: entry.name,
             consent: entry.consent,
             storage: entry.anchor.path,
             paths: entry.paths.map((checkout) => checkout.path),
           })),
-        ),
+          ...folders.map((folder) => ({
+            kind: 'notes',
+            name: folder.name,
+            consent: folder.consent,
+            recorded: folder.recorded,
+            memoryDir: folder.memoryDir,
+            present: folder.present,
+            linked: folder.linked,
+          })),
+        ]),
       );
       return 0;
     }
-    if (projects.length === 0) console.log('No projects are registered.');
+    if (projects.length === 0 && folders.length === 0) console.log('No projects are registered.');
     for (const entry of projects) {
       const state = entry.consent ? 'allowed' : 'not allowed';
       const paths = entry.paths.map((checkout) => terminalText(checkout.path)).join(', ');
       console.log(`${terminalText(entry.id)}  ${terminalText(entry.name)}  ${state}  ${paths}`);
+    }
+    for (const folder of folders) {
+      console.log(`notes  ${terminalText(folder.name)}  ${notesState(folder)}  ${terminalText(folder.memoryDir)}`);
     }
     return 0;
   } catch (error) {
@@ -153,7 +270,10 @@ export async function memoryProjectsAllowCommand(
   confirm: Confirm = askConfirm,
 ): Promise<number> {
   try {
-    const entry = onlyEntry(options, matchingEntries(options, true));
+    if (options.all === true) return await allowAllCommand(options, confirm);
+    const target = targetOf(options, true);
+    if (target.kind === 'notes') return await allowNotesCommand(target.folder, options, confirm);
+    const { entry } = target;
     if (entry.consent) {
       console.log(`${describeEntry(entry)} is already allowed.`);
       return 0;
@@ -167,7 +287,7 @@ export async function memoryProjectsAllowCommand(
       console.log('Not allowed.');
       return 1;
     }
-    grantProjectConsent(directory);
+    grantStorage(entry, directory);
     console.log(`Allowed: ${describeEntry(entry)}.`);
     return 0;
   } catch (error) {
@@ -176,10 +296,122 @@ export async function memoryProjectsAllowCommand(
   }
 }
 
+// `allow` of one notes folder: refused when it is not on disk or is a link, otherwise shown and asked like a project.
+async function allowNotesCommand(folder: NotesFolder, options: MemoryProjectsAllowOptions, confirm: Confirm): Promise<number> {
+  if (folder.consent) {
+    console.log(`${describeFolder(folder)} is already allowed.`);
+    return 0;
+  }
+  const refusal = notesRefusal(folder);
+  if (refusal !== null) throw new Error(`${describeFolder(folder)} cannot be allowed: ${refusal}`);
+  console.log(`Allow memory from ${describeFolder(folder)}?`);
+  console.log(`  folder: ${terminalText(folder.memoryDir)}`);
+  console.log('Its notes may then appear in memory results on this computer.');
+  if (options.yes !== true && !(await confirm('Allow? [y/N] '))) {
+    console.log('Not allowed.');
+    return 1;
+  }
+  setNotesConsent(folder.name, true);
+  console.log(`Allowed: ${describeFolder(folder)}.`);
+  return 0;
+}
+
+/**
+ * `allow --all`: shows every registered project and every notes folder with what it is, then asks once. A project without a live
+ * checkout, and a notes folder that is not on disk or is a link, is listed as not allowed and left out. Exit 0 when everything
+ * listed is already allowed; 1 when something listed could not be allowed and nothing was.
+ */
+async function allowAllCommand(options: MemoryProjectsAllowOptions, confirm: Confirm): Promise<number> {
+  if (options.name !== undefined || options.project !== undefined || options.notes === true) {
+    throw new Error('--all takes neither a name, --project nor --notes');
+  }
+  if (!notesEnabled()) throw new Error('--all needs OMC_MEMORY=1');
+  const lines: string[] = [];
+  const grants: Grant[] = [];
+  let blocked = 0;
+  for (const entry of listProjects()) {
+    const label = `project ${describeEntry(entry)}`;
+    if (entry.consent) {
+      lines.push(`  ${label}: already allowed`);
+      continue;
+    }
+    const directory = liveCheckoutOf(entry);
+    if (directory === null) {
+      blocked += 1;
+      lines.push(`  ${label}: not allowed, no checkout is still there`);
+      continue;
+    }
+    lines.push(`  ${label}`);
+    lines.push(`    storage: ${terminalText(entry.anchor.path)}`);
+    for (const checkout of entry.paths) lines.push(`    checkout: ${terminalText(checkout.path)}`);
+    grants.push({
+      label,
+      apply: () => {
+        grantStorage(entry, directory);
+      },
+    });
+  }
+  for (const folder of listNotesFolders()) {
+    const label = describeFolder(folder);
+    if (folder.consent) {
+      lines.push(`  ${label}: already allowed`);
+      continue;
+    }
+    const refusal = notesRefusal(folder);
+    if (refusal !== null) {
+      blocked += 1;
+      lines.push(`  ${label}: not allowed, ${refusal}`);
+      continue;
+    }
+    lines.push(`  ${label}: ${terminalText(folder.memoryDir)}`);
+    grants.push({
+      label,
+      apply: () => {
+        setNotesConsent(folder.name, true);
+      },
+    });
+  }
+  if (lines.length === 0) {
+    console.log('No projects are registered and no notes folders are there.');
+    return 1;
+  }
+  console.log('Listed memory:');
+  for (const line of lines) console.log(line);
+  if (grants.length === 0) {
+    console.log(blocked === 0 ? 'Everything listed is already allowed.' : 'Nothing to allow.');
+    return blocked === 0 ? 0 : 1;
+  }
+  console.log('Their memory may then appear in memory results on this computer.');
+  if (options.yes !== true && !(await confirm('Allow all of these? [y/N] '))) {
+    console.log('Not allowed.');
+    return 1;
+  }
+  for (const grant of grants) {
+    grant.apply();
+    console.log(`Allowed: ${grant.label}.`);
+  }
+  return 0;
+}
+
 /** `omc memory projects deny`: withdraws consent; the next search no longer shows this project's memory. */
 export function memoryProjectsDenyCommand(options: MemoryProjectSelection): number {
   try {
-    const entry = onlyEntry(options, matchingEntries(options, false));
+    const target = targetOf(options, false);
+    if (target.kind === 'notes') {
+      const { folder } = target;
+      if (!folder.recorded) {
+        console.log(`${describeFolder(folder)} is not allowed.`);
+        return 0;
+      }
+      setNotesConsent(folder.name, false);
+      console.log(
+        folder.consent
+          ? `Denied: ${describeFolder(folder)}. Its notes stop appearing from the next search.`
+          : `Removed the earlier allowance of ${describeFolder(folder)}; it did not apply to this folder.`,
+      );
+      return 0;
+    }
+    const { entry } = target;
     if (!entry.consent) {
       console.log(`${describeEntry(entry)} is not allowed.`);
       return 0;
@@ -224,27 +456,42 @@ export function registerMemoryProjectsCommands(memoryCmd: Command): void {
 
   projectsCmd
     .command('list')
-    .description('List the registered projects and whether their memory is allowed')
-    .option('--json', 'Print the projects as a JSON array')
+    .description('List the registered projects and whether their memory is allowed; with OMC_MEMORY=1 also the notes folders')
+    .option('--json', 'Print the projects as a JSON array; with OMC_MEMORY=1 the notes folders follow, with kind "notes"')
     .action((options: { json?: boolean }) => {
       process.exitCode = memoryProjectsListCommand(options);
     });
 
   projectsCmd
     .command('allow [name]')
-    .description("Allow a project's memory on this computer; shows whose memory becomes visible and asks first")
+    .description(
+      "Allow a project's memory or a notes folder on this computer; shows what becomes visible and asks first. A name that starts with - goes after --: allow -- -root",
+    )
     .option('--project <dir>', 'A directory of the project, instead of its name')
+    .option('--notes', 'The name is a notes folder, not a project; needs OMC_MEMORY=1')
     .option('--yes', 'Allow without asking; needed when there is no terminal')
-    .action(async (name: string | undefined, options: { project?: string; yes?: boolean }) => {
-      process.exitCode = await memoryProjectsAllowCommand({ name, project: options.project, yes: options.yes });
-    });
+    .option('--all', 'Allow every listed project and notes folder after one question; needs OMC_MEMORY=1')
+    .action(
+      async (name: string | undefined, options: { project?: string; notes?: boolean; yes?: boolean; all?: boolean }) => {
+        process.exitCode = await memoryProjectsAllowCommand({
+          name,
+          project: options.project,
+          notes: options.notes,
+          yes: options.yes,
+          all: options.all,
+        });
+      },
+    );
 
   projectsCmd
     .command('deny [name]')
-    .description("Withdraw a project's consent; its memory stops appearing from the next search")
+    .description(
+      "Withdraw a project's or a notes folder's consent; its memory stops appearing from the next search. A name that starts with - goes after --: deny -- -root",
+    )
     .option('--project <dir>', 'A directory of the project, instead of its name')
-    .action((name: string | undefined, options: { project?: string }) => {
-      process.exitCode = memoryProjectsDenyCommand({ name, project: options.project });
+    .option('--notes', 'The name is a notes folder, not a project; needs OMC_MEMORY=1')
+    .action((name: string | undefined, options: { project?: string; notes?: boolean }) => {
+      process.exitCode = memoryProjectsDenyCommand({ name, project: options.project, notes: options.notes });
     });
 
   projectsCmd

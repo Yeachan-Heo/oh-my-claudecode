@@ -55,9 +55,12 @@ afterAll(() => {
   rmSync(sandbox.root, { recursive: true, force: true });
 });
 
+/** A project: a git repository under the sandbox, so its memory is in the repository and not in the folder memory of a directory outside git. */
 function projectDir(name: string): string {
   const dir = join(sandbox.root, 'projects', name);
   mkdirSync(dir, { recursive: true });
+  const init = spawnSync('git', ['init', '-q'], { cwd: dir, env: sandboxEnv(), encoding: 'utf8' });
+  expect(init.status, init.stderr).toBe(0);
   return realpathSync.native(dir);
 }
 

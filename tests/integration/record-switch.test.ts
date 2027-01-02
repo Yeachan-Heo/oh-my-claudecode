@@ -38,9 +38,9 @@ interface RunResult {
   exitCode: number;
 }
 
-function runScript(script: string, input: Record<string, unknown>, env: NodeJS.ProcessEnv, cwd: string) {
+function runScript(script: string, input: Record<string, unknown>, env: NodeJS.ProcessEnv, cwd: string, args: string[] = []) {
   return new Promise<RunResult>((resolve, reject) => {
-    const child = spawn(process.execPath, [join(PROJECT_ROOT, "scripts", script)], { cwd, env, stdio: ["pipe", "pipe", "pipe"] });
+    const child = spawn(process.execPath, [join(PROJECT_ROOT, "scripts", script), ...args], { cwd, env, stdio: ["pipe", "pipe", "pipe"] });
     let stdout = "";
     let stderr = "";
     const timer = setTimeout(() => child.kill("SIGKILL"), 20000);
@@ -173,21 +173,40 @@ describe("record switch: prompt commands and skill injection", () => {
     expect(out.hookSpecificOutput?.additionalContext).toContain("Widget Report");
   });
 
-  it("post-tool-verifier: an off-record session writes no <remember> entry until omc: on-record", async () => {
+  it("subagent stop: an off-record session writes no <remember> entry until omc: on-record", async () => {
     const { getNotepadStats } = await importDist<NotepadModule>("hooks/notepad/index.js");
-    const remember = (sessionId: string) => runScript(
-      "post-tool-verifier.mjs",
-      { tool_name: "Task", tool_response: REMEMBER_OUTPUT, session_id: sessionId, cwd },
+    const stop = (sessionId: string) => runScript(
+      "subagent-tracker.mjs",
+      {
+        hook_event_name: "SubagentStop",
+        stop_hook_active: false,
+        agent_id: "agent-record",
+        agent_type: "oh-my-claudecode:executor",
+        last_assistant_message: REMEMBER_OUTPUT,
+        session_id: sessionId,
+        cwd,
+      },
       env,
       cwd,
+      ["stop"],
     );
 
     await runScript("keyword-detector.mjs", { prompt: "omc: off-record", cwd, session_id: SESSION }, env, cwd);
-    expect((await remember(SESSION)).exitCode).toBe(0);
+    expect((await stop(SESSION)).exitCode).toBe(0);
     expect(getNotepadStats(cwd).workingMemoryEntries).toBe(0);
 
     await runScript("keyword-detector.mjs", { prompt: "omc: on-record", cwd, session_id: SESSION }, env, cwd);
-    expect((await remember(SESSION)).exitCode).toBe(0);
+    expect((await stop(SESSION)).exitCode).toBe(0);
+    expect(getNotepadStats(cwd).workingMemoryEntries).toBe(1);
+
+    // The PostToolUse verifier saves no <remember> entry of a Task result, even on the record.
+    const verifier = await runScript(
+      "post-tool-verifier.mjs",
+      { tool_name: "Task", tool_response: "done <remember>verifier note</remember>", session_id: SESSION, cwd },
+      env,
+      cwd,
+    );
+    expect(verifier.exitCode).toBe(0);
     expect(getNotepadStats(cwd).workingMemoryEntries).toBe(1);
   });
 
@@ -196,10 +215,19 @@ describe("record switch: prompt commands and skill injection", () => {
     setOffRecord({ sessionId: SESSION, offRecord: true }, env);
     delete env.OMC_OFF_RECORD;
     const result = await runScript(
-      "post-tool-verifier.mjs",
-      { tool_name: "Task", tool_response: REMEMBER_OUTPUT, session_id: SESSION, cwd },
+      "subagent-tracker.mjs",
+      {
+        hook_event_name: "SubagentStop",
+        stop_hook_active: false,
+        agent_id: "agent-control",
+        agent_type: "oh-my-claudecode:executor",
+        last_assistant_message: REMEMBER_OUTPUT,
+        session_id: SESSION,
+        cwd,
+      },
       env,
       cwd,
+      ["stop"],
     );
     expect(result.exitCode).toBe(0);
     expect(getNotepadStats(cwd).workingMemoryEntries).toBe(1);

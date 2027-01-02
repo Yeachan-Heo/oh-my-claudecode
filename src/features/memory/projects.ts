@@ -20,15 +20,20 @@
  *
  * Consent is set and read per directory through resolveProject and grantProjectConsent. Removal goes by identifier.
  * Other stores key their records by projectStorageKey, which comes from the anchor and never from the identifier.
+ *
+ * Claude Code notes folders (`<config>/projects/<name>/memory`) are allowed by their folder name, in the same file under `notes`.
+ * An allowance keeps the identity of its memory folder, so a folder that was replaced or linked does not inherit it.
+ * See listNotesFolders and setNotesConsent.
  */
 import { execFileSync } from 'node:child_process';
-import { existsSync, lstatSync, mkdirSync, readFileSync, realpathSync, statSync, type Stats } from 'node:fs';
+import { existsSync, lstatSync, mkdirSync, readdirSync, readFileSync, realpathSync, statSync, type Stats } from 'node:fs';
 import { homedir } from 'node:os';
 import { basename, dirname, isAbsolute, join, resolve } from 'node:path';
 import { z } from 'zod';
 import { atomicWriteJsonSync } from '../../lib/atomic-write.js';
 import { lockPathFor, withFileLockSync } from '../../lib/file-lock.js';
 import { findGitMetadataDir, getGitTopLevel, getProjectIdentifier } from '../../lib/worktree-paths.js';
+import { getClaudeConfigDir } from '../../utils/config-dir.js';
 import { getGlobalOmcStatePath } from '../../utils/paths.js';
 
 /** Inode and creation time of a directory, as decimal strings. Neither is ever 0. */
@@ -59,9 +64,16 @@ export interface ProjectEntry {
   readonly paths: readonly ProjectPath[];
 }
 
+/** A Claude Code notes folder the user allowed: its memory folder, and the identity that memory folder had when it was allowed. */
+interface NotesAllowance extends DirIdentity {
+  readonly path: string;
+}
+
 interface ProjectRegistry {
   schemaVersion: 1;
   projects: ProjectEntry[];
+  /** Notes folders the user allowed by name: `<config>/projects/<name>/memory`, each with the identity of its memory folder then. */
+  notes: NotesAllowance[];
 }
 
 /** Thrown when the registry is damaged, or a directory cannot be identified or registered. The registry is left unchanged. */
@@ -84,8 +96,10 @@ const entrySchema = z.object({
   paths: z.array(identitySchema.extend({ path: absolutePath })),
 });
 
+const notesAllowanceSchema = identitySchema.extend({ path: absolutePath });
+
 const registrySchema = z
-  .object({ schemaVersion: z.literal(1), projects: z.array(entrySchema) })
+  .object({ schemaVersion: z.literal(1), projects: z.array(entrySchema), notes: z.array(notesAllowanceSchema).default([]) })
   .refine(
     (registry) =>
       new Set(registry.projects.map((project) => `${project.anchor.ino}:${project.anchor.birthNs}`)).size ===
@@ -392,7 +406,7 @@ function readRegistry(): ProjectRegistry {
   try {
     text = readFileSync(path, 'utf8');
   } catch (error) {
-    if ((error as NodeJS.ErrnoException).code === 'ENOENT') return { schemaVersion: 1, projects: [] };
+    if ((error as NodeJS.ErrnoException).code === 'ENOENT') return { schemaVersion: 1, projects: [], notes: [] };
     throw new ProjectRegistryError(`project registry cannot be read: ${path}`);
   }
   const damaged = new ProjectRegistryError(
@@ -485,6 +499,116 @@ export function projectStorageKey(entry: ProjectEntry): string {
 
 export function listProjects(): ProjectEntry[] {
   return readRegistry().projects;
+}
+
+/**
+ * A Claude Code notes folder: `<config>/projects/<name>/memory`, where Claude Code keeps the notes of one project folder. The user
+ * allows it by its name, which also covers `-root` and a project that was removed from disk.
+ */
+export interface NotesFolder {
+  /** Name of the folder under the projects folder, for example "-home-me-app" or "-root". */
+  readonly name: string;
+  /** The memory folder the notes are read from. */
+  readonly memoryDir: string;
+  /** True when the allowance applies: the memory folder is on disk, is not a link, and has the identity it had when allowed. */
+  readonly consent: boolean;
+  /** True when the registry holds an allowance for this memory folder, whether or not it still applies. Deny removes it. */
+  readonly recorded: boolean;
+  /** False when the memory folder is not on disk, for example a folder deleted since it was allowed. */
+  readonly present: boolean;
+  /** True when the folder or its memory folder is a symbolic link. Such a folder cannot be allowed. */
+  readonly linked: boolean;
+}
+
+// The names Claude Code writes: ASCII letters, digits, `-`, and `_` from CLAUDE_CODE_PROJECT_DIR_NAME. A name outside this rule is never
+// joined into a path, so no name can lead out of the projects folder.
+const NOTES_NAME = /^[A-Za-z0-9_-]+$/;
+
+// The projects folder of Claude Code, as a real path when it exists: a config directory named through a link, or with another
+// spelling, is the same folder, and an allowance records this spelling.
+function claudeProjectsDir(): string {
+  const path = join(resolve(getClaudeConfigDir()), 'projects');
+  return realPathOf(path) ?? path;
+}
+
+function lstatOrNull(path: string): Stats | null {
+  try {
+    return lstatSync(path);
+  } catch {
+    return null;
+  }
+}
+
+// The names in the projects folder. A missing folder has none; one that cannot be read is an error, not an empty list.
+function readdirNames(base: string): string[] {
+  try {
+    return readdirSync(base);
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === 'ENOENT') return [];
+    throw new ProjectRegistryError(`Claude Code projects folder cannot be read: ${base}`, { cause: error });
+  }
+}
+
+// The notes folder of one name under `base`. Its allowance applies only to the memory folder it was given for: a link or another
+// folder with the same path has a different identity, or is a link, and does not inherit it.
+function notesFolderAt(base: string, name: string, allowed: readonly NotesAllowance[]): NotesFolder {
+  const folder = join(base, name);
+  const memoryDir = join(folder, 'memory');
+  const allowance = allowed.find((entry) => entry.path === memoryDir);
+  const linked = lstatOrNull(folder)?.isSymbolicLink() === true || lstatOrNull(memoryDir)?.isSymbolicLink() === true;
+  const identity = identityOf(memoryDir);
+  return {
+    name,
+    memoryDir,
+    consent: allowance !== undefined && !linked && identity !== null && sameIdentity(identity, allowance),
+    recorded: allowance !== undefined,
+    present: statOrNull(memoryDir)?.isDirectory() === true,
+    linked,
+  };
+}
+
+/**
+ * The notes folders on disk and the ones allowed by name, in name order. Read only. An allowance whose folder is gone or was replaced
+ * stays listed, without consent, until it is denied. The projects folder is `<CLAUDE_CONFIG_DIR>/projects`, or `~/.claude/projects`
+ * without that variable.
+ */
+export function listNotesFolders(): NotesFolder[] {
+  const base = claudeProjectsDir();
+  const { notes } = readRegistry();
+  const names = new Set(readdirNames(base));
+  for (const allowance of notes) {
+    if (dirname(dirname(allowance.path)) === base) names.add(basename(dirname(allowance.path)));
+  }
+  return [...names]
+    .filter((name) => NOTES_NAME.test(name))
+    .sort()
+    .map((name) => notesFolderAt(base, name, notes))
+    .filter((folder) => folder.present || folder.recorded);
+}
+
+/**
+ * Allows or withdraws the notes of one Claude Code notes folder, by its name. Allowing refuses a folder that is not on disk, and a
+ * folder or memory folder that is a symbolic link: the name would then lead to a folder the user did not pick. The allowance keeps
+ * the identity of the memory folder, so a folder that is later replaced does not inherit it. Withdrawing removes the allowance even
+ * when it no longer applies.
+ */
+export function setNotesConsent(name: string, consent: boolean): NotesFolder {
+  if (!NOTES_NAME.test(name)) throw new ProjectRegistryError(`not the name of a Claude Code notes folder: ${name}`);
+  const base = claudeProjectsDir();
+  const memoryDir = join(base, name, 'memory');
+  let identity: DirIdentity | null = null;
+  if (consent) {
+    const current = notesFolderAt(base, name, []);
+    if (!current.present) throw new ProjectRegistryError(`no notes folder of that name is on disk: ${memoryDir}`);
+    if (current.linked) throw new ProjectRegistryError(`the notes folder is a symbolic link, so it cannot be allowed: ${memoryDir}`);
+    identity = identityOf(memoryDir);
+    if (identity === null) throw new ProjectRegistryError(`notes folder identity cannot be read: ${memoryDir}`);
+  }
+  return mutateRegistry((registry) => {
+    const others = registry.notes.filter((allowance) => allowance.path !== memoryDir);
+    registry.notes = identity === null ? others : [...others, { path: memoryDir, ...identity }];
+    return notesFolderAt(base, name, registry.notes);
+  });
 }
 
 function setProjectConsent(directory: string, consent: boolean): ProjectEntry {

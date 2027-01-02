@@ -4,7 +4,7 @@
  * command is a fake that answers `list` and `get` from files; `list` answers the page that follows a `--updated-after` cursor from its own file.
  */
 import { execFileSync } from 'node:child_process';
-import { chmodSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
@@ -13,20 +13,32 @@ import { ingestKnowledge } from '../../../hooks/wiki/ingest.js';
 import { addBlacklistEntry } from '../../../lib/memory-guard/blacklist.js';
 import { listPages, readPage, resolvePageFilename } from '../../../hooks/wiki/storage.js';
 
-const FAKE_GBRAIN = `#!/bin/sh
-printf '%s\\n' "$*" >> "$GBRAIN_LOG"
-case "$1" in
-  list)
-    after=""
-    while [ $# -gt 0 ]; do
-      if [ "$1" = "--updated-after" ]; then after="$2"; fi
-      shift
-    done
-    if [ -z "$after" ]; then cat "$GBRAIN_DIR/list.json"; else cat "$GBRAIN_DIR/after-$after.json"; fi
-    ;;
-  get) cat "$GBRAIN_DIR/$2.json" ;;
-  *) exit 2 ;;
-esac
+// The cursor file name keeps only characters a Windows file name can hold: a colon in the update time would name a stream, not a file.
+const afterName = (updated: string): string => `after-${updated.replace(/[^0-9A-Za-z.-]/g, '_')}.json`;
+
+// A Node script, so one fake runs on every platform: POSIX through its shebang, Windows through the package-bin shim below.
+const FAKE_GBRAIN = `#!/usr/bin/env node
+const { appendFileSync, readFileSync } = require('node:fs');
+const { join } = require('node:path');
+const args = process.argv.slice(2);
+const dir = process.env.GBRAIN_DIR;
+appendFileSync(process.env.GBRAIN_LOG, args.join(' ') + '\\n');
+function answer(file) {
+  try {
+    process.stdout.write(readFileSync(file));
+  } catch {
+    process.stderr.write('no fixture: ' + file + '\\n');
+    process.exit(1);
+  }
+}
+if (args[0] === 'list') {
+  const at = args.indexOf('--updated-after');
+  answer(at === -1 ? join(dir, 'list.json') : join(dir, 'after-' + args[at + 1].replace(/[^0-9A-Za-z.-]/g, '_') + '.json'));
+} else if (args[0] === 'get') {
+  answer(join(dir, args[1] + '.json'));
+} else {
+  process.exit(2);
+}
 `;
 
 let root: string;
@@ -74,17 +86,25 @@ const stateFile = (): string => join(project, '.omc', 'state', 'memory-import', 
 const at = (minute: number): string => new Date(Date.UTC(2026, 11, 1) + minute * 60_000).toISOString();
 
 beforeEach(() => {
-  root = mkdtempSync(join(tmpdir(), 'omc-gbrain-import-'));
+  root = realpathSync.native(mkdtempSync(join(tmpdir(), 'omc-gbrain-import-')));
   project = join(root, 'project');
   mkdirSync(project);
   // A git repository gives the fixture its own state root, as in the other memory tests.
   execFileSync('git', ['init', '-q', project]);
   fakeDir = join(root, 'fake');
   mkdirSync(fakeDir);
-  bin = join(root, 'gbrain');
   log = join(root, 'calls.log');
-  writeFileSync(bin, FAKE_GBRAIN);
-  chmodSync(bin, 0o755);
+  if (process.platform === 'win32') {
+    // An installed gbrain is a package bin behind a .cmd shim; the product starts its script through node.
+    bin = join(root, 'gbrain.cmd');
+    writeFileSync(join(root, 'package.json'), JSON.stringify({ bin: { gbrain: 'gbrain.cjs' } }));
+    writeFileSync(join(root, 'gbrain.cjs'), FAKE_GBRAIN);
+    writeFileSync(bin, '@node "%~dp0\\gbrain.cjs" %*\r\n');
+  } else {
+    bin = join(root, 'gbrain');
+    writeFileSync(bin, FAKE_GBRAIN);
+    chmodSync(bin, 0o755);
+  }
   vi.stubEnv('GBRAIN_LOG', log);
   vi.stubEnv('GBRAIN_DIR', fakeDir);
   listing([
@@ -205,21 +225,26 @@ describe('importGbrainPages', () => {
   });
 
   it('keeps listing past a full page that holds an incomplete row', async () => {
+    // The first page is full: 100 rows, one incomplete, 98 own exports that are never read, and a last complete row that is an ordinary page.
     const rows: Array<Record<string, unknown>> = [{ slug: 'page-000', type: 'person', title: 'Incomplete' }];
-    for (let i = 1; i < 100; i += 1) {
-      const slug = `page-${String(i).padStart(3, '0')}`;
-      rows.push({ slug, type: 'person', title: slug, updated_at_iso: at(i) });
-      pageFile(slug, `Text ${i}.`);
+    for (let i = 1; i < 99; i += 1) {
+      rows.push({ slug: `omc/export-${String(i).padStart(3, '0')}`, type: 'person', title: 'Own export', updated_at_iso: at(i) });
     }
+    rows.push({ slug: 'page-099', type: 'person', title: 'page-099', updated_at_iso: at(99) });
     writeFileSync(join(fakeDir, 'list.json'), JSON.stringify(rows));
-    writeFileSync(join(fakeDir, `after-${at(99)}.json`), JSON.stringify([
+    writeFileSync(join(fakeDir, afterName(at(99))), JSON.stringify([
       { slug: 'page-100', type: 'person', title: 'page-100', updated_at_iso: at(100) },
     ]));
+    pageFile('page-099', 'Text 99.');
     pageFile('page-100', 'Text 100.');
     const report = await importGbrainPages({ ...base(), apply: true });
-    expect(report.listed).toBe(100);
-    expect(report.wikiPagesWritten).toBe(100);
-    expect(calls().filter(line => line.includes('--updated-after'))).toHaveLength(1);
+    expect(report).toMatchObject({ listed: 100, own: 98, fresh: 2, wikiPagesWritten: 2 });
+    expect(calls()).toEqual([
+      'list --json --sort updated_asc --limit 100',
+      `list --json --sort updated_asc --limit 100 --updated-after ${at(99)} --updated-after-slug page-099`,
+      'get page-099 --json',
+      'get page-100 --json',
+    ]);
   });
 
   it('stops after five gbrain get failures in a row, and records none of them', async () => {

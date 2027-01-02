@@ -57,9 +57,10 @@ function expandHome(path: string): string {
   return path.startsWith('~/') ? join(homedir(), path.slice(2)) : path;
 }
 
+// The native realpath also expands the 8.3 short names of Windows, which the JS realpath keeps.
 function realOrNull(path: string): string | null {
   try {
-    return realpathSync(path);
+    return realpathSync.native(path);
   } catch {
     return null;
   }
@@ -82,9 +83,14 @@ export function autoMemoryDirectorySetting(): string | null {
   }
 }
 
-/** The auto memory directory of a project: under its encoded name in the projects directory. */
+/**
+ * The auto memory directory of a project: under the encoded name of the root as given or of its real path, whichever already holds
+ * a directory. Claude Code names the project by its working directory, which a symbolic link or a short name may spell otherwise.
+ */
 export function autoMemoryDirOf(projectRoot: string): string {
-  return join(claudeProjectsDir(), encodeProjectPath(resolve(projectRoot)), 'memory');
+  const spellings = [...new Set([resolve(projectRoot), realOrNull(projectRoot) ?? resolve(projectRoot)])];
+  const dirs = spellings.map((path) => join(claudeProjectsDir(), encodeProjectPath(path), 'memory'));
+  return dirs.find((dir) => existsSync(dir)) ?? dirs[0];
 }
 
 /**
@@ -120,7 +126,8 @@ export function checkAutoMemorySource(source: string): string {
     .filter((root): root is string => root !== null);
   const inside = roots.some((root) => real === root || real.startsWith(`${root}${sep}`));
   if (!inside) throw new Error(`source is outside the projects directory and the autoMemoryDirectory: ${source}`);
-  return real;
+  // The imported files are identified by their path as the JS realpath spells it, so that a repeated import finds them.
+  return realpathSync(source);
 }
 
 /** The Markdown files of a memory directory, without MEMORY.md, hidden names and links. */

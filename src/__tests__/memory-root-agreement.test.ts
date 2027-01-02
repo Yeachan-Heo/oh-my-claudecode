@@ -88,7 +88,7 @@ describe('memory root agreement under OMC_MEMORY=1', () => {
     });
   }
 
-  it('reads back a page written from a subdirectory of a home directory that is a git repository', async () => {
+  it('counts a page written from a subdirectory of a home directory that is a git repository, and does not list its title before approval', async () => {
     execFileSync('git', ['init', '-q', home]);
     const session = join(home, 'scratch');
     mkdirSync(session);
@@ -101,10 +101,10 @@ describe('memory root agreement under OMC_MEMORY=1', () => {
 
     const started = onSessionStart({ cwd: session }).additionalContext ?? '';
     expect(started).toContain('[LLM Wiki: 1 pages');
-    expect(started).toContain('Scratch Deploy Notes');
+    expect(started).not.toContain('Scratch Deploy Notes');
   });
 
-  it('reads back a page written from app/src when package.json sits above it outside git', async () => {
+  it('counts a page written from app/src when package.json sits above it outside git, and does not list its title before approval', async () => {
     const app = join(base, 'app');
     const session = join(app, 'src');
     mkdirSync(session, { recursive: true });
@@ -116,7 +116,7 @@ describe('memory root agreement under OMC_MEMORY=1', () => {
 
     const started = onSessionStart({ cwd: session }).additionalContext ?? '';
     expect(started).toContain('[LLM Wiki: 1 pages');
-    expect(started).toContain('App Source Notes');
+    expect(started).not.toContain('App Source Notes');
   });
 
   it('refuses a home directory that is a git repository with a reason, and the session start stays silent', async () => {

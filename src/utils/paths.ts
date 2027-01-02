@@ -102,6 +102,14 @@ export function getLegacyOmcDir(): string {
 }
 
 /**
+ * The read-only global library's wiki: `$OMC_HOME/global-memory/wiki`, or `~/.omc/global-memory/wiki` without OMC_HOME.
+ */
+export function getGlobalWikiDir(): string {
+  const home = process.env.OMC_HOME?.trim() || getLegacyOmcDir();
+  return join(home, 'global-memory', 'wiki');
+}
+
+/**
  * Global OMC config directory.
  *
  * Precedence:

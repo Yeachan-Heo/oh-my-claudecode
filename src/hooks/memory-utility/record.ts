@@ -7,6 +7,7 @@
 import { randomUUID } from 'crypto';
 import { existsSync, mkdirSync, readFileSync } from 'fs';
 import { dirname } from 'path';
+import { parseEntryRef } from '../../features/memory/entry-ref.js';
 import { atomicWriteFileSync } from '../../lib/atomic-write.js';
 import { withFileLock } from '../../lib/file-lock.js';
 import { appendObservation, observationId } from '../../lib/memory-utility/observations.js';
@@ -111,9 +112,31 @@ function commandOf(toolInput: unknown): string | null {
   return typeof command === 'string' ? command.trim() : null;
 }
 
+/**
+ * The memory item a text names. A ref that recall_search prints is read to its item: `project:<slug>` is the wiki page `wiki:<slug>`,
+ * `library:<slug>` is `global:<slug>`, and `note:` and `directive:` keep their ids. Any other text is kept as given.
+ */
+export function memoryItemIdOf(text: string): string {
+  const ref = parseEntryRef(text);
+  if (ref === null) return text;
+  switch (ref.kind) {
+    case 'project':
+      return `wiki:${ref.slug}`;
+    case 'library':
+      return `global:${ref.slug}`;
+    case 'note':
+      return `note:${ref.id}`;
+    case 'directive':
+      return `directive:${ref.id}`;
+    default:
+      return text;
+  }
+}
+
 /** A wiki page is named by its slug: `wiki:deploy.md` is the same item as `wiki:deploy`. */
 function normalizeItemId(id: string): string {
-  return id.startsWith('wiki:') ? id.replace(/\.md$/, '') : id;
+  const item = memoryItemIdOf(id);
+  return item.startsWith('wiki:') ? item.replace(/\.md$/, '') : item;
 }
 
 /** The text parts of a tool output: an MCP content array holds them as text blocks; a plain output is one part. */
@@ -162,8 +185,9 @@ function idsOfRecallTool(event: PostToolEvent, wikiRoot: string): string[] {
   if (name === 'wiki_read') {
     const input = isRecord(event.toolInput) ? event.toolInput : {};
     if (typeof input.id === 'string' && input.id !== '') {
-      if (!input.id.startsWith('wiki:')) return [normalizeItemId(input.id)];
-      const page = input.id.slice('wiki:'.length);
+      const id = memoryItemIdOf(input.id);
+      if (!id.startsWith('wiki:')) return [normalizeItemId(input.id)];
+      const page = id.slice('wiki:'.length);
       if (page !== '') return [normalizeItemId(`wiki:${resolvePageReference(wikiRoot, page)}`)];
     }
     if (typeof input.page === 'string' && input.page !== '') {

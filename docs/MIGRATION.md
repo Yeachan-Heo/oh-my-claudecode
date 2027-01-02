@@ -145,7 +145,7 @@ These MCP tools still run. Each one is marked `[DEPRECATED]` in its tool descrip
 
 | Deprecated MCP tool | Replacement | PR |
 | --- | --- | --- |
-| `notepad_write_manual` | Claude Code auto memory, or a manual edit of the notepad file (existing MANUAL entries stay readable) | #6214 |
+| `notepad_write_manual` | `memory_save`, or Claude Code auto memory when `memory_save` is not available (existing MANUAL entries stay readable) | #6214 |
 | `lsp_replace_symbol` | `Read`, then `Edit` (the diagnostics the tool returns after the write are not repeated) | #6214 |
 | `load_omc_skills_local` | `list_omc_skills` | #6214 |
 | `load_omc_skills_global` | `list_omc_skills` | #6214 |
