@@ -5,10 +5,11 @@ import { join } from "node:path";
 import type { SessionMapping } from "../session-registry.js";
 
 // The speech recognizer prints a fixed sentence, and the ffmpeg conversion only copies a marker to the WAV path.
-const stt = vi.hoisted(() => ({ text: "run tests", calls: [] as string[] }));
+const stt = vi.hoisted(() => ({ text: "run tests", calls: [] as string[], projects: [] as unknown[] }));
 vi.mock("../../voice/stt.js", () => ({
-  transcribe: vi.fn(async (wavPath: string) => {
+  transcribe: vi.fn(async (wavPath: string, options?: { projectDirs?: string[] }) => {
     stt.calls.push(wavPath);
+    stt.projects.push(options?.projectDirs);
     return { text: stt.text };
   }),
 }));
@@ -134,6 +135,8 @@ describe("Slack and Discord audio", () => {
 
     expect(text).toBe(`${reply.PARTS_SEPARATOR}[voice] run tests`);
     expect(stt.calls).toHaveLength(1);
+    // The recognizer reads disableExternalLLM for the project of the session, not for the directory of the listener.
+    expect(stt.projects.at(-1)).toEqual([project]);
     expect(existsSync(join(project, ".omc", "inbox", "900"))).toBe(false);
   });
 

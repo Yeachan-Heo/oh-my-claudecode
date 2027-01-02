@@ -119,4 +119,25 @@ describe('wiki_query and wiki_read with OMC_MEMORY_INDEX=1', () => {
 
     expect(text).toContain('searched 1 indexed wiki page in scopes project');
   });
+
+  it('wiki_read by an id whose time is out of range says Updated: unknown', async () => {
+    await saveProjectMemory(root, {
+      version: '1.0.0',
+      lastScanned: Date.now(),
+      projectRoot: root,
+      techStack: { languages: [], frameworks: [], packageManager: null, runtime: null },
+      build: { buildCommand: null, testCommand: null, lintCommand: null, devCommand: null, scripts: {} },
+      conventions: { namingStyle: null, importStyle: null, testPattern: null, fileOrganization: null },
+      structure: { isMonorepo: false, workspaces: [], mainDirectories: [], gitBranches: null },
+      customNotes: [{ timestamp: 1e20, source: 'manual', category: 'env', content: 'Use pnpm.' }],
+      directoryMap: {},
+      hotPaths: [],
+      userDirectives: [],
+    } as never);
+
+    const read = textOf(await wikiReadIndexTool.handler({ id: 'note:100000000000000000000', workingDirectory: root }));
+
+    expect(read).toContain('**Updated:** unknown');
+    expect(read).toContain('Use pnpm.');
+  });
 });

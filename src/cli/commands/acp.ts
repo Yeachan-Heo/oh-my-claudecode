@@ -14,7 +14,7 @@ import { sendControl } from '../../acp/control.js';
 import { runAcpTurn } from '../../acp/turn.js';
 import { probeAdapter, reapOrphans } from '../../acp/doctor.js';
 import { loginReport } from '../../acp/credentials.js';
-import { isPidAlive, listSessions, resolveSessionTarget, saveSessionIn, touch } from '../../acp/registry.js';
+import { isTurnOwnerAlive, listSessions, resolveSessionTarget, saveSessionIn, touch } from '../../acp/registry.js';
 import { AcpError } from '../../acp/jsonrpc.js';
 
 /** Exit code of a turn that was cancelled (SIGINT convention). */
@@ -166,18 +166,34 @@ export function acpCommand(): Command {
     .command('close [target]')
     .description('Close a session: a running turn is cancelled and the session cannot be resumed')
     .option('--cwd <dir>', 'Project directory', process.cwd())
-    .action(async (target: string | undefined, options: { cwd: string }) => {
+    .option('--strict', 'Exit with code 1 instead of warning when a one-shot run is still going')
+    .action(async (target: string | undefined, options: { cwd: string; strict?: boolean }) => {
       assertAcpEnabled();
       const record = resolveSessionTarget(options.cwd, target);
-      // Closed first: the turn that ends after the cancel keeps the record closed. It is saved in this project's directory, the one it was found in.
       const cwd = resolve(options.cwd);
+      // A one-shot run takes no cancel: a record closed here would hide a run that still works, also from `doctor --reap`.
+      // A run record that `spawn --resume` continues has a control endpoint and takes the cancel as a session does.
+      const takesCancel = record.mode === 'session' || record.controlEndpoint !== undefined;
+      if (!takesCancel && record.status === 'running' && isTurnOwnerAlive(cwd, record)) {
+        const howToStop = record.team_worker !== undefined
+          ? `It is the team worker ${record.team_worker}: Ctrl-C in its pane ends its turn, and Ctrl-C without a turn ends the worker. ` +
+            'If the pane is gone, check that the pid still belongs to omc: it may be another process by now.'
+          : 'Ctrl-C in its terminal stops it; ' +
+            'a run in the background stops when that process gets SIGTERM: check first that the pid still belongs to omc. ' +
+            'On Windows wait for its end instead: there the signal ends omc only, and the agent can go on. ' +
+            'A run of the acp_run tool has no terminal: that process is the MCP server, and the run ends by itself or at its timeout.';
+        console.error(`${record.id} is not closed: its run is still going (pid ${record.ownerPid}). ${howToStop}`);
+        if (options.strict) process.exitCode = 1;
+        return;
+      }
+      // Closed first: the turn that ends after the cancel keeps the record closed. It is saved in this project's directory, the one it was found in.
       saveSessionIn(cwd, touch({ ...record, cwd, status: 'closed' }));
-      if (record.status === 'running' && record.mode === 'session') {
+      if (record.status === 'running' && takesCancel) {
         try {
           await sendControl(record.controlEndpoint, { op: 'cancel' }, record.id);
         } catch (error) {
           // No endpoint (a turn started by an older omc) or no listener: if the owner still runs, the turn is still running.
-          if (record.ownerPid !== undefined && isPidAlive(record.ownerPid)) {
+          if (isTurnOwnerAlive(cwd, record)) {
             const reason = error instanceof Error ? error.message : String(error);
             console.error(`${record.id} is closed, but its running turn (pid ${record.ownerPid}) did not take the cancel: ${reason}`);
             process.exitCode = 1;

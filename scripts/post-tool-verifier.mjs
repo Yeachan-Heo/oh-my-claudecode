@@ -34,7 +34,6 @@ import { matchesOmcCliSubcommand } from './lib/omc-cli-match.mjs';
 import { initializeRalphStateForSkill } from './lib/ralph-startup.mjs';
 import { JEV_POINTS } from './lib/jev-points.mjs';
 import { loadContextText } from './lib/context-text-loader.mjs';
-import { offRecordMarkedSync } from './lib/off-record-gate.mjs';
 import { maskHighConfidenceSecrets } from './lib/jev-mask.mjs';
 import { MASKED_WRITE_WARNING, NO_REPLACE, REDACT_BUDGET_MS, appendRedactRows, redactToolResponse, maskedValueOf, withheldToolResponse } from './lib/tool-output-redact.mjs';
 import { INLINE_BODY_MAX_CHARS, compressToolOutput, indexOriginal, originalPath, storeOriginal } from './lib/tool-output-compress.mjs';
@@ -212,20 +211,6 @@ function getPreemptiveCriticalThreshold() {
 // Get the directory of this script to resolve the dist module
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = dirname(__filename);
-
-// Try to import notepad functions (may fail if not built)
-let addWorkingMemoryEntry = null;
-let addPriorityNote = null;
-if (!HOOK_DISABLED) {
-  try {
-    // Literal dist path, checked by scripts/plugin-shipping-surface.mjs.
-    const notepadModule = await import(pathToFileURL(join(__dirname, '..', 'dist', 'hooks', 'notepad', 'index.js')).href);
-    addWorkingMemoryEntry = notepadModule.addWorkingMemoryEntry;
-    addPriorityNote = notepadModule.addPriorityNote;
-  } catch {
-    // Notepad module not available - remember tags will be silently ignored
-  }
-}
 
 // Debug logging helper - gated behind OMC_DEBUG env var
 const debugLog = (...args) => {
@@ -811,10 +796,10 @@ function shouldSuppressPreemptiveWarning(directory, sessionId, severity, now) {
 
 function buildPreemptiveContextMessage(percentUsed, severity) {
   if (severity === 'critical') {
-    return `[OMC CRITICAL] Context at ${percentUsed}% (critical threshold: ${getPreemptiveCriticalThreshold()}%). Keep tool output minimal, avoid agent fan-out, and save work state to .omc/notepad.md or .omc/state. Keep working; do not stop or ask the user to run /compact.`;
+    return `[OMC CRITICAL] Context at ${percentUsed}% (critical threshold: ${getPreemptiveCriticalThreshold()}%). Keep tool output minimal, avoid agent fan-out, and save work state with notepad_write_working. Keep working; do not stop or ask the user to run /compact.`;
   }
 
-  return `[OMC WARNING] Context at ${percentUsed}% (warning threshold: ${getPreemptiveWarningThreshold()}%). Keep tool output small (read fragments, narrow searches) and save work state to .omc/notepad.md or .omc/state. Keep working; do not stop or ask the user to run /compact.`;
+  return `[OMC WARNING] Context at ${percentUsed}% (warning threshold: ${getPreemptiveWarningThreshold()}%). Keep tool output small (read fragments, narrow searches) and save work state with notepad_write_working. Keep working; do not stop or ask the user to run /compact.`;
 }
 
 async function maybeBuildPreemptiveCompactionMessage(toolName, data, directory, rawData, literals) {
@@ -1051,64 +1036,6 @@ function clipToolOutputForAnalysis(toolName, output) {
     clipped: `${output.slice(0, AGENT_OUTPUT_ANALYSIS_LIMIT)}\n...[agent output truncated by OMC context guard]`,
     wasTruncated: true,
   };
-}
-
-// The text of a tool result that <remember> tags are read from: a string as it is; an object only through the text blocks of its
-// content, never its prompt or other fields.
-function agentResultText(response) {
-  if (typeof response === 'string') return response;
-  const blocks = isRecord(response) ? contentBlocks(response) : null;
-  if (!blocks) return '';
-  return blocks
-    .filter((block) => block?.type === 'text' && typeof block.text === 'string')
-    .map((block) => block.text)
-    .join('\n');
-}
-
-// Agent output is untrusted text: a remember tag is stored with its source and a frame that says so.
-function framedAgentText(text, source) {
-  return `[untrusted agent output from ${source}]\n${text}`;
-}
-
-/**
- * Process <remember> tags from agent output
- * <remember>content</remember> -> Working Memory
- * <remember priority>content</remember> -> Priority Context: the framed note is appended under the user's text;
- * a note that does not fit the section limit goes to MANUAL, so no user text is replaced.
- */
-function processRememberTags(output, directory, source) {
-  if (!addWorkingMemoryEntry) {
-    return; // Notepad module not available
-  }
-  // Without addPriorityNote (a module built before it) priority notes go to Working Memory instead of being lost.
-  const addPriority = addPriorityNote ?? addWorkingMemoryEntry;
-
-  if (!output || !directory) {
-    return;
-  }
-
-  // Process priority remember tags first
-  const priorityRegex = /<remember\s+priority>([\s\S]*?)<\/remember>/gi;
-  let match;
-  while ((match = priorityRegex.exec(output)) !== null) {
-    const content = match[1].trim();
-    if (content) {
-      try {
-        addPriority(directory, framedAgentText(content, source));
-      } catch {}
-    }
-  }
-
-  // Process regular remember tags
-  const regularRegex = /<remember>([\s\S]*?)<\/remember>/gi;
-  while ((match = regularRegex.exec(output)) !== null) {
-    const content = match[1].trim();
-    if (content) {
-      try {
-        addWorkingMemoryEntry(directory, framedAgentText(content, source));
-      } catch {}
-    }
-  }
 }
 
 // Detect write failure
@@ -2452,22 +2379,6 @@ async function main() {
     if ((toolName === 'Bash' || toolName === 'bash') && getBashHistoryConfig()) {
       const command = typeof toolInput === 'string' ? toolInput : (toolInput.command || '');
       appendToBashHistory(maskStoredSecretsIn(command, secretLiterals));
-    }
-
-    // Process <remember> tags from Task agent output
-    if (
-      isAgentDelegationTool(toolName) ||
-      toolName === 'TaskCreate' ||
-      toolName === 'TaskUpdate'
-    ) {
-      // An off-record session (OMC_OFF_RECORD=1) writes no <remember> entry.
-      if (!offRecordMarkedSync(sessionId)) {
-        // The tags are read from the masked text of the result (its content blocks), never from the JSON of the whole result.
-        const rememberOutput = process.env.OMC_REDACT_TOOL_OUTPUT === '1' && secretLiterals.length > 0
-          ? maskStoredSecretsWith(agentResultText(rawResponse), secretLiterals, maskHighConfidenceSecrets)
-          : maskSecretLiterals(agentResultText(rawResponse), secretLiterals);
-        processRememberTags(clipToolOutputForAnalysis(toolName, rememberOutput).clipped, directory, toolName);
-      }
     }
 
     let requirementsText = '';

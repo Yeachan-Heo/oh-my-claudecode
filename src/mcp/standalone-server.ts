@@ -56,8 +56,8 @@ import {
 import type { Sdk2Connection } from './sdk2/server.js';
 
 hardenWindowsExeSearch();
-// Before the tool list is built: with OMC_ONLY_TOOLS and OMC_MEMORY_PROJECT the server starts in that project. Importing the
-// registry does not change the directory.
+// Before the tool list is built. prepareOnlyToolsProcess does not change the directory; the group's calls run in the
+// project OMC_MEMORY_PROJECT names (client-project.ts), or in the start directory without it.
 prepareOnlyToolsProcess();
 installCrashHandlers('mcp');
 

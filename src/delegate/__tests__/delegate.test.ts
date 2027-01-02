@@ -2,6 +2,7 @@ import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'fs'
 import { tmpdir } from 'os';
 import { join } from 'path';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
+import { classifyDelegateTool } from '../../../scripts/lib/delegate-config.mjs';
 import { compile } from '../compile.js';
 import { loadDelegateConfig, type DelegateConfig } from '../schema.js';
 
@@ -91,5 +92,16 @@ describe('delegate skill (sub-step 5)', () => {
     const order = ['## Hard blocks', '## Tool limits', '## Sandbox', '## Audit', '## Account'].map((heading) => core.indexOf(heading));
     expect(order.every((index) => index >= 0)).toBe(true);
     expect([...order].sort((a, b) => a - b)).toEqual(order);
+  });
+
+  it('gives hard block examples that match the tools they name', () => {
+    const core = readFileSync(join(SKILL_DIR, 'SKILL.md'), 'utf8');
+    const section = core.slice(core.indexOf('## Hard blocks'), core.indexOf('## Tool limits'));
+    const examples = [...section.slice(section.indexOf('Examples:')).matchAll(/`([^`]+)`/g)].map((match) => match[1].replace('<server>', 'gmail'));
+    const config: DelegateConfig = { ...BASE, hardBlocks: examples };
+    for (const tool of ['mcp__gmail__export_contacts', 'mcp__gmail__update_settings', 'Bash']) {
+      expect(classifyDelegateTool(config, tool)).toBe('hardBlock');
+    }
+    expect(classifyDelegateTool(config, 'mcp__gmail__search_messages')).toBe('read');
   });
 });

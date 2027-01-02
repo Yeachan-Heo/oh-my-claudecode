@@ -13,6 +13,7 @@ import {
   validateWorkingDirectory,
 } from '../../lib/worktree-paths.js';
 import { resolveMemoryLocation } from '../../lib/memory-location.js';
+import { trustedDirectory } from '../../lib/trusted-directory.js';
 import { memorySwitch } from '../../../scripts/lib/memory-switch.cjs';
 import { findProjectRoot } from '../rules-injector/finder.js';
 
@@ -104,7 +105,7 @@ export function memoryRootOf(workingDirectory?: string): string {
     const roots = getCanonicalWorkingDirectoryRoots(resolution);
     throw new ForeignWorkingDirectoryError(roots.providedRoot, roots.trustedRoot, resolution.callerLabel);
   }
-  const session = resolveSessionMemoryRoot(workingDirectory || process.cwd());
+  const session = resolveSessionMemoryRoot(workingDirectory || trustedDirectory());
   if (!session.ok) throw new Error(`Memory location refused: ${session.reason}`);
   return session.root;
 }

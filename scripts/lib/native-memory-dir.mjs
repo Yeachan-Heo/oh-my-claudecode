@@ -2,7 +2,7 @@
 // settings and variables in the order Claude Code reads them: a switch that is off, a directory the project names (not used), a
 // directory the user names, the project name variable, and the default store under the config directory. Read only: a missing
 // or damaged settings file counts as empty.
-import { existsSync, readFileSync } from 'node:fs';
+import { existsSync, readFileSync, realpathSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { isAbsolute, join, resolve } from 'node:path';
 import { gitRoot } from './auto-checkpoint-switch.mjs';
@@ -65,13 +65,22 @@ export function locateNativeMemory(directory, env = process.env) {
   return { dir: projectMemoryDir(root, configDir, env), reason: null };
 }
 
+// The real path of `path` with its Windows short names (8.3) expanded; the path as it is when it cannot be read.
+function nativeRealPath(path) {
+  try {
+    return realpathSync.native(path);
+  } catch {
+    return resolve(path);
+  }
+}
+
 // The memory folder of a project root when no setting chooses another one: the project name variable when it is set, else the
 // encoded root or its real path, whichever already holds a folder (the encoded root when neither does).
 function projectMemoryDir(root, configDir, env) {
   const name = env.CLAUDE_CODE_PROJECT_DIR_NAME ?? '';
   if (PROJECT_DIR_NAME.test(name) && process.env.CLAUDE_CONFIG_DIR?.trim()) return join(configDir, 'projects', name, 'memory');
-  // The name of the project directory is the encoded root, or the encoded real path of the root (a symbolic link to it).
-  const candidates = [...new Set([encodeProjectPath(root), encodeProjectPath(realPathOf(root))])]
+  // The name of the project directory is the encoded root, its real path, or its real path with short names expanded.
+  const candidates = [...new Set([root, realPathOf(root), nativeRealPath(root)].map((path) => encodeProjectPath(path)))]
     .map((encoded) => join(configDir, 'projects', encoded, 'memory'));
   return candidates.find((dir) => existsSync(dir)) ?? candidates[0];
 }

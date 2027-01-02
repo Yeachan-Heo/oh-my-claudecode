@@ -12,7 +12,7 @@ export const guide: GuideFile = {
       does: 'Claude can search the web through a search service where you have an account, or through your own search server. Claude Code has a web search too; this one works beside it. Reading posts on X, formerly Twitter, can be added.',
       when: 'You ask about a library released last month, and the search built into Claude Code is not available to you.',
       after: 'Nothing can be searched until a key or address is set. Several keys mean several services: if the first fails, your words go to the next. The same search within 15 minutes is answered from memory and costs nothing more. Search on X stays off until you turn it on, because it needs its own key.',
-      youNeed: 'A key in BRAVE_API_KEY, PERPLEXITY_API_KEY, OPENROUTER_API_KEY, EXA_API_KEY or TAVILY_API_KEY, or the address of a SearXNG server in SEARXNG_BASE_URL. Then restart Claude Code.',
+      youNeed: 'Set BRAVE_API_KEY, PERPLEXITY_API_KEY, OPENROUTER_API_KEY, EXA_API_KEY, TAVILY_API_KEY or SEARXNG_BASE_URL, then restart Claude Code. For Context.dev, set both the selector and CONTEXT_DEV_API_KEY.',
     },
     'mcp-servers': {
       does: 'You can search a public list of MCP servers, the programs that give Claude extra tools, and add one from the terminal. Claude is also told at session start when a server that you listed as required is not connected.',
@@ -48,7 +48,7 @@ export const guide: GuideFile = {
     'tools-web': {
       does: 'Claude gets a second web search, beside the one built into Claude Code. It asks a search service that you choose and returns titles, links, short extracts and dates. If you set up several services, the next one is asked when one fails.',
       when: 'The web search of Claude Code is missing or used up, and you have a key for another search service.',
-      after: 'Your search words go to the service, which may charge you; after a failure they go to the next one too. OMC_WEB_SEARCH_PROVIDER=brave, for example, allows only that one. Without a key or a SearXNG address every search fails. Strict mode (OMC_SECURITY=strict) refuses Perplexity. Set the key, then restart Claude Code.',
+      after: 'Your search words go to the service, which may charge you. Only automatic selection tries the next service after failure. Context.dev needs OMC_WEB_SEARCH_PROVIDER=contextdev and CONTEXT_DEV_API_KEY. Strict mode (OMC_SECURITY=strict) refuses Perplexity. Restart Claude Code after changing the setup.',
       with: [
         { feature: 'tools-x', why: 'Adds posts on X with their replies. Needs an xAI key.' },
       ],

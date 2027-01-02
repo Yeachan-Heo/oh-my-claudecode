@@ -241,15 +241,18 @@ async function storesInNamedProject(started: string, named: string): Promise<voi
   const recall = listed.find((tool) => tool.name === 'recall_search');
   expect(Object.keys(recall?.inputSchema?.properties ?? {})).toContain('about');
 
+  // With OMC_ONLY_TOOLS=memory a save without scope goes to the global library, and a list in a folder outside git reads it, so the
+  // project scope is named in both calls.
   const save = await client.tool('memory_save', {
     title: TITLE,
     content: DECISION,
     decided_at: '2026-03-01',
+    scope: 'project',
     workingDirectory: started,
   });
   expect(save.isError, save.text).toBe(false);
   expect(JSON.parse(save.text)).toMatchObject({ status: 'saved' });
-  const entries = await client.tool('memory_entry', { action: 'list', workingDirectory: started });
+  const entries = await client.tool('memory_entry', { action: 'list', scope: 'project', workingDirectory: started });
   expect(entries.text).toContain(TITLE);
   const found = await client.tool('recall_search', { query: 'cache lifetime', workingDirectory: started });
   expect(found.text).toContain(DECISION);

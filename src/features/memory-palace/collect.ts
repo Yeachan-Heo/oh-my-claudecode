@@ -12,7 +12,7 @@ import { resolveMemoryUtilityRoot } from '../../hooks/project-memory/root.js';
 import { loadProjectMemory } from '../../hooks/project-memory/storage.js';
 import type { CustomNote, HotPath, UserDirective } from '../../hooks/project-memory/types.js';
 import { listClaims } from '../../hooks/wiki/claims.js';
-import { readAllPages } from '../../hooks/wiki/storage.js';
+import { hasUnknownLifecycle, readAllPages } from '../../hooks/wiki/storage.js';
 import type { WikiPage } from '../../hooks/wiki/types.js';
 import { memoryCaptureEnabled } from '../../hooks/memory-capture/capture.js';
 import { readInbox } from '../../hooks/memory-capture/inbox.js';
@@ -283,7 +283,8 @@ function peopleGraph(
 
 /** Everything the palace shows, read from the project at `root`. */
 export async function collectPalaceData(root: string, options: PalaceOptions): Promise<PalaceData> {
-  const pages = readAllPages(root).map(pageOf);
+  // A page whose lifecycle this version does not know is left out, as the index and the default search leave it out.
+  const pages = readAllPages(root).filter(page => !hasUnknownLifecycle(page)).map(pageOf);
   const claims: PalaceClaim[] = listClaims(root).map(claim => ({
     id: claim.frontmatter.id,
     subject: claim.frontmatter.subject,

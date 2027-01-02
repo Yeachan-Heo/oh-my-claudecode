@@ -8,7 +8,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { createMemoryEgress, type MemoryEgress } from '../../../../scripts/lib/memory-egress.mjs';
-import { createGbrainSink, GBRAIN_MAX_CONTENT_CHARS, runGbrainCommand } from '../gbrain.js';
+import { createGbrainSink, type GbrainCommandResult, GBRAIN_MAX_CONTENT_CHARS, launchOf, runGbrainCommand } from '../gbrain.js';
 import { projectSegment, type PublishEntry } from '../queue.js';
 
 // A stand-in for the gbrain command: it logs its arguments and the page on stdin, then answers by GBRAIN_MODE.
@@ -251,5 +251,47 @@ describe('gbrain sink', () => {
     const lines = calls();
     expect(lines).toHaveLength(2);
     expect(lines[0]).toMatch(/^put omc\/projects\/demo-[0-9a-f]{8} /);
+  });
+
+  it('stops the sink when cmd.exe refuses an argument, since a retry would meet the same refusal', async () => {
+    const run = vi.fn(async (): Promise<GbrainCommandResult> => ({
+      exitCode: null,
+      stdout: '',
+      stderr: 'cannot pass an argument through cmd.exe: it holds a percent sign',
+      timedOut: false,
+      spawnCode: 'EREFUSED',
+    }));
+    const sink = createGbrainSink({ bin, prefix: 'omc', sourceId: 'source-1', egressFor: () => egress, run });
+    expect(await sink.publish(entry('auth.md'))).toEqual({
+      kind: 'stop',
+      reason: 'cannot pass an argument through cmd.exe: it holds a percent sign',
+    });
+    expect(run).toHaveBeenCalledTimes(1);
+  });
+
+  // The Windows rules run through the platform and PATH arguments, so every system runs them.
+  it('refuses a bare command name that PATH does not hold, instead of starting a file of that name', () => {
+    const empty = join(root, 'empty-path');
+    mkdirSync(empty);
+    let code: string | undefined;
+    try {
+      launchOf('gbrain.cmd', ['put'], 'win32', empty);
+    } catch (error) {
+      code = (error as NodeJS.ErrnoException).code;
+    }
+    expect(code).toBe('ENOENT');
+  });
+
+  it('refuses a relative path, since it would read a file of the working directory', () => {
+    expect(() => launchOf('bin/gbrain.cmd', ['put'], 'win32', '')).toThrow('is not an absolute path');
+  });
+
+  it('starts a bare command name through the file that PATH holds', () => {
+    const dir = join(root, 'path-bin');
+    mkdirSync(dir);
+    const shim = join(dir, 'gbrain.cmd');
+    writeFileSync(shim, '@echo off\r\n');
+    const start = launchOf('gbrain.cmd', ['put'], 'win32', dir);
+    expect([start.file, ...start.args].join(' ')).toContain(shim);
   });
 });

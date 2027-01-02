@@ -13,17 +13,22 @@ import { resolveSessionStatePaths } from '../../lib/worktree-paths.js';
 export const DEDUPE_TURNS = 8;
 
 export interface InjectedRecord {
-  /** Turn number of the last injection. */
+  /** Turn number of the last showing, by a prompt or by the session start. */
   turn: number;
   /** sha256 of the text injected, for the change reminder. */
   sha256: string;
   /** The text as it was injected, up to 220 characters. */
   preview: string;
+  /**
+   * Set on a record that a session start after a compaction wrote. The next compaction keeps the record in the dedupe window, but only
+   * while no prompt has run since that start; then the mark is removed, so the first prompt after the compaction does not repeat the item.
+   */
+  moment?: 'after-compact';
 }
 
 export interface RecallState {
   turn: number;
-  /** Approved items injected in the last turns: dedupe, reminders and the pre-compaction list. */
+  /** Approved items shown in the last turns, by a prompt or by the session start: dedupe, reminders and the pre-compaction list. */
   injected: Record<string, InjectedRecord>;
   /** Wiki hits the judge or the reranker chose, injected in the last turns: dedupe and the pre-compaction list only. */
   freeInjected: Record<string, InjectedRecord>;
@@ -68,12 +73,18 @@ export function writeState(root: string, sessionId: string, state: RecallState):
 /**
  * Lets the items injected so far be injected again after a compaction removed them: the records leave the dedupe
  * window. They stay, so a later change or removal of such an item is still reported, and the summary still lists it.
+ * A record marked `after-compact` stays in the window through this one compaction when no prompt has run since the start that wrote it.
+ * Every record loses the mark.
  */
 export function expireDedupe(root: string, sessionId: string): void {
   if (!existsSync(statePaths(root, sessionId).effectiveRead)) return;
   const state = readState(root, sessionId);
   const expire = (records: Record<string, InjectedRecord>): Record<string, InjectedRecord> =>
-    Object.fromEntries(Object.entries(records).map(([id, record]) => [id, { ...record, turn: Math.min(record.turn, state.turn - DEDUPE_TURNS) }]));
+    Object.fromEntries(Object.entries(records).map(([id, record]) => {
+      const { moment, ...kept } = record;
+      const held = moment !== undefined && record.turn === state.turn;
+      return [id, held ? kept : { ...kept, turn: Math.min(record.turn, state.turn - DEDUPE_TURNS) }];
+    }));
   const pointed = Object.fromEntries(
     Object.entries(state.pointed).map(([id, turn]) => [id, Math.min(turn, state.turn - DEDUPE_TURNS)]),
   );

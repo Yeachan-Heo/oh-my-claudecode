@@ -3549,11 +3549,12 @@ function denialReasonWithCounter(guard, reason, data, stateDir) {
   }
 }
 
-// Code pointers (OMC_CODE_POINTERS_AGENTS=1): an Agent or Task call runs with the block at the end of its prompt, through
+// Prompt blocks (OMC_CODE_POINTERS_AGENTS=1, OMC_MEMORY=1): an Agent or Task call runs with its blocks at the end of its prompt, through
 // updatedInput alone. The permission decision stays as the guards left it: the block never allows a call. A refusal or an ask
 // is left as it is.
-function withCodePointers(output, input) {
-  if (!codePointerBlock) return output;
+function withPromptBlocks(output, input) {
+  const block = [codePointerBlock, memoryDecisionBlock].filter(Boolean).join('\n\n');
+  if (!block) return output;
   const hook = output.hookSpecificOutput;
   if (hook && (hook.permissionDecision === 'deny' || hook.permissionDecision === 'ask')) return output;
   const base = hook?.updatedInput ?? input?.tool_input ?? input?.toolInput ?? {};
@@ -3562,9 +3563,31 @@ function withCodePointers(output, input) {
     ...output,
     hookSpecificOutput: {
       ...(hook ?? { hookEventName: 'PreToolUse' }),
-      updatedInput: { ...base, prompt: `${base.prompt}\n\n${codePointerBlock}` },
+      updatedInput: { ...base, prompt: `${base.prompt}\n\n${block}` },
     },
   };
+}
+
+// The approved decisions that match the prompt of an Agent or Task call, for that prompt (OMC_MEMORY=1). Read only and bounded: a late
+// answer, a failure or an empty prompt gives '', and the call goes on unchanged. The memory module loads only with the switch on.
+const TASK_DECISIONS_LIMIT_MS = 1000;
+async function taskDecisionBlock(cwd, prompt) {
+  if (!memorySwitch('memory', process.env) || prompt.trim() === '') return '';
+  let timer;
+  try {
+    // The path is built from this script's location with literal segments after dist, so scripts/plugin-shipping-surface.mjs lists the module
+    // and skips it while dist lacks it.
+    const step = import(pathToFileURL(join(dirname(fileURLToPath(import.meta.url)), '..', 'dist', 'hooks', 'memory-context', 'index.js')).href)
+      .then((memory) => memory.taskDecisionsText({ cwd, task: prompt }));
+    const limit = new Promise((resolve) => {
+      timer = setTimeout(() => resolve(null), TASK_DECISIONS_LIMIT_MS);
+    });
+    return (await Promise.race([step, limit])) ?? '';
+  } catch {
+    return '';
+  } finally {
+    clearTimeout(timer);
+  }
 }
 
 // Opt-in (OMC_BG_JOBS_GATE=1): a background Bash or Agent call of a subagent is recorded for its SubagentStop gate, which holds the stop
@@ -3757,7 +3780,7 @@ function emitPreToolUseOutput(output, input, space = 0) {
   output = withToolPolicyContext(output);
   output = withUpdatedInputNote(output);
   output = withContentRuleContext(output);
-  output = withCodePointers(output, input);
+  output = withPromptBlocks(output, input);
   output = withPendingToolAsk(output);
   // After the tool ask, so that the memory reason is shown next to it.
   output = withPendingMemoryAsk(output);
@@ -3834,9 +3857,11 @@ function emitPreToolUseOutput(output, input, space = 0) {
 // deny reason, and every output of the hook is cleaned and bounded in emitPreToolUseOutput, only when the switch is on. main()
 // loads the module right after it reads the input; with the switch off nothing is imported.
 let contextText = null;
-// Code pointers (OMC_CODE_POINTERS_AGENTS=1): the block for the prompt of the Agent or Task call being decided, set in main and added
-// to an allowed call by withCodePointers. Empty while the switch is off or the call is not an Agent or Task call.
+// Prompt blocks of the Agent or Task call being decided, set in main and added to an allowed call by withPromptBlocks: the code pointers
+// (OMC_CODE_POINTERS_AGENTS=1) and the approved decisions that match the task (OMC_MEMORY=1). Empty while their switches are off or the
+// call is not an Agent or Task call.
 let codePointerBlock = '';
+let memoryDecisionBlock = '';
 // Texts that a refusal asks the model to give back exactly (the expected /goal objective): cleanHookOutput does not cut them.
 const wholeTexts = [];
 // Plan write guard (opt-in, OMC_PLANNER_WRITE_GUARD=1): a Write, Edit, MultiEdit, NotebookEdit, apply_patch or text_edit
@@ -4797,7 +4822,7 @@ const OFF_RECORD_EGRESS_TOOLS = new Set(['telegram_send_file', 'message_channel'
 const MEMORY_WRITE_TOOLS = new Set(['memory_feedback', 'project_memory_write', 'project_memory_add_directive', 'project_memory_remove_directive', 'notepad_write_priority', 'notepad_write_working', 'notepad_write_manual', 'notepad_prune', 'wiki_ingest', 'wiki_add', 'wiki_delete', 'wiki_lifecycle', 'shared_memory_write', 'shared_memory_delete', 'shared_memory_cleanup']);
 // The tools that also read: a call reads only when its action is one of the listed ones, so a missing or unknown action writes.
 // Tools whose write depends on another argument are in isMemoryWriteCall. The list mirrors MEMORY_READ_ACTIONS in src/tools/http-invoke.ts.
-const MEMORY_READ_ACTIONS = new Map([['memory_entry', ['show', 'list', 'history']], ['memory_conflicts', ['list']], ['memory_blacklist', ['list']], ['wiki_claim', ['get']]]);
+const MEMORY_READ_ACTIONS = new Map([['memory_entry', ['show', 'list', 'history', 'neighbors']], ['memory_conflicts', ['list']], ['memory_blacklist', ['list']], ['wiki_claim', ['get']]]);
 function offRecordEgressToolName(toolName) {
   const name = String(toolName || '');
   return name.startsWith('mcp__') ? name.slice(name.lastIndexOf('__') + 2) : name;
@@ -6205,6 +6230,8 @@ async function main() {
       const pointerPrompt = (updatedToolInput || toolInput)?.prompt;
       // Not in auto mode, where an input changed without a decision may be rejected (as for the Bash rewrite below).
       codePointerBlock = data.permission_mode === 'auto' ? '' : await agentPointerBlock(directory, typeof pointerPrompt === 'string' ? pointerPrompt : '');
+      // The approved decisions that match the task go into the prompt the same way: not in auto mode either, and after every change to the call.
+      memoryDecisionBlock = data.permission_mode === 'auto' ? '' : await taskDecisionBlock(directory, typeof pointerPrompt === 'string' ? pointerPrompt : '');
       // Reflect any injected per-agent model (issue #3242) in the advisory label.
       message = await generateAgentSpawnMessage(updatedToolInput || toolInput, stateDir, directory, todoStatus, sessionId);
       delegationHint = toolInput && typeof toolInput === 'object' ? await delegationHintFor(toolName, toolInput, data, directory, sessionId) : ''; // coordinator hint (point delegation), context only

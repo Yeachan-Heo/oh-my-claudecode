@@ -561,8 +561,9 @@ export function cleanupTransientState(directory: string, endingSessionId?: strin
         /^image-source-[0-9a-f]{12}-state\.json$/,
       ];
       // Directories of the ending session only: the pending subagent questions (scripts/lib/subagent-need.mjs), one file per
-      // agent. These are removed with their contents; the file patterns above remove files only.
-      const endingSessionDirPatterns = [/^subagent-need$/];
+      // agent, and the claims of the saved <remember> notes (scripts/lib/remember-tags.mjs). These are removed with their contents;
+      // the file patterns above remove files only.
+      const endingSessionDirPatterns = [/^subagent-need$/, /^remember-claims$/];
       const isEndingSession = (sid: string): boolean =>
         typeof endingSessionId === 'string'
         && endingSessionId.length > 0

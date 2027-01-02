@@ -1,12 +1,13 @@
 import { execFileSync } from 'node:child_process';
 import { createServer, type IncomingMessage, type Server } from 'node:http';
-import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, utimesSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, utimesSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 
 import { readCrashIndex, readCrashRows, recordCrash, writeCrashIndex } from '../../scripts/lib/crash-log.cjs';
 import { parseDsn, relayCrashes, startCrashRelayInBackground } from '../../scripts/lib/crash-relay.mjs';
+import { removeTree } from './helpers/remove-tree.js';
 
 const SCRIPT_PATH = join(__dirname, '..', '..', 'scripts', 'session-start.mjs');
 const PUBLIC_KEY = 'abc123publickey';
@@ -80,17 +81,8 @@ beforeEach(async () => {
 
 afterEach(async () => {
   await new Promise<void>((resolve) => server.close(() => resolve()));
-  // The detached session-start helper of the spawn test may still write under `directory`. rmSync's maxRetries only retries
-  // the final rmdir after one recursive pass, so re-run the whole removal until the helper has exited.
-  const deadline = Date.now() + 8_000;
-  for (;;) {
-    try {
-      rmSync(directory, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
-      return;
-    } catch (error) {
-      if (Date.now() > deadline) throw error;
-    }
-  }
+  // The detached session-start helper of the spawn test may still write under `directory`.
+  removeTree(directory);
 });
 
 describe('crash relay to Sentry', () => {

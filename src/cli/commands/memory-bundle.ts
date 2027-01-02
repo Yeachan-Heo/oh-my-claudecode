@@ -46,6 +46,9 @@ import { lockPathFor, withFileLockSync } from '../../lib/file-lock.js';
 import { resolveSessionStateAnchor } from '../../lib/worktree-paths.js';
 import { GBRAIN_IMPORT_DEFAULT_LIMIT, importGbrainPages } from '../../features/memory-bundle/gbrain-import.js';
 import { normalizeGbrainBin, normalizeGbrainPrefix } from '../../features/memory-publish/gbrain.js';
+import { importReverieDb, type ReverieImportReport } from '../../features/memory-bundle/reverie-import.js';
+import { exportReverieCopy } from '../../features/memory-bundle/reverie-export.js';
+import { createInterface } from 'node:readline/promises';
 
 const LOCK_TIMEOUT_MS = 5_000;
 
@@ -178,11 +181,61 @@ export interface MemoryExportOptions {
   jsonl?: string;
   /** Keep the earlier versions of the pages in the bundle (with --out or --json-file). */
   history?: boolean;
+  /** The export target. Only `reverie` is known: a copy of the reverie database with the library's changes. */
+  to?: string;
+  /** reverie: the reverie database to copy (read only). */
+  file?: string;
+  /** reverie: only pages changed on or after this date or time; a date alone is UTC. */
+  since?: string;
 }
 
-/** `omc memory export --out <dir>`, `--json-file <file>` or `--jsonl <file>`: writes the memory set with a new bundle id, or as JSON Lines. */
+const SINCE_DATE = /^\d{4}-\d{2}-\d{2}$/;
+const SINCE_TIME = /^\d{4}-\d{2}-\d{2}[Tt]\d{2}:\d{2}:\d{2}(\.\d+)?([Zz]|[+-]\d{2}:\d{2})$/;
+
+/**
+ * `--since`: a date (UTC) or a time with an offset (RFC 3339). A time without an offset is refused, so it is not read as local time. A time in
+ * the future is refused.
+ */
+function parseSince(text: string | undefined): Date | null {
+  if (text === undefined) return null;
+  if (!SINCE_DATE.test(text) && !SINCE_TIME.test(text)) {
+    throw new Error(`--since takes a date (YYYY-MM-DD) or a time with an offset (RFC 3339): ${text}`);
+  }
+  const time = Date.parse(text);
+  if (!Number.isFinite(time)) throw new Error(`--since is not a date: ${text}`);
+  if (time > Date.now()) throw new Error(`--since is in the future: ${text}`);
+  return new Date(time);
+}
+
+/** `omc memory export --to reverie --file <db> --out <copy> [--since <date>]`: writes a copy of the reverie database with the library's changes. */
+function reverieExportCommand(options: MemoryExportOptions): number {
+  if (options.to !== 'reverie') throw new Error(`--to ${options.to ?? ''} is not a target; the only target is reverie`);
+  if (options.file === undefined) throw new Error('give the reverie database to copy with --file <db>');
+  if (options.out === undefined) throw new Error('give the copy to write with --out <copy>');
+  if (options.jsonl !== undefined || options.jsonFile !== undefined || options.history === true) {
+    throw new Error('--to reverie does not combine with --jsonl, --json-file or --history');
+  }
+  const report = exportReverieCopy({
+    projectRoot: projectRootOf(options.project),
+    dbPath: resolve(options.file),
+    outPath: resolve(options.out),
+    since: parseSince(options.since),
+  });
+  for (const item of report.skipped) console.error(`skipped: ${item}`);
+  for (const id of report.unresolved) console.error(`unresolved replacement: ${id}`);
+  console.log(`exported reverie copy ${report.outPath} (schema ${report.schemaVersion}): ${report.created} created, ${report.updated} updated, ${report.unchanged} unchanged, ${report.withdrawn} withdrawn, ${report.removed} removed`);
+  console.log(`${report.vectorsMarked} vectors cleared: recompute them with reverie reindex on the copy`);
+  console.log(`original unchanged: sha256 ${report.sourceSha256}`);
+  return 0;
+}
+
+/** `omc memory export --out <dir>`, `--json-file <file>`, `--jsonl <file>` or `--to reverie --file <db> --out <copy>`: writes the memory set with a new bundle id, as JSON Lines, or a reverie copy. */
 export async function memoryExportCommand(options: MemoryExportOptions): Promise<number> {
   try {
+    if (options.to === undefined && (options.file !== undefined || options.since !== undefined)) {
+      throw new Error('--file and --since go with --to reverie');
+    }
+    if (options.to !== undefined) return reverieExportCommand(options);
     if (options.jsonl !== undefined) {
       if (options.out !== undefined || options.jsonFile !== undefined) throw new Error('give --jsonl alone, or --out <dir> or --json-file <file>');
       if (options.history === true) throw new Error('--history applies to --out and --json-file, not to --jsonl');
@@ -292,10 +345,22 @@ export interface MemoryImportFromOptions {
   retry?: boolean;
   /** codex: cancel the condensing job; a later run needs --retry. */
   cancel?: boolean;
-  /** gbrain, jsonl: write the new pages or entries; without it only the preview runs. */
+  /** gbrain, jsonl, reverie: write the new pages or entries; without it only the preview runs. */
   apply?: boolean;
-  /** jsonl: the JSON Lines file to import. */
+  /** jsonl: the JSON Lines file to import. reverie: the reverie database to read (read only). */
   file?: string;
+  /** reverie: import into the global library (required). */
+  global?: boolean;
+  /** reverie: compare the library with the database after the run. */
+  verify?: boolean;
+  /** reverie: entries with this tag are left out; repeatable. */
+  excludeTag?: string[];
+  /** reverie: the new pages get the owner's origin. Asks one question first; needs --apply. */
+  asOwner?: boolean;
+  /** reverie: approves the pages this run writes, as the preview shows them. Asks one question first; needs --apply. */
+  approve?: boolean;
+  /** reverie: answers the questions of --as-owner and --approve. Without it the terminal is asked. */
+  confirm?: (question: string) => Promise<boolean>;
   /** gbrain: pages taken in this run (default 50). */
   limit?: number;
   /** gbrain: only pages of this type. */
@@ -380,11 +445,110 @@ function importJsonl(file: string, projectRoot: string, apply: boolean): number 
   return read.bad.length > 0 || refused.length > 0 ? 1 : 0;
 }
 
+/**
+ * Prints the reverie import report. Returns 1 when an entry was refused, a row or replacement was dropped, a write failed, the index or
+ * vectors could not be refreshed, or --verify found differences. Each dropped row is a difference for --verify.
+ * Held pages are listed and do not change the exit code; the entries that are already in order are not listed.
+ */
+function printReverieReport(report: ReverieImportReport, asking = false): number {
+  const counts = new Map<string, number>();
+  // Held entries are counted and listed only from report.held.
+  for (const item of report.items) if (item.action !== 'held') counts.set(item.action, (counts.get(item.action) ?? 0) + 1);
+  for (const item of report.items) {
+    if (item.action !== 'unchanged' && item.action !== 'held') console.log(`${item.action} ${item.id}: ${item.reason}`);
+  }
+  for (const entry of report.dropped) console.error(`dropped ${entry.table} ${entry.id ?? '-'}: ${entry.reason}`);
+  for (const entry of report.failures) console.error(`failed ${entry.action} ${entry.id}: ${entry.reason}`);
+  for (const entry of report.held) console.log(`held ${entry.id}: ${entry.reason}`);
+  const summary = [...counts].map(([action, count]) => `${action} ${count}`).join(', ') || 'no entries';
+  console.log(`${report.applied ? 'applied' : 'preview'}: ${summary}; written ${report.written}, journal only ${report.journalOnly}, left out by the mapping ${report.omitted}, dropped ${report.dropped.length}, held ${report.held.length}, failed ${report.failures.length}`);
+  console.log(`replacements: ${report.replacements.applied} applied, ${report.replacements.alreadyDone} already done, ${report.replacements.ready} ready`);
+  for (const blocked of report.replacements.blocked) console.log(`replacement blocked ${blocked.from}: ${blocked.reason}`);
+  if (asking) for (const sum of report.sums) console.log(`sum ${sum.filename} ${sum.sha256}`);
+  if (report.approved > 0) console.log(`approved ${report.approved} pages, as shown`);
+  if (report.secretIds.length > 0) console.log(`entries with a secret (values not shown): ${report.secretIds.join(', ')}`);
+  for (const warning of report.warnings) console.error(`warning: ${warning}`);
+  if (report.historyRequired && !report.applied) console.log('--apply needs OMC_WIKI_HISTORY=1 for this import: updates, restores, replacements and withdrawals are written only with it');
+  if (!report.applied && !asking) console.log('nothing written; add --apply to write');
+  if (report.indexError !== null) console.error(`index and vectors were not refreshed: ${report.indexError}; the import is kept`);
+  let failed = report.indexError !== null || report.dropped.length > 0 || report.failures.length > 0
+    || report.items.some((item) => item.action === 'refused');
+  if (report.verifyDiffs !== null) {
+    for (const diff of report.verifyDiffs) console.error(`verify: ${diff}`);
+    const differences = report.verifyDiffs.length + report.dropped.length;
+    console.log(differences === 0 ? 'verify: no differences' : `verify: ${differences} differences`);
+    if (differences > 0) failed = true;
+  }
+  return failed ? 1 : 0;
+}
+
+/** Asks a yes-or-no question on the terminal. Without a terminal nothing can be confirmed: it throws before anything is written. */
+async function askTerminal(question: string): Promise<boolean> {
+  if (process.stdin.isTTY !== true) throw new Error('--as-owner and --approve ask a question first: run them in a terminal');
+  const rl = createInterface({ input: process.stdin, output: process.stdout });
+  try {
+    return /^y(es)?$/i.test((await rl.question(question)).trim());
+  } finally {
+    rl.close();
+  }
+}
+
+/**
+ * `--as-owner` and `--approve` with `--apply`. The preview runs first, with the same origin, and prints the sums the write would use. Each
+ * flag then asks one question, and a refused question writes nothing. The write gives the owner's origin only to the new pages the preview
+ * listed, and approves only the pages whose text is the sum the preview showed.
+ */
+async function reverieWithConsent(projectRoot: string, dbPath: string, options: MemoryImportFromOptions): Promise<number> {
+  const ask = options.confirm ?? askTerminal;
+  const common = { projectRoot, dbPath, excludeTags: options.excludeTag, env: options.env, asOwner: options.asOwner === true };
+  const preview = await importReverieDb({ ...common, apply: false, verify: false });
+  const creates = preview.items.filter((item) => item.action === 'create').length;
+  printReverieReport(preview, true);
+  if (options.asOwner === true && creates > 0
+    && !(await ask(`Give the ${creates} new pages the origin owner instead of imported? [y/N] `))) {
+    console.log('not applied: nothing written');
+    return 1;
+  }
+  if (options.approve === true && preview.sums.length > 0
+    && !(await ask(`Approve the ${preview.sums.length} pages shown above as they are shown; a page listed as held is not approved? [y/N] `))) {
+    console.log('not applied: nothing written');
+    return 1;
+  }
+  return printReverieReport(await importReverieDb({
+    ...common,
+    apply: true,
+    verify: options.verify === true,
+    approve: options.approve === true,
+    shown: preview.sums,
+  }));
+}
+
 function parseSectionList(value: string | undefined): number[] | undefined {
   if (value === undefined) return undefined;
   const numbers = value.split(',').map((item) => Number(item.trim()));
   if (numbers.some((number) => !Number.isSafeInteger(number) || number < 1)) throw new Error('--sections takes numbers of 1 or more, e.g. 1,3');
   return numbers;
+}
+
+/**
+ * The reason an import command is refused before anything is read or written, or null when its flags fit. `--global`, `--verify` and
+ * `--exclude-tag` belong to `--from reverie` alone. A reverie import names its database once: by the target or by `--file`, not both.
+ */
+function importFlagProblem(target: string | undefined, file: string | undefined, options: MemoryImportFromOptions & { from?: string }): string | null {
+  if (options.from !== 'reverie') {
+    const given = [
+      ...(options.global === true ? ['--global'] : []),
+      ...(options.verify === true ? ['--verify'] : []),
+      ...(options.excludeTag !== undefined && options.excludeTag.length > 0 ? ['--exclude-tag'] : []),
+      ...(options.asOwner === true ? ['--as-owner'] : []),
+      ...(options.approve === true ? ['--approve'] : []),
+    ];
+    return given.length === 0 ? null : `${given.join(', ')} ${given.length === 1 ? 'works' : 'work'} only with --from reverie`;
+  }
+  if (target !== undefined && file !== undefined && resolve(target) !== resolve(file)) {
+    return `two different databases given: ${target} and --file ${file}; give one`;
+  }
+  return null;
 }
 
 /**
@@ -512,6 +676,23 @@ export async function memoryImportFromCommand(from: string, options: MemoryImpor
       }
       console.log(`wrote ${report.wikiPagesWritten} wiki pages, ${report.skippedEmpty} empty skipped, ${report.failed} could not be read, ${report.titleTaken} skipped: title held by another page`);
       return 0;
+    }
+    if (from === 'reverie') {
+      if (options.file === undefined) throw new Error('give the reverie database to read with --file <db>');
+      if (options.global !== true) throw new Error('a reverie import writes to the global library: add --global');
+      if (options.apply === true && options.dryRun === true) throw new Error('--apply and --dry-run cannot be given together');
+      if ((options.asOwner === true || options.approve === true) && options.apply !== true) {
+        throw new Error('--as-owner and --approve write only with --apply');
+      }
+      if (options.asOwner === true || options.approve === true) return await reverieWithConsent(projectRoot, options.file, options);
+      return printReverieReport(await importReverieDb({
+        projectRoot,
+        dbPath: options.file,
+        apply: options.apply === true,
+        verify: options.verify === true,
+        excludeTags: options.excludeTag,
+        env: options.env,
+      }));
     }
     throw new Error(`unknown source: ${from}`);
   } catch (error) {
@@ -696,8 +877,11 @@ export function memorySyncStatusCommand(options: MemorySyncStatusOptions): numbe
 export function registerMemoryBundleCommands(memoryCmd: Command): void {
   memoryCmd
     .command('export')
-    .description('Write the memory set as a portable bundle (a directory, or one JSON file with --json-file), or the current pages as JSON Lines with --jsonl')
-    .option('--out <dir>', 'Bundle directory to write')
+    .description('Write the memory set as a portable bundle (a directory, or one JSON file with --json-file), the current pages as JSON Lines with --jsonl, or a copy of the reverie database with --to reverie')
+    .option('--out <dir>', 'Bundle directory to write; with --to reverie, the copy of the reverie database to write')
+    .option('--to <target>', 'Export target: reverie writes a copy of the reverie database that carries the library changes')
+    .option('--file <db>', 'reverie: the reverie database to copy (read only)')
+    .option('--since <date>', 'reverie: only pages changed on or after this date (UTC) or time with an offset')
     .option('--json-file <file>', 'Write the bundle as one JSON file instead')
     .option('--jsonl <file>', 'Write the current pages as JSON Lines, one entry per line (not with --history)')
     .option('--history', 'Keep the earlier versions of the pages (with --out or --json-file)')
@@ -747,10 +931,16 @@ export function registerMemoryBundleCommands(memoryCmd: Command): void {
   memoryCmd
     .command('import [target]')
     .description('Import a bundle (a directory or a JSON file), or with --from the host memory (claude-auto, watch)')
-    .option('--from <source>', 'claude-auto, watch, mem0, supermemory, gbrain or jsonl: import host, provider, gbrain or JSON Lines memories as wiki pages')
+    .option('--from <source>', 'claude-auto, watch, mem0, supermemory, codex, gbrain, jsonl or reverie: import host, provider, gbrain, JSON Lines or reverie memories as wiki pages')
     .option('--source <dir>', 'claude-auto: the auto memory directory to import (under the projects directory or autoMemoryDirectory)')
     .option('--all', 'claude-auto: import the auto memory of every project; gbrain: take in every new page')
-    .option('--apply', 'gbrain, jsonl: take in the new pages or entries (without it only the preview runs)')
+    .option('--apply', 'gbrain, jsonl, reverie: take in the new pages or entries (without it only the preview runs)')
+    .option('--file <db>', 'reverie: the reverie database to read (read only); jsonl: the file, as the target also gives it')
+    .option('--global', 'reverie: import into the global library (required)')
+    .option('--verify', 'reverie: compare the library with the database after the run; reports what still differs')
+    .option('--exclude-tag <tag>', 'reverie: leave out the entries with this tag; repeat for more', (value: string, previous: string[]) => [...previous, value], [] as string[])
+    .option('--as-owner', 'reverie: give the new pages the owner origin instead of imported; asks first (with --apply)')
+    .option('--approve', 'reverie: approve the pages this run writes, as the preview shows them; asks first (with --apply)')
     .option('--limit <n>', 'gbrain: pages taken in this run (default 50)')
     .option('--type <type>', 'gbrain: only pages of this type')
     .option('--slug-prefix <prefix>', 'gbrain: only pages whose slug starts with this')
@@ -773,12 +963,18 @@ export function registerMemoryBundleCommands(memoryCmd: Command): void {
     .action(async (target: string | undefined, raw: Record<string, unknown>) => {
       const options = {
         ...raw,
-        file: target,
+        file: target ?? (raw.file as string | undefined),
         maxRecords: raw.maxRecords === undefined ? undefined : Number(raw.maxRecords),
         timeoutMs: raw.timeoutMs === undefined ? undefined : Number(raw.timeoutMs),
         maxCalls: raw.maxCalls === undefined ? undefined : /^\d+$/.test(String(raw.maxCalls)) ? Number(raw.maxCalls) : Number.NaN,
         limit: raw.limit === undefined ? undefined : Number(raw.limit),
       } as MemoryImportOptions & MemoryImportFromOptions & { from?: string };
+      const problem = importFlagProblem(target, raw.file as string | undefined, options);
+      if (problem !== null) {
+        console.error(`memory import: ${problem}`);
+        process.exitCode = 1;
+        return;
+      }
       if (options.from !== undefined) {
         process.exitCode = await memoryImportFromCommand(options.from, options);
         return;

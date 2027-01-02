@@ -2,17 +2,18 @@
 // The one reader of security.disableExternalLLM for the scripts. Mirrors isExternalLLMDisabled() in src/lib/security-config.ts,
 // the setting vision_describe refuses on: OMC_SECURITY=strict, or disableExternalLLM true in the user config
 // (claude-omc/config.jsonc) or in a project config (.claude/omc.jsonc). The files are read raw, so only a value the user wrote counts.
-import { existsSync, readFileSync } from 'node:fs';
+import { existsSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { join } from 'node:path';
 import { stripJsoncComments } from './agent-model-config.mjs';
+import { readRegularFile } from './regular-file.mjs';
 
 // The security section of one config file says disableExternalLLM: true. A file that cannot be read or parsed says nothing, as in
 // src/lib/security-config.ts loadSecurityFromConfigFiles.
 function hasDisabledExternalLlm(path) {
   if (!existsSync(path)) return false;
   try {
-    return JSON.parse(stripJsoncComments(readFileSync(path, 'utf8')))?.security?.disableExternalLLM === true;
+    return JSON.parse(stripJsoncComments(readRegularFile(path, 'utf8')))?.security?.disableExternalLLM === true;
   } catch {
     return false;
   }
@@ -24,11 +25,15 @@ function hasDisabledExternalLlm(path) {
  * disables external use is enough.
  */
 export function externalLlmDisabled(cwd, env = process.env) {
+  return externalLlmDisabledIn([env.CLAUDE_PROJECT_DIR, cwd, process.cwd()].filter(Boolean), env);
+}
+
+/** The same check with the project config read from `projectDirs` only, for a caller whose process serves more than one project. */
+export function externalLlmDisabledIn(projectDirs, env = process.env) {
   if (env.OMC_SECURITY === 'strict') return true;
   const configDir = process.platform === 'win32'
     ? env.APPDATA || join(homedir(), 'AppData', 'Roaming')
     : env.XDG_CONFIG_HOME || join(homedir(), '.config');
-  const projectDirs = [env.CLAUDE_PROJECT_DIR, cwd, process.cwd()].filter(Boolean);
   const files = [join(configDir, 'claude-omc', 'config.jsonc'), ...projectDirs.map((dir) => join(dir, '.claude', 'omc.jsonc'))];
   return files.some(hasDisabledExternalLlm);
 }

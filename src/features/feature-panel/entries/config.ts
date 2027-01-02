@@ -372,7 +372,7 @@ const file: GroupFile = {
         {
           kind: 'blocks',
           when: 'on',
-          text: 'Refuses non-Claude workers, omc ask and aside, council seats other than claude, media, vision, TTS, X read, realtime voice calls, ACP aliases other than claude and external memory. Remote Jev, embedding and background-model addresses are refused; loopback addresses still run. Web search still runs.',
+          text: 'Refuses non-Claude workers, omc ask and aside, council seats other than claude, media, vision, TTS, X read, realtime voice calls, ACP aliases other than claude and external memory. Remote Jev, embedding, speech recognition and background-model addresses are refused; loopback addresses still run. Web search still runs.',
         },
         {
           kind: 'removes-protection',

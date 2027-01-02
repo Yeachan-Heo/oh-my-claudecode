@@ -25,6 +25,7 @@ import {
   getProjectOmcDir,
   isSensitiveStateLocation,
 } from './worktree-paths.js';
+import { trustedDirectory } from './trusted-directory.js';
 
 export { isHomeOrFilesystemRoot };
 
@@ -174,6 +175,36 @@ export function memoryStateRoot(root: string, env: NodeJS.ProcessEnv = process.e
   const location = resolveMemoryLocation(root, env);
   if (!location.ok) throw new Error(`Memory location refused: ${location.reason}`);
   return location.omcRoot;
+}
+
+/** A directory in no project: its kind, and its real path, which is the directory the library's blacklist of that folder comes from. */
+export interface NoProject {
+  kind: 'home' | 'folder';
+  dir: string;
+}
+
+export const NO_PROJECT_REASON: Record<NoProject['kind'], string> = {
+  home: 'the directory is the home directory or a filesystem root, which is in no project',
+  folder: 'the directory is outside git and has no workspace, so it is in no project',
+};
+
+/**
+ * The kind and the real path of a directory in no project, or null when it is in a project. Only with OMC_MEMORY=1 is a directory in no
+ * project: without the switch every directory keeps its project as before. A missing directory is null here; the resolver refuses it with
+ * its own message.
+ */
+export function noProjectOf(workingDirectory: string | undefined): NoProject | null {
+  if (!memorySwitch('memory', process.env)) return null;
+  let dir: string;
+  try {
+    dir = realpathSync.native(resolve(workingDirectory ?? trustedDirectory()));
+  } catch {
+    return null;
+  }
+  const located = memoryProjectOf(dir, workspaceOf(dir, process.env));
+  if (located.state === 'folder') return { kind: 'folder', dir };
+  if (located.state === 'refused' && isHomeOrFilesystemRoot(dir)) return { kind: 'home', dir };
+  return null;
 }
 
 function finish(projectRoot: string, omcRoot: string): MemoryLocation {

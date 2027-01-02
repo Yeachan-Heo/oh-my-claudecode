@@ -58,6 +58,7 @@ Question fields:
 - `id`, `project`, `text`, `kind`, `expected`, `split` are required.
 - `expected` lists the entry ids of a correct answer. It is empty for `no-answer`.
 - `asOf` is an optional `YYYY-MM-DD` date. The question asks what held on that day.
+- `answer` is optional: a short string that appears literally in the body of the expected entry, answers the question and appears in no other entry of its file; questions with an empty `expected` have no `answer`, and the `en`, `de`, `es` and `ar` files do not have the field yet.
 
 ## Question kinds
 

@@ -305,7 +305,10 @@ function isObjectValue(value: unknown): value is Record<string, unknown> {
 
 /** Whether the condition of a need holds: its variable has the value, or, with `not`, any other value. */
 function whenHolds(when: NeedWhen, context: NeedContext): boolean {
-  const holds = context.envValue(when.env) === when.value;
+  const actual = context.envValue(when.env);
+  const holds = when.ignoreCaseAndSpace === true
+    ? actual?.trim().toLowerCase() === when.value.trim().toLowerCase()
+    : actual === when.value;
   return when.not === true ? !holds : holds;
 }
 
@@ -375,7 +378,7 @@ function missingOf(need: Need, context: NeedContext, registry: Registry): string
       const holds = (name: string): boolean => {
         const value = context.envValue(name) ?? '';
         const wanted: string | undefined = values[name];
-        return wanted === undefined ? value !== '' : value === wanted;
+        return wanted === undefined ? value !== '' && (need.pattern?.test(value) ?? true) : value === wanted;
       };
       return need.anyOf.some(holds) ? [] : [`Set ${envNeedNames(need).join(' or ')}.`];
     }

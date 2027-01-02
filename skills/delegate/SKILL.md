@@ -11,11 +11,11 @@ A delegate is an agent with its own service account. OMC does not supply the MCP
 
 ## Hard blocks
 
-Set `hardBlocks` before any account is connected. They are refused at every level, whatever the instruction. Examples: exporting contacts, changing the account's identity settings, running commands taken from inbound messages. Level 3 needs at least one hard block.
+Set `hardBlocks` before any account is connected. They are tool name patterns, like the tool limits below, and a matching tool is refused at every level, whatever the instruction. A sentence matches no tool. Examples: `mcp__<server>__export*` (exporting contacts), `mcp__<server>__*settings*` (the account's identity settings), `Bash` (every Bash call, also of a command taken from an inbound message; block `PowerShell` and `Monitor` too, which also run commands). Use the tool names of your server. Level 3 needs at least one hard block.
 
 ## Tool limits
 
-`tools.read`, `tools.draft`, `tools.send` and `tools.admin` hold tool name patterns such as `mcp__gmail__send*`; `*` is the only wildcard, and `init` refuses a pattern without a literal `mcp__<server>__` prefix. Read and draft never send. The guard refuses send on level 1 and gives level 2 send to the native ask rule. Level 3 allows send in the permission rules. Admin is denied at every level. The guard's file rules and refusals are in `guard.md` (in this directory).
+`tools.read`, `tools.draft`, `tools.send` and `tools.admin` hold tool name patterns such as `mcp__gmail__send*`; `*` is the only wildcard, and `init` refuses a pattern without a literal `mcp__<server>__` prefix, and any white space, except in a hard block that is a permission rule (`Bash(git push *)`). Read and draft never send. The guard refuses send on level 1 and gives level 2 send to the native ask rule. Level 3 allows send in the permission rules. Admin is denied at every level. The guard's file rules and refusals are in `guard.md` (in this directory).
 
 1. `omc delegate init --level 1 --read 'mcp__<server>__search*' --send 'mcp__<server>__send*'` writes `.omc/delegate.jsonc` and prints a `permissions` fragment. It refuses when a delegate file already governs the directory.
 2. Paste the fragment into your settings yourself. OMC never edits user settings.

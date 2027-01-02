@@ -29,7 +29,8 @@ import {
   WORKING_MEMORY_HEADER,
   MANUAL_HEADER,
   getManualSection,
-  getNotepadPath
+  getNotepadPath,
+  sessionWorkingMemory
 } from '../hooks/notepad/index.js';
 
 describe('Notepad Module', () => {
@@ -508,8 +509,8 @@ describe('Notepad Module', () => {
       const workingMemoryContent = `### ${oldTimestamp}\nOld entry\n\n### ${recentTimestamp}\nRecent entry`;
 
       content = content.replace(
-        `${WORKING_MEMORY_HEADER}\n<!-- Session notes. Auto-pruned after 7 days. -->`,
-        `${WORKING_MEMORY_HEADER}\n<!-- Session notes. Auto-pruned after 7 days. -->\n${workingMemoryContent}`
+        `${WORKING_MEMORY_HEADER}\n<!-- Session notes. Removed only by notepad_prune. -->`,
+        `${WORKING_MEMORY_HEADER}\n<!-- Session notes. Removed only by notepad_prune. -->\n${workingMemoryContent}`
       );
       writeFileSync(notepadPath, content);
 
@@ -552,8 +553,8 @@ describe('Notepad Module', () => {
 
       let content = readFileSync(notepadPath, 'utf-8');
       content = content.replace(
-        `${WORKING_MEMORY_HEADER}\n<!-- Session notes. Auto-pruned after 7 days. -->`,
-        `${WORKING_MEMORY_HEADER}\n<!-- Session notes. Auto-pruned after 7 days. -->\n### ${oldTimestamp}\nOld working memory`
+        `${WORKING_MEMORY_HEADER}\n<!-- Session notes. Removed only by notepad_prune. -->`,
+        `${WORKING_MEMORY_HEADER}\n<!-- Session notes. Removed only by notepad_prune. -->\n### ${oldTimestamp}\nOld working memory`
       );
       writeFileSync(notepadPath, content);
 
@@ -565,6 +566,53 @@ describe('Notepad Module', () => {
 
       expect(priority).toBe('Important info');
       expect(manual).toContain('User note');
+    });
+
+    it('keeps a notepad with the older Working Memory comment writable and prunable', () => {
+      initNotepad(testDir);
+      const notepadPath = getNotepadPath(testDir);
+
+      const timestampDaysAgo = (days: number): string => {
+        const date = new Date();
+        date.setDate(date.getDate() - days);
+        return date.toISOString().slice(0, 16).replace('T', ' ');
+      };
+
+      // A file written before the comment changed keeps its own comment.
+      writeFileSync(
+        notepadPath,
+        [
+          '# Notepad',
+          '<!-- Auto-managed by OMC. Manual edits preserved in MANUAL section. -->',
+          '',
+          PRIORITY_HEADER,
+          '<!-- ALWAYS loaded. Keep under 500 chars. Critical discoveries only. -->',
+          '',
+          WORKING_MEMORY_HEADER,
+          '<!-- Session notes. Auto-pruned after 7 days. -->',
+          `### ${timestampDaysAgo(10)}`,
+          'Old entry',
+          '',
+          `### ${timestampDaysAgo(0)}`,
+          'Recent entry',
+          '',
+          MANUAL_HEADER,
+          '<!-- User content. Never auto-pruned. -->',
+          'User note',
+          '',
+        ].join('\n'),
+      );
+
+      expect(addWorkingMemoryEntry(testDir, 'Added after the write')).toBe(true);
+      expect(pruneOldEntries(testDir, 7)).toEqual({ pruned: 1, remaining: 2 });
+
+      const content = readFileSync(notepadPath, 'utf-8');
+      expect(content).toContain('<!-- Session notes. Auto-pruned after 7 days. -->');
+      const memory = getWorkingMemory(testDir);
+      expect(memory).not.toContain('Old entry');
+      expect(memory).toContain('Recent entry');
+      expect(memory).toContain('Added after the write');
+      expect(getManualSection(testDir)).toContain('User note');
     });
 
     it('should return zeros if no notepad exists', () => {
@@ -586,7 +634,7 @@ describe('Notepad Module', () => {
       const writeWorkingMemory = (text: string): void => {
         initNotepad(testDir);
         const notepadPath = getNotepadPath(testDir);
-        const heading = `${WORKING_MEMORY_HEADER}\n<!-- Session notes. Auto-pruned after 7 days. -->`;
+        const heading = `${WORKING_MEMORY_HEADER}\n<!-- Session notes. Removed only by notepad_prune. -->`;
         writeFileSync(notepadPath, readFileSync(notepadPath, 'utf-8').replace(heading, `${heading}\n${text}`));
       };
 
@@ -744,8 +792,8 @@ describe('Notepad Module', () => {
       const workingMemoryContent = `### ${timestamp2}\nMiddle\n\n### ${timestamp1}\nOldest\n\n### ${timestamp3}\nNewest`;
 
       content = content.replace(
-        `${WORKING_MEMORY_HEADER}\n<!-- Session notes. Auto-pruned after 7 days. -->`,
-        `${WORKING_MEMORY_HEADER}\n<!-- Session notes. Auto-pruned after 7 days. -->\n${workingMemoryContent}`
+        `${WORKING_MEMORY_HEADER}\n<!-- Session notes. Removed only by notepad_prune. -->`,
+        `${WORKING_MEMORY_HEADER}\n<!-- Session notes. Removed only by notepad_prune. -->\n${workingMemoryContent}`
       );
       writeFileSync(notepadPath, content);
 
@@ -947,5 +995,109 @@ Line 3`;
       expect(getManualSection(testDir)).toContain('manual one');
       expect(getManualSection(testDir)).toContain('manual two');
     });
+  });
+});
+
+describe('Working Memory session markers', () => {
+  let testDir: string;
+  let folder: string;
+  let previousHome: string | undefined;
+  let previousUserProfile: string | undefined;
+  let previousStateDir: string | undefined;
+  let previousMemory: string | undefined;
+
+  beforeEach(() => {
+    previousHome = process.env.HOME;
+    previousUserProfile = process.env.USERPROFILE;
+    previousStateDir = process.env.OMC_STATE_DIR;
+    previousMemory = process.env.OMC_MEMORY;
+    testDir = realpathSync.native(mkdtempSync(join(tmpdir(), 'notepad-session-test-')));
+    process.env.HOME = testDir;
+    process.env.USERPROFILE = testDir;
+    process.env.OMC_STATE_DIR = join(testDir, 'centralized-state');
+    process.env.OMC_MEMORY = '1';
+    // A folder under the home directory: the home directory itself has no notepad under OMC_MEMORY=1.
+    folder = join(testDir, 'project');
+    mkdirSync(folder);
+  });
+
+  afterEach(() => {
+    if (previousHome === undefined) delete process.env.HOME;
+    else process.env.HOME = previousHome;
+    if (previousUserProfile === undefined) delete process.env.USERPROFILE;
+    else process.env.USERPROFILE = previousUserProfile;
+    if (previousStateDir === undefined) delete process.env.OMC_STATE_DIR;
+    else process.env.OMC_STATE_DIR = previousStateDir;
+    if (previousMemory === undefined) delete process.env.OMC_MEMORY;
+    else process.env.OMC_MEMORY = previousMemory;
+    if (existsSync(testDir)) {
+      rmSync(testDir, { recursive: true, force: true });
+    }
+  });
+
+  const stamp = expect.stringMatching(/^\d{4}-\d{2}-\d{2} \d{2}:\d{2}$/);
+
+  it('writes the marker on the line under the heading and keeps it out of the read text', () => {
+    expect(addWorkingMemoryEntry(folder, 'first note', 'sess-a')).toBe(true);
+
+    const file = readFileSync(getNotepadPath(folder), 'utf-8');
+    expect(file).toMatch(/^### \d{4}-\d{2}-\d{2} \d{2}:\d{2}\n<!-- S:sess-a -->\nfirst note$/m);
+    expect(getWorkingMemory(folder)).toContain('first note');
+    expect(getWorkingMemory(folder)).not.toContain('S:sess-a');
+  });
+
+  it('writes no marker without OMC_MEMORY=1', () => {
+    delete process.env.OMC_MEMORY;
+
+    expect(addWorkingMemoryEntry(folder, 'plain note', 'sess-a')).toBe(true);
+
+    expect(readFileSync(getNotepadPath(folder), 'utf-8')).not.toContain('<!-- S:');
+  });
+
+  it('writes no marker for an id that could end the comment', () => {
+    expect(addWorkingMemoryEntry(folder, 'odd id note', 'x --> y')).toBe(true);
+
+    expect(readFileSync(getNotepadPath(folder), 'utf-8')).not.toContain('<!-- S:');
+    expect(getWorkingMemory(folder)).toContain('odd id note');
+  });
+
+  it('returns the entries of this session newest first, and counts the entries with no marker', () => {
+    addWorkingMemoryEntry(folder, 'unmarked note');
+    addWorkingMemoryEntry(folder, 'mine one', 'sess-a');
+    addWorkingMemoryEntry(folder, 'other session', 'sess-b');
+    addWorkingMemoryEntry(folder, 'mine two', 'sess-a');
+
+    expect(sessionWorkingMemory(folder, 'sess-a')).toEqual({
+      entries: [
+        { timestamp: stamp, content: 'mine two' },
+        { timestamp: stamp, content: 'mine one' },
+      ],
+      others: 2,
+    });
+  });
+
+  it('reads a notepad written without markers as before and only counts its entries', () => {
+    addWorkingMemoryEntry(folder, 'first');
+    addWorkingMemoryEntry(folder, 'second');
+
+    expect(getWorkingMemory(folder)).toMatch(/^### \d{4}-\d{2}-\d{2} \d{2}:\d{2}\nfirst\n### \d{4}-\d{2}-\d{2} \d{2}:\d{2}\nsecond$/);
+    expect(sessionWorkingMemory(folder, 'sess-a')).toEqual({ entries: [], others: 2 });
+  });
+
+  it('removes an expired entry with its marker and keeps the marked entry after it', () => {
+    addWorkingMemoryEntry(folder, 'expired', 'sess-a');
+    addWorkingMemoryEntry(folder, 'kept', 'sess-a');
+    const path = getNotepadPath(folder);
+    writeFileSync(path, readFileSync(path, 'utf-8').replace(/^### .*$/m, '### 2000-01-01 00:00'));
+
+    expect(pruneOldEntries(folder, 7)).toEqual({ pruned: 1, remaining: 1 });
+
+    const file = readFileSync(path, 'utf-8');
+    expect(file).not.toContain('expired');
+    expect(file).toContain('<!-- S:sess-a -->\nkept');
+  });
+
+  it('returns null for a location with no notepad', () => {
+    expect(sessionWorkingMemory(testDir, 'sess-a')).toBeNull();
   });
 });

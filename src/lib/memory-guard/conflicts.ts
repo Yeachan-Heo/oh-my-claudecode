@@ -11,9 +11,8 @@ import { createHash } from 'crypto';
 import { existsSync, mkdirSync, readFileSync } from 'fs';
 import { dirname, join } from 'path';
 import { atomicWriteFileSync } from '../atomic-write.js';
-import { getOmcRoot } from '../worktree-paths.js';
 import { maskForStorage } from '../../../scripts/lib/tool-output-redact.mjs';
-import { assertNotBlacklisted, blacklistRootOf } from './blacklist.js';
+import { assertNotBlacklisted, blacklistPath } from './blacklist.js';
 import { loadProjectMemory, saveProjectMemory, withProjectMemoryLock } from '../../hooks/project-memory/storage.js';
 import type { ProjectMemory } from '../../hooks/project-memory/types.js';
 import { isActivePage, readPage, updateIndexUnsafe, withWikiLock, writePageUnsafe } from '../../hooks/wiki/storage.js';
@@ -62,9 +61,12 @@ function sameConflict(conflict: OpenConflict, id: string, other: string): boolea
 // Allowlist: a pair of texts that may coexist, by the sha256 of each text
 // ============================================================================
 
-/** One allowlist for the worktrees of a repository, next to the blacklist: a pair allowed from a linked worktree holds for the main one. */
+/**
+ * The allowlist beside the blacklist file (blacklistPath), so the worktrees of a repository share it and the write guard hook reads the same
+ * file: a pair allowed from a linked worktree holds for the main one.
+ */
 function allowlistPath(root: string): string {
-  return join(getOmcRoot(blacklistRootOf(root)), 'memory', 'conflict-allowlist.json');
+  return join(dirname(blacklistPath(root)), 'conflict-allowlist.json');
 }
 
 function readAllowlist(root: string): AllowEntry[] {

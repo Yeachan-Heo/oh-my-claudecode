@@ -5,9 +5,10 @@
 //   turn        number of the turn (the count of prompts in the session)
 //   prompt      the first 80 characters of the prompt, masked
 //   snapshots   "<turn>:<agent>:<repository root>" keys that already have a checkpoint
-//   startDirty  path -> hash of the files that were dirty when the turn began (for the turn commit)
+//   startDirty  path -> hash of the files that were dirty when the turn began (for the turn commit); null when that list could not be taken
 //   saved       the user's dirty tracked files were saved apart in this turn
 //   notified    the commit failure notice was already shown in this session
+//   leftOut     paths already named in this turn as left out of the turn commit for their credential-like name
 //   snapshotNotified, filterNotified  the timeout and the filter notices were already shown in this session
 //   snapshotTimeoutTurns  the turns in a row whose snapshot timed out; a turn that gets its point ends the row
 //   lastTimeoutTurn       the turn last counted in snapshotTimeoutTurns, so a turn with several timed-out calls counts once
@@ -25,7 +26,7 @@ import { accessSync, constants, mkdirSync, readFileSync, realpathSync, renameSyn
 import { basename, dirname, join, resolve } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { maskSecrets } from './jev-mask.mjs';
-import { commitTurnChanges, dirtySnapshot, repoRoot, saveDirtyTracked } from './auto-commit.mjs';
+import { commitTurnChanges, COMMIT_TIMEOUT_MS, dirtySnapshot, leftOutFiles, notInHead, repoRoot, RESTORE_TIMEOUT_MS, saveDirtyTracked } from './auto-commit.mjs';
 import { TOOLPRUNE_MCP_PREFIX } from './toolprune.mjs';
 import { autoCheckpointsOn, gitRoot, unsafeCheckpointRoot, workPointsOn } from './auto-checkpoint-switch.mjs';
 import { startCheckpointWarmup } from './checkpoint-warmup-launch.mjs';
@@ -203,7 +204,7 @@ export async function onTurn({ sessionId, prompt, cwd, stateDir }) {
   }
   if (commits) {
     // Until the snapshot of the dirty files is taken, the previous turn's state must not stand: a turn whose snapshot fails commits nothing.
-    writeState(path, { ...state, commitFailed: true });
+    writeState(path, { ...state, startDirty: null, commitFailed: true });
     state.startDirty = dirtySnapshot(cwd);
   }
   writeState(path, state);
@@ -525,26 +526,52 @@ export async function saveWork({ sessionId, toolName, agentId, command, input, c
 }
 
 /**
- * Stop: commit the files this turn changed. Returns whether a commit was made and whether the commit failed for the
- * first time in the session (the caller then shows one notice).
+ * Stop: commit the files this turn changed. Returns the notice for the user, or null: that the commit failed (once per session),
+ * and the files left out for their credential-like name (each once per turn; from the next turn on they count as the user's own).
  */
 export async function onStop({ sessionId, cwd, stateDir }) {
-  if (!SESSION_ID.test(sessionId)) return { notice: false };
+  if (!SESSION_ID.test(sessionId)) return { notice: null };
   const path = statePath(stateDir, sessionId);
   const state = readState(path);
-  if (!state || !Number.isInteger(state.turn)) return { notice: false };
+  if (!state || !Number.isInteger(state.turn)) return { notice: null };
   // Nothing to commit without a write tool in the turn, and nothing outside the repository the turn started in.
-  if (state.wrote !== true || repoRoot(cwd) !== (state.root ?? null)) return { notice: false };
+  if (state.wrote !== true || repoRoot(cwd) !== (state.root ?? null)) return { notice: null };
 
-  // A save of the user's files failed in this turn: committing now would take those files into the turn commit.
-  const outcome = state.commitFailed === true
-    ? { failed: true }
-    : commitTurnChanges(cwd, { sessionId, turn: state.turn, prompt: state.prompt, startDirty: state.startDirty ?? {} });
-  const notice = outcome.failed && state.notified !== true;
-  if (notice) state.notified = true;
+  const deadline = Date.now() + COMMIT_TIMEOUT_MS + RESTORE_TIMEOUT_MS;
+  let leftOut = [];
+  let outcome;
+  if (state.commitFailed === true) {
+    // A save of the user's files failed in this turn: committing now would take those files into the turn commit. Without the
+    // snapshot of the turn start, a file of the user cannot be told from a file of the turn.
+    outcome = { failed: true };
+    if (state.startDirty) leftOut = leftOutFiles(cwd, state.startDirty);
+  } else {
+    outcome = commitTurnChanges(cwd, { sessionId, turn: state.turn, prompt: state.prompt, startDirty: state.startDirty ?? {}, leftOut });
+  }
+  if (leftOut.length > 0) leftOut = notInHead(cwd, leftOut, deadline);
+  const notices = [];
+  if (outcome.failed && state.notified !== true) {
+    state.notified = true;
+    notices.push(AUTO_COMMIT_FAILED_NOTICE);
+  }
+  const named = Array.isArray(state.leftOut) ? state.leftOut : [];
+  const unnamed = leftOut.filter((file) => !named.includes(file));
+  if (unnamed.length > 0) {
+    state.leftOut = [...named, ...unnamed];
+    notices.push(leftOutNotice(unnamed));
+  }
   if (outcome.failed) state.commitFailed = true;
   writeState(path, state);
-  return { notice };
+  return { notice: notices.join('\n') || null };
 }
 
-export const AUTO_COMMIT_FAILED_NOTICE = 'OMC auto commit failed: the turn changes stay uncommitted. Git hooks refused the commit or git failed.';
+const AUTO_COMMIT_FAILED_NOTICE = 'OMC auto commit failed: the turn changes stay uncommitted. Git hooks refused the commit or git failed.';
+
+const NOTICE_FILES = 10;
+
+function leftOutNotice(files) {
+  // A file name can hold line breaks and other control characters.
+  const names = files.slice(0, NOTICE_FILES).map((file) => file.replace(/[\p{Cc}\p{Cf}\p{Zl}\p{Zp}]+/gu, ' '));
+  const more = files.length > NOTICE_FILES ? ` and ${files.length - NOTICE_FILES} more` : '';
+  return `OMC auto commit left out files whose name looks like a credential: ${names.join(', ')}${more}. Commit them yourself if they belong in the repository.`;
+}

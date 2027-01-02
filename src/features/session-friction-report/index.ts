@@ -4,6 +4,7 @@ import { createReadStream } from 'fs';
 import { basename, dirname, join, normalize, relative, resolve, sep } from 'path';
 import { createInterface } from 'readline';
 import { resolveToWorktreeRoot, validateSessionId, validateWorkingDirectory } from '../../lib/worktree-paths.js';
+import { trustedDirectory } from '../../lib/trusted-directory.js';
 import { listJsonFiles, listSessionArtifacts, sessionIdentity, type SessionTarget } from '../session-artifacts.js';
 import { getSessionFile, uniqueSortedTargets, type SessionFile } from '../session-targets.js';
 import { redactImportedText } from '../session-import/redact.js';
@@ -587,7 +588,7 @@ export async function generateSessionFrictionReportWithMatchCount(
   const workingDirectory = validateWorkingDirectory(rawOptions.workingDirectory);
   const currentProjectRoot = resolveToWorktreeRoot(workingDirectory);
   const scopeMode = buildScopeMode(rawOptions.project);
-  const literalWorkingDirectory = rawOptions.workingDirectory ? resolve(rawOptions.workingDirectory) : workingDirectory;
+  const literalWorkingDirectory = rawOptions.workingDirectory ? resolve(trustedDirectory(), rawOptions.workingDirectory) : workingDirectory;
   const projectRoots = [currentProjectRoot, literalWorkingDirectory]
     .concat(getMainRepoRoot(currentProjectRoot) ?? [])
     .concat(getClaudeWorktreeParent(currentProjectRoot) ?? [])

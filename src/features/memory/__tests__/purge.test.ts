@@ -18,6 +18,7 @@ import { basename, dirname, join, resolve, sep } from 'path';
 import { copyName } from '../../memory-bundle/import.js';
 import { sha256Hex } from '../../../hooks/wiki/history.js';
 import { runWikiLifecycle } from '../../../hooks/wiki/lifecycle.js';
+import { globalWikiDir } from '../../../hooks/wiki/memory-index.js';
 import { type Claim, writeClaimUnsafe } from '../../../hooks/wiki/claims.js';
 import { withWikiLock } from '../../../hooks/wiki/storage.js';
 import { clearWorktreeCache } from '../../../lib/worktree-paths.js';
@@ -445,6 +446,88 @@ describe('purge of a memory entry', () => {
     expect(requireEntry(dir, projectId).title).toBe('Port rule');
   });
 
+  it('removes the library index files with a global entry, and leaves them for a project entry', () => {
+    const dir = project('library-index');
+    const libraryId = createEntry(globalWikiOf(dir), { title: 'Gateway rule', body: `Gateway token rotates quarterly. ${ALPHA}` }).id;
+    const projectId = createEntry(dir, { title: 'Project rule', body: 'Project keeps port 8080.' }).id;
+    const libraryIndex = join(process.env.OMC_HOME as string, 'global-memory', 'state', 'index');
+    for (const name of ['memory.db.v12', 'memory.db.v12-journal']) writeText(join(libraryIndex, name), `${ALPHA} library index\n`);
+    writeText(join(libraryIndex, 'notes.txt'), 'kept\n');
+
+    const projectPlan = planPurge(dir, projectId);
+    expect(projectPlan.items.filter(item => item.path.startsWith(libraryIndex))).toEqual([]);
+
+    const plan = planPurge(dir, libraryId, 'global');
+    expect(plan.items.filter(item => item.kind === 'index-db' && item.path.startsWith(libraryIndex)).map(item => basename(item.path)).sort())
+      .toEqual(['memory.db.v12', 'memory.db.v12-journal']);
+    purgeEntry(plan);
+
+    expect(existsSync(join(libraryIndex, 'memory.db.v12'))).toBe(false);
+    expect(existsSync(join(libraryIndex, 'memory.db.v12-journal'))).toBe(false);
+    expect(readFileSync(join(libraryIndex, 'notes.txt'), 'utf8')).toBe('kept\n');
+    expect(requireEntry(dir, projectId).title).toBe('Project rule');
+  });
+
+  it('removes the library index database with a global entry, and leaves its lock files', () => {
+    const dir = project('library-lock');
+    const libraryId = createEntry(globalWikiOf(dir), { title: 'Gateway rule', body: `Gateway token rotates quarterly. ${ALPHA}` }).id;
+    const libraryIndex = join(process.env.OMC_HOME as string, 'global-memory', 'state', 'index');
+    const locks = ['memory.db.v12.build.lock', 'memory.db.v12.vectors.lock'];
+    for (const name of ['memory.db.v12', ...locks]) writeText(join(libraryIndex, name), `${ALPHA} library index\n`);
+
+    const plan = planPurge(dir, libraryId, 'global');
+    expect(plan.items.filter(item => locks.includes(basename(item.path)))).toEqual([]);
+    purgeEntry(plan);
+
+    expect(existsSync(join(libraryIndex, 'memory.db.v12'))).toBe(false);
+    for (const name of locks) expect(existsSync(join(libraryIndex, name))).toBe(true);
+  });
+
+  it('purges a library entry of the home directory, which is in no project, and creates no .omc there', () => {
+    const home = process.env.HOME as string;
+    const libraryId = createEntry(globalWikiOf(home), { title: 'Home rule', body: `Home keeps the shared rule. ${ALPHA}` }).id;
+    const librarySha = readEntry(globalWikiOf(home), libraryId)?.sha256 ?? '';
+    approveGlobalEntry(libraryId, librarySha);
+
+    const plan = planPurge(home, libraryId, 'global');
+    expect(plan.root).toBe(home);
+    expect(plan.stateRoot).toBeNull();
+    expect(plan.items.map(item => item.kind)).toEqual(expect.arrayContaining(['page', 'approval']));
+    expect(purgeEntry(plan).remaining).toEqual([]);
+
+    expect(readEntry(globalWikiOf(home), libraryId)).toBeNull();
+    expect(isGlobalApproved(libraryId, librarySha)).toBe(false);
+    expect(filesContaining(base, ALPHA)).toEqual([]);
+    expect(existsSync(join(home, '.omc'))).toBe(false);
+  });
+
+  it('records the deletion marker of a library entry of the home directory beside the library', () => {
+    const home = process.env.HOME as string;
+    const libraryId = createEntry(globalWikiOf(home), { title: 'Home rule', body: `Home keeps the shared rule. ${ALPHA}` }).id;
+
+    purgeEntry(planPurge(home, libraryId, 'global'));
+
+    const markers = JSON.parse(readFileSync(join(dirname(globalWikiDir()), 'deleted.json'), 'utf8')) as { entries: Array<{ key: string }> };
+    expect(markers.entries.map(entry => entry.key)).toEqual([`global:wiki:${stem(libraryId)}`]);
+    expect(filesContaining(base, ALPHA)).toEqual([]);
+    expect(existsSync(join(home, '.omc'))).toBe(false);
+  });
+
+  it('refuses a project entry of the home directory, and leaves its library entry and the home directory as they were', () => {
+    const home = process.env.HOME as string;
+    const libraryId = createEntry(globalWikiOf(home), { title: 'Home rule', body: `Home keeps the shared rule. ${ALPHA}` }).id;
+
+    expect(() => planPurge(home, libraryId)).toThrow(PurgeError);
+    expect(readEntry(globalWikiOf(home), libraryId)).not.toBeNull();
+    expect(existsSync(join(home, '.omc'))).toBe(false);
+  });
+
+  it('without OMC_MEMORY=1 the home directory is refused for a library entry, as before', () => {
+    delete process.env.OMC_MEMORY;
+
+    expect(() => planPurge(process.env.HOME as string, 'home-rule.md', 'global')).toThrow(PurgeError);
+  });
+
   it('removes the team copy of an entry, and leaves no copy for the next run', () => {
     const dir = project('team');
     const id = createEntry(dir, { title: 'Session cache', body: 'Session cache keeps 5 minutes.', decidedOn: '2027-01-02' }).id;
@@ -466,7 +549,7 @@ describe('purge of a memory entry', () => {
     symlinkSync(outside, linked);
 
     const plan = planPurge(dir, bakery);
-    expect(plan.skipped).toEqual([{ path: join(dir, '.omc', 'wiki-shared'), reason: expect.stringContaining('is a link') }]);
+    expect(plan.skipped).toEqual([{ kind: 'unreadable', path: join(dir, '.omc', 'wiki-shared'), reason: expect.stringContaining('is a link') }]);
     const result = purgeEntry(plan);
 
     expect(result.remaining).toEqual([]);
@@ -585,6 +668,79 @@ describe('purge of a memory entry', () => {
     expect(existsSync(copy)).toBe(false);
   });
 
+  it('names the team copies without a key when the team key file is gone, and names them again on the next plan', () => {
+    const dir = project('team-no-keys');
+    const id = createEntry(dir, { title: 'Bakery hours', body: 'Bakery opens at six.', decidedOn: '2027-01-02' }).id;
+    const copy = shareEntry(dir, id).path;
+    unlinkSync(join(wikiOf(dir), TEAM_KEYS_FILE));
+    const skipped = [{ kind: 'without-keys', path: expect.stringContaining(basename(copy)), reason: expect.any(String) }];
+
+    const plan = planPurge(dir, id);
+    expect(plan.items.map(item => item.kind)).not.toContain('shared');
+    expect(plan.skipped).toEqual(skipped);
+    const result = purgeEntry(plan);
+
+    expect(result.error).toBeUndefined();
+    expect(existsSync(join(wikiOf(dir), id))).toBe(false);
+    expect(existsSync(copy)).toBe(true);
+    expect(planPurge(dir, id).skipped).toEqual(skipped);
+  });
+
+  it('does not name a team copy of another entry, with another title, when the team key file is gone', () => {
+    const dir = project('team-other-title-no-keys');
+    const other = createEntry(dir, { title: 'Bakery hours', body: 'Bakery opens at six.', decidedOn: '2027-01-02' }).id;
+    const copy = shareEntry(dir, other).path;
+    const id = createEntry(dir, { title: 'Port rule', body: 'Port 8080 is open.', decidedOn: '2027-01-02' }).id;
+    unlinkSync(join(wikiOf(dir), TEAM_KEYS_FILE));
+
+    const plan = planPurge(dir, id);
+    expect(plan.skipped).toEqual([]);
+    expect(plan.items.map(item => item.kind)).not.toContain('shared');
+    expect(purgeEntry(plan).remaining).toEqual([]);
+    expect(existsSync(copy)).toBe(true);
+  });
+
+  it('names a team folder file that cannot be read, removes the team copy of the entry, and leaves the unreadable file', () => {
+    const dir = project('team-unreadable');
+    const id = createEntry(dir, { title: 'Bakery hours', body: 'Bakery opens at six.', decidedOn: '2027-01-02' }).id;
+    const copy = shareEntry(dir, id).path;
+    const unreadable = join(dirname(copy), 'unreadable-copy.md');
+    mkdirSync(unreadable);
+
+    const plan = planPurge(dir, id);
+    expect(plan.skipped).toEqual([{ kind: 'unreadable', path: unreadable, reason: expect.any(String) }]);
+    const result = purgeEntry(plan);
+
+    expect(result.error).toBeUndefined();
+    expect(existsSync(copy)).toBe(false);
+    expect(existsSync(unreadable)).toBe(true);
+    expect(result.remaining).toEqual([]);
+  });
+
+  it('stops part way in this project with the error, the items done and the items left, and a repeated purge finishes them', () => {
+    const dir = project('team-stop');
+    const id = createEntry(dir, { title: 'Bakery hours', body: 'Bakery opens at six.', decidedOn: '2027-01-02' }).id;
+    const copy = shareEntry(dir, id).path;
+    blockedWrite.folder = dir;
+    blockedWrite.name = 'log.md';
+    expect(planPurge(dir, id).items.map(item => item.kind)).toEqual(expect.arrayContaining(['shared', 'log', 'page']));
+
+    const stopped = purgeEntry(planPurge(dir, id));
+
+    expect(stopped.error).toContain('EACCES');
+    expect(stopped.done.map(item => item.kind)).toContain('shared');
+    expect(stopped.remaining.map(item => item.kind)).toEqual(expect.arrayContaining(['log', 'page']));
+    expect(existsSync(copy)).toBe(false);
+    expect(existsSync(join(wikiOf(dir), id))).toBe(true);
+
+    blockedWrite.folder = '';
+    const resumed = purgeEntry(planPurge(dir, id));
+
+    expect(resumed.error).toBeUndefined();
+    expect(resumed.remaining).toEqual([]);
+    expect(existsSync(join(wikiOf(dir), id))).toBe(false);
+  });
+
   it('keeps a file named after the entry that carries no team tag', () => {
     const dir = project('team-plain');
     const id = createEntry(dir, { title: 'Bakery hours', body: 'Bakery opens at six.', decidedOn: '2027-01-02' }).id;
@@ -642,7 +798,9 @@ describe('purge of a memory entry', () => {
     writeText(keys, '{"keys": ');
 
     const plan = planPurge(dir, id);
-    expect(plan.skipped).toEqual([{ path: join(dir, '.omc', 'wiki-shared'), reason: expect.stringContaining('team keys cannot be read') }]);
+    expect(plan.skipped).toEqual([
+      { kind: 'unreadable', path: join(dir, '.omc', 'wiki-shared'), reason: expect.stringContaining('team keys cannot be read') },
+    ]);
     const result = purgeEntry(plan);
 
     expect(result.remaining).toEqual([]);
@@ -825,7 +983,7 @@ describe('purge of a memory entry', () => {
 
     const result = purgeEntry(planPurge(dir, libraryId, 'global'));
 
-    expect(result.skipped).toEqual([{ path: expect.stringContaining(first), reason: expect.stringContaining('EACCES') }]);
+    expect(result.skipped).toEqual([{ kind: 'failed', path: expect.stringContaining(first), reason: expect.stringContaining('EACCES') }]);
     expect(result.remaining.map(item => item.kind)).toEqual(['recall']);
     expect(existsSync(join(globalWikiOf(dir).wikiDir, libraryId))).toBe(false);
     expect(readFileSync(join(stateOf(first), 'memory-recall.json'), 'utf8')).toContain(`global:${stem(libraryId)}`);
@@ -839,7 +997,11 @@ describe('purge of a memory entry', () => {
     blockedWrite.folder = dir;
     blockedWrite.name = 'memory-recall.json';
 
-    expect(() => purgeEntry(planPurge(dir, id))).toThrow('EACCES');
+    const result = purgeEntry(planPurge(dir, id));
+
+    expect(result.error).toContain('EACCES');
+    expect(result.done.map(item => item.kind)).not.toContain('page');
+    expect(result.remaining.map(item => item.kind)).toEqual(expect.arrayContaining(['recall', 'page']));
     expect(existsSync(join(wikiOf(dir), id))).toBe(true);
   });
 });

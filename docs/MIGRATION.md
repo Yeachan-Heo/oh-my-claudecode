@@ -13,6 +13,7 @@ This guide covers migrations from v4.x onward. Find your current version below.
 - [v5.31.0: Removed CLI Commands](#v5310-removed-cli-commands)
 - [After v5.31.0: `omc ask` Refuses Its Flags After the Prompt](#after-v5310-omc-ask-refuses-its-flags-after-the-prompt)
 - [v5.31.0: Deprecated APIs](#v5310-deprecated-apis)
+- [After v5.31.0: `omc acp close` Warns About a Running One-Shot Run](#after-v5310-omc-acp-close-warns-about-a-running-one-shot-run)
 - [v5.31.0: babysit Skill Deprecated](#v5310-babysit-skill-deprecated)
 - [v5.31.0: Deprecated Names](#v5310-deprecated-names)
 - [v5.31.0: Deprecated MCP Tools](#v5310-deprecated-mcp-tools)
@@ -106,6 +107,14 @@ These symbols are deprecated in the next release and are removed in the next maj
 
 ---
 
+## After v5.31.0: `omc acp close` Warns About a Running One-Shot Run
+
+`omc acp close` on a one-shot run (`--mode run`) that is still going leaves its record as it is and prints a warning on stderr; it exits with code 0. Up to v5.31.1 it marked the record closed and exited with code 0, while the agent kept working. Pass `--strict` to make `close` exit with code 1 instead when it leaves such a run open.
+
+A script that closes runs must wait until the run ends, or stop it first: Ctrl-C in its terminal, or SIGTERM to its `omc` process (not on Windows, where the signal ends `omc` only and the agent can go on). Then `close` works as before. To be able to cancel from another terminal, start the agent with `--mode session`.
+
+---
+
 ## v5.31.0: babysit Skill Deprecated
 
 The `babysit` skill and its `--playbook babysit` recipe are deprecated. Both still run in this release and are removed in the next major release. Their name is kept as a pointer until then.
@@ -136,7 +145,7 @@ These MCP tools still run. Each one is marked `[DEPRECATED]` in its tool descrip
 
 | Deprecated MCP tool | Replacement | PR |
 | --- | --- | --- |
-| `notepad_write_manual` | Claude Code auto memory, or a manual edit of the notepad file (existing MANUAL entries stay readable) | #6214 |
+| `notepad_write_manual` | `memory_save`, or Claude Code auto memory when `memory_save` is not available (existing MANUAL entries stay readable) | #6214 |
 | `lsp_replace_symbol` | `Read`, then `Edit` (the diagnostics the tool returns after the write are not repeated) | #6214 |
 | `load_omc_skills_local` | `list_omc_skills` | #6214 |
 | `load_omc_skills_global` | `list_omc_skills` | #6214 |

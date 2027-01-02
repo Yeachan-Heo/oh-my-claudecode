@@ -498,7 +498,8 @@
       "text": "泊位预约截止时间",
       "kind": "same-words",
       "expected": ["zh-e01"],
-      "split": "tune"
+      "split": "tune",
+      "answer": "预约需在到港前一天十八点前提交"
     },
     {
       "id": "zh-q02",
@@ -506,7 +507,8 @@
       "text": "定制蛋糕截止时间",
       "kind": "same-words",
       "expected": ["zh-e16"],
-      "split": "tune"
+      "split": "tune",
+      "answer": "定制蛋糕须在取货日前三天中午前下单"
     },
     {
       "id": "zh-q03",
@@ -514,7 +516,8 @@
       "text": "降水量统计",
       "kind": "same-words",
       "expected": ["zh-e34"],
-      "split": "tune"
+      "split": "tune",
+      "answer": "降水量从前一日九点统计到当日九点"
     },
     {
       "id": "zh-q04",
@@ -522,7 +525,8 @@
       "text": "会费每月多少钱",
       "kind": "same-words",
       "expected": ["zh-e48"],
-      "split": "eval"
+      "split": "eval",
+      "answer": "会费每月三十五元"
     },
     {
       "id": "zh-q05",
@@ -530,7 +534,8 @@
       "text": "钥匙丢失怎么办",
       "kind": "same-words",
       "expected": ["zh-e05"],
-      "split": "eval"
+      "split": "eval",
+      "answer": "丢失补办收取一百元"
     },
     {
       "id": "zh-q06",
@@ -538,7 +543,8 @@
       "text": "电源住一根最多多少安培",
       "kind": "inflection-typo",
       "expected": ["zh-e13"],
-      "split": "tune"
+      "split": "tune",
+      "answer": "容量不超过三十安培"
     },
     {
       "id": "zh-q07",
@@ -546,7 +552,8 @@
       "text": "新成员可以餐观几次",
       "kind": "inflection-typo",
       "expected": ["zh-e53"],
-      "split": "tune"
+      "split": "tune",
+      "answer": "参观只限一次"
     },
     {
       "id": "zh-q08",
@@ -554,7 +561,8 @@
       "text": "剩货报费的规定是什么",
       "kind": "inflection-typo",
       "expected": ["zh-e21"],
-      "split": "eval"
+      "split": "eval",
+      "answer": "当天未售出的商品当天报废"
     },
     {
       "id": "zh-q09",
@@ -562,7 +570,8 @@
       "text": "观测树据保存多久",
       "kind": "inflection-typo",
       "expected": ["zh-e32"],
-      "split": "eval"
+      "split": "eval",
+      "answer": "保存期限五年"
     },
     {
       "id": "zh-q10",
@@ -570,7 +579,8 @@
       "text": "月谱每人能借几本",
       "kind": "inflection-typo",
       "expected": ["zh-e49"],
-      "split": "eval"
+      "split": "eval",
+      "answer": "乐谱每人最多借两本"
     },
     {
       "id": "zh-q11",
@@ -578,7 +588,8 @@
       "text": "船太长能不能停进来",
       "kind": "other-words",
       "expected": ["zh-e06"],
-      "split": "tune"
+      "split": "tune",
+      "answer": "可停泊的船只全长不超过十二米"
     },
     {
       "id": "zh-q12",
@@ -586,7 +597,8 @@
       "text": "网购的单子付了钱还能退吗",
       "kind": "other-words",
       "expected": ["zh-e30"],
-      "split": "tune"
+      "split": "tune",
+      "answer": "但因店方缺货，全额退款"
     },
     {
       "id": "zh-q13",
@@ -594,7 +606,8 @@
       "text": "一天的雨水量从几点开始算",
       "kind": "other-words",
       "expected": ["zh-e34"],
-      "split": "tune"
+      "split": "tune",
+      "answer": "降水量从前一日九点统计到当日九点"
     },
     {
       "id": "zh-q14",
@@ -602,7 +615,8 @@
       "text": "练习时间临时变动怎么通知大家",
       "kind": "other-words",
       "expected": ["zh-e46"],
-      "split": "eval"
+      "split": "eval",
+      "answer": "须在前一周周五晚上前通过网站和邮件通知"
     },
     {
       "id": "zh-q15",
@@ -610,7 +624,8 @@
       "text": "台风天预订取消，钱能拿回来吗",
       "kind": "other-words",
       "expected": ["zh-e04"],
-      "split": "eval"
+      "split": "eval",
+      "answer": "发布强风预警的当天，预约全额退款"
     },
     {
       "id": "zh-q16",
@@ -618,7 +633,8 @@
       "text": "合唱团一个月要交多少钱",
       "kind": "other-project",
       "expected": ["zh-e48"],
-      "split": "tune"
+      "split": "tune",
+      "answer": "会费每月三十五元"
     },
     {
       "id": "zh-q17",
@@ -626,7 +642,8 @@
       "text": "音乐会几点开始签到",
       "kind": "other-project",
       "expected": ["zh-e50"],
-      "split": "tune"
+      "split": "tune",
+      "answer": "音乐会在开演前四十五分钟开始签到"
     },
     {
       "id": "zh-q18",
@@ -634,7 +651,8 @@
       "text": "面包配送最远多少公里",
       "kind": "other-project",
       "expected": ["zh-e22"],
-      "split": "eval"
+      "split": "eval",
+      "answer": "配送范围为半径五公里"
     },
     {
       "id": "zh-q19",
@@ -642,7 +660,8 @@
       "text": "电源柱一根最多多少安培",
       "kind": "other-project",
       "expected": ["zh-e13"],
-      "split": "eval"
+      "split": "eval",
+      "answer": "容量不超过三十安培"
     },
     {
       "id": "zh-q20",
@@ -650,7 +669,8 @@
       "text": "停靠的船只全长限制是多少米",
       "kind": "other-project",
       "expected": ["zh-e06"],
-      "split": "eval"
+      "split": "eval",
+      "answer": "可停泊的船只全长不超过十二米"
     },
     {
       "id": "zh-q21",
@@ -659,7 +679,8 @@
       "kind": "changed-decision",
       "expected": ["zh-e02"],
       "asOf": "2026-05-10",
-      "split": "tune"
+      "split": "tune",
+      "answer": "个人预约在到港前三天以前取消可免费"
     },
     {
       "id": "zh-q22",
@@ -667,7 +688,8 @@
       "text": "现在个人预约提前几天取消免费",
       "kind": "changed-decision",
       "expected": ["zh-e03"],
-      "split": "tune"
+      "split": "tune",
+      "answer": "个人预约在到港前七天以前取消可免费"
     },
     {
       "id": "zh-q23",
@@ -676,7 +698,8 @@
       "kind": "changed-decision",
       "expected": ["zh-e18"],
       "asOf": "2026-03-10",
-      "split": "eval"
+      "split": "eval",
+      "answer": "工作日七点至十九点"
     },
     {
       "id": "zh-q24",
@@ -684,7 +707,8 @@
       "text": "现在工作日营业到几点",
       "kind": "changed-decision",
       "expected": ["zh-e19"],
-      "split": "tune"
+      "split": "tune",
+      "answer": "工作日七点至十八点半"
     },
     {
       "id": "zh-q25",
@@ -693,7 +717,8 @@
       "kind": "changed-decision",
       "expected": ["zh-e47"],
       "asOf": "2026-02-15",
-      "split": "eval"
+      "split": "eval",
+      "answer": "会费每月三十元"
     },
     {
       "id": "zh-q26",

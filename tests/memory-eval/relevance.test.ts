@@ -4,6 +4,7 @@ import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { afterEach, beforeAll, describe, expect, it, vi } from 'vitest';
+import { topicQueryOf, wordsOf } from '../../src/hooks/memory-recall/candidates.js';
 import { runRecall } from '../../src/hooks/memory-recall/recall.js';
 import { refreshIndex } from '../../src/hooks/wiki/memory-index.js';
 import { titleToSlug, writePage } from '../../src/hooks/wiki/storage.js';
@@ -181,5 +182,24 @@ describe.each(EVAL_LANGUAGES)('recall gate positive control (%s)', language => {
       rmSync(root, { recursive: true, force: true });
       rmSync(home, { recursive: true, force: true });
     }
+  });
+});
+
+describe('topicQueryOf and wordsOf read the auxiliary and the pronoun of a question with the memory switch', () => {
+  afterEach(() => {
+    vi.unstubAllEnvs();
+  });
+
+  it('keeps CAN and IT as topic words without OMC_MEMORY', () => {
+    vi.stubEnv('OMC_MEMORY', '');
+    expect(topicQueryOf('Can you cancel it?')).toBe('Can cancel it');
+    expect(wordsOf('Remember the CAN speed?')).toEqual(new Set(['can', 'speed']));
+  });
+
+  it('drops CAN and IT as stop words under OMC_MEMORY=1', () => {
+    vi.stubEnv('OMC_MEMORY', '1');
+    expect(topicQueryOf('Can you cancel it?')).toBe('cancel');
+    expect(topicQueryOf('Can it cancel the booking?')).toBe('cancel booking');
+    expect(wordsOf('Remember the CAN speed?')).toEqual(new Set(['speed']));
   });
 });

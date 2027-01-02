@@ -151,11 +151,12 @@ describe('omc memory and recall_search under OMC_MEMORY=1', () => {
     process.env.USERPROFILE = home;
     await addProjectNote(linked, 'deploy', NOTE);
 
-    // Each call reads the memory index for all three memory scopes from the same root, so a second call finds the same note.
+    // Under OMC_MEMORY=1 the wiki scope answers for the note, so it is one hit of the wiki scope: its project-memory copy is left out.
+    // Each call reads the memory index for all three memory scopes from the same root, so a second call finds the same single hit.
     for (let call = 0; call < 2; call++) {
       const recalled = await recallSearch({ query: 'deploy friday', workingDirectory: linked });
       expect(recalled.refusals).toEqual({});
-      expect(recalled.hits.some((hit) => hit.scope === 'project-memory' && hit.text.includes('friday'))).toBe(true);
+      expect(recalled.hits.filter((hit) => hit.text.includes('friday')).map((hit) => hit.scope)).toEqual(['wiki']);
     }
   }, 20_000);
 

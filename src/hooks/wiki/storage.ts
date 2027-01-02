@@ -26,6 +26,7 @@ import { enqueuePublish } from '../../features/memory-publish/queue.js';
 import { lockPathFor, withFileLockSync } from '../../lib/file-lock.js';
 import { escapeYamlString, splitFlowSequenceItems, stripLeadingUtf8Bom, unescapeYamlString, unquoteYamlScalar } from '../../utils/frontmatter.js';
 import {
+  type WikiImportedFrom,
   type WikiPage,
   type WikiPageFrontmatter,
   type WikiLifecycle,
@@ -88,18 +89,22 @@ export function isSameFile(first: string, second: string): boolean {
 
 /**
  * The global library: a wiki in its own directory (globalWikiDir in memory-index.ts), not in the .omc of a project. `project`
- * is the project root the writes come from; it is not a wiki, only the project whose blacklist applies to those writes.
+ * is the project root the writes come from, or null for a directory in no project; it is not a wiki, only the project whose
+ * blacklist applies to those writes.
  */
 export interface GlobalWiki {
   readonly wikiDir: string;
-  readonly project: string;
+  readonly project: string | null;
 }
 
 /** Where a wiki is: the .omc of a project root, or the global library. */
 export type WikiRoot = string | GlobalWiki;
 
-/** The project whose rules apply to writes into a wiki: the root itself, or the project a global write comes from. */
-export function projectOfWiki(root: WikiRoot): string {
+/**
+ * The project whose rules apply to writes into a wiki: the root itself, or the project a global write comes from. Null for a
+ * global write from a directory in no project.
+ */
+export function projectOfWiki(root: WikiRoot): string | null {
   return typeof root === 'string' ? root : root.project;
 }
 
@@ -222,6 +227,9 @@ export function parseFrontmatter(raw: string): { frontmatter: WikiPageFrontmatte
     const evidenceLine = singleLineValue(yamlBlock, 'evidence');
     const evidence = fm.evidence && evidenceLine !== undefined && !/^[|>[{]/.test(evidenceLine) ? fm.evidence : undefined;
     const origin = singleLineValue(yamlBlock, 'origin') === undefined ? undefined : ORIGIN_VALUES.find(value => value === fm.origin);
+    // A repeated imported_from key keeps all its lines raw, as an unreadable relations line does.
+    const importedFromLines = yamlBlock.split('\n').filter(line => topLevelKey(line) === 'imported_from').length;
+    const importedFrom = importedFromLines <= 1 ? parseImportedFrom(singleLineValue(yamlBlock, 'imported_from')) : null;
     const revision = Number(fm.revision);
     const lifecycle = LIFECYCLE_VALUES.find(value => value === fm.lifecycle);
     const claimed = new Set(KNOWN_FRONTMATTER_KEYS);
@@ -239,6 +247,7 @@ export function parseFrontmatter(raw: string): { frontmatter: WikiPageFrontmatte
     if (!aboutClaimed) claimed.delete('about');
     if (origin === undefined) claimed.delete('origin');
     if (evidence === undefined) claimed.delete('evidence');
+    if (importedFrom === null) claimed.delete('imported_from');
     const extra = unknownFrontmatterLines(yamlBlock, claimed);
     const frontmatter: WikiPageFrontmatter = {
       title: String(fm.title || ''),
@@ -269,6 +278,7 @@ export function parseFrontmatter(raw: string): { frontmatter: WikiPageFrontmatte
       ...(origin ? { origin } : {}),
       ...(evidence ? { evidence } : {}),
       ...(about.length > 0 || unreadable('about') || aboutRaw ? { about } : {}),
+      ...(importedFrom ? { imported_from: importedFrom } : {}),
       ...(extra.length > 0 ? { extra } : {}),
     };
     return { frontmatter, content };
@@ -282,7 +292,7 @@ const KNOWN_FRONTMATTER_KEYS = new Set([
   'title', 'tags', 'created', 'updated', 'sources', 'links', 'category', 'confidence', 'schemaVersion',
   'aliases', 'relations', 'merged_from',
   'revision', 'lifecycle', 'superseded_by', 'supersedes', 'valid_from', 'valid_until', 'lifecycle_at', 'lifecycle_reason',
-  'conflicted', 'conflict_with', 'recall', 'recall_summary', 'origin', 'evidence', 'about',
+  'conflicted', 'conflict_with', 'recall', 'recall_summary', 'origin', 'evidence', 'about', 'imported_from',
 ]);
 
 const LIFECYCLE_VALUES: readonly WikiLifecycle[] = ['active', 'superseded', 'withdrawn'];
@@ -311,6 +321,47 @@ function relationsReadable(yamlBlock: string): boolean {
   return yamlBlock.split('\n')
     .filter(line => topLevelKey(line) === 'relations')
     .every(line => parseRelations(parseSimpleYaml(line).relations) !== null);
+}
+
+/**
+ * Parse the imported_from line: one JSON object. Returns null when the value is not a record this version reads, so the line is
+ * kept as raw text.
+ */
+function parseImportedFrom(value: string | undefined): WikiImportedFrom | null {
+  if (value === undefined) return null;
+  try {
+    const parsed: unknown = JSON.parse(value);
+    return isWikiImportedFrom(parsed) ? parsed : null;
+  } catch {
+    return null;
+  }
+}
+
+/** The text fields an imported_from record may name; each must be text when present. */
+const IMPORTED_FROM_TEXT_KEYS = [
+  'subtype', 'created_at', 'valid_from', 'source', 'superseded_by', 'source_digest', 'page_digest',
+] as const;
+
+/** Whether a parsed imported_from value has the fields this version names, each of the right type. Other fields are kept. */
+function isWikiImportedFrom(value: unknown): value is WikiImportedFrom {
+  if (typeof value !== 'object' || value === null || Array.isArray(value)) return false;
+  const record = value as Record<string, unknown>;
+  const confidence = record.confidence;
+  const edges = record.edges;
+  return ['system', 'id', 'layer'].every(key => typeof record[key] === 'string')
+    && IMPORTED_FROM_TEXT_KEYS.every(key => record[key] === undefined || typeof record[key] === 'string')
+    && (confidence === undefined || isFiniteNumber(confidence))
+    && (edges === undefined || (Array.isArray(edges) && edges.every(isEdgeRecord)));
+}
+
+function isFiniteNumber(value: unknown): value is number {
+  return typeof value === 'number' && Number.isFinite(value);
+}
+
+/** A link of the source entry: an object whose every value is text or a finite number. */
+function isEdgeRecord(value: unknown): value is Record<string, string | number> {
+  return typeof value === 'object' && value !== null && !Array.isArray(value)
+    && Object.values(value).every(item => typeof item === 'string' || isFiniteNumber(item));
 }
 
 function isWikiRelation(value: unknown): value is WikiRelation {
@@ -419,7 +470,8 @@ function unreadableList(): string[] {
   return list;
 }
 
-function standsIn(list: string[] | undefined): boolean {
+/** True for the empty stand-in of a list this version cannot read: its raw lines stay in `extra` until the field is set or cleared. */
+export function standsIn(list: string[] | undefined): boolean {
   return list !== undefined && list.length === 0 && unreadableLists.has(list);
 }
 
@@ -545,6 +597,7 @@ export function serializePage(page: WikiPage): string {
     ...(fm.aliases?.length ? [`aliases: [${fm.aliases.map(a => `"${escapeYamlString(a)}"`).join(', ')}]`] : []),
     ...(fm.relations?.length ? [`relations: ${JSON.stringify(fm.relations)}`] : []),
     ...(fm.merged_from?.length ? [`merged_from: [${fm.merged_from.map(m => `"${escapeYamlString(m)}"`).join(', ')}]`] : []),
+    ...(fm.imported_from ? [`imported_from: ${JSON.stringify(fm.imported_from)}`] : []),
   ].filter(line => !standIns.has(line.split(':')[0]));
   // A raw line of a key written above from the frontmatter is dropped, so no key is written twice. A list the write sets or
   // clears, other than a stand-in, drops its raw lines too, so a cleared field does not come back.
@@ -672,6 +725,8 @@ export function readLog(root: WikiRoot): string | null {
 export interface WikiWriteMeta {
   op: string;
   requestId?: string;
+  /** Event time of the write: the version it replaces is superseded at this time. Left out, the time of the write. */
+  at?: string;
 }
 
 /**
@@ -720,7 +775,7 @@ function recordRevisionUnsafe(wikiDir: string, page: WikiPage, filePath: string,
   appendSnapshotUnsafe(wikiDir, page.filename, {
     revision,
     recordedAt,
-    supersededAt: now,
+    supersededAt: meta.at ?? now,
     op: meta.op,
     requestId: meta.requestId,
     bytes,
@@ -761,9 +816,18 @@ export function isActivePage(page: WikiPage): boolean {
   return hasActiveLifecycle(page);
 }
 
-/** False for a superseded or withdrawn page, whatever the history switch says. */
+/**
+ * True for a page whose lifecycle value this version does not know: the value is kept as a raw `lifecycle:` line. A page with
+ * no lifecycle line at all is not one of them.
+ */
+export function hasUnknownLifecycle(page: WikiPage): boolean {
+  return page.frontmatter.lifecycle === undefined && rawLinesOf(page.frontmatter.extra ?? [], 'lifecycle').length > 0;
+}
+
+/** False for a superseded or withdrawn page and for a page whose lifecycle value is unknown, whatever the history switch says. */
 export function hasActiveLifecycle(page: WikiPage): boolean {
-  return page.frontmatter.lifecycle === undefined || page.frontmatter.lifecycle === 'active';
+  if (page.frontmatter.lifecycle !== undefined) return page.frontmatter.lifecycle === 'active';
+  return !hasUnknownLifecycle(page);
 }
 
 /** The index.md text for these pages, grouped by category. */
@@ -790,7 +854,8 @@ export function renderIndex(pages: WikiPage[], generatedAt: string): string {
     for (const page of byCategory.get(cat)!) {
       const summary = page.content.split('\n').find(l => l.trim().length > 0)?.trim() || '';
       const truncated = summary.length > 80 ? summary.slice(0, 77) + '...' : summary;
-      lines.push(`- [${page.frontmatter.title}](${page.filename}) — ${truncated}`);
+      const note = hasUnknownLifecycle(page) ? ' (lifecycle this version does not know)' : '';
+      lines.push(`- [${page.frontmatter.title}](${page.filename}) — ${truncated}${note}`);
     }
     lines.push('');
   }

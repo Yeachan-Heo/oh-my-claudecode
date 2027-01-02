@@ -20,8 +20,10 @@ import { openRegularFile, readRegularFile } from '../../scripts/lib/regular-file
 import { getClaudeConfigDir } from '../utils/config-dir.js';
 import { encodeProjectPath } from '../utils/encode-project-path.js';
 import { memorySwitch } from '../../scripts/lib/memory-switch.cjs';
+import { isHomeOrFilesystemRoot } from '../../scripts/lib/memory-project.mjs';
 import { memoryStateRoot } from './memory-location.js';
 import type { WorkspaceCopy } from './workspace-copies.js';
+import { trustedDirectory } from './trusted-directory.js';
 
 /**
  * Workspace marker filename. A directory containing this file is treated as
@@ -137,7 +139,7 @@ export interface WorkspaceMarkerConfig {
  */
 export function findWorkspaceRoot(startDir?: string, env: NodeJS.ProcessEnv = process.env): string | null {
   if (env.OMC_DISABLE_MULTIREPO === '1') return null;
-  const effectiveStart = startDir || process.cwd();
+  const effectiveStart = startDir || trustedDirectory();
   let current: string;
   try {
     current = resolve(effectiveStart);
@@ -397,7 +399,7 @@ function resolveNonGitFallbackRoot(): string {
  */
 export function resolveNonGitStateAnchor(startDir?: string, env: NodeJS.ProcessEnv = process.env): string {
   try {
-    const current = resolve(startDir || process.cwd());
+    const current = resolve(startDir || trustedDirectory());
     const workspaceRoot = findWorkspaceRoot(current, env);
     if (workspaceRoot && !isSensitiveStateLocation(workspaceRoot)) return workspaceRoot;
     if (isSensitiveStateLocation(current)) return resolveNonGitFallbackRoot();
@@ -995,7 +997,7 @@ function cacheGitTopLevel(key: string, root: string, cwd: string): void {
  * Security-sensitive containment decisions must call probeGitTopLevel() instead.
  */
 export function getGitTopLevel(cwd?: string): string | null {
-  const effectiveCwd = cwd || process.cwd();
+  const effectiveCwd = cwd || trustedDirectory();
   const cwdReal = canonicalizeExistingPath(effectiveCwd);
   const key = cwdReal ?? resolve(effectiveCwd);
   const cached = gitTopLevelCacheMap.get(key);
@@ -1040,7 +1042,7 @@ function formatGitProbeFailedMessage(workingDirectory: string): string {
  * probeGitTopLevel() for confinement.
  */
 export function getWorktreeRoot(cwd?: string): string | null {
-  const effectiveCwd = cwd || process.cwd();
+  const effectiveCwd = cwd || trustedDirectory();
 
   // Return cached value if present (LRU: move to end on access)
   if (worktreeCacheMap.has(effectiveCwd)) {
@@ -1081,7 +1083,7 @@ export function getWorktreeRoot(cwd?: string): string | null {
 /**
  * The directory that anchors project state for `directory`: its git worktree root, or the literal git toplevel under
  * OMC_STATE_DIR (as resolveToWorktreeRoot picks it). A directory outside git is returned unchanged. Unlike
- * resolveToWorktreeRoot it neither logs nor falls back to the process cwd.
+ * resolveToWorktreeRoot it neither logs nor falls back to the trusted directory.
  */
 export function resolveSessionStateAnchor(directory: string, env: NodeJS.ProcessEnv = process.env): string {
   return (env.OMC_STATE_DIR ? getGitTopLevel(directory) : getWorktreeRoot(directory)) ?? directory;
@@ -1128,7 +1130,7 @@ function discoverCentralizedDirFromSettings(): string | null {
   // Project-local settings override the user one — check both.
   // Best-effort: try cwd-adjacent .claude/settings.json even if worktreeRoot varies.
   try {
-    const cw = process.cwd();
+    const cw = trustedDirectory();
     candidates.push(join(cw, '.claude', 'settings.json'));
     candidates.push(join(cw, '.claude', 'settings.local.json'));
   } catch { /* ignore */ }
@@ -1269,7 +1271,7 @@ export function getProjectIdentifier(worktreeRoot?: string, env: NodeJS.ProcessE
   // getGitTopLevel() (literal toplevel, no climb) so a process launched inside a
   // submodule still resolves the submodule's own identity, and findWorkspaceRoot
   // below sees the unclimbed root so an inner `.omc-workspace` marker is honored.
-  const root = worktreeRoot || getGitTopLevel() || process.cwd();
+  const root = worktreeRoot || getGitTopLevel() || trustedDirectory();
   const operationScope = projectIdentifierOperationScope.getStore();
   const operationScopeKey = operationScope ? canonicalizeExistingPath(root) ?? resolve(root) : null;
   if (operationScope && operationScopeKey) {
@@ -1388,7 +1390,7 @@ export function getOmcRoot(
     // (getGitTopLevel) for the no-arg fallback so a submodule launched without
     // an explicit worktreeRoot keeps its own centralized id rather than merging
     // into the parent project's (preserves submodule identity).
-    const root = worktreeRoot || getGitTopLevel() || process.cwd();
+    const root = worktreeRoot || getGitTopLevel() || trustedDirectory();
     const workspaceRoot = findWorkspaceRoot(root, env);
     const gitTopLevel = getGitTopLevel(root);
     const projectId = !gitTopLevel && !workspaceRoot ? 'non-git' : getProjectIdentifier(root, env);
@@ -1570,7 +1572,7 @@ export function ensureOmcDir(relativePath: string, worktreeRoot?: string): strin
  * non-git state anchor do not read each other's notes.
  */
 export function getWorktreeProjectMemoryPath(worktreeRoot?: string): string {
-  if (memorySwitch('memory', process.env)) return join(memoryStateRoot(worktreeRoot ?? process.cwd()), 'project-memory.json');
+  if (memorySwitch('memory', process.env)) return join(memoryStateRoot(worktreeRoot ?? trustedDirectory()), 'project-memory.json');
   if (worktreeRoot && !getGitTopLevel(worktreeRoot) && !findWorkspaceRoot(worktreeRoot)) return folderProjectMemoryPath(worktreeRoot);
   return join(getOmcRoot(worktreeRoot), 'project-memory.json');
 }
@@ -1942,7 +1944,8 @@ export function ensureSessionStateDir(sessionId: string, worktreeRoot?: string):
  * Resolve a directory path to its git worktree root.
  *
  * Walks up from `directory` using `git rev-parse --show-toplevel`.
- * Falls back to `getWorktreeRoot(process.cwd())`, then `process.cwd()`.
+ * Falls back to the trusted directory of the call (`trustedDirectory()`, which is process.cwd() when no caller
+ * set one): its worktree root, then the directory itself.
  *
  * This ensures .omc/ state is always written at the worktree root,
  * even when called from a subdirectory (fixes #576).
@@ -1972,8 +1975,9 @@ export function resolveToWorktreeRoot(directory?: string): string {
       directory: resolved,
     });
   }
-  // Fallback: derive from process CWD (the MCP server / CLI entry point)
-  return resolveRoot(process.cwd()) || process.cwd();
+  // Fallback: the trusted directory of this call (the MCP server / CLI entry point when no caller set one)
+  const trusted = trustedDirectory();
+  return resolveRoot(trusted) || trusted;
 }
 
 // ============================================================================
@@ -2204,7 +2208,8 @@ function foreignRepositoryResolution(
 
 /**
  * Validate that a workingDirectory is within the trusted git top-level.
- * The trusted root is derived from process.cwd(), NOT from user input.
+ * The trusted root is derived from trustedDirectory() (process.cwd() when no
+ * caller set one), NOT from user input.
  *
  * Always returns a git top-level — never a subdirectory.
  * This prevents .omc/state/ from being created in subdirectories (#576)
@@ -2215,18 +2220,19 @@ function foreignRepositoryResolution(
  * @throws Error if workingDirectory is outside trusted root
  */
 export function validateWorkingDirectory(workingDirectory?: string): string {
-  const trustedProbe = probeGitTopLevel(process.cwd());
+  const trusted = trustedDirectory();
+  const trustedProbe = probeGitTopLevel(trusted);
   if (trustedProbe.status === 'probe_failed' || trustedProbe.status === 'git_missing') {
-    throw new Error(formatGitProbeFailedMessage(process.cwd()));
+    throw new Error(formatGitProbeFailedMessage(trusted));
   }
-  const trustedRoot = trustedProbe.status === 'ok' ? trustedProbe.root : process.cwd();
+  const trustedRoot = trustedProbe.status === 'ok' ? trustedProbe.root : trusted;
 
   if (!workingDirectory) {
     return trustedRoot;
   }
 
-  // Resolve to absolute
-  const resolved = resolve(workingDirectory);
+  // Resolve to absolute, relative to the trusted directory of this call
+  const resolved = resolve(trusted, workingDirectory);
 
   let trustedRootReal: string;
   try {
@@ -2307,7 +2313,7 @@ export function toolProjectRoot(workingDirectory?: string): string {
  * is never used in its place.
  */
 function sessionProjectRoot(workingDirectory: string): string {
-  const resolved = resolve(workingDirectory);
+  const resolved = resolve(trustedDirectory(), workingDirectory);
   if (!statSync(resolved, { throwIfNoEntry: false })?.isDirectory()) {
     throw new Error(`workingDirectory '${workingDirectory}' does not exist or is not accessible.`);
   }
@@ -2321,9 +2327,9 @@ function sessionProjectRoot(workingDirectory: string): string {
  * paths outside the trusted non-git context.
  */
 export function resolveStateWorkingDirectory(workingDirectory?: string): string {
-  const currentProbe = probeGitTopLevel(process.cwd());
+  const currentProbe = probeGitTopLevel(trustedDirectory());
   if (currentProbe.status === 'probe_failed' || currentProbe.status === 'git_missing') {
-    throw new Error(formatGitProbeFailedMessage(process.cwd()));
+    throw new Error(formatGitProbeFailedMessage(trustedDirectory()));
   }
 
   if (currentProbe.status === 'ok') {
@@ -2435,40 +2441,56 @@ export class ForeignWorkingDirectoryError extends Error {
  * than confirmed executable-not-found ENOENT or `rev-parse` 128 not-a-repo)
  * fail closed — including omitted/empty workingDirectory — and never fall
  * through to trusted-root/subdir/non-repo gitless behavior.
+ *
+ * With `allowHome` and OMC_MEMORY=1, the home directory and a filesystem root
+ * (after symlinks are expanded) resolve to themselves, even outside the trusted
+ * root and even when they are their own git repository. Other directories
+ * outside the trusted root, and other repositories, are still refused.
  */
-export function resolveWorkingDirectoryOrLinkedWorktree(workingDirectory?: string): WorkingDirectoryResolution {
+export function resolveWorkingDirectoryOrLinkedWorktree(
+  workingDirectory?: string,
+  options: { allowHome?: boolean } = {},
+): WorkingDirectoryResolution {
   const callerLabel = workingDirectory && workingDirectory.length > 0 ? workingDirectory : 'session cwd';
-  const trustedProbe = probeGitTopLevel(process.cwd());
+  const trusted = trustedDirectory();
+  const trustedProbe = probeGitTopLevel(trusted);
   if (trustedProbe.status === 'probe_failed' || trustedProbe.status === 'git_missing') {
     throw new Error(formatGitProbeFailedMessage(callerLabel));
   }
-  let trustedRoot = process.cwd();
+  let trustedRoot = trusted;
   if (trustedProbe.status === 'ok') {
     trustedRoot = trustedProbe.root;
   } else if (trustedProbe.status === 'not_a_repository') {
-    let cwdReal = process.cwd();
+    let cwdReal = trusted;
     try {
       cwdReal = realpathSync(cwdReal);
     } catch {
-      cwdReal = process.cwd();
+      cwdReal = trusted;
     }
     if (existsSync(join(cwdReal, '.git')) && !isBareRepository(cwdReal)) {
       throw new Error(formatGitProbeFailedMessage(callerLabel));
     }
-    trustedRoot = process.cwd();
+    trustedRoot = trusted;
   }
 
   if (!workingDirectory) {
     return { status: 'ok', root: trustedRoot };
   }
 
-  const resolved = resolve(workingDirectory);
+  const resolved = resolve(trusted, workingDirectory);
 
   let trustedRootReal: string;
   try {
     trustedRootReal = realpathSync(trustedRoot);
   } catch {
     trustedRootReal = trustedRoot;
+  }
+
+  // The library scope writes nothing into the home directory or a filesystem root, so they are accepted before git is
+  // asked about them. The session's own directory was already probed above.
+  if (options.allowHome && memorySwitch('memory', process.env) && isHomeOrFilesystemRoot(resolved)) {
+    const real = canonicalizeExistingPath(resolved);
+    if (real !== null) return { status: 'ok', root: real };
   }
 
   const providedProbe = probeGitTopLevel(resolved);

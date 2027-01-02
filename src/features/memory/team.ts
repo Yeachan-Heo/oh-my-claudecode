@@ -24,13 +24,13 @@ import { resolveMemoryLocation } from '../../lib/memory-location.js';
 import { sha256Hex } from '../../hooks/wiki/history.js';
 import {
   getWikiDir,
+  hasUnknownLifecycle,
   isPageFilename,
   isSameFile,
   pageFileExists,
   parseFrontmatter,
-  rawLinesOf,
   readAllPages,
-  readPageFile,
+  readPage,
   serializePage,
   titleToSlug,
   withWikiLock,
@@ -101,6 +101,11 @@ function linkRefusal(path: string): Error {
   return new Error(`team entries refused: ${path} is a link; the shared folder holds only plain files`);
 }
 
+/** The shared folder of a project root, `.omc/wiki-shared`. It is not checked for links and not created here. */
+export function teamSharedFolderOf(root: string): string {
+  return join(root, OMC_DIR, SHARED_DIR);
+}
+
 /**
  * The shared folder of a project. Refused when the `.omc` folder or the shared folder is a link. Without `create` a folder that
  * does not exist is null; with `create` it is made.
@@ -109,7 +114,7 @@ function sharedDirOf(root: string, create: true): string;
 function sharedDirOf(root: string, create: false): string | null;
 function sharedDirOf(root: string, create: boolean): string | null {
   const omc = join(root, OMC_DIR);
-  const dir = join(omc, SHARED_DIR);
+  const dir = teamSharedFolderOf(root);
   if (isLink(omc) || isLink(dir)) throw linkRefusal(dir);
   if (!existsSync(dir)) {
     if (!create) return null;
@@ -132,14 +137,6 @@ function toTeamEntry(page: WikiPage, path: string): TeamEntry {
     validFrom: fm.valid_from,
     lifecycle: fm.lifecycle ?? 'active',
   };
-}
-
-/**
- * Whether the page has a lifecycle line this version does not know. parseFrontmatter keeps such a line raw, so the page is not
- * active by its parsed value; it must not be read as active.
- */
-function hasUnknownLifecycle(page: WikiPage): boolean {
-  return rawLinesOf(page.frontmatter.extra ?? [], 'lifecycle').length > 0;
 }
 
 /**
@@ -290,13 +287,15 @@ function shareInactive(root: string, entry: EntryRecord): ShareResult {
  */
 export function shareEntry(project: string, id: string): ShareResult {
   const root = rootOf(project);
-  const entry = readEntry(root, storedIdOf(root, id));
+  const storedId = storedIdOf(root, id);
+  // Checked before the entry is read: readEntry reads a page of an unknown lifecycle as no entry at all.
+  const stored = readPage(root, storedId);
+  if (stored !== null && hasUnknownLifecycle(stored)) {
+    throw new Error(`${storedId} has a lifecycle this version does not know: only an active entry is shared`);
+  }
+  const entry = readEntry(root, storedId);
   if (entry === null) throw new Error(`no entry named ${id}`);
   if (entry.lifecycle !== 'active') return shareInactive(root, entry);
-  const stored = readPageFile(entry.path, entry.id);
-  if (stored !== null && hasUnknownLifecycle(stored)) {
-    throw new Error(`${entry.id} has a lifecycle this version does not know: only an active entry is shared`);
-  }
   const literals = storedSecretLiterals();
   const title = maskForRepository(entry.title, literals);
   const tags = entry.tags.map(tag => maskForRepository(tag, literals));

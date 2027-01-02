@@ -24,10 +24,10 @@ async function main() {
     const sessionId = typeof data.session_id === 'string' ? data.session_id : typeof data.sessionId === 'string' ? data.sessionId : '';
     const directory = data.cwd || data.directory || process.cwd();
     const omcRoot = await resolveOmcStateRoot(directory);
-    const { onStop, AUTO_COMMIT_FAILED_NOTICE } = await import('./lib/auto-checkpoint.mjs');
+    const { onStop } = await import('./lib/auto-checkpoint.mjs');
     const outcome = await onStop({ sessionId, cwd: directory, stateDir: join(omcRoot, 'state') });
     if (outcome.notice) {
-      console.log(JSON.stringify({ continue: true, suppressOutput: true, systemMessage: AUTO_COMMIT_FAILED_NOTICE }));
+      console.log(JSON.stringify({ continue: true, suppressOutput: true, systemMessage: outcome.notice }));
       return;
     }
   } catch {

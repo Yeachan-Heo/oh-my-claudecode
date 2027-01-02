@@ -9,8 +9,9 @@ import {
 
 const TODAY = '2026-12-31';
 
+/** A query without the memory switch, so a test of the new rules passes `{ memory: true }` in its patch. */
 function query(text: string, patch: Partial<MemoryRankQuery> = {}): MemoryRankQuery {
-  return { text, project: 'port-booking', today: TODAY, ...patch };
+  return { text, project: 'port-booking', today: TODAY, memory: false, ...patch };
 }
 
 function entry(patch: Partial<MemoryRankCandidate> & Pick<MemoryRankCandidate, 'id'>): MemoryRankCandidate {
@@ -509,6 +510,30 @@ describe('rankMemory admits by title words', () => {
     expect(rankMemory(query('rezerwacje xyzabc qwerty'), [entry({ id: 'e', title: 'Rezerwacja terminu' })])).toEqual([]);
   });
 
+  it('does not count the question words of a title against an entry, with the memory switch', () => {
+    const hits = rankMemory(query('Jakie są ceny?', { memory: true }), [entry({ id: 'e', title: 'Jak liczymy ceny?' })]);
+    expect(hits.map(hit => hit.candidate.id)).toEqual(['e']);
+  });
+
+  it('counts the question words of a title as before, without the memory switch', () => {
+    expect(rankMemory(query('Jakie są ceny?'), [entry({ id: 'e', title: 'Jak liczymy ceny?' })])).toEqual([]);
+  });
+
+  it('does not count the question words of an English title against an entry, with the memory switch', () => {
+    const hits = rankMemory(query('cancellations refund fee', { memory: true }), [entry({ id: 'e', title: 'How do we price cancellations?' })]);
+    expect(hits.map(hit => hit.candidate.id)).toEqual(['e']);
+  });
+
+  it('keeps a query word of a title that is also a question word, and a title acronym', () => {
+    const berth = rankMemory(
+      query('cancellation fee for a yacht arriving late tomorrow morning', { memory: true }),
+      [entry({ id: 'e', title: 'Cancellation fee for berth bookings' })],
+    );
+    expect(berth.map(hit => hit.candidate.id)).toEqual(['e']);
+    const acronym = rankMemory(query('NA rollout quota', { memory: true }), [entry({ id: 'e', title: 'NA region' })]);
+    expect(acronym.map(hit => hit.candidate.id)).toEqual(['e']);
+  });
+
   it('finds a note without a title through its body, not as a title', () => {
     const note = entry({ id: 'n', title: '', body: 'Deploy' });
     expect(rankMemory(query('deploy na produkcji'), [note])).toEqual([]);
@@ -590,6 +615,83 @@ describe('rankMemory finds a CJK word that an entry holds whole', () => {
     ['a common Korean verb ending', '변경을 합니다', '환경을 합니다'],
   ])('does not admit an entry by %s', (_label, text, body) => {
     expect(rankMemory(query(text), [entry({ id: 'e', title: 'Notes', body })])).toEqual([]);
+  });
+});
+
+describe('rankMemory reads a Japanese question that opens with hiragana and a Korean one with a polite ending', () => {
+  it.each([
+    ['a long hiragana opening', 'ほんとうにたかくてこまる会費を支給できますか', 'ほんとうにたかいのか'],
+    ['another hiragana opening', 'どうしてそんなにたかくて会費を支給できますか', 'どうしてそんなにたかいのか'],
+  ])('admits the entry of a Japanese question with %s, not an entry with the same opening', (_label, text, opening) => {
+    const foreign = entry({ id: 'foreign', title: 'Notes', body: opening });
+    const hits = rankMemory(query(text, { memory: true }), [entry({ id: 'right', title: '会費の支払い' }), foreign]);
+    expect(hits.map(hit => hit.candidate.id)).toEqual(['right']);
+  });
+
+  it('admits the entry of a Korean question whose verb ends in a polite form, not an entry with the same ending', () => {
+    const right = entry({ id: 'right', title: 'Notes', body: '결제 변경 안내 문서' });
+    const foreign = entry({ id: 'foreign', title: 'Notes', body: '서류 확인합니다' });
+    expect(rankMemory(query('결제 변경합니다', { memory: true }), [right, foreign]).map(hit => hit.candidate.id)).toEqual(['right']);
+  });
+
+  it('admits the entry of a Korean question whose last verb ends in a polite form, not an entry with the same ending', () => {
+    const right = entry({ id: 'right', title: 'Notes', body: '환불 절차 확인 문서' });
+    const foreign = entry({ id: 'foreign', title: 'Notes', body: '서류 확인합니다' });
+    expect(rankMemory(query('환불 절차 확인합니다', { memory: true }), [right, foreign]).map(hit => hit.candidate.id)).toEqual(['right']);
+  });
+});
+
+describe('rankMemory admits an entry whose CJK title the query holds whole', () => {
+  it.each([
+    ['お金', 'お金'],
+    ['おいしい料理', 'おいしい料理'],
+    ['おいしい料理', 'おいしい料理の作り方を教えてください'],
+    ['감사합니다', '감사합니다 문구는 어디에 넣나요'],
+  ])('admits the title %s for the question %s, with the memory switch', (title, text) => {
+    const hits = rankMemory(query(text, { memory: true }), [entry({ id: 'e', title, body: 'Zupełnie inny temat' })]);
+    expect(hits.map(hit => hit.candidate.id)).toEqual(['e']);
+  });
+
+  it('admits a Korean title held whole that is too common to admit by its words', () => {
+    // 감사 is in all four weighing entries, so its weight (about 1.14) stays under HEAD_WORD_MIN_WEIGHT: only the whole title admits.
+    const others = [1, 2, 3].map(index => entry({ id: `o-${index}`, title: 'Notes', body: '감사' }));
+    const hits = rankMemory(query('감사 문구는 어디에 넣나요', { memory: true }), [...others, entry({ id: 'e', title: '감사' })]);
+    expect(hits.map(hit => hit.candidate.id)).toEqual(['e']);
+  });
+
+  it.each(['お金', 'おいしい料理'])('admits the title %s as before, without the memory switch', title => {
+    expect(rankMemory(query(title), [entry({ id: 'e', title, body: 'Zupełnie inny temat' })]).map(hit => hit.candidate.id)).toEqual(['e']);
+  });
+});
+
+describe('rankMemory keeps the hits of the question as written when the memory switch drops a kana or an ending', () => {
+  it('keeps a Japanese title that a question opening with hiragana holds', () => {
+    const candidates = [entry({ id: 'e', title: 'ごみ出し' }), entry({ id: 'foreign', title: 'Notes', body: '予定を確認する' })];
+    expect(rankMemory(query('ごみはいつ出せますか'), candidates).map(hit => hit.candidate.id)).toEqual(['e']);
+    expect(rankMemory(query('ごみはいつ出せますか', { memory: true }), candidates).map(hit => hit.candidate.id)).toEqual(['e']);
+  });
+
+  it('keeps a Korean title that a question with a polite ending holds, and leaves out an entry with the same ending', () => {
+    const candidates = [entry({ id: 'ko', title: '감사합니다' }), entry({ id: 'foreign', title: 'Notes', body: '서류 확인합니다' })];
+    expect(rankMemory(query('감사합니다 문구는 어디에 넣나요', { memory: true }), candidates).map(hit => hit.candidate.id)).toEqual(['ko']);
+  });
+});
+
+describe('rankMemory does not take a note for its category, which is its title', () => {
+  it('admits a wiki page with a CJK title that the question holds whole, but not notes with the same category', () => {
+    const notes = [1, 2, 3].map(index => entry({ id: `note-${index}`, kind: 'note', title: '部署', tags: ['部署'], body: 'Note text' }));
+    const page = entry({ id: 'page', title: '部署' });
+    const hits = rankMemory(query('部署異動の手続き', { memory: true }), [...notes, page]);
+    expect(hits.map(hit => hit.candidate.id)).toEqual(['page']);
+  });
+});
+
+describe('rankMemory keeps the hits of the question as written apart by candidate', () => {
+  it('does not admit a Claude Code note that has the id of a wiki page the question as written holds', () => {
+    const page = entry({ id: 'x.md', title: '감사합니다' });
+    const note = entry({ id: 'x.md', kind: 'claude', title: 'Notes', body: '서류' });
+    const hits = rankMemory(query('감사합니다', { memory: true }), [page, note]);
+    expect(hits.map(hit => hit.candidate.kind)).toEqual(['wiki']);
   });
 });
 
