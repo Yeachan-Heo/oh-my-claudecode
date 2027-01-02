@@ -5,6 +5,9 @@
  * killed. During a call the session is asked every STATUS_POLL_MS: a blocked session marks the bridge, so the next turn
  * says why it cannot answer; any other state the session reports removes that mark. A failed check leaves it as it is.
  * The voice-ready mark is removed before each start and after each exit, so a start waits for the process it started.
+ *
+ * Beside the loop, PermissionDesk answers the phone session's permission requests. During a call it puts an
+ * irreversible action to the owner through the bridge; every other case is refused (see PermissionDesk).
  */
 import { spawn, type ChildProcess } from 'node:child_process';
 import { mkdirSync, rmSync } from 'node:fs';
@@ -22,11 +25,29 @@ import {
   voiceReadyPath,
   voiceVersionDir,
 } from './process.js';
-import { readSecrets } from './secrets.js';
+import {
+  bridgeExchange,
+  coordinatorPermissions,
+  phoneSessionKey,
+  questionOf,
+  type PermissionAnswer,
+  type PermissionExchange,
+  type PermissionPort,
+  type PermissionQuestion,
+  type PermissionRequest,
+} from './permissions.js';
+import { readSecrets, secretsForModel } from './secrets.js';
 import type { SessionDriver } from './session-driver.js';
 
 export const RESTART_DELAY_MS = 5_000;
 export const STATUS_POLL_MS = 10_000;
+/**
+ * How long the owner has to answer, counted from the moment the question is written. It is consent.py's 30 s. Reading
+ * the question comes out of it, so a refusal can come sooner than 30 s after the question was read, never later.
+ */
+export const PERMISSION_WAIT_MS = 30_000;
+/** How often the permission desk looks at the coordinator's requests and at the answer file. */
+export const PERMISSION_POLL_MS = 1_000;
 
 export type SessionStatus = 'waiting' | 'working' | 'blocked' | 'absent';
 
@@ -106,6 +127,134 @@ async function pollStatus(options: SupervisorOptions, ended: AbortSignal): Promi
   }
 }
 
+const NOT_ASKED_MESSAGE = 'The phone session asks the owner by phone only about irreversible actions, so this action was refused.';
+const REFUSED_MESSAGE = 'The owner did not allow this action by phone, so it was not done.';
+
+export interface PermissionDeskOptions {
+  /** The coordinator's requests of the phone session. */
+  port: PermissionPort;
+  /** The question and answer files in the bridge folder. */
+  exchange: PermissionExchange;
+  /** Whether a call is in progress. A question is asked only during a call. */
+  inCall(): boolean;
+  /** A monotonic clock in milliseconds. */
+  now(): number;
+  /** How long the owner has to answer, from the moment the question is written. */
+  waitMs: number;
+}
+
+interface OpenQuestion {
+  question: PermissionQuestion;
+  askedAt: number;
+}
+
+/**
+ * Decides the permission requests of the phone session, one question at a time.
+ *
+ * - An ordinary tool is refused without a question.
+ * - A request that arrives outside a call is refused at once.
+ * - During a call an irreversible action is put to the owner. The answer decides that one request: a request repeated
+ *   later is a new request and is asked again.
+ * - Refused without an answer: no answer within waitMs, the call ends, the question is cut off, the answer cannot be
+ *   read, or the answer names another request. close() refuses an open question.
+ *
+ * tick() never throws: a failed read of the coordinator leaves the requests for the next tick.
+ */
+export class PermissionDesk {
+  private readonly options: PermissionDeskOptions;
+  private open: OpenQuestion | null = null;
+  private readonly decided = new Set<string>();
+
+  constructor(options: PermissionDeskOptions) {
+    this.options = options;
+  }
+
+  /** One step: follows the open question, or takes the next request. */
+  tick(): void {
+    if (this.open !== null) this.follow(this.open);
+    else this.takeNext();
+  }
+
+  /** The voice process ended: an open question is refused. */
+  close(): void {
+    if (this.open !== null) this.settle(this.open, false);
+  }
+
+  private follow(open: OpenQuestion): void {
+    if (!this.options.inCall()) return this.settle(open, false);
+    let answer: PermissionAnswer | null;
+    try {
+      answer = this.options.exchange.answer();
+    } catch {
+      return this.settle(open, false);
+    }
+    if (answer !== null) {
+      return this.settle(open, answer.id === open.question.id && answer.allowed);
+    }
+    if (!this.options.exchange.questionOpen()) return this.settle(open, false);
+    if (this.options.now() - open.askedAt >= this.options.waitMs) return this.settle(open, false);
+  }
+
+  private takeNext(): void {
+    let requests: PermissionRequest[];
+    try {
+      requests = this.options.port.list();
+    } catch {
+      return;
+    }
+    for (const request of requests) {
+      if (this.decided.has(request.requestId)) continue;
+      const question = questionOf(request);
+      if (question === null) {
+        this.decideAtOnce(request.requestId, NOT_ASKED_MESSAGE);
+        continue;
+      }
+      if (!this.options.inCall()) {
+        this.decideAtOnce(request.requestId, REFUSED_MESSAGE);
+        continue;
+      }
+      try {
+        this.options.exchange.ask(question);
+      } catch {
+        this.decideAtOnce(request.requestId, REFUSED_MESSAGE);
+        continue;
+      }
+      this.open = { question, askedAt: this.options.now() };
+      return;
+    }
+  }
+
+  private settle(open: OpenQuestion, allowed: boolean): void {
+    this.open = null;
+    this.decided.add(open.question.id);
+    this.options.exchange.clear();
+    this.decideSafely(open.question.id, allowed);
+  }
+
+  private decideAtOnce(requestId: string, message: string): void {
+    this.decided.add(requestId);
+    this.decideSafely(requestId, false, message);
+  }
+
+  /** A decision the coordinator refuses (the request already expired or was decided) changes nothing here. */
+  private decideSafely(requestId: string, allowed: boolean, message = REFUSED_MESSAGE): void {
+    try {
+      this.options.port.decide(requestId, allowed, message);
+    } catch {
+      // The gate has its own answer for this request; the desk has none left to give.
+    }
+  }
+}
+
+/** Runs the desk every PERMISSION_POLL_MS until `done` aborts, then closes it. */
+export async function runPermissionDesk(desk: PermissionDesk, done: AbortSignal, pollMs: number = PERMISSION_POLL_MS): Promise<void> {
+  while (!done.aborted) {
+    await sleep(pollMs, undefined, { signal: done }).catch(() => undefined);
+    if (!done.aborted) desk.tick();
+  }
+  desk.close();
+}
+
 function markBlocked(bridgeDir: string): void {
   mkdirSync(bridgeDir, { recursive: true, mode: 0o700 });
   atomicWriteFileSync(join(bridgeDir, 'blocked'), 'blocked\n');
@@ -117,34 +266,46 @@ function clearBlocked(bridgeDir: string): void {
 
 /**
  * Entry of the detached supervisor: reads the settings and keys from their files, then supervises the voice process
- * until SIGTERM. The keys go into the environment of the voice process only.
+ * until SIGTERM, with the permission desk beside it. The keys go into the environment of the voice process only.
  */
 export async function runVoiceSupervisor(options: { driver: SessionDriver }): Promise<void> {
   const { driver } = options;
   const paths = phonePaths();
   const config = readPhoneConfig();
   const dir = voiceVersionDir();
-  const env = voiceEnvironment(config, readSecrets(), paths, process.env);
+  const env = voiceEnvironment(config, secretsForModel(config.model, readSecrets()), paths, process.env);
   const context = callDriverContext(config);
   const stop = new AbortController();
   // Every SIGTERM asks for the stop; abort() does nothing once asked, so a repeated signal changes nothing.
   process.on('SIGTERM', () => stop.abort());
-  await superviseVoice(
-    {
-      spawnVoice: () => spawn(venvPythonOf(dir), ['agent.py', 'start'], {
-        cwd: dir,
-        env,
-        stdio: ['ignore', 'inherit', 'inherit'],
-      }),
-      callActive,
-      statusOf: async () => driver.status(context),
-      markBlocked: () => markBlocked(paths.bridgeDir),
-      clearBlocked: () => clearBlocked(paths.bridgeDir),
-      clearReady: () => rmSync(voiceReadyPath(), { force: true }),
-      restartDelayMs: RESTART_DELAY_MS,
-      statusPollMs: STATUS_POLL_MS,
-      stopWaitMs: STOP_WAIT_MS,
-    },
-    stop.signal,
-  );
+  const desk = new PermissionDesk({
+    port: coordinatorPermissions(phoneSessionKey()),
+    exchange: bridgeExchange(paths.bridgeDir),
+    inCall: callActive,
+    now: () => performance.now(),
+    waitMs: PERMISSION_WAIT_MS,
+  });
+  // The desk runs while the voice process is supervised, so a call that is finishing keeps its permission questions.
+  const supervisionDone = new AbortController();
+  await Promise.all([
+    superviseVoice(
+      {
+        spawnVoice: () => spawn(venvPythonOf(dir), ['agent.py', 'start'], {
+          cwd: dir,
+          env,
+          stdio: ['ignore', 'inherit', 'inherit'],
+        }),
+        callActive,
+        statusOf: async () => driver.status(context),
+        markBlocked: () => markBlocked(paths.bridgeDir),
+        clearBlocked: () => clearBlocked(paths.bridgeDir),
+        clearReady: () => rmSync(voiceReadyPath(), { force: true }),
+        restartDelayMs: RESTART_DELAY_MS,
+        statusPollMs: STATUS_POLL_MS,
+        stopWaitMs: STOP_WAIT_MS,
+      },
+      stop.signal,
+    ).finally(() => supervisionDone.abort()),
+    runPermissionDesk(desk, supervisionDone.signal),
+  ]);
 }

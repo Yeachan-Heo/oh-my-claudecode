@@ -11,6 +11,9 @@ Both sides share the directory named by OMC_PHONE_BRIDGE_DIR:
 A turn is the file `turn-<n>`. The session takes it once (`taken-<n>`) and its text is emptied, so no later
 `wait` repeats it. Nothing stays on disk after the call: _clean() removes what the call left behind.
 
+A permission question (`permission-question`, written by the supervisor) silences the phone side until its answer
+(`permission-answer`, written by write_permission_answer) is there.
+
 Only the standard library and the phone's own lang and config modules are imported, so a session command starts fast.
 """
 
@@ -56,8 +59,13 @@ NOT_DONE_HANGUP = "Not done: you can hang up only in the answer to the last turn
 CALL_OVER = "Not said: the call has ended. Say it in the next one."
 SPOKE_AGAIN = "Not said, because he spoke again."
 
+# A permission question the supervisor writes for the voice process, and the answer write_permission_answer() gives.
+# While the question has no answer the phone side says nothing (_speak_turn waits).
+PERMISSION_QUESTION = "permission-question"
+PERMISSION_ANSWER = "permission-answer"
+
 # Files a call leaves behind; they are removed when a call starts and when it ends.
-_REMOVED_AT_CLEAN = ("later-", "blocked", "agent-waiting")
+_REMOVED_AT_CLEAN = ("later-", "blocked", "agent-waiting", "permission-")
 
 
 def _dir() -> Path:
@@ -124,6 +132,29 @@ def _session_working(first: int) -> bool:
     """The session took an earlier turn of this call and has not given its answer: it is busy, not gone."""
     taken = [n for n in _numbers("taken") if n > first]
     return bool(taken) and not (_dir() / f"given-{taken[-1]}").exists()
+
+
+def permission_question() -> dict | None:
+    """The open permission question as the supervisor wrote it: {"id", "kind", "description"}. None when none is open."""
+    try:
+        return json.loads((_dir() / PERMISSION_QUESTION).read_text(encoding="utf-8"))
+    except FileNotFoundError:
+        return None
+
+
+def permission_waiting() -> bool:
+    """A question is open and has no answer yet. The phone side stays silent until then."""
+    directory = _dir()
+    return (directory / PERMISSION_QUESTION).exists() and not (directory / PERMISSION_ANSWER).exists()
+
+
+def write_permission_answer(request_id: str, allowed: bool, reason: str) -> bool:
+    """Gives the decision for the open question `request_id`, in one step. False, and nothing written, when that question is not open or already answered."""
+    question = permission_question()
+    if question is None or question.get("id") != request_id or (_dir() / PERMISSION_ANSWER).exists():
+        return False
+    _write(PERMISSION_ANSWER, json.dumps({"id": request_id, "allowed": bool(allowed), "reason": reason}))
+    return True
 
 
 def _language() -> lang.Language:
@@ -194,6 +225,10 @@ def _speak_turn(number: int, first: int, lines: queue.Queue[str | None], texts: 
     spoken = 0
     announced = False
     while True:
+        if permission_waiting():
+            # A permission question is open: the phone side says nothing until it is answered. The clocks above keep running.
+            time.sleep(STEP_S)
+            continue
         now = time.monotonic()
         part = directory / f"part-{number}-{spoken + 1}"
         answer = directory / f"answer-{number}"

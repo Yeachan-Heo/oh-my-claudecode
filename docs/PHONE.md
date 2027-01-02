@@ -34,7 +34,7 @@ Setup asks for what it cannot find. A value from the environment is used without
 | Question | Environment variable that answers it |
 |---|---|
 | Twilio Account SID (starts with `AC`) | none |
-| Twilio Auth Token (typed hidden) | `OMC_TWILIO_AUTH_TOKEN` |
+| Twilio Auth Token (typed hidden, unless set in the environment or already in secrets.env) | `OMC_TWILIO_AUTH_TOKEN` |
 | LiveKit server address (`wss://...`) | `LIVEKIT_URL` |
 | LiveKit API key and secret (typed hidden) | `LIVEKIT_API_KEY`, `LIVEKIT_API_SECRET` |
 | OpenAI API key (typed hidden) | `OPENAI_API_KEY` |
@@ -167,21 +167,124 @@ Other refusals exit with code 1 and print the reason:
 
 | Code | Meaning |
 |---|---|
-| 0 | Done. |
-| 3 | The session cannot answer. The reason is printed. |
-| 1 | Any other refusal or failure. |
+| 0 | Done. For `omc phone prompt`, every state of the reply exits 0; the state is in its JSON line. |
+| 3 | Refused. The reason and the next step are printed. For `call` and `start` the session cannot answer. For `try`, `prompt`, `missed-call on`, `livekit install`, `livekit start` and `call-note on`, any refusal, including the switch being off. |
+| 1 | Any other refusal or failure. For `setup`, `start`, `call` and `supervise`, this includes the switch being off. |
 
 ## Commands
 
 | Command | What it does |
 |---|---|
-| `omc phone setup` | Installs the phone and asks for the settings. Needs `OMC_PHONE=1`. |
-| `omc phone start` | Starts the voice process, waits up to 30 seconds until it is registered with LiveKit, and checks the session. Needs `OMC_PHONE=1`. |
-| `omc phone stop` | Stops the voice process. A call in progress ends first. |
-| `omc phone status` | Shows the switch, whether the phone is installed, the voice process, the call and the session. Shows no numbers and no keys. |
-| `omc phone status --latency` | Also shows the silence before the answers, from the saved turns. |
-| `omc phone call` | Calls your own number. Needs `OMC_PHONE=1`. An agent runs it only when you asked for a call in this conversation. |
-| `omc phone remove` | Ends the call and the session, deletes the trunks and the files. |
+Commands that start something, call, or set up a change need `OMC_PHONE=1`. The commands that stop, undo, inspect or remove
+work without it, so a phone that is switched off can still be stopped, inspected, undone and removed.
+
+| Command | What it does | Needs `OMC_PHONE=1` |
+|---|---|---|
+| `omc phone setup` | Installs the phone and asks for the settings. | yes |
+| `omc phone start` | Starts the voice process, waits up to 30 seconds until it is registered with LiveKit, and checks the session. | yes |
+| `omc phone stop` | Stops the voice process. A call in progress ends first. | no |
+| `omc phone status` | Shows the switch, the installation, the voice process, the call, the session, the missed call, the call notes and LiveKit. Shows no numbers and no keys. | no |
+| `omc phone status --latency` | Also shows the silence before the answers, from the saved turns. | no |
+| `omc phone call` | Calls your own number. An agent runs it only when you asked for a call in this conversation. | yes |
+| `omc phone prompt` | Sends one prompt to a session and prints its answer as one JSON line. See [Prompts to a session](#prompts-to-a-session). | yes |
+| `omc phone try [--questions FILE]` | Runs a trial call that dials no number. See [Trial call](#trial-call). | yes |
+| `omc phone missed-call on <address>` | Answers a call from your own number with a busy signal, then calls you back. See [Missed call](#missed-call). | yes |
+| `omc phone missed-call off` | Gives the Twilio number its saved settings back and stops the receiver. | no |
+| `omc phone livekit install` | Writes the files of your own LiveKit and prints the firewall rules for Twilio. Starts nothing. See [Your own LiveKit](#your-own-livekit). | yes |
+| `omc phone livekit start` | Starts your own LiveKit. | yes |
+| `omc phone livekit stop` | Stops your own LiveKit. Its files stay. | no |
+| `omc phone livekit remove` | Removes the containers of your own LiveKit and its files. | no |
+| `omc phone call-note on` | Writes a note after each call. See [Call notes](#call-notes). | yes |
+| `omc phone call-note off` | Stops writing notes. The notes that exist stay. | no |
+| `omc phone remove` | Ends the call and the session, turns the missed call off, deletes the trunks, removes your own LiveKit and deletes the files. | no |
+
+## Trial call
+
+`omc phone try` runs a trial: a session answers in a LiveKit room, as it does in a call, but no phone number is dialed and
+no phone network is involved.
+
+- **Default:** seven fixed questions from the language pack. `--questions FILE` asks the questions of that text file instead,
+  one per line.
+- **Sends:** your speech goes to the LiveKit room and to OpenAI for recognition, and the answers go to Fish Audio to be spoken.
+  These are the same services as in a call, with the same keys.
+- **Needs:** `OMC_PHONE=1`, an installed phone with its keys and LiveKit address (see setup), external models enabled in OMC,
+  a session folder that Claude Code trusts (see the first setup), and no call in progress. During a trial the session refuses
+  `Edit`, `Write` and `NotebookEdit`.
+- **Prints:** the number of turns, how many were not answered, and the silence median, 90th percentile and maximum.
+- **Undo:** nothing to undo. A trial keeps no number and dials nothing. Its session folder `session-try` and its inbox
+  `run/try-bridge` are in the phone folder, and `omc phone remove` deletes them.
+
+## Missed call
+
+`omc phone missed-call on <address>` answers a call from your own number at your Twilio number with a busy signal. Ten
+seconds later the phone calls you back. Any other caller, and a hidden number, gets the busy signal and nothing else.
+
+- **Default:** off.
+- **`<address>`:** the public `https://` address at which Twilio reaches the receiver on this computer. You forward that
+  address to the receiver's port on `127.0.0.1` (`phone.missedCallPort`, 8093 by default); OMC does not do it for you.
+- **Sends:** to the Twilio REST API: it reads your number and sets its voice address to `<address>/voice/twilio`. It also
+  sends one signed test request to `<address>` from Twilio's test number, which places no call, to check the address.
+  After that, Twilio sends each call to your number to that address.
+- **Needs:** `OMC_PHONE=1`, a set up phone (account, number and your own number), the Twilio Auth Token in
+  `OMC_TWILIO_AUTH_TOKEN` (the environment or the OMC secrets helper; OMC does not store it), and a number that no Twilio
+  application answers. A refusal changes nothing in the number.
+- **Limit:** ten callbacks an hour. The count is kept in `run/missed-call-count.json`, so a restart does not reset it.
+- **Undo:** `omc phone missed-call off`. The number gets the voice settings it had before, and the receiver stops. The copy of
+  those settings is in `run/`. If there is no copy, the number is not changed, and the command says so. `omc phone remove` does the same when the missed call is on.
+- **Status:** `omc phone status` shows `Missed call` and `Missed-call receiver`.
+- **Log:** the receiver logs the reason of a refusal only. Your number is written as `[owner number]`.
+
+## Your own LiveKit
+
+By default the phone uses LiveKit Cloud, as setup asks. The `livekit` commands in the table above run LiveKit on this computer
+instead: its server, its SIP service and Redis, as three Docker containers named `omc-phone-livekit`, `omc-phone-sip` and
+`omc-phone-redis`.
+
+- **Default:** not installed.
+- **`install`:** needs Linux, Docker and the Docker Compose plugin. It writes the files to `livekit/` in the phone folder: the
+  Compose file, the configuration of the server and of SIP, the Redis configuration (mode 0600) and the Redis data folder
+  (mode 0700). It makes a LiveKit API key and secret and keeps them in `secrets.env`; a second install keeps them. Then it
+  pulls the images. It checks ports 5060 (TCP and UDP), 6379 and 7880 first, and a busy port stops the install before any file
+  is written. It starts nothing.
+- **Firewall:** `install` prints the firewall rules that let Twilio's SIP addresses reach port 5060. It applies none of them. Check
+  the list against Twilio's own documentation before you apply it.
+- **Sends:** nothing outside this computer, except that Docker pulls the images from its registry.
+- **`start`:** starts the three containers. It refuses when LiveKit is not installed or a port is busy.
+- **`stop`:** stops the containers and keeps the files, so `start` brings them back.
+- **`remove`:** removes the containers, their volumes and the `livekit/` folder. The keys in `secrets.env` stay until
+  `omc phone remove`.
+- **Not checked:** the commands do not change `calls.json`, the Twilio trunk or the LiveKit address of the phone. A call through
+  your own LiveKit has not been checked on a real line in this version.
+
+## Call notes
+
+With `omc phone call-note on` a note of each call is written in `calls/notes/` in the phone folder, one file per call.
+
+- **Default:** off. The setting is `callNote` in the `phone` object of `calls.json`.
+- **When:** when a call ends, while `omc phone start` runs, and when that voice process stops. A call that is still in
+  progress gets no note until it has ended.
+- **Content:** the start, the end in UTC, the length in seconds and the number of turns. The words of the call are in the
+  note only when `storeText` is on. The note says that decisions and open items are not recorded: the turn records hold
+  neither, and no model is called to make the note.
+- **Sends:** nothing. The note is built from `calls/turns.jsonl` on this computer.
+- **Files:** the folder `calls/notes` is mode 0700 and each note is mode 0600. `omc phone remove` deletes them.
+- **Undo:** `omc phone call-note off` stops new notes. The notes that exist stay until you delete `calls/notes` or run
+  `omc phone remove`.
+
+## Prompts to a session
+
+`omc phone prompt --session <id> --body-file <file>` sends the text of the file as one prompt to the Claude Code session with
+that full id, and waits for the turn to end. The prompt is read from the file only: it never goes on the command line.
+
+- **Default wait:** 900000 milliseconds (15 minutes); `--wait-ms` sets another wait, at most 900000.
+- **`--turn <turn>`** takes the `turn` of an earlier reply that said `working`, and waits for that turn again. It sends nothing.
+- **Output:** one JSON line with `state`, `turn` and `text`. The states are `done` (`text` holds the answer), `working` (the
+  wait ran out; wait again with its `turn`), `blocked` (the session waits for an answer at the computer), `lost` (the turn
+  was lost) and `failed` (the session was not registered or the prompt was not sent, for example because the session is busy).
+- **Needs:** `OMC_PHONE=1`, and the session registered with the coordinator, which needs `coordinator.enabled` in
+  `.omc-config.json`.
+- **Sends:** the prompt to that session only. The session runs it with its own permissions.
+- **Undo:** none. A prompt that was sent cannot be taken back; the session keeps its turn in its log.
 
 ## What is stored, and how to switch it off
 
@@ -191,13 +294,17 @@ things lie outside it: the `phone` object of `calls.json`, and the transcript of
 | What | Where | Notes |
 |---|---|---|
 | Settings without keys | `runtime.json` in the phone folder, mode 0600 | Includes your numbers, the Twilio account id, the language and the voice id. |
-| Keys | `secrets.env` in the phone folder, mode 0600 | LiveKit, OpenAI, Fish Audio and the SIP password. The Twilio Auth Token is never stored. |
+| Keys | `secrets.env` in the phone folder, mode 0600 | LiveKit, OpenAI, Fish Audio and the SIP password. Setup never writes the Twilio Auth Token; a token already there, such as one you put in by hand, stays. |
 | Phone settings | the `phone` object of `calls.json`, in `.omc/voice/` of the Claude config directory | Other keys of `calls.json` belong to OMC and are not touched by the phone. |
 | Turns of calls | `calls/turns.jsonl` in the phone folder, mode 0600 | Timings of each turn. With `storeText` on, also the words of both sides. |
 | Session folder | `session/` in the phone folder | Holds `CLAUDE.md` and the trust Claude Code gave the folder. |
 | Installed code | `versions/` in the phone folder | A copy of the phone code and its virtual environment. |
 | Run files | `run/` in the phone folder | Lock files, the pid of the voice process and the hourly counter. |
+| Missed call | `run/` in the phone folder: `missed-call.pid`, `missed-call.log`, `missed-call-count.json` and the copy of the number's voice settings | The copy is removed when the missed call is turned off. |
 | Bridge inbox | `run/bridge` in the phone folder | Short messages between the call and the session. The folder is cleared when the voice process starts. |
+| Trial | `session-try` and `run/try-bridge` in the phone folder | The session folder and the inbox of `omc phone try`. |
+| Call notes | `calls/notes` in the phone folder: a folder of mode 0700 with one file of mode 0600 per call | Written when `phone.callNote` is on. The words of a call are in them only with `storeText`. |
+| Your own LiveKit | `livekit` in the phone folder: the Compose file, the configuration files (mode 0600) and `redis-data` (mode 0700) | The keys of LiveKit are in `secrets.env`. |
 | Transcript of the session | `projects/` in the Claude config directory, in the folder named after `session/` | The words of both sides of each call, whatever `storeText` says. |
 
 **Keys.** The keys lie in `secrets.env`, in a file that your own account can read. The session is refused reading that file:
@@ -215,8 +322,8 @@ run `omc phone remove`.
 
 **LiveKit recording.** The phone turns off LiveKit's own recording of the call for its sessions, so LiveKit does not keep the sound or the transcript.
 
-**Switching the phone off.** Leave `OMC_PHONE` unset. Run `omc phone stop` to stop the voice process. To delete all
-of it, run `omc phone remove`.
+**Switching the phone off.** Leave `OMC_PHONE` unset. Run `omc phone stop` to stop the voice process. Then run `omc phone remove` to delete all of it: it also turns the missed
+call off and removes your own LiveKit, so you do not need `omc phone missed-call off` or `omc phone livekit remove` first.
 
 ## What the session may do, and what it refuses
 
@@ -261,8 +368,10 @@ Remove does this, in order:
 
 1. Waits for a call in progress to end, and stops the voice process.
 2. Ends the session.
-3. Deletes the trunks, when setup may have made one: the Twilio trunk `omc-phone` with its credential list `omc-phone`, and the LiveKit trunk `omc-phone-twilio`. Setup may have made one when `calls.json` names a trunk or `runtime.json` exists, because setup writes `runtime.json` before it creates the trunk. Without either, this step is skipped and prints nothing. It asks for the Twilio Auth Token unless `OMC_TWILIO_AUTH_TOKEN` is set, and does not store it.
-4. Deletes the phone folder, the bridge inbox in it, and the `phone` object of `calls.json`. Every other key of `calls.json` stays.
+3. Turns the missed call off, when it is on: the Twilio number gets the voice settings it had before, and the receiver stops. See [Missed call](#missed-call).
+4. Deletes the trunks, when setup may have made one: the Twilio trunk `omc-phone` with its credential list `omc-phone`, and the LiveKit trunk `omc-phone-twilio`. Setup may have made one when `calls.json` names a trunk or `runtime.json` exists, because setup writes `runtime.json` before it creates the trunk. Without either, this step is skipped and prints nothing. It takes the Twilio Auth Token from `OMC_TWILIO_AUTH_TOKEN`, then from `secrets.env`, and asks for it only when neither has it; it is not stored. The LiveKit trunk is deleted through LiveKit, so when your own LiveKit is installed and stopped, start it first with `OMC_PHONE=1 omc phone livekit start`.
+5. Removes your own LiveKit, when `omc phone livekit install` made one: its containers, their volumes and the `livekit/` folder.
+6. Deletes the phone folder, the bridge inbox in it, and the `phone` object of `calls.json`. Every other key of `calls.json` stays.
 
 When a first setup fails after it has created a trunk and cannot remove that trunk itself, it keeps the phone files, so `omc phone remove` can delete the trunk. Until `omc phone remove` has removed those files, a new setup refuses to run, before it asks anything. Otherwise a failed setup removes the files it created and gives back the bytes of the files it changed.
 
@@ -271,7 +380,7 @@ If Twilio or LiveKit refuses, or a step fails, remove stops there and keeps the 
 When its trunks cannot be removed, remove asks `Delete the phone files anyway? (yes/no)`. Only `yes` deletes the files, because setup refuses to run while they stay; after `yes` a second remove cannot find those trunks, so it prints the trunks to delete by hand (the SIP trunk and the credential list `omc-phone` in the Twilio
 console, and the outbound trunk `omc-phone-twilio` in LiveKit), then exits with code 1; any other answer keeps the settings. The same question comes when the phone's
 Python environment is missing and the install never finished. The settings are kept when the Twilio Auth Token is empty,
-and after any failure of an install that did finish.
+and after any other failure of a step.
 
 Remove does not close your Twilio or LiveKit accounts, does not release your phone number, and does not delete the
-voice you chose at Fish Audio.
+voice you chose at Fish Audio. It changes no other number of your Twilio account: only the number of the missed call, and the trunks named `omc-phone`, are touched.

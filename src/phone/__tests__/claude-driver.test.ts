@@ -227,6 +227,7 @@ const CONFIG: PhoneConfig = {
   language: 'pl-PL',
   livekitUrl: '',
   port: 8092,
+  missedCallPort: 8093,
   model: 'agent',
   session: { model: 'sonnet', effort: 'medium' },
   directories: [],
@@ -234,6 +235,7 @@ const CONFIG: PhoneConfig = {
   pronunciation: {},
   storeText: true,
   missedCall: false,
+  callNote: false,
 };
 
 function ctxOf(f: Fixture, sessionName = 'omc-phone'): DriverContext {

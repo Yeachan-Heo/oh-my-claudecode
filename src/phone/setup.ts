@@ -47,6 +47,7 @@ export const TRUNKS_BY_HAND =
 
 const TWILIO_API = 'https://api.twilio.com/2010-04-01';
 const SIP_PASSWORD = 'OMC_PHONE_SIP_PASSWORD';
+const TWILIO_TOKEN = 'OMC_TWILIO_AUTH_TOKEN';
 const ASK_ATTEMPTS = 3;
 const SID = /^AC[0-9a-fA-F]{32}$/;
 const HINT_LIMIT = 300;
@@ -315,7 +316,9 @@ async function collect(io: SetupIo): Promise<Answers> {
   };
 
   const accountId = current.accountId || (await askUntil(io, 'Twilio Account SID (starts with AC)', (value) => (SID.test(value) ? null : 'The Account SID starts with AC and has 32 hex digits.')));
-  const token = fromEnv('OMC_TWILIO_AUTH_TOKEN') ?? (await io.ask('Twilio Auth Token', { secret: true })).trim();
+  // A token already in secrets.env is used and not asked again; setup writes it back unchanged.
+  const storedToken = stored[TWILIO_TOKEN] || undefined;
+  const token = fromEnv(TWILIO_TOKEN) ?? storedToken ?? (await io.ask('Twilio Auth Token', { secret: true })).trim();
   if (token === '') refuse('The Twilio Auth Token is needed.');
   const account = (await twilioGet(io, accountId, token, '.json')) as { type?: unknown };
 
@@ -330,6 +333,14 @@ async function collect(io: SetupIo): Promise<Answers> {
     FISH_API_KEY: await secretValue(io, stored, fromEnvironment, 'FISH_API_KEY', 'Fish Audio API key', 'OMC_FISH_API_KEY'),
     [SIP_PASSWORD]: stored[SIP_PASSWORD] || newSipPassword(),
   };
+  // Only the claude-api model asks for the Anthropic key. Another model keeps a key already stored and takes none from the environment.
+  if (current.model === 'claude-api') {
+    secrets.ANTHROPIC_API_KEY = await secretValue(io, stored, fromEnvironment, 'ANTHROPIC_API_KEY', 'Anthropic API key', 'ANTHROPIC_API_KEY');
+  } else if (stored.ANTHROPIC_API_KEY) {
+    secrets.ANTHROPIC_API_KEY = stored.ANTHROPIC_API_KEY;
+  }
+  // writeSecrets replaces the whole file, so the token already there is kept. This run's token is not written.
+  if (storedToken !== undefined) secrets[TWILIO_TOKEN] = storedToken;
 
   let from = current.from;
   if (from === '') {
@@ -496,8 +507,8 @@ function trunkEnvironment(token: string, secrets: Record<string, string>): NodeJ
     PATH: process.env.PATH,
     HOME: process.env.HOME,
     OMC_PHONE_RUNTIME: phonePaths().runtimeFile,
-    OMC_TWILIO_AUTH_TOKEN: token,
     ...secrets,
+    OMC_TWILIO_AUTH_TOKEN: token,
   };
 }
 

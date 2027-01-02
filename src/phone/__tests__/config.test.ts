@@ -5,7 +5,7 @@ import { join } from 'node:path';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import { acquireFileLockSync, lockPathFor, releaseFileLockSync } from '../../lib/file-lock.js';
 import { readCallsConfig } from '../../voice/calls/config.js';
-import { phoneEnabled, readPhoneConfig, writePhoneConfig } from '../config.js';
+import { PHONE_MODELS, phoneEnabled, publicAddressOf, readPhoneConfig, writePhoneConfig, type PhoneConfig } from '../config.js';
 import { phonePaths } from '../paths.js';
 
 const messageOf = (action: () => unknown): string => {
@@ -48,6 +48,7 @@ describe('phone settings in calls.json', () => {
       language: '',
       livekitUrl: '',
       port: 8092,
+      missedCallPort: 8093,
       model: 'agent',
       session: { model: 'sonnet', effort: 'medium' },
       directories: [],
@@ -55,7 +56,76 @@ describe('phone settings in calls.json', () => {
       pronunciation: {},
       storeText: false,
       missedCall: false,
+      callNote: false,
     });
+  });
+
+  it('accepts each call model, and reads the model settings as written', () => {
+    for (const model of PHONE_MODELS) {
+      writePhoneConfig({ model }, file);
+      expect(readPhoneConfig(file).model).toBe(model);
+    }
+    writePhoneConfig({ openaiModel: 'gpt-test', openaiEffort: 'low', claudeModel: 'opus', claudeEffort: 'high' }, file);
+    expect(readPhoneConfig(file)).toMatchObject({
+      openaiModel: 'gpt-test',
+      openaiEffort: 'low',
+      claudeModel: 'opus',
+      claudeEffort: 'high',
+    });
+  });
+
+  it.each<[string, Partial<PhoneConfig>]>([
+    ['accountId', { accountId: 'AC-test-0001' }],
+    ['from', { from: '+48600300400' }],
+    ['ownerNumber', { ownerNumber: '+48500100200' }],
+    ['fishVoiceId', { fishVoiceId: 'voice-test-0001' }],
+    ['language', { language: 'pl-PL' }],
+    ['livekitUrl', { livekitUrl: 'wss://livekit.test.invalid' }],
+    ['trunkId', { trunkId: 'ST_testtrunk1' }],
+    ['port', { port: 8094 }],
+    ['missedCallPort', { missedCallPort: 8095 }],
+    ['publicBaseUrl', { publicBaseUrl: 'https://phone.example.test' }],
+    ['model', { model: 'claude-p' }],
+    ['openaiModel', { openaiModel: 'gpt-test' }],
+    ['openaiEffort', { openaiEffort: 'low' }],
+    ['claudeModel', { claudeModel: 'opus' }],
+    ['claudeEffort', { claudeEffort: 'high' }],
+    ['session', { session: { model: 'opus', effort: 'high' } }],
+    ['keywords', { keywords: ['OMC', 'Claude'] }],
+    ['pronunciation', { pronunciation: { OMC: 'omc' } }],
+    ['storeText', { storeText: true }],
+    ['ownerName', { ownerName: 'Anna Test' }],
+    ['greeting', { greeting: 'Good day' }],
+    ['addressForm', { addressForm: 'Ms' }],
+    ['twilioEdge', { twilioEdge: 'frankfurt' }],
+    ['destinationCountry', { destinationCountry: 'PL' }],
+    ['missedCall', { missedCall: true }],
+    ['callNote', { callNote: true }],
+  ])('writes %s and reads it back', (_key, patch) => {
+    writePhoneConfig(patch, file);
+    expect(readPhoneConfig(file)).toMatchObject(patch);
+  });
+
+  it('writes the project directories and the journal as absolute paths, and reads them back', () => {
+    const directories = [join(root, 'project-a'), join(root, 'project-b')];
+    const journal = join(root, 'journal.txt');
+    writePhoneConfig({ directories, journal }, file);
+    expect(readPhoneConfig(file)).toMatchObject({ directories, journal });
+  });
+
+  it('writes callNote on and off without changing missedCall, and reads each state back', () => {
+    writePhoneConfig({ callNote: true, missedCall: true }, file);
+    expect(readPhoneConfig(file)).toMatchObject({ callNote: true, missedCall: true });
+    writePhoneConfig({ callNote: false }, file);
+    expect(readPhoneConfig(file)).toMatchObject({ callNote: false, missedCall: true });
+  });
+
+  it('lists the same call models as scripts/phone/models.py', () => {
+    const source = readFileSync(new URL('../../../scripts/phone/models.py', import.meta.url), 'utf8');
+    const allowed = /^ALLOWED = \(([^)]*)\)$/m.exec(source);
+    expect(allowed).not.toBeNull();
+    const listed = [...(allowed?.[1] ?? '').matchAll(/"([^"]+)"/g)].map((match) => match[1]);
+    expect(listed).toEqual([...PHONE_MODELS]);
   });
 
   it('takes a key from the phone object over the top level, and reads the shared keys from the top level when the phone object lacks them', () => {
@@ -90,11 +160,11 @@ describe('phone settings in calls.json', () => {
       phone: { port: 8092, futureKey: 'kept', session: { model: 'sonnet', effort: 'medium', futureSession: true } },
     };
     write(original);
-    writePhoneConfig({ port: 8093, missedCall: true }, file);
+    writePhoneConfig({ port: 8094, missedCall: true }, file);
     const { phone: before, ...rest } = original;
     const { phone: now, ...restAfter } = read();
     expect(restAfter).toEqual(rest);
-    expect(now).toEqual({ ...before, port: 8093, missedCall: true });
+    expect(now).toEqual({ ...before, port: 8094, missedCall: true });
   });
 
   it('reads the voice calls the same before and after a write, for classic, realtime, fast and stream calls', () => {
@@ -108,7 +178,7 @@ describe('phone settings in calls.json', () => {
       write(mode);
       const before = readCallsConfig(file);
       writePhoneConfig(
-        { from: '+48600300400', ownerNumber: '+48500100200', port: 8093, missedCall: true, storeText: false, session: { model: 'opus', effort: 'high' } },
+        { from: '+48600300400', ownerNumber: '+48500100200', port: 8094, missedCall: true, storeText: false, session: { model: 'opus', effort: 'high' } },
         file,
       );
       expect(readCallsConfig(file)).toEqual(before);
@@ -127,8 +197,12 @@ describe('phone settings in calls.json', () => {
   it('names the key of each wrong value it reads', () => {
     const cases: [Record<string, unknown>, RegExp][] = [
       [{ ownerNumber: '0500100200' }, /^calls\.json phone\.ownerNumber must be an E\.164 number$/],
-      [{ model: 'openai' }, /^calls\.json phone\.model must be one of agent$/],
+      [{ model: 'gemini' }, /^calls\.json phone\.model must be one of openai, claude-api, claude-p, agent$/],
+      [{ openaiModel: '' }, /^calls\.json phone\.openaiModel must be a non-empty string$/],
+      [{ claudeEffort: '' }, /^calls\.json phone\.claudeEffort must be a non-empty string$/],
       [{ port: 70000 }, /^calls\.json phone\.port must be a port number$/],
+      [{ missedCallPort: 70000 }, /^calls\.json phone\.missedCallPort must be a port number$/],
+      [{ publicBaseUrl: 'http://phone.example.test' }, /^calls\.json phone\.publicBaseUrl must be an https address$/],
       [{ directories: ['relative/dir'] }, /^calls\.json phone\.directories must be a list of absolute paths$/],
       [{ session: { effort: '' } }, /^calls\.json phone\.session\.effort must be a non-empty string$/],
       [{ session: 'medium' }, /^calls\.json phone\.session must be an object$/],
@@ -136,6 +210,7 @@ describe('phone settings in calls.json', () => {
       [{ language: 'polski' }, /^calls\.json phone\.language must be a language tag such as pl-PL$/],
       [{ destinationCountry: 'Poland' }, /^calls\.json phone\.destinationCountry must be a two-letter ISO country code$/],
       [{ storeText: 'yes' }, /^calls\.json phone\.storeText must be true or false$/],
+      [{ callNote: 'yes' }, /^calls\.json phone\.callNote must be true or false$/],
       [{ keywords: [''] }, /^calls\.json phone\.keywords must be a list of non-empty strings$/],
       [{ pronunciation: { OMC: '' } }, /^calls\.json phone\.pronunciation must be an object of non-empty strings$/],
       [{ journal: 'dziennik.txt' }, /^calls\.json phone\.journal must be an absolute path$/],
@@ -152,6 +227,99 @@ describe('phone settings in calls.json', () => {
     expect(() => readPhoneConfig(file)).toThrow(/^calls\.json is not valid JSON$/);
     expect(() => writePhoneConfig({ port: 8093 }, file)).toThrow(/^calls\.json is not valid JSON$/);
     expect(readFileSync(file, 'utf8')).toBe('{"phone":Sekret-Zdanie}');
+  });
+
+  it('reads a phone object written before the missed call, with the new keys at their defaults', () => {
+    write({ provider: 'twilio', phone: { port: 8092, from: '+48600300400', missedCall: false } });
+    const config = readPhoneConfig(file);
+    expect(config).toMatchObject({ port: 8092, missedCallPort: 8093, missedCall: false });
+    expect(config.publicBaseUrl).toBeUndefined();
+  });
+
+  it('refuses a missed-call port equal to the voice port, by its key name, on read and on write', () => {
+    write({ phone: { port: 8092, missedCallPort: 8092 } });
+    expect(() => readPhoneConfig(file)).toThrow(/^calls\.json phone\.missedCallPort must differ from phone\.port$/);
+
+    write({ phone: { port: 8094 } });
+    const before = readFileSync(file, 'utf8');
+    expect(messageOf(() => writePhoneConfig({ missedCallPort: 8094 }, file))).toBe(
+      'calls.json phone.missedCallPort must differ from phone.port',
+    );
+    expect(readFileSync(file, 'utf8')).toBe(before);
+  });
+
+  it('reads and writes an old calls.json with voice port 8093 and no missed call, as before the missed-call port existed', () => {
+    write({ provider: 'twilio', phone: { port: 8093, from: '+48600300400' } });
+    expect(readPhoneConfig(file)).toMatchObject({ port: 8093, missedCall: false, from: '+48600300400' });
+    writePhoneConfig({ trunkId: 'TK1' }, file);
+    expect(read()).toEqual({ provider: 'twilio', phone: { port: 8093, from: '+48600300400', trunkId: 'TK1' } });
+  });
+
+  it('refuses the missed call on the default missed-call port when the voice port is 8093, by its key name, on read and on write', () => {
+    write({ phone: { port: 8093, missedCall: true } });
+    expect(() => readPhoneConfig(file)).toThrow(/^calls\.json phone\.missedCallPort must differ from phone\.port$/);
+
+    write({ phone: { port: 8093 } });
+    const before = readFileSync(file, 'utf8');
+    expect(messageOf(() => writePhoneConfig({ missedCall: true }, file))).toBe(
+      'calls.json phone.missedCallPort must differ from phone.port',
+    );
+    expect(readFileSync(file, 'utf8')).toBe(before);
+  });
+
+  it('names the key of a wrong public address, quotes none of it, and writes nothing', () => {
+    write({ provider: 'mock', phone: { port: 8092 } });
+    const before = readFileSync(file, 'utf8');
+    const message = messageOf(() => writePhoneConfig({ publicBaseUrl: 'http://phone.example.test' }, file));
+    expect(message).toBe('calls.json phone.publicBaseUrl must be an https address');
+    expect(message).not.toContain('phone.example.test');
+    expect(readFileSync(file, 'utf8')).toBe(before);
+  });
+
+  it('reads the public address in its normal form, as the receiver and Twilio use it', () => {
+    write({ phone: { publicBaseUrl: 'https://phone.example.test/omc/' } });
+    expect(readPhoneConfig(file).publicBaseUrl).toBe('https://phone.example.test/omc');
+  });
+
+  it.each([
+    ['https://phone.example.test', 'https://phone.example.test'],
+    ['https://phone.example.test/', 'https://phone.example.test'],
+    ['https://phone.example.test/omc/', 'https://phone.example.test/omc'],
+    ['http://127.0.0.1:8093', 'http://127.0.0.1:8093'],
+    ['http://localhost:8093/', 'http://localhost:8093'],
+  ])('takes the address %s as %s', (value, address) => {
+    expect(publicAddressOf(value)).toBe(address);
+  });
+
+  it.each([
+    'http://phone.example.test',
+    'http://10.0.0.5:8093',
+    'ftp://phone.example.test',
+    'https://phone.example.test/?token=1',
+    'https://phone.example.test/#top',
+    'https://owner:Sekret-Haslo@phone.example.test',
+    'https://owner@phone.example.test',
+    'phone.example.test',
+    '',
+  ])('refuses the address %j', (value) => {
+    expect(publicAddressOf(value)).toBeNull();
+  });
+
+  it('refuses an address with a login or password, on read and on write, quoting neither', () => {
+    const address = 'https://owner:Sekret-Haslo@phone.example.test';
+    write({ phone: { port: 8092, publicBaseUrl: address } });
+    let message = messageOf(() => readPhoneConfig(file));
+    expect(message).toBe('calls.json phone.publicBaseUrl must be an https address');
+    expect(message).not.toContain('Sekret-Haslo');
+    expect(message).not.toContain('owner');
+
+    write({ phone: { port: 8092 } });
+    const before = readFileSync(file, 'utf8');
+    message = messageOf(() => writePhoneConfig({ publicBaseUrl: address }, file));
+    expect(message).toBe('calls.json phone.publicBaseUrl must be an https address');
+    expect(message).not.toContain('Sekret-Haslo');
+    expect(message).not.toContain('owner');
+    expect(readFileSync(file, 'utf8')).toBe(before);
   });
 
   it('takes the session settings the phone object names, and fills in the one it lacks', () => {
@@ -198,11 +366,11 @@ describe('phone settings in calls.json', () => {
     const held = acquireFileLockSync(lockPathFor(file));
     if (held === null) throw new Error('the test could not take the lock');
     try {
-      writePhoneConfig({ port: 8093, missedCall: true }, file);
+      writePhoneConfig({ port: 8094, missedCall: true }, file);
     } finally {
       releaseFileLockSync(held);
     }
-    expect(read()).toEqual({ phone: { port: 8093, missedCall: true } });
+    expect(read()).toEqual({ phone: { port: 8094, missedCall: true } });
   });
 
   it('refuses while another live process holds the lock, and changes nothing', () => {

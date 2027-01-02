@@ -1,7 +1,12 @@
-"""Model of a phone call. Only `agent` exists in this version: the session answers through bridge.py.
+"""Model of a phone call, chosen by the `model` setting of the phone.
 
-ClaudeP keeps one process per call and talks to it in stream-json. For `agent` that process is the phone side
-of bridge.py, so the words come from the session, which has the tools.
+- openai: gpt model through the OpenAI Responses API, without storing the calls at OpenAI.
+- claude-api: Claude through the Anthropic API, with livekit-plugins-anthropic.
+- claude-p: Claude through `claude -p`, one process per call (ClaudeP below).
+- agent: the session answers. The process is the phone side of bridge.py, so the words come from the session,
+  which has the tools.
+
+ClaudeP keeps one process per call and talks to it in stream-json.
 """
 
 from __future__ import annotations
@@ -26,11 +31,20 @@ from config import PhoneConfig
 
 logger = logging.getLogger("omc.phone")
 
-ALLOWED = ("agent",)
+ALLOWED = ("openai", "claude-api", "claude-p", "agent")
+
+# Defaults of the model settings; the phone.openaiModel, phone.openaiEffort, phone.claudeModel and phone.claudeEffort
+# keys of calls.json replace them.
+OPENAI_MODEL = "gpt-6.1-terra"
+OPENAI_EFFORT = "medium"
+OPENAI_SERVICE_TIER = "auto"
+CLAUDE_API_MODEL = "claude-sonnet-5-6"
+CLAUDE_P_MODEL = "sonnet"
+CLAUDE_P_EFFORT = "low"
 
 # A turn of the session may check or do something; meanwhile it speaks.
 AGENT_TURN_TIMEOUT_S = 240
-# One turn of a plain `claude -p` process. `agent` does not use it; later models do.
+# One turn of a plain `claude -p` process. `agent` does not use it.
 TURN_TIMEOUT_S = 20
 # After closing the input, the process has this long to finish before it is killed.
 CLOSE_TIMEOUT_S = 2
@@ -51,15 +65,45 @@ NO_TOOL_NOTE = "Now answer aloud, without a tool."
 
 
 def check(config: PhoneConfig) -> None:
-    """Stops the start, naming the setting and not its value, when the model is not one this version runs."""
+    """Stops the start, naming the setting and not its value, when the model is not one of ALLOWED."""
     if config.model not in ALLOWED:
         raise SystemExit(f"invalid setting model; allowed: {', '.join(ALLOWED)}")
 
 
 def choose(config: PhoneConfig) -> llm.LLM:
-    """The model of the call. Only `agent` for now."""
+    """The model of the call. A plugin is imported only by the model that uses it."""
     check(config)
+    if config.model == "openai":
+        return _openai(config)
+    if config.model == "claude-api":
+        return _claude_api(config)
+    if config.model == "claude-p":
+        return ClaudeP(model=config.claude_model or CLAUDE_P_MODEL, effort=config.claude_effort or CLAUDE_P_EFFORT)
     return ClaudeP(model="agent", effort="", command=AGENT_BRIDGE)
+
+
+def _openai(config: PhoneConfig) -> llm.LLM:
+    # Imported here: the other models do not need the plugin.
+    from livekit.plugins import openai
+    from openai.types import Reasoning
+
+    return openai.responses.LLM(
+        model=config.openai_model or OPENAI_MODEL,
+        service_tier=OPENAI_SERVICE_TIER,
+        store=False,
+        reasoning=Reasoning(effort=config.openai_effort or OPENAI_EFFORT),
+    )
+
+
+def _claude_api(config: PhoneConfig) -> llm.LLM:
+    # config.load reads the key for this model; a config built by hand may still lack it.
+    if config.anthropic_api_key is None:
+        raise SystemExit("missing environment setting ANTHROPIC_API_KEY")
+    try:
+        from livekit.plugins import anthropic
+    except ImportError:
+        raise SystemExit("missing package livekit-plugins-anthropic, needed by model claude-api") from None
+    return anthropic.LLM(model=config.claude_model or CLAUDE_API_MODEL, api_key=config.anthropic_api_key)
 
 
 def warm_up(model: llm.LLM, *, instruction: str, tools: Sequence[llm.Tool]) -> None:
@@ -458,6 +502,7 @@ class ClaudeP(llm.LLM):
             arguments=json.dumps(arguments, ensure_ascii=False),
             call_id=call_id,
         )
+
 
 class _Stream(llm.LLMStream):
     def __init__(

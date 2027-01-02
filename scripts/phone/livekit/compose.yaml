@@ -1,0 +1,41 @@
+# Self-hosted LiveKit for the OMC phone. Setup renders livekit.yaml, sip.yaml and
+# redis.conf from the *.tpl files and puts them next to this file.
+# Images are pinned; never use a floating tag. All services use host networking.
+# Every service runs as the account that owns the files in this folder. src/phone/livekit.ts
+# sets OMC_PHONE_UID and OMC_PHONE_GID for every compose call; these are the only variables used here.
+services:
+  omc-phone-redis:
+    image: redis:7.2.4-alpine
+    container_name: omc-phone-redis
+    network_mode: host
+    user: "${OMC_PHONE_UID:?must be the numeric user id of the LiveKit files owner, set by OMC}:${OMC_PHONE_GID:?must be the numeric group id of the LiveKit files owner, set by OMC}"
+    command: ["redis-server", "/usr/local/etc/redis/redis.conf"]
+    volumes:
+      - ./redis.conf:/usr/local/etc/redis/redis.conf:ro
+      - ./redis-data:/data
+    restart: unless-stopped
+
+  omc-phone-livekit:
+    image: livekit/livekit-server:v1.8.4
+    container_name: omc-phone-livekit
+    network_mode: host
+    user: "${OMC_PHONE_UID:?must be the numeric user id of the LiveKit files owner, set by OMC}:${OMC_PHONE_GID:?must be the numeric group id of the LiveKit files owner, set by OMC}"
+    command: ["--config", "/etc/livekit.yaml"]
+    volumes:
+      - ./livekit.yaml:/etc/livekit.yaml:ro
+    depends_on:
+      - omc-phone-redis
+    restart: unless-stopped
+
+  omc-phone-sip:
+    image: livekit/sip:v0.3.0
+    container_name: omc-phone-sip
+    network_mode: host
+    user: "${OMC_PHONE_UID:?must be the numeric user id of the LiveKit files owner, set by OMC}:${OMC_PHONE_GID:?must be the numeric group id of the LiveKit files owner, set by OMC}"
+    command: ["--config", "/etc/sip.yaml"]
+    volumes:
+      - ./sip.yaml:/etc/sip.yaml:ro
+    depends_on:
+      - omc-phone-redis
+      - omc-phone-livekit
+    restart: unless-stopped

@@ -3,7 +3,7 @@
 /**
  * Hook entry of a phone session. The settings file that src/phone/session-settings.ts writes runs it:
  *
- *   node phone-gate.mjs irreversible        PreToolUse: refuses an irreversible action, or a call that names the secrets file (OMC_PHONE_SECRETS_FILE)
+ *   node phone-gate.mjs irreversible        PreToolUse: asks the owner by phone about an irreversible action (ASKED_KINDS); refuses a call it cannot read, or one that names the secrets file (OMC_PHONE_SECRETS_FILE)
  *   node phone-gate.mjs incoming            PostToolUse: tells the session that a call is coming, once
  *
  * It reads one JSON object from stdin and prints one hook output object, the shape scripts/coordinator-gate.mjs prints.
@@ -16,6 +16,7 @@ import { fileURLToPath } from 'node:url';
 
 const REFUSAL =
   'This needs consent. Tell the person on the call what you did not do, and that they can approve it at the computer.';
+const ASK = 'This needs the consent of the owner by phone. Wait for the answer; if it is refused, tell the person on the call what you did not do.';
 const INCOMING = 'A phone call is about to come in. Leave the work in the background and run the wait.';
 
 const SHELLS = new Set(['sh', 'bash', 'zsh', 'dash', 'ksh']);
@@ -847,14 +848,25 @@ export function classifyIrreversible({ toolName, toolInput } = {}, secretsFile =
   return null;
 }
 
-// Whether the irreversible gate refuses a call. A call it cannot read (no input, a field that is not text, a classifier that throws)
-// is refused.
-function refuses(input, env) {
+/**
+ * The kinds of an irreversible action that the owner is asked about by phone, mapped to the name the voice process gives each
+ * (KINDS in scripts/phone/consent.py). Every other refused kind is refused outright. src/phone/permissions.ts reads this table too.
+ */
+export const ASKED_KINDS = new Map([
+  ['message', 'message'],
+  ['payment', 'payment'],
+  ['delete', 'delete'],
+  ['production', 'production_stop'],
+  ['publish', 'publish'],
+]);
+
+/** The kind the irreversible gate reads from a call, or null for a call that may run. A call it cannot read is 'unreadable'. */
+export function irreversibleKind(input, env = process.env) {
+  if (!input) return 'unreadable';
   try {
-    const secretsFile = env.OMC_PHONE_SECRETS_FILE || null;
-    return !input || classifyIrreversible({ toolName: input.tool_name, toolInput: input.tool_input }, secretsFile) !== null;
+    return classifyIrreversible({ toolName: input.tool_name, toolInput: input.tool_input }, env.OMC_PHONE_SECRETS_FILE || null);
   } catch {
-    return true;
+    return 'unreadable';
   }
 }
 
@@ -862,8 +874,12 @@ function refuses(input, env) {
 export function runPhoneGate(args, input, env = process.env) {
   const [mode] = args;
   if (mode === 'irreversible') {
-    // No voice consent exists yet for these actions, so a refusal is the only safe answer.
-    if (!refuses(input, env)) return null;
+    const kind = irreversibleKind(input, env);
+    if (kind === null) return null;
+    // The owner is asked by phone through the PermissionRequest hook. A call that cannot be asked about is refused here, before that hook.
+    if (ASKED_KINDS.has(kind)) {
+      return { hookSpecificOutput: { hookEventName: 'PreToolUse', permissionDecision: 'ask', permissionDecisionReason: ASK } };
+    }
     return { hookSpecificOutput: { hookEventName: 'PreToolUse', permissionDecision: 'deny', permissionDecisionReason: REFUSAL } };
   }
   if (mode === 'incoming') {

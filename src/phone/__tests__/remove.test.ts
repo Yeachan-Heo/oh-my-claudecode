@@ -1,0 +1,435 @@
+import { existsSync, mkdirSync, mkdtempSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { getRuntimePackageVersion } from '../../lib/version.js';
+import { readPhoneConfig, writePhoneConfig } from '../config.js';
+import { livekitDir, type LivekitIo } from '../livekit.js';
+import type { MissedCallReceiverProcess, NumberSettings, TwilioNumbers } from '../missed-call.js';
+import { phonePaths } from '../paths.js';
+import { callActive } from '../process.js';
+import { ensurePythonEnv, type CommandResult, type RunCommand } from '../python-env.js';
+import { removePhone } from '../remove.js';
+import { writeSecrets } from '../secrets.js';
+import type { SessionDriver } from '../session-driver.js';
+import type { SetupIo } from '../setup.js';
+
+vi.mock('../process.js', async (importOriginal) => ({
+  ...(await importOriginal<typeof import('../process.js')>()),
+  callActive: vi.fn(() => false),
+  stopVoice: vi.fn(async () => {}),
+}));
+
+const ACCOUNT_SID = `AC${'a'.repeat(32)}`;
+const OWNER = '+48500100200';
+const TWILIO_NUMBER = '+48600300400';
+const FOREIGN_NUMBER = '+48600300401';
+const OUR_SID = `PN${'1'.repeat(32)}`;
+const FOREIGN_SID = `PN${'2'.repeat(32)}`;
+const TRUNK_ID = 'ST_testtrunk1';
+const RECEIVER_ADDRESS = 'https://phone.example.test';
+/** The voice settings of our number before the missed call: the copy restore puts back. */
+const SAVED_URL = 'https://app.example.test/voice';
+/** The voice settings of the foreign number. No run of remove may change it. */
+const FOREIGN_URL = 'https://other.example.test/voice';
+const ENV_TOKEN = 'twilio-test-token-env-0001';
+const STORED_TOKEN = 'twilio-test-token-stored-0001';
+const TYPED_TOKEN = 'twilio-test-token-typed-0001';
+const ENV_KEYS = ['OMC_HOME', 'HOME', 'USERPROFILE', 'CLAUDE_CONFIG_DIR', 'OMC_TWILIO_AUTH_TOKEN'];
+const LIVEKIT_FILES = ['compose.yaml', 'livekit.yaml', 'sip.yaml', 'redis.conf'];
+
+/** Shared by the fakes of one test: the order of the changes, and the token each Twilio step was given. */
+let events: string[];
+let tokens: string[];
+let numbers: Map<string, NumberSettings>;
+let root: string;
+let saved: Record<string, string | undefined>;
+
+const ok = (stdout: string): CommandResult => ({ code: 0, stdout, stderr: '' });
+
+/** Python of the fake install: finds python3 at 3.12 and makes the venv with its Python file, so the install counts as done. */
+const fakePython: RunCommand = async (command, args) => {
+  if (args[0] === '-c') return command === 'python3' ? ok('3.12\n') : { code: 127, stdout: '', stderr: '' };
+  if (args[0] === '-m' && args[1] === 'venv') {
+    mkdirSync(join(args[2], 'bin'), { recursive: true });
+    writeFileSync(join(args[2], 'bin', 'python'), '');
+  }
+  return ok('');
+};
+
+/** Answers the questions in order, records what it printed and the trunk removals, and fails the trunk removal on request. */
+class RemoveIo implements SetupIo {
+  readonly printed: string[] = [];
+  readonly asked: string[] = [];
+  readonly removals: NodeJS.ProcessEnv[] = [];
+
+  constructor(
+    private readonly answers: string[],
+    private readonly removalFails: boolean,
+  ) {}
+
+  ask = async (question: string): Promise<string> => {
+    this.asked.push(question);
+    const next = this.answers.shift();
+    if (next === undefined) throw new Error(`unexpected question: ${question}`);
+    return next;
+  };
+
+  print = (line: string): void => {
+    this.printed.push(line);
+  };
+
+  run: RunCommand = async (_command, args, options) => {
+    if (args[0] === '-c' && args[1]?.includes('twilio_trunk.remove(cfg)')) {
+      events.push('trunks');
+      this.removals.push(options?.env ?? {});
+      return this.removalFails ? { code: 1, stdout: '', stderr: 'LiveKit refused the request' } : ok('');
+    }
+    return { code: 1, stdout: '', stderr: 'unexpected command' };
+  };
+
+  fetch = async (): Promise<Response> => {
+    throw new Error('remove makes no HTTP request of its own');
+  };
+
+  get text(): string {
+    return this.printed.join('\n');
+  }
+}
+
+/** Changes only the number whose sid is given, and records every change it is asked for. */
+class FakeTwilio implements TwilioNumbers {
+  constructor(
+    private readonly updateFails: boolean,
+  ) {}
+
+  async find(number: string): Promise<NumberSettings> {
+    const found = numbers.get(number);
+    if (found === undefined) throw new Error('the number is not in this Twilio account');
+    return { ...found };
+  }
+
+  async update(sid: string, voice: { url: string; method: string }): Promise<void> {
+    events.push(`twilio ${sid}`);
+    if (this.updateFails) throw new Error('twilio request failed with HTTP 500');
+    const target = [...numbers.values()].find((entry) => entry.sid === sid);
+    if (target === undefined) throw new Error('twilio request failed with HTTP 404');
+    target.voiceUrl = voice.url;
+    target.voiceMethod = voice.method;
+  }
+}
+
+class FakeReceiver implements MissedCallReceiverProcess {
+  constructor(private readonly stopFails: boolean) {}
+
+  running(): boolean {
+    return false;
+  }
+
+  async start(): Promise<void> {}
+
+  async stop(): Promise<void> {
+    events.push('receiver stop');
+    if (this.stopFails) throw new Error('still running');
+  }
+}
+
+/** Docker compose: only `down` is recorded, since that is the one removal runs. */
+function livekitIo(downFails: boolean): LivekitIo {
+  return {
+    platform: 'linux',
+    portBusy: async () => false,
+    run: async (_command, args) => {
+      if (!args.includes('down')) return ok('');
+      events.push('livekit down');
+      return downFails ? { code: 1, stdout: '', stderr: 'daemon gone' } : ok('');
+    },
+  };
+}
+
+function fakeDriver(): SessionDriver {
+  return {
+    prepare: async () => {},
+    ensureWaiting: async () => ({ ok: true }),
+    status: async () => 'absent',
+    stop: async () => {},
+  };
+}
+
+interface Faults {
+  twilioUpdate?: boolean;
+  receiverStop?: boolean;
+  trunkRemoval?: boolean;
+  livekitDown?: boolean;
+}
+
+/** Runs the removal with fakes for Twilio, the receiver, the trunks and LiveKit. */
+async function removeNow(answers: string[] = [], faults: Faults = {}): Promise<{ code: number; io: RemoveIo }> {
+  const io = new RemoveIo(answers, faults.trunkRemoval === true);
+  const code = await removePhone({
+    io,
+    driver: fakeDriver(),
+    missedCall: (_config, authToken) => {
+      tokens.push(authToken);
+      return {
+        twilio: new FakeTwilio(faults.twilioUpdate === true),
+        receiver: new FakeReceiver(faults.receiverStop === true),
+      };
+    },
+    livekit: livekitIo(faults.livekitDown === true),
+  });
+  return { code, io };
+}
+
+/** A finished phone: calls.json with the settings, and a finished install. The missed call and the trunk are on when asked. */
+async function installedPhone(options: { missedCall?: boolean; trunk?: boolean } = {}): Promise<void> {
+  writePhoneConfig({
+    accountId: ACCOUNT_SID,
+    from: TWILIO_NUMBER,
+    ownerNumber: OWNER,
+    missedCall: options.missedCall === true,
+    publicBaseUrl: options.missedCall === true ? RECEIVER_ADDRESS : undefined,
+    trunkId: options.trunk === true ? TRUNK_ID : undefined,
+  });
+  await ensurePythonEnv(getRuntimePackageVersion(), fakePython);
+}
+
+/** The copy of our number's voice settings, as enable writes it before it changes the number. */
+function savedNumberCopy(): void {
+  mkdirSync(phonePaths().runDir, { recursive: true, mode: 0o700 });
+  writeFileSync(
+    join(phonePaths().runDir, 'missed-call-number.json'),
+    JSON.stringify({ sid: OUR_SID, voiceUrl: SAVED_URL, voiceMethod: 'POST' }),
+  );
+}
+
+/** Our own LiveKit, as an install leaves it: the four files, so the containers count as installed. */
+function ownLivekitInstalled(): void {
+  mkdirSync(livekitDir(), { recursive: true });
+  for (const name of LIVEKIT_FILES) writeFileSync(join(livekitDir(), name), '');
+}
+
+beforeEach(() => {
+  saved = Object.fromEntries(ENV_KEYS.map((key) => [key, process.env[key]]));
+  root = realpathSync.native(mkdtempSync(join(tmpdir(), 'phone-remove-')));
+  for (const key of ENV_KEYS) delete process.env[key];
+  Object.assign(process.env, {
+    OMC_HOME: root,
+    HOME: root,
+    USERPROFILE: root,
+    CLAUDE_CONFIG_DIR: join(root, 'claude'),
+    OMC_TWILIO_AUTH_TOKEN: ENV_TOKEN,
+  });
+  events = [];
+  tokens = [];
+  numbers = new Map<string, NumberSettings>([
+    [TWILIO_NUMBER, { sid: OUR_SID, voiceUrl: `${RECEIVER_ADDRESS}/voice/twilio`, voiceMethod: 'POST', appManaged: false }],
+    [FOREIGN_NUMBER, { sid: FOREIGN_SID, voiceUrl: FOREIGN_URL, voiceMethod: 'POST', appManaged: false }],
+  ]);
+  vi.mocked(callActive).mockReturnValue(false);
+});
+
+afterEach(() => {
+  for (const key of ENV_KEYS) {
+    if (saved[key] === undefined) delete process.env[key];
+    else process.env[key] = saved[key];
+  }
+  rmSync(root, { recursive: true, force: true });
+});
+
+describe('omc phone remove with the missed call on', () => {
+  it('gives the number its saved voice settings back before it deletes the files', async () => {
+    await installedPhone({ missedCall: true });
+    savedNumberCopy();
+
+    const { code, io } = await removeNow();
+
+    expect(code).toBe(0);
+    expect(numbers.get(TWILIO_NUMBER)).toMatchObject({ voiceUrl: SAVED_URL, voiceMethod: 'POST' });
+    expect(events).toEqual([`twilio ${OUR_SID}`, 'receiver stop']);
+    expect(existsSync(phonePaths().root)).toBe(false);
+    expect(io.text).toContain('the missed call is off');
+  });
+
+  it('keeps the phone folder and the saved settings when Twilio refuses the restore, and says what to do', async () => {
+    await installedPhone({ missedCall: true });
+    savedNumberCopy();
+
+    const { code, io } = await removeNow([], { twilioUpdate: true });
+
+    expect(code).toBe(1);
+    expect(io.text).toContain('The Twilio number was not restored');
+    expect(io.text).toContain('run omc phone remove again');
+    expect(io.text).toContain('missed-call-number.json');
+    expect(io.text).not.toContain(ENV_TOKEN);
+    expect(existsSync(join(phonePaths().runDir, 'missed-call-number.json'))).toBe(true);
+    expect(existsSync(phonePaths().root)).toBe(true);
+    expect(readPhoneConfig().missedCall).toBe(true);
+    expect(events).not.toContain('receiver stop');
+  });
+
+  it('keeps the phone folder when the receiver does not stop, and the number already has its settings back', async () => {
+    await installedPhone({ missedCall: true });
+    savedNumberCopy();
+
+    const { code, io } = await removeNow([], { receiverStop: true });
+
+    expect(code).toBe(1);
+    expect(io.text).toContain('Run omc phone remove again to stop the receiver.');
+    expect(numbers.get(TWILIO_NUMBER)).toMatchObject({ voiceUrl: SAVED_URL });
+    expect(existsSync(phonePaths().root)).toBe(true);
+    expect(readPhoneConfig().missedCall).toBe(true);
+  });
+
+  it('with no saved copy, leaves the number alone, says so, and still deletes the files', async () => {
+    await installedPhone({ missedCall: true });
+
+    const { code, io } = await removeNow();
+
+    expect(code).toBe(0);
+    expect(events).toEqual(['receiver stop']);
+    expect(numbers.get(TWILIO_NUMBER)).toMatchObject({ voiceUrl: `${RECEIVER_ADDRESS}/voice/twilio` });
+    expect(io.text).toContain('No saved settings of the number were found');
+    expect(existsSync(phonePaths().root)).toBe(false);
+  });
+
+  it('changes only the saved number, and leaves the foreign number of the account as it was', async () => {
+    await installedPhone({ missedCall: true });
+    savedNumberCopy();
+
+    const { code } = await removeNow();
+
+    expect(code).toBe(0);
+    expect(numbers.get(TWILIO_NUMBER)).toMatchObject({ voiceUrl: SAVED_URL });
+    expect(numbers.get(FOREIGN_NUMBER)).toMatchObject({ sid: FOREIGN_SID, voiceUrl: FOREIGN_URL, voiceMethod: 'POST' });
+    expect(events.some((event) => event.includes(FOREIGN_SID))).toBe(false);
+  });
+
+  it('refuses with no token answer, and keeps the phone folder and the saved settings', async () => {
+    delete process.env.OMC_TWILIO_AUTH_TOKEN;
+    await installedPhone({ missedCall: true });
+    savedNumberCopy();
+
+    const { code, io } = await removeNow(['']);
+
+    expect(code).toBe(1);
+    expect(io.text).toContain('The Twilio Auth Token is needed to give the number its saved settings back.');
+    expect(events).toEqual([]);
+    expect(existsSync(join(phonePaths().runDir, 'missed-call-number.json'))).toBe(true);
+    expect(existsSync(phonePaths().root)).toBe(true);
+  });
+});
+
+describe('omc phone remove with your own LiveKit', () => {
+  it('removes the containers after the trunks, then deletes the files', async () => {
+    await installedPhone({ trunk: true });
+    ownLivekitInstalled();
+
+    const { code, io } = await removeNow();
+
+    expect(code).toBe(0);
+    expect(events).toEqual(['trunks', 'livekit down']);
+    expect(io.text).toContain('your own LiveKit is removed');
+    expect(existsSync(livekitDir())).toBe(false);
+    expect(existsSync(phonePaths().root)).toBe(false);
+  });
+
+  it('keeps the phone folder when the containers cannot be removed, and says so', async () => {
+    await installedPhone({ trunk: true });
+    ownLivekitInstalled();
+
+    const { code, io } = await removeNow([], { livekitDown: true });
+
+    expect(code).toBe(1);
+    expect(io.text).toContain('LiveKit containers were not removed: daemon gone');
+    expect(io.text).toContain('The settings are kept; run omc phone remove again.');
+    expect(existsSync(join(livekitDir(), 'redis.conf'))).toBe(true);
+    expect(existsSync(phonePaths().root)).toBe(true);
+  });
+});
+
+describe('omc phone remove with both, with one, and with neither', () => {
+  it('runs the number, the trunks, your own LiveKit and then the files, in that order', async () => {
+    await installedPhone({ missedCall: true, trunk: true });
+    savedNumberCopy();
+    ownLivekitInstalled();
+
+    const { code, io } = await removeNow();
+
+    expect(code).toBe(0);
+    expect(events).toEqual([`twilio ${OUR_SID}`, 'receiver stop', 'trunks', 'livekit down']);
+    expect(io.text).toContain('The phone is removed: the call and the session are ended, the missed call is off');
+    expect(existsSync(phonePaths().root)).toBe(false);
+  });
+
+  it('with neither on, calls neither the number nor LiveKit and deletes the files', async () => {
+    await installedPhone();
+
+    const { code, io } = await removeNow();
+
+    expect(code).toBe(0);
+    expect(events).toEqual([]);
+    expect(io.text).toBe('The phone is removed: the call and the session are ended, the files are deleted.');
+    expect(existsSync(phonePaths().root)).toBe(false);
+  });
+
+  it('a second remove after a full removal changes nothing and exits 0', async () => {
+    await installedPhone({ missedCall: true, trunk: true });
+    savedNumberCopy();
+    ownLivekitInstalled();
+    const first = await removeNow();
+    expect(first.code).toBe(0);
+    expect(events).toEqual([`twilio ${OUR_SID}`, 'receiver stop', 'trunks', 'livekit down']);
+    events = [];
+
+    const { code } = await removeNow();
+
+    expect(code).toBe(0);
+    expect(events).toEqual([]);
+    expect(numbers.get(TWILIO_NUMBER)).toMatchObject({ voiceUrl: SAVED_URL });
+  });
+});
+
+describe('the Twilio Auth Token of remove', () => {
+  it('takes the environment token for every Twilio step, and asks for nothing', async () => {
+    await installedPhone({ missedCall: true, trunk: true });
+    savedNumberCopy();
+
+    const { code, io } = await removeNow();
+
+    expect(code).toBe(0);
+    expect(io.asked).toEqual([]);
+    expect(tokens).toEqual([ENV_TOKEN]);
+    expect(io.removals[0]?.OMC_TWILIO_AUTH_TOKEN).toBe(ENV_TOKEN);
+  });
+
+  it('takes the token of secrets.env when the environment has none, and asks for nothing', async () => {
+    delete process.env.OMC_TWILIO_AUTH_TOKEN;
+    await installedPhone({ missedCall: true, trunk: true });
+    writeSecrets({ OMC_TWILIO_AUTH_TOKEN: STORED_TOKEN });
+    savedNumberCopy();
+
+    const { code, io } = await removeNow();
+
+    expect(code).toBe(0);
+    expect(io.asked).toEqual([]);
+    expect(tokens).toEqual([STORED_TOKEN]);
+    expect(io.removals[0]?.OMC_TWILIO_AUTH_TOKEN).toBe(STORED_TOKEN);
+    expect(io.text).not.toContain(STORED_TOKEN);
+  });
+
+  it('asks once when neither the environment nor secrets.env has it, and does not print or keep the answer', async () => {
+    delete process.env.OMC_TWILIO_AUTH_TOKEN;
+    await installedPhone({ missedCall: true, trunk: true });
+    savedNumberCopy();
+
+    const { code, io } = await removeNow([TYPED_TOKEN]);
+
+    expect(code).toBe(0);
+    expect(io.asked).toEqual(['Twilio Auth Token']);
+    expect(tokens).toEqual([TYPED_TOKEN]);
+    expect(io.removals[0]?.OMC_TWILIO_AUTH_TOKEN).toBe(TYPED_TOKEN);
+    expect(io.text).not.toContain(TYPED_TOKEN);
+    expect(existsSync(phonePaths().root)).toBe(false);
+  });
+});

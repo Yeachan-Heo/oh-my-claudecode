@@ -5,10 +5,13 @@
  * counts as running. callActive reads the bridge's `call` file the way the bridge does.
  * Provider keys reach a child only through its environment, never through its arguments.
  */
-import { spawn, type ChildProcess } from 'node:child_process';
+import { execFile, spawn, type ChildProcess } from 'node:child_process';
 import { closeSync, existsSync, mkdirSync, openSync, readdirSync, readFileSync, rmSync } from 'node:fs';
+import { homedir } from 'node:os';
 import { join } from 'node:path';
+import { promisify } from 'node:util';
 import { setTimeout as sleep } from 'node:timers/promises';
+import { UNIT_MARKER } from '../features/service/units.js';
 import { atomicWriteFileSync, atomicWriteJsonSync } from '../lib/atomic-write.js';
 import { acquireFileLockSync, releaseFileLockSync } from '../lib/file-lock.js';
 import { isExternalLLMDisabled } from '../lib/security-config.js';
@@ -30,6 +33,8 @@ import type { DriverContext } from './session-driver.js';
 export const STOP_WAIT_MS = 5_460_000;
 /** A stop waits this much longer than the supervisor, so the kill it sends has time to land. */
 const STOP_MARGIN_MS = 10_000;
+/** The longest a stop waits in all. systemd's stop timeout for the phone unit is the same, so systemd never kills first. */
+export const STOP_LIMIT_MS = STOP_WAIT_MS + STOP_MARGIN_MS;
 const STOP_POLL_MS = 1_000;
 /** A start waits this long for the voice process to register with LiveKit, looking for its mark every READY_POLL_MS. */
 const READY_WAIT_MS = 30_000;
@@ -41,7 +46,7 @@ const READY_POLL_MS = 250;
 const READY_SETTLE_MS = 6_000;
 
 const NOT_INSTALLED = 'The phone is not installed. Run omc phone setup.';
-const EXTERNAL_REFUSED = 'External models are disabled for OMC. The phone uses OpenAI and Fish Audio.';
+export const EXTERNAL_REFUSED = 'External models are disabled for OMC. The phone uses OpenAI and Fish Audio.';
 const BASE_VARIABLES = ['PATH', 'HOME', 'LANG', 'LC_ALL', 'TMPDIR'] as const;
 
 interface PidRecord {
@@ -92,6 +97,9 @@ export function childBaseEnvironment(base: NodeJS.ProcessEnv): NodeJS.ProcessEnv
   return env;
 }
 
+/** The key the missed-call receiver reads. The voice process does not use it, so it is never passed on. */
+const TWILIO_TOKEN = 'OMC_TWILIO_AUTH_TOKEN';
+
 /** The environment of the voice process: the runtime file, the bridge inbox, LiveKit and the keys it is given. */
 export function voiceEnvironment(
   config: PhoneConfig,
@@ -99,9 +107,11 @@ export function voiceEnvironment(
   paths: PhonePaths,
   base: NodeJS.ProcessEnv,
 ): NodeJS.ProcessEnv {
+  const voiceKeys: Record<string, string> = { ...keys };
+  delete voiceKeys[TWILIO_TOKEN];
   return {
     ...childBaseEnvironment(base),
-    ...keys,
+    ...voiceKeys,
     LIVEKIT_URL: config.livekitUrl,
     OMC_PHONE_RUNTIME: paths.runtimeFile,
     OMC_PHONE_BRIDGE_DIR: paths.bridgeDir,
@@ -192,15 +202,15 @@ async function staysRegistered(waitMs: number, pollMs: number): Promise<boolean>
 
 /**
  * Resolves true once the voice process has registered (its mark exists), false when the supervisor exits first or the
- * wait runs out. The mark is looked for every pollMs.
+ * wait runs out. The mark is looked for every pollMs. With no child (a unit) only the mark and the wait decide.
  */
-async function awaitRegistration(child: ChildProcess, waitMs: number, pollMs: number): Promise<boolean> {
+async function awaitRegistration(child: ChildProcess | undefined, waitMs: number, pollMs: number): Promise<boolean> {
   let exited = false;
   const onEnd = (): void => {
     exited = true;
   };
-  child.once('exit', onEnd);
-  child.once('error', onEnd);
+  child?.once('exit', onEnd);
+  child?.once('error', onEnd);
   const deadline = Date.now() + waitMs;
   try {
     for (;;) {
@@ -210,8 +220,8 @@ async function awaitRegistration(child: ChildProcess, waitMs: number, pollMs: nu
       await sleep(pollMs);
     }
   } finally {
-    child.off('exit', onEnd);
-    child.off('error', onEnd);
+    child?.off('exit', onEnd);
+    child?.off('error', onEnd);
   }
 }
 
@@ -272,6 +282,53 @@ function clearBridgeInbox(dir: string): void {
   }
 }
 
+/** The systemd user unit of the phone, which `omc phone service install` writes. */
+export const PHONE_UNIT_NAME = 'omc-phone.service';
+const UNIT_COMMAND_TIMEOUT_MS = 30_000;
+const execFileAsync = promisify(execFile);
+
+/** Where the phone unit is written: the user's systemd directory, as omc service writes its units. */
+export function phoneUnitPath(): string {
+  return join(homedir(), '.config', 'systemd', 'user', PHONE_UNIT_NAME);
+}
+
+/** True when the unit file exists and carries the OMC marker. A unit omc did not write is never started or stopped. */
+export function phoneUnitInstalled(): boolean {
+  if (process.platform !== 'linux') return false;
+  try {
+    return readFileSync(phoneUnitPath(), 'utf8').split('\n', 3).some((line) => line.includes(UNIT_MARKER));
+  } catch {
+    return false;
+  }
+}
+
+/** Runs systemctl as the user. A missing systemctl or a failed command throws, so the caller changes nothing it cannot undo. */
+export async function systemctlUser(args: readonly string[], timeoutMs = UNIT_COMMAND_TIMEOUT_MS): Promise<void> {
+  try {
+    await execFileAsync('systemctl', ['--user', ...args], { timeout: timeoutMs, windowsHide: true });
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === 'ENOENT') {
+      throw new Error('systemctl is not available; the phone service needs systemd user units.');
+    }
+    throw new Error(`systemctl --user ${args.join(' ')} failed: ${(error as Error).message}`);
+  }
+}
+
+/** Starts the phone unit. The supervisor it runs records its own pid, so the caller waits for the registration. */
+async function startPhoneUnit(): Promise<void> {
+  await systemctlUser(['start', PHONE_UNIT_NAME]);
+}
+
+/** Stops the phone unit and returns once systemd reports it stopped: the supervisor ends after the call in progress. */
+async function stopPhoneUnit(): Promise<void> {
+  await systemctlUser(['stop', PHONE_UNIT_NAME], STOP_LIMIT_MS);
+}
+
+/** Records this process as the voice supervisor, as startVoice records the one it spawns. A unit starts its supervisor itself, so it calls this. */
+export function recordOwnPid(): void {
+  recordPid(process.pid, voiceVersionDir());
+}
+
 /**
  * Starts the voice process unless one runs. Installs this package's version first when only an older one is installed.
  * Writes runtime.json first, so the process reads the settings as they are now. Refused when external models are
@@ -299,17 +356,24 @@ export async function startVoice(
     // A mark an earlier run left does not count: only the voice process this start starts can write one.
     rmSync(voiceReadyPath(), { force: true });
     writeRuntimeFile(readPhoneConfig());
-    const child = spawnSupervisor(dir, program);
-    // A failed child is not an error the parent can act on any more; keep it from crashing the command.
-    child.on('error', () => {});
-    const { pid } = child;
-    // Recorded at once, so a stop finds the supervisor even while the registration wait is open.
-    if (pid !== undefined) recordPid(pid, dir);
+    // A unit omc installed runs the supervisor, which records its own pid; systemd restarts it, so no child is watched.
+    let child: ChildProcess | undefined;
+    if (phoneUnitInstalled()) {
+      await startPhoneUnit();
+    } else {
+      child = spawnSupervisor(dir, program);
+      // A failed child is not an error the parent can act on any more; keep it from crashing the command.
+      child.on('error', () => {});
+      // Recorded at once, so a stop finds the supervisor even while the registration wait is open.
+      if (child.pid !== undefined) recordPid(child.pid, dir);
+    }
     const waitMs = options.readyWaitMs ?? READY_WAIT_MS;
     const pollMs = options.readyPollMs ?? READY_POLL_MS;
     const settleMs = options.readySettleMs ?? READY_SETTLE_MS;
-    const registered = pid !== undefined && (await awaitRegistration(child, waitMs, pollMs));
-    if (pid === undefined || !registered || !(await staysRegistered(settleMs, pollMs))) {
+    const spawned = child === undefined || child.pid !== undefined;
+    const registered = spawned && (await awaitRegistration(child, waitMs, pollMs));
+    const record = registered ? runningRecord() : null;
+    if (record === null || !(await staysRegistered(settleMs, pollMs))) {
       // Stopped, so the supervisor restarts nothing; a supervisor that already exited has nothing to stop.
       await stopVoice();
       const log = join(paths.runDir, 'voice.log');
@@ -319,8 +383,8 @@ export async function startVoice(
           : `The voice process did not register with LiveKit; its log is ${log}.`,
       );
     }
-    child.unref();
-    return { pid, alreadyRunning: false };
+    child?.unref();
+    return { pid: record.pid, alreadyRunning: false };
   } finally {
     releaseFileLockSync(lock);
   }
@@ -331,6 +395,8 @@ export async function startVoice(
  * after it, so this can take up to STOP_WAIT_MS.
  */
 export async function stopVoice(): Promise<void> {
+  // A unit omc installed is stopped by systemd: its stop is final, where a SIGTERM to its supervisor would be restarted.
+  if (phoneUnitInstalled()) await stopPhoneUnit();
   const record = runningRecord();
   if (record === null) {
     forgetRun();
@@ -341,7 +407,7 @@ export async function stopVoice(): Promise<void> {
   } catch (error) {
     if ((error as NodeJS.ErrnoException).code !== 'ESRCH') throw error;
   }
-  const deadline = Date.now() + STOP_WAIT_MS + STOP_MARGIN_MS;
+  const deadline = Date.now() + STOP_LIMIT_MS;
   while (runningRecord() !== null) {
     if (Date.now() >= deadline) throw new Error('The voice process did not stop.');
     await sleep(STOP_POLL_MS);

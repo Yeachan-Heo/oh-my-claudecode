@@ -18,7 +18,7 @@ import { fileURLToPath } from 'node:url';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { acquireFileLockSync, lockPathFor, releaseFileLockSync } from '../../lib/file-lock.js';
 import { getRuntimePackageVersion } from '../../lib/version.js';
-import { readPhoneConfig, type PhoneConfig } from '../config.js';
+import { readPhoneConfig, writePhoneConfig, type PhoneConfig } from '../config.js';
 import { callActive } from '../process.js';
 import { phonePaths } from '../paths.js';
 import { ensurePythonEnv, writeRuntimeFile, type CommandResult, type RunCommand } from '../python-env.js';
@@ -51,10 +51,12 @@ const ENV_KEYS = [
   'LIVEKIT_API_KEY',
   'LIVEKIT_API_SECRET',
   'OPENAI_API_KEY',
+  'ANTHROPIC_API_KEY',
   'OMC_FISH_API_KEY',
 ];
+const ANTHROPIC_KEY = 'sk-ant-test-0001';
 /** Test values of the keys: they must never show up in what setup prints. */
-const SECRET_VALUES = ['twilio-test-token-0001', 'lk-test-key-0001', 'lk-test-secret-0001', 'sk-test-openai-0001', 'fish-test-0001'];
+const SECRET_VALUES = ['twilio-test-token-0001', 'lk-test-key-0001', 'lk-test-secret-0001', 'sk-test-openai-0001', 'fish-test-0001', ANTHROPIC_KEY];
 /** The answers of a first run that asks everything the environment does not give. */
 const FIRST_RUN_ANSWERS = [ACCOUNT_SID, OWNER, 'pl-PL', 'voice-test-0001', 'WORK_DIR', 'yes'];
 
@@ -209,6 +211,7 @@ describe('phone install files', () => {
       language: 'pl-PL',
       livekitUrl: 'wss://lk.example.test',
       port: 8092,
+      missedCallPort: 8093,
       model: 'agent',
       session: { model: 'sonnet', effort: 'medium' },
       directories: [],
@@ -383,6 +386,39 @@ describe('phone setup', () => {
     expect(keys).toEqual(['FISH_API_KEY', 'LIVEKIT_API_KEY', 'LIVEKIT_API_SECRET', 'OMC_PHONE_SIP_PASSWORD', 'OPENAI_API_KEY']);
     expect(statSync(stateFile('secrets.env')).mode & 0o777).toBe(0o600);
     expect(readSecrets().FISH_API_KEY).toBe('fish-test-0001');
+  });
+
+  it('claude-api asks for the Anthropic key when it is not stored, and saves the answer', async () => {
+    trust();
+    mkdirSync(dirname(callsFile()), { recursive: true });
+    writePhoneConfig({ model: 'claude-api' });
+    const io = new FakeIo(answersWithWorkDir([ACCOUNT_SID, ANTHROPIC_KEY, OWNER, 'pl-PL', 'voice-test-0001', 'WORK_DIR', 'yes']));
+    expect(await runSetup(io, fakeDriver())).toBe(0);
+    expect(io.asked).toContain('Anthropic API key');
+    expect(readSecrets().ANTHROPIC_API_KEY).toBe(ANTHROPIC_KEY);
+    expect(io.printed.join('\n')).not.toContain(ANTHROPIC_KEY);
+  });
+
+  it('claude-api takes the Anthropic key from the environment without asking, and saves it', async () => {
+    trust();
+    process.env.ANTHROPIC_API_KEY = ANTHROPIC_KEY;
+    mkdirSync(dirname(callsFile()), { recursive: true });
+    writePhoneConfig({ model: 'claude-api' });
+    const io = new FakeIo(answersWithWorkDir(FIRST_RUN_ANSWERS));
+    expect(await runSetup(io, fakeDriver())).toBe(0);
+    expect(io.asked).not.toContain('Anthropic API key');
+    expect(readSecrets().ANTHROPIC_API_KEY).toBe(ANTHROPIC_KEY);
+    expect(io.printed.join('\n')).not.toContain(ANTHROPIC_KEY);
+  });
+
+  it('another model neither asks for nor saves the Anthropic key from the environment, and keeps one already stored', async () => {
+    trust();
+    process.env.ANTHROPIC_API_KEY = 'sk-ant-env-not-saved';
+    writeSecrets({ ANTHROPIC_API_KEY: ANTHROPIC_KEY });
+    const io = new FakeIo(answersWithWorkDir(FIRST_RUN_ANSWERS));
+    expect(await runSetup(io, fakeDriver())).toBe(0);
+    expect(io.asked.join('\n')).not.toContain('Anthropic');
+    expect(readSecrets().ANTHROPIC_API_KEY).toBe(ANTHROPIC_KEY);
   });
 
   it('a fresh install that answers the text question with an empty answer saves no call text', async () => {

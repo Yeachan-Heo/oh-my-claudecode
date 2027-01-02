@@ -1,32 +1,44 @@
 /**
- * `omc phone remove`: ends the call and the session, deletes the Twilio and LiveKit trunks, then the files of the phone.
+ * `omc phone remove`: ends the call and the session, gives the Twilio number its saved voice settings back when the missed
+ * call is on, deletes the Twilio and LiveKit trunks, removes your own LiveKit when it is installed, then deletes the files of
+ * the phone.
  * The steps run in that order, and a failed step stops the rest. The settings stay in place, so a second remove can
  * finish the job, and the message names the step that failed. The one exception is an install that never finished: it has
  * no trunk id, so when its trunks cannot be removed the files go only after the operator agrees, and the message names the
  * trunks to delete by hand.
  * The phone object of calls.json goes with the files; every other key of calls.json stays. The trunks are deleted only
- * when setup may have made one, and with the account of the phone.
+ * when setup may have made one, and with the account of the phone. Of the Twilio number, only the one named by the saved
+ * settings of the missed call is changed.
  */
 import { existsSync, readFileSync, rmSync } from 'node:fs';
 import { atomicWriteJsonSync, userFileWriteTarget } from '../lib/atomic-write.js';
 import { lockPathFor, withFileLockSync } from '../lib/file-lock.js';
 import { callsConfigPath } from '../voice/calls/config.js';
 import { CALLS_LOCK_TIMEOUT_MS, readPhoneConfig, type PhoneConfig } from './config.js';
+import { livekitDir, removeLivekit, type LivekitIo } from './livekit.js';
+import { disableMissedCall, missedCallDeps, type MissedCallDeps } from './missed-call.js';
 import { phonePaths } from './paths.js';
 import { callActive, callDriverContext, stopVoice, venvPythonOf, voiceVersionDir } from './process.js';
 import { readSecrets } from './secrets.js';
 import type { SessionDriver } from './session-driver.js';
 import { deleteTrunks, TRUNKS_BY_HAND, type SetupIo } from './setup.js';
 
+/** The Twilio calls and the receiver of the missed call, for the Twilio Auth Token of this run. */
+type MissedCallFactory = (config: PhoneConfig, authToken: string) => Pick<MissedCallDeps, 'twilio' | 'receiver'>;
+
 export interface RemoveOptions {
   /** Prompts, commands and output; the terminal in the command, fakes in tests. */
   io: SetupIo;
   /** Ends the session of the phone. */
   driver: SessionDriver;
+  /** The Twilio calls and the receiver of the missed call. The real ones by default; tests pass fakes. */
+  missedCall?: MissedCallFactory;
+  /** The commands of your own LiveKit. The real ones by default; tests pass fakes. */
+  livekit?: LivekitIo;
 }
 
 /** Runs the removal. Returns 0 when everything is removed and 1 when a step failed; a failed step keeps the settings. */
-export async function removePhone({ io, driver }: RemoveOptions): Promise<number> {
+export async function removePhone({ io, driver, missedCall = missedCallDeps, livekit }: RemoveOptions): Promise<number> {
   let config: PhoneConfig;
   try {
     config = readPhoneConfig();
@@ -47,6 +59,15 @@ export async function removePhone({ io, driver }: RemoveOptions): Promise<number
     return fail(io, `The session did not stop (${errorName(error)}). The settings are kept; run omc phone remove again.`);
   }
 
+  const token = tokenOnce(io);
+
+  // The number gets its saved voice settings back first: the receiver it points to is stopped after that.
+  const missedOn = config.missedCall;
+  if (missedOn) {
+    const failure = await restoreNumber(io, config, token, missedCall);
+    if (failure !== null) return fail(io, failure);
+  }
+
   // Setup writes runtime.json before it creates the trunk, and names the trunk in calls.json only after that. A run that
   // stopped in between has a trunk that only the runtime file shows. The account of the phone is the one it was made in.
   const trunks = config.trunkId !== undefined || existsSync(phonePaths().runtimeFile);
@@ -54,7 +75,7 @@ export async function removePhone({ io, driver }: RemoveOptions): Promise<number
   // its trunks cannot be removed, its files go only after the operator agrees, and the operator deletes those trunks by hand.
   let trunksLeft = false;
   if (trunks) {
-    const failure = await removeTrunks(io, config);
+    const failure = await removeTrunks(io, config, token);
     if (failure !== null) {
       if (config.trunkId !== undefined || failure.answerNeeded) {
         return fail(io, `${failure.message} The settings are kept; run omc phone remove again.`);
@@ -69,6 +90,13 @@ export async function removePhone({ io, driver }: RemoveOptions): Promise<number
     }
   }
 
+  // The LiveKit trunk is deleted through your own LiveKit, so its containers go only after the trunks.
+  const ownLivekit = existsSync(livekitDir());
+  if (ownLivekit) {
+    const result = await removeLivekit(livekit);
+    if (!result.ok) return fail(io, `${result.message} The settings are kept; run omc phone remove again.`);
+  }
+
   try {
     deleteFiles();
   } catch (error) {
@@ -78,11 +106,12 @@ export async function removePhone({ io, driver }: RemoveOptions): Promise<number
     io.print('The phone files are deleted. Delete the trunks named above by hand if they still exist.');
     return 1;
   }
-  io.print(
-    trunks
-      ? 'The phone is removed: the call and the session are ended, the trunks and the files are deleted.'
-      : 'The phone is removed: the call and the session are ended, and the files are deleted.',
-  );
+  const removed = ['the call and the session are ended'];
+  if (missedOn) removed.push('the missed call is off');
+  if (trunks) removed.push('the trunks are deleted');
+  if (ownLivekit) removed.push('your own LiveKit is removed');
+  removed.push('the files are deleted');
+  io.print(`The phone is removed: ${removed.join(', ')}.`);
   return 0;
 }
 
@@ -96,18 +125,63 @@ interface TrunkFailure {
 }
 
 /** Deletes the trunks by name. Returns what went wrong, or null when the trunks are gone. */
-async function removeTrunks(io: SetupIo, config: PhoneConfig): Promise<TrunkFailure | null> {
+async function removeTrunks(io: SetupIo, config: PhoneConfig, token: () => Promise<string>): Promise<TrunkFailure | null> {
   const dir = installedDirOrNull();
   if (dir === null) {
     // Not named for an unfinished install: setup refuses while its files stay, so it cannot restore the environment.
     const restore = config.trunkId === undefined ? '' : ' Run omc phone setup to restore it.';
     return { message: `The phone Python environment is missing, so the trunks cannot be removed.${restore}`, answerNeeded: false };
   }
-  const token = process.env.OMC_TWILIO_AUTH_TOKEN?.trim() || (await io.ask('Twilio Auth Token', { secret: true })).trim();
-  if (token === '') return { message: 'The Twilio Auth Token is needed to remove the trunks.', answerNeeded: true };
+  const authToken = await token();
+  if (authToken === '') return { message: 'The Twilio Auth Token is needed to remove the trunks.', answerNeeded: true };
 
-  const failure = await deleteTrunks(io, venvPythonOf(dir), dir, token, readSecrets());
+  const failure = await deleteTrunks(io, venvPythonOf(dir), dir, authToken, readSecrets());
   return failure === null ? null : { message: failure, answerNeeded: false };
+}
+
+/**
+ * The Twilio Auth Token of this run, taken as setup takes it: the environment, then secrets.env, then a hidden question.
+ * The question is asked at most once, when the first step needs the token. The token is not stored.
+ */
+function tokenOnce(io: SetupIo): () => Promise<string> {
+  let token: Promise<string> | undefined;
+  return () => {
+    if (token === undefined) token = tokenFromEnvironmentOrAsk(io);
+    return token;
+  };
+}
+
+async function tokenFromEnvironmentOrAsk(io: SetupIo): Promise<string> {
+  const fromEnvironment = process.env.OMC_TWILIO_AUTH_TOKEN?.trim();
+  if (fromEnvironment) return fromEnvironment;
+  const stored: string | undefined = readSecrets().OMC_TWILIO_AUTH_TOKEN;
+  if (stored?.trim()) return stored.trim();
+  return (await io.ask('Twilio Auth Token', { secret: true })).trim();
+}
+
+/**
+ * Gives the number its saved voice settings back and stops the receiver. Returns what went wrong and what to do, or null when
+ * the missed call is off now. When the number cannot be restored, the saved settings stay in the phone folder for the next try.
+ */
+async function restoreNumber(
+  io: SetupIo,
+  config: PhoneConfig,
+  token: () => Promise<string>,
+  missedCall: MissedCallFactory,
+): Promise<string | null> {
+  const authToken = await token();
+  if (authToken === '') {
+    return 'The Twilio Auth Token is needed to give the number its saved settings back. The settings are kept; run omc phone remove again.';
+  }
+  const outcome = await disableMissedCall(missedCall(config, authToken));
+  if (outcome.ok) {
+    if (outcome.hint !== '') io.print(outcome.hint);
+    return null;
+  }
+  if (outcome.reason === 'restore') {
+    return `${outcome.hint} The settings are kept. Fix the cause, for example a wrong token in OMC_TWILIO_AUTH_TOKEN, then run omc phone remove again. The saved settings of the number are in run/missed-call-number.json of the phone folder; if the number is no longer in the Twilio account, delete that file and run omc phone remove again.`;
+  }
+  return `${outcome.hint} The number has its saved settings again. Run omc phone remove again to stop the receiver.`;
 }
 
 /** The folder of the version the phone uses now, or null when no install finished. */

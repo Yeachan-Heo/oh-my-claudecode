@@ -11,6 +11,7 @@ from unittest import mock
 
 import config
 import lang
+from state import SessionStateUnknown
 
 OWNER = "+48500100200"
 STRANGER = "+48600300400"
@@ -108,3 +109,38 @@ class FakeAgentSession:
     def emit(self, name: str, **kwargs) -> None:
         for fn in self.handlers.get(name, []):
             fn(SimpleNamespace(**kwargs))
+
+
+class FakeState:
+    """Stands in for state.State: sessions by address, their speech names, which ones work now, which state is unknown."""
+
+    def __init__(
+        self,
+        names: dict[str, str] | None = None,
+        busy: tuple[str, ...] = (),
+        unknown: tuple[str, ...] = (),
+    ) -> None:
+        self.names = {"t1": "praca"} if names is None else names
+        self.busy = set(busy)
+        self.unknown = set(unknown)
+        self.start = mock.AsyncMock()
+        self.stop = mock.AsyncMock()
+
+    def find_address(self, name: str) -> str | None:
+        wanted = name.strip().casefold()
+        matches = [a for a, n in self.names.items() if wanted in {a.casefold(), n.casefold()}]
+        return matches[0] if len(matches) == 1 else None
+
+    def speech_name(self, address: str) -> str | None:
+        return self.names.get(address)
+
+    def speech_names(self) -> list[str]:
+        return list(self.names.values())
+
+    def working(self, address: str) -> bool:
+        if address in self.unknown:
+            raise SessionStateUnknown("state not known")
+        return address in self.busy
+
+    def text(self) -> str:
+        return "SNAPSHOT"
