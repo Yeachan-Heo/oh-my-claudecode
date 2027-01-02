@@ -6,12 +6,14 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { acquireFileLockSync, releaseFileLockSync } from '../../lib/file-lock.js';
 import { getRuntimePackageVersion } from '../../lib/version.js';
 import { isExternalLLMDisabled } from '../../lib/security-config.js';
-import { writePhoneConfig } from '../config.js';
+import { readPhoneConfig, writePhoneConfig } from '../config.js';
 import { phonePaths } from '../paths.js';
-import { callActive, venvPythonOf } from '../process.js';
-import { writeSecrets } from '../secrets.js';
+import { callActive, venvPythonOf, voiceEnvironment } from '../process.js';
+import { phoneSessionKey } from '../permissions.js';
+import { readSecrets, secretsForModel, writeSecrets } from '../secrets.js';
+import { buildSessionSettings } from '../session-settings.js';
 import type { Readiness, DriverContext, SessionDriver } from '../session-driver.js';
-import { runTrial, trySessionDir, tryBridgeDir, tryLauncher } from '../try.js';
+import { runTrial, trySessionDir, tryAccess, tryBridgeDir, tryLauncher } from '../try.js';
 
 const run = vi.hoisted(() => ({
   calls: [] as { file: string; args: string[]; env: NodeJS.ProcessEnv }[],
@@ -27,6 +29,8 @@ const run = vi.hoisted(() => ({
 const coordinator = vi.hoisted(() => ({
   open: [] as Array<{ request_id: string; tool_name: string; tool_input: unknown; created_at: string }>,
   decided: [] as Array<{ request_id: string; decision: string; message?: string }>,
+  /** The session key each listing asked for. */
+  listed: [] as string[],
 }));
 
 /**
@@ -60,7 +64,10 @@ vi.mock('../../coordinator/gates.js', async (importOriginal) => {
   const actual = await importOriginal<typeof import('../../coordinator/gates.js')>();
   return {
     ...actual,
-    listPermissionRequests: () => ({ requests: [...coordinator.open], gates: true }),
+    listPermissionRequests: (session: string) => {
+      coordinator.listed.push(session);
+      return { requests: [...coordinator.open], gates: true };
+    },
     decidePermission: (args: Record<string, unknown>) => {
       coordinator.open = coordinator.open.filter((item) => item.request_id !== args.request_id);
       coordinator.decided.push({
@@ -95,6 +102,7 @@ const LIVEKIT_KEY = 'lk-test-key-0001';
 const LIVEKIT_SECRET = 'lk-test-secret-0001';
 const OPENAI_KEY = 'sk-test-openai-0001';
 const FISH_KEY = 'fish-test-key-0001';
+const ANTHROPIC_KEY = 'sk-ant-test-0001';
 const SIP_PASSWORD = 'sip-test-password-0001';
 const ENV_KEYS = ['OMC_HOME', 'XDG_RUNTIME_DIR', 'CLAUDE_CONFIG_DIR'] as const;
 const saved: Record<string, string | undefined> = {};
@@ -147,6 +155,7 @@ beforeEach(() => {
   run.finish = null;
   coordinator.open = [];
   coordinator.decided = [];
+  coordinator.listed = [];
   vi.mocked(isExternalLLMDisabled).mockReturnValue(false);
   vi.mocked(callActive).mockReturnValue(false);
   installFixture();
@@ -250,22 +259,66 @@ describe('runTrial', () => {
     expect(call.env.OMC_PHONE_BRIDGE_DIR).not.toBe(phonePaths().bridgeDir);
   });
 
-  it('passes only the keys a trial needs to the process', async () => {
+  it('gives the trial the environment of the voice process, with the keys of its model', async () => {
     settings.banned = true;
     const { driver } = fakeDriver();
 
     await runTrial(driver);
 
-    const [call] = run.calls;
-    expect(call.env).toMatchObject({
-      LIVEKIT_URL,
+    const config = readPhoneConfig();
+    expect(run.calls[0].env).toMatchObject({
+      ...voiceEnvironment(config, secretsForModel(config.model, readSecrets()), phonePaths(), process.env),
+      OMC_PHONE_BRIDGE_DIR: tryBridgeDir(),
+    });
+    expect(run.calls[0].env).toMatchObject({ LIVEKIT_API_KEY: LIVEKIT_KEY, FISH_API_KEY: FISH_KEY });
+    expect(JSON.stringify(run.calls[0].args)).not.toContain(LIVEKIT_KEY);
+  });
+
+  it('never passes the incoming PIN of the phone to the trial', async () => {
+    settings.banned = true;
+    const file = phonePaths().secretsFile;
+    writeFileSync(file, `${readFileSync(file, 'utf8')}OMC_PHONE_INCOMING_PIN=pin-test-0001\n`);
+    const { driver } = fakeDriver();
+
+    await runTrial(driver);
+
+    expect(run.calls[0].env).not.toHaveProperty('OMC_PHONE_INCOMING_PIN');
+    expect(JSON.stringify(run.calls[0].env)).not.toContain('pin-test-0001');
+  });
+
+  it('gives a claude-api trial its Anthropic key, and another model none', async () => {
+    settings.banned = true;
+    writeSecrets({
       LIVEKIT_API_KEY: LIVEKIT_KEY,
       LIVEKIT_API_SECRET: LIVEKIT_SECRET,
       OPENAI_API_KEY: OPENAI_KEY,
       FISH_API_KEY: FISH_KEY,
+      OMC_PHONE_SIP_PASSWORD: SIP_PASSWORD,
+      ANTHROPIC_API_KEY: ANTHROPIC_KEY,
     });
-    expect(call.env).not.toHaveProperty('OMC_PHONE_SIP_PASSWORD');
-    expect(JSON.stringify(call.args)).not.toContain(LIVEKIT_KEY);
+    const { driver } = fakeDriver();
+
+    writePhoneConfig({ model: 'claude-api' });
+    expect(await runTrial(driver)).toMatchObject({ ok: true });
+    expect(run.calls[0].env.ANTHROPIC_API_KEY).toBe(ANTHROPIC_KEY);
+
+    writePhoneConfig({ model: 'openai' });
+    expect(await runTrial(driver)).toMatchObject({ ok: true });
+    expect(run.calls[1].env).not.toHaveProperty('ANTHROPIC_API_KEY');
+  });
+
+  it('names the Anthropic key that a claude-api trial lacks, and starts nothing', async () => {
+    settings.banned = true;
+    writePhoneConfig({ model: 'claude-api' });
+    const { driver, ensureWaiting } = fakeDriver();
+
+    const result = await runTrial(driver);
+
+    expect(result).toMatchObject({ ok: false, reason: 'keys_missing' });
+    if (result.ok) throw new Error('expected a refusal');
+    expect(result.hint).toContain('ANTHROPIC_API_KEY');
+    expect(ensureWaiting).not.toHaveBeenCalled();
+    expect(run.calls).toHaveLength(0);
   });
 
   it('writes a launcher for the trial inbox, and leaves the phone launcher alone', async () => {
@@ -349,8 +402,32 @@ describe('runTrial', () => {
     await vi.waitFor(() => expect(coordinator.decided).toHaveLength(1), { timeout: 5_000 });
 
     expect(coordinator.decided[0]).toMatchObject({ request_id: 'req-send-1', decision: 'deny' });
-    expect(coordinator.decided[0].message).toContain('trial');
+    expect(coordinator.decided[0].message).toContain('refuses every action that needs permission');
+    expect(coordinator.decided[0].message).not.toContain('changes nothing');
     expect(run.finish).not.toBeNull();
+    run.hold = false;
+    run.finish?.();
+    expect(await trial).toMatchObject({ ok: true });
+  });
+
+  it("asks the coordinator for the trial's own session key, and the trial session's hook names that key", async () => {
+    settings.banned = true;
+    run.hold = true;
+    coordinator.open.push({
+      request_id: 'req-own-key',
+      tool_name: 'Bash',
+      tool_input: { command: 'rm -rf scratch' },
+      created_at: 'now',
+    });
+    const { driver, ensureWaiting } = fakeDriver();
+
+    const trial = runTrial(driver);
+    await vi.waitFor(() => expect(coordinator.decided).toHaveLength(1), { timeout: 5_000 });
+
+    expect(coordinator.listed).toContain(phoneSessionKey('try'));
+    expect(coordinator.listed).not.toContain(phoneSessionKey());
+    const [ctx] = ensureWaiting.mock.calls[0];
+    expect(buildSessionSettings(ctx, tryAccess(ctx)).extraEnv.OMC_COORDINATOR_SESSION_KEY).toBe(phoneSessionKey('try'));
     run.hold = false;
     run.finish?.();
     expect(await trial).toMatchObject({ ok: true });

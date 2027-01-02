@@ -19,6 +19,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { acquireFileLockSync, lockPathFor, releaseFileLockSync } from '../../lib/file-lock.js';
 import { getRuntimePackageVersion } from '../../lib/version.js';
 import { readPhoneConfig, writePhoneConfig, type PhoneConfig } from '../config.js';
+import { livekitDir } from '../livekit.js';
 import { callActive } from '../process.js';
 import { phonePaths } from '../paths.js';
 import { ensurePythonEnv, writeRuntimeFile, type CommandResult, type RunCommand } from '../python-env.js';
@@ -210,6 +211,7 @@ describe('phone install files', () => {
       fishVoiceId: 'voice-test-0001',
       language: 'pl-PL',
       livekitUrl: 'wss://lk.example.test',
+      livekitSipUri: '',
       port: 8092,
       missedCallPort: 8093,
       model: 'agent',
@@ -539,6 +541,49 @@ describe('phone setup', () => {
     expect(io.numberUrls.some((url) => url.includes('Page=1'))).toBe(true);
     expect(io.asked.some((question) => question.startsWith('Twilio number'))).toBe(false);
     expect(readPhoneConfig().from).toBe(TWILIO_NUMBER);
+  });
+
+  it('refuses an own server installed before the own keys moved, names what to run, and changes nothing', async () => {
+    process.env.LIVEKIT_URL = 'ws://127.0.0.1:7880';
+    mkdirSync(livekitDir(), { recursive: true, mode: 0o700 });
+    writeSecrets({ LIVEKIT_API_KEY: 'lk-old-key-0001', LIVEKIT_API_SECRET: 'lk-old-secret-0001' });
+    trust();
+    const io = new FakeIo(answersWithWorkDir(FIRST_RUN_ANSWERS));
+
+    expect(await runSetup(io, fakeDriver())).toBe(1);
+
+    const printed = io.printed.join('\n');
+    expect(printed).toContain('omc phone livekit remove');
+    expect(printed).not.toContain('lk-old-key-0001');
+    expect(io.trunkEnvs).toEqual([]);
+    expect(readSecrets().LIVEKIT_API_KEY).toBe('lk-old-key-0001');
+  });
+
+  it('asks for no LiveKit key on an own server and gives the trunk the own pair', async () => {
+    process.env.LIVEKIT_URL = 'ws://127.0.0.1:7880';
+    mkdirSync(livekitDir(), { recursive: true, mode: 0o700 });
+    writeFileSync(join(livekitDir(), 'keys.json'), JSON.stringify({ apiKey: 'own-api-key-0001', apiSecret: 'own-api-secret-0001' }), { mode: 0o600 });
+    writeSecrets({ LIVEKIT_API_KEY: 'lk-cloud-key-0001', LIVEKIT_API_SECRET: 'lk-cloud-secret-0001' });
+    trust();
+    const io = new FakeIo(answersWithWorkDir(FIRST_RUN_ANSWERS));
+
+    expect(await runSetup(io, fakeDriver())).toBe(0);
+
+    expect(io.asked).not.toContain('LiveKit API key');
+    expect(io.trunkEnvs[0]).toMatchObject({ LIVEKIT_API_KEY: 'own-api-key-0001', LIVEKIT_API_SECRET: 'own-api-secret-0001' });
+    expect(readSecrets()).toMatchObject({ LIVEKIT_API_KEY: 'lk-cloud-key-0001', LIVEKIT_API_SECRET: 'lk-cloud-secret-0001' });
+  });
+
+  it('refuses an own server that is not installed, before any question about LiveKit keys', async () => {
+    process.env.LIVEKIT_URL = 'ws://127.0.0.1:7880';
+    trust();
+    const io = new FakeIo(answersWithWorkDir(FIRST_RUN_ANSWERS));
+
+    expect(await runSetup(io, fakeDriver())).toBe(1);
+
+    expect(io.printed.join('\n')).toContain('omc phone livekit install');
+    expect(io.asked).not.toContain('LiveKit API key');
+    expect(phoneHasNothingWritten()).toBe(true);
   });
 
   it('a first install refused by Twilio removes the trunks it made, and says so', async () => {

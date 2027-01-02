@@ -1,4 +1,4 @@
-"""Tests for the permission question and answer of bridge.py: the two files, the silence while a question waits, and
+"""Tests for the permission question and answer of bridge.py: the two files, the turn that closes for a question, and
 the clean-up at the start of a call. The question is written the way the supervisor writes it (0600, in one step).
 
 Run from the repository root: python3 -m unittest discover tests/phone
@@ -115,34 +115,21 @@ class PermissionFilesTest(unittest.TestCase):
 
         self.assertFalse(json.loads(self.answer_file().read_text(encoding="utf-8"))["allowed"])
 
-    def test_the_phone_side_says_nothing_while_the_question_waits(self) -> None:
+    def test_a_question_closes_the_turn_and_the_answer_is_said_later(self) -> None:
         self.ask()
         printed: list[dict] = []
-        finished = threading.Event()
         lines: queue.Queue[str | None] = queue.Queue()
-        texts = lang.load(LANGUAGE)
+        (self.directory / "answer-1").write_text("Gotowe.", encoding="utf-8")
 
-        def speak() -> None:
-            bridge._speak_turn(1, 1, lines, texts)
-            finished.set()
+        with mock.patch.object(bridge, "_print_event", side_effect=printed.append):
+            self.assertTrue(bridge._speak_turn(1, 1, lines, lang.load(LANGUAGE)))
 
-        # With the announcement due at once, a phone side that was not silent would say it within the sleep below.
-        with mock.patch.object(bridge, "_print_event", side_effect=printed.append), mock.patch.object(
-            bridge, "ANNOUNCE_AFTER_S", 0.0
-        ):
-            thread = threading.Thread(target=speak, daemon=True)
-            thread.start()
-            time.sleep(0.3)
-            self.assertEqual(printed, [])
-            self.assertFalse(finished.is_set())
-
-            # The session's answer is already there; it is said only once the question has its answer.
-            (self.directory / "answer-1").write_text("Gotowe.", encoding="utf-8")
-            self.assertTrue(bridge.write_permission_answer("req-1", True, "yes"))
-            self.assertTrue(finished.wait(5))
-            thread.join(5)
-
-        self.assertEqual(spoken(printed), ["Gotowe."])
+        self.assertEqual(printed, [])
+        self.assertTrue((self.directory / "closed-1").exists())
+        self.assertEqual(
+            [path.read_text(encoding="utf-8") for path in sorted(self.directory.glob("later-*"))],
+            ["Gotowe."],
+        )
 
     def test_without_a_question_the_announcement_is_said(self) -> None:
         printed: list[dict] = []

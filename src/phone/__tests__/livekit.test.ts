@@ -5,12 +5,16 @@ import { fileURLToPath } from 'node:url';
 import type { CommandResult, RunCommand } from '../python-env.js';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import { phonePaths } from '../paths.js';
-import { readSecrets } from '../secrets.js';
+import { readSecrets, writeSecrets } from '../secrets.js';
 import {
   installLivekit,
+  isOwnLivekitUrl,
+  keysForLivekit,
   type LivekitIo,
   livekitDir,
   livekitStatus,
+  ownLivekitKeys,
+  ownLivekitKeysFor,
   removeLivekit,
   renderTemplate,
   sipExposureFromUfw,
@@ -35,9 +39,11 @@ interface Call {
 /** Records every command. Answers come from `answer`; an unanswered command succeeds with no output. */
 class FakeRun {
   readonly calls: Call[] = [];
-  /** Every container reads as stopped until a test says otherwise. */
+  /** Every container reads as exited until `up` runs, then as running; a test can say otherwise. */
   answer: (command: string, args: string[]) => Partial<CommandResult> = (command, args) =>
-    command === 'docker' && args[0] === 'inspect' ? { stdout: 'false\n' } : {};
+    command === 'docker' && args[0] === 'inspect'
+      ? { stdout: this.calls.some((call) => call.args.includes('up')) ? 'running\n' : 'exited\n' }
+      : {};
 
   readonly run: RunCommand = async (command, args, options) => {
     this.calls.push({ command, args: [...args], cwd: options?.cwd, env: options?.env });
@@ -77,9 +83,9 @@ function modeOf(path: string): number {
 
 /** The secret values a test must never see in output or arguments. */
 function secretValues(): string[] {
-  const stored = readSecrets();
+  const own = ownLivekitKeys();
   const redis = /^requirepass "([^"]+)"$/m.exec(readFileSync(join(livekitDir(), 'redis.conf'), 'utf8'))?.[1] ?? '';
-  return [stored.LIVEKIT_API_KEY, stored.LIVEKIT_API_SECRET, redis];
+  return [own?.apiKey ?? '', own?.apiSecret ?? '', redis];
 }
 
 beforeEach(() => {
@@ -113,7 +119,7 @@ describe('platform', () => {
 });
 
 describe('ports', () => {
-  it.each(['5060/tcp', '5060/udp', '6379/tcp', '7880/tcp'])('stops the install when %s is busy, with no file written', async (busy) => {
+  it.each(['5060/tcp', '5060/udp', '6379/tcp', '7880/tcp', '7881/tcp'])('stops the install when %s is busy, with no file written', async (busy) => {
     const { io } = fakeIo({ busy: [busy] });
 
     const result = await installLivekit(io);
@@ -126,7 +132,7 @@ describe('ports', () => {
   it('does not treat the own running sip container as a busy port', async () => {
     const { io, fake } = fakeIo({ busy: ['5060/tcp', '5060/udp'] });
     fake.answer = (command, args) =>
-      command === 'docker' && args.includes('omc-phone-sip') ? { stdout: 'true\n' } : {};
+      command === 'docker' && args.includes('omc-phone-sip') ? { stdout: 'running\n' } : {};
 
     const result = await installLivekit(io);
 
@@ -135,7 +141,7 @@ describe('ports', () => {
 });
 
 describe('installLivekit', () => {
-  it('writes the files with mode 0600 and the keys in secrets.env', async () => {
+  it('writes the files with mode 0600, the own keys included', async () => {
     const { io } = fakeIo();
 
     const result = await installLivekit(io);
@@ -147,7 +153,7 @@ describe('installLivekit', () => {
       join(livekitDir(), 'sip.yaml'),
       join(livekitDir(), 'redis.conf'),
       join(livekitDir(), 'compose.yaml'),
-      phonePaths().secretsFile,
+      join(livekitDir(), 'keys.json'),
     ]) {
       expect(modeOf(path)).toBe(0o600);
     }
@@ -219,14 +225,14 @@ describe('installLivekit', () => {
   it('keeps the LiveKit keys and the Redis password on a second install', async () => {
     const { io } = fakeIo();
     await installLivekit(io);
-    const firstSecrets = readSecrets();
+    const firstKeys = readFileSync(join(livekitDir(), 'keys.json'), 'utf8');
     const firstRedis = readFileSync(join(livekitDir(), 'redis.conf'), 'utf8');
     const firstLivekit = readFileSync(join(livekitDir(), 'livekit.yaml'), 'utf8');
 
     const second = await installLivekit(io);
 
     expect(second.ok).toBe(true);
-    expect(readSecrets()).toEqual(firstSecrets);
+    expect(readFileSync(join(livekitDir(), 'keys.json'), 'utf8')).toBe(firstKeys);
     expect(readFileSync(join(livekitDir(), 'redis.conf'), 'utf8')).toBe(firstRedis);
     expect(readFileSync(join(livekitDir(), 'livekit.yaml'), 'utf8')).toBe(firstLivekit);
   });
@@ -317,7 +323,7 @@ describe('livekitStatus', () => {
     const { io, fake } = fakeIo();
     await installLivekit(io);
     fake.answer = (command, args) => {
-      if (command === 'docker' && args[0] === 'inspect') return { stdout: 'false\n' };
+      if (command === 'docker' && args[0] === 'inspect') return { stdout: 'exited\n' };
       if (command === 'ufw') return { stdout: 'Status: active\nDefault: deny (incoming)\n5060/tcp ALLOW Anywhere\n' };
       return {};
     };
@@ -355,7 +361,7 @@ describe('livekitStatus', () => {
     const { io, fake } = fakeIo();
     await installLivekit(io);
     fake.answer = (command, args) =>
-      command === 'docker' && args.includes('omc-phone-redis') ? { stdout: 'true\n' } : { stdout: 'false\n' };
+      command === 'docker' && args.includes('omc-phone-redis') ? { stdout: 'running\n' } : { stdout: 'exited\n' };
 
     const status = await livekitStatus(io);
 
@@ -413,5 +419,137 @@ describe('start, stop and remove', () => {
 
     expect(result).toEqual({ ok: false, message: expect.stringContaining('daemon gone') });
     expect(existsSync(join(livekitDir(), 'redis.conf'))).toBe(true);
+  });
+
+  it('names the container that is not running after the start', async () => {
+    const { io, fake } = fakeIo();
+    await installLivekit(io);
+    fake.answer = (command, args) =>
+      command === 'docker' && args.includes('omc-phone-sip') ? { stdout: 'restarting\n' } : { stdout: 'running\n' };
+
+    const result = await startLivekit(io);
+
+    expect(result).toEqual({ ok: false, message: expect.stringMatching(/omc-phone-sip not running/) });
+  });
+
+  it('refuses to stop when nothing is installed, and runs no stop', async () => {
+    const { io, fake } = fakeIo();
+
+    expect(await stopLivekit(io)).toEqual({
+      ok: false,
+      message: 'LiveKit is not installed. Run omc phone livekit install first.',
+    });
+    expect(fake.calls.some((call) => call.args.includes('stop'))).toBe(false);
+  });
+});
+
+describe('own keys and the Cloud keys', () => {
+  it('never gives the Cloud keys to the own server, and keeps them in secrets.env', async () => {
+    writeSecrets({ LIVEKIT_API_KEY: 'CloudKey0001', LIVEKIT_API_SECRET: 'CloudSecret0001' });
+    const { io, fake } = fakeIo();
+
+    expect((await installLivekit(io)).ok).toBe(true);
+
+    const configs = ['livekit.yaml', 'sip.yaml'].map((name) => readFileSync(join(livekitDir(), name), 'utf8')).join('\n');
+    expect(configs).not.toContain('CloudKey0001');
+    expect(configs).not.toContain('CloudSecret0001');
+    expect(readSecrets()).toEqual({ LIVEKIT_API_KEY: 'CloudKey0001', LIVEKIT_API_SECRET: 'CloudSecret0001' });
+    expect(fake.allOutboundText()).not.toContain('CloudSecret0001');
+  });
+
+  it('keeps the own keys out of secrets.env, so a Cloud setup still asks for its own keys', async () => {
+    const { io } = fakeIo();
+
+    await installLivekit(io);
+
+    expect(readSecrets()).not.toHaveProperty('LIVEKIT_API_KEY');
+    expect(readSecrets()).not.toHaveProperty('LIVEKIT_API_SECRET');
+    expect(ownLivekitKeys()).toEqual({ apiKey: expect.any(String), apiSecret: expect.any(String) });
+  });
+
+  it('hands the own pair only to a loopback address', async () => {
+    const { io } = fakeIo();
+    await installLivekit(io);
+    const own = ownLivekitKeys();
+
+    expect(ownLivekitKeysFor('ws://127.0.0.1:7880')).toEqual(own);
+    expect(ownLivekitKeysFor('ws://localhost:7880')).toEqual(own);
+    expect(ownLivekitKeysFor('wss://project.livekit.cloud')).toBeUndefined();
+    expect(ownLivekitKeysFor('not a url')).toBeUndefined();
+    expect(isOwnLivekitUrl('ws://[::1]:7880')).toBe(true);
+    expect(isOwnLivekitUrl('wss://project.livekit.cloud')).toBe(false);
+  });
+});
+
+describe('keysForLivekit', () => {
+  it('gives the own server its own pair and never the Cloud pair', async () => {
+    writeSecrets({ LIVEKIT_API_KEY: 'CloudKey0001', LIVEKIT_API_SECRET: 'CloudSecret0001', OPENAI_API_KEY: 'sk-test-0001' });
+    const { io } = fakeIo();
+    expect((await installLivekit(io)).ok).toBe(true);
+    const own = ownLivekitKeys();
+
+    const keys = keysForLivekit('ws://127.0.0.1:7880', readSecrets());
+
+    expect(keys).toEqual({ LIVEKIT_API_KEY: own?.apiKey, LIVEKIT_API_SECRET: own?.apiSecret, OPENAI_API_KEY: 'sk-test-0001' });
+    expect(JSON.stringify(keys)).not.toContain('CloudKey0001');
+  });
+
+  it('gives the own server no LiveKit key before the install', () => {
+    const keys = keysForLivekit('ws://localhost:7880', { LIVEKIT_API_KEY: 'CloudKey0001', LIVEKIT_API_SECRET: 'CloudSecret0001', OPENAI_API_KEY: 'sk-test-0001' });
+
+    expect(keys).toEqual({ OPENAI_API_KEY: 'sk-test-0001' });
+  });
+
+  it('gives a LiveKit Cloud address the keys unchanged', async () => {
+    const { io } = fakeIo();
+    expect((await installLivekit(io)).ok).toBe(true);
+    const cloud = { LIVEKIT_API_KEY: 'CloudKey0001', LIVEKIT_API_SECRET: 'CloudSecret0001' };
+
+    expect(keysForLivekit('wss://project.livekit.cloud', cloud)).toBe(cloud);
+  });
+});
+
+describe('shipped files', () => {
+  it('installs the shipped templates with the API bound to loopback and the images pinned by digest', async () => {
+    const shipped = fileURLToPath(new URL('../../../scripts/phone/livekit', import.meta.url));
+    const { io } = fakeIo();
+
+    const result = await installLivekit({ ...io, templateDir: shipped });
+
+    expect(result.ok).toBe(true);
+    expect(readFileSync(join(livekitDir(), 'livekit.yaml'), 'utf8')).toMatch(/^bind_addresses:\n  - 127\.0\.0\.1\n/m);
+    expect(readFileSync(join(livekitDir(), 'sip.yaml'), 'utf8')).toMatch(/^sip_port_listen: 5060$/m);
+    const compose = readFileSync(join(livekitDir(), 'compose.yaml'), 'utf8');
+    for (const image of ['redis:8.2.13-alpine', 'livekit/livekit-server:v1.14.1', 'livekit/sip:v1.30.0']) {
+      expect(compose).toMatch(new RegExp(`image: ${image.replace(/[./]/g, '\\$&')}@sha256:[0-9a-f]{64}\n`));
+    }
+  });
+});
+
+describe('sipExposureFromUfw rules', () => {
+  const deny = 'Status: active\nDefault: deny (incoming)\n\n';
+
+  it.each([
+    ['a port range that holds 5060', '5000:6000/udp'],
+    ['a list that holds 5060', '5060,5061/tcp'],
+    ['an IPv6 rule', '5060/tcp (v6)'],
+    ['a rule for every port', 'Anywhere'],
+  ])('reads %s open to all addresses as open', (_label, to) => {
+    expect(sipExposureFromUfw(`${deny}${to} ALLOW IN Anywhere\n`)).toBe('open');
+  });
+
+  it.each([
+    ['a range without 5060', '6000:6100/udp'],
+    ['a list without 5060', '5061,5062/tcp'],
+  ])('reads %s open to all addresses as restricted', (_label, to) => {
+    expect(sipExposureFromUfw(`${deny}${to} ALLOW IN Anywhere\n`)).toBe('restricted');
+  });
+
+  it('reads a rule for 5060 from one address only as restricted', () => {
+    expect(sipExposureFromUfw(`${deny}5060/tcp ALLOW IN 54.172.60.0/30\n`)).toBe('restricted');
+  });
+
+  it('reads an application profile open to all addresses as unknown, since its ports are not in the output', () => {
+    expect(sipExposureFromUfw(`${deny}OpenSSH ALLOW IN Anywhere\n`)).toBe('unknown');
   });
 });

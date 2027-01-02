@@ -25,6 +25,7 @@ import {
   writePhoneConfig,
   type PhoneConfig,
 } from './config.js';
+import { isOwnLivekitUrl, keysForLivekit, livekitDir, ownLivekitKeys } from './livekit.js';
 import { phonePaths } from './paths.js';
 import {
   ensurePythonEnv,
@@ -53,6 +54,10 @@ const ASK_ATTEMPTS = 3;
 const SID = /^AC[0-9a-fA-F]{32}$/;
 const HINT_LIMIT = 300;
 const TRUNK_ID = /^[A-Za-z0-9_-]{3,64}$/;
+const OWN_NOT_INSTALLED = 'Your own LiveKit is not installed. Run omc phone livekit install first.';
+/** An install from before the own keys moved to livekit/keys.json: its own pair is still in secrets.env. */
+const OWN_KEYS_IN_SECRETS =
+  'Your own LiveKit was installed by an earlier version, which kept its keys in secrets.env. Its keys are now in livekit/keys.json. Delete the LIVEKIT_API_KEY and LIVEKIT_API_SECRET lines from secrets.env if they are the old own keys, run omc phone livekit remove, then omc phone livekit install, then omc phone setup again.';
 /** The venv imports the phone modules from the version directory and creates the trunk; the password comes from env. */
 const TRUNK_SCRIPT = [
   'import asyncio, os, config, twilio_trunk',
@@ -330,8 +335,7 @@ async function collect(io: SetupIo): Promise<Answers> {
   const livekitUrl = livekitUrlFromEnv ?? (current.livekitUrl || (await askUntil(io, 'LiveKit server address (wss://...)', websocketProblem)));
 
   const secrets: Record<string, string> = {
-    LIVEKIT_API_KEY: await secretValue(io, fromEnvironment, 'LIVEKIT_API_KEY', 'LiveKit API key', 'LIVEKIT_API_KEY'),
-    LIVEKIT_API_SECRET: await secretValue(io, fromEnvironment, 'LIVEKIT_API_SECRET', 'LiveKit API secret', 'LIVEKIT_API_SECRET'),
+    ...(await livekitPairOf(io, fromEnvironment, livekitUrl, stored)),
     OPENAI_API_KEY: await secretValue(io, fromEnvironment, 'OPENAI_API_KEY', 'OpenAI API key', 'OPENAI_API_KEY'),
     FISH_API_KEY: await secretValue(io, fromEnvironment, 'FISH_API_KEY', 'Fish Audio API key', 'OMC_FISH_API_KEY'),
     [SIP_PASSWORD]: stored[SIP_PASSWORD] || newSipPassword(),
@@ -388,6 +392,31 @@ async function secretValue(
   if (secret.source === 'environment') fromEnvironment.push(envName);
   if (secret.value === '') refuse(`${label} is needed.`);
   return secret.value;
+}
+
+/**
+ * The LiveKit pair of this run, for secrets.env. A Cloud address takes it as secretValue does. The own server takes its pair
+ * from livekit/keys.json, so nothing is asked: a Cloud pair already stored stays as it is.
+ */
+async function livekitPairOf(
+  io: SetupIo,
+  fromEnvironment: string[],
+  livekitUrl: string,
+  stored: Record<string, string>,
+): Promise<Record<string, string>> {
+  if (!isOwnLivekitUrl(livekitUrl)) {
+    return {
+      LIVEKIT_API_KEY: await secretValue(io, fromEnvironment, 'LIVEKIT_API_KEY', 'LiveKit API key', 'LIVEKIT_API_KEY'),
+      LIVEKIT_API_SECRET: await secretValue(io, fromEnvironment, 'LIVEKIT_API_SECRET', 'LiveKit API secret', 'LIVEKIT_API_SECRET'),
+    };
+  }
+  if (ownLivekitKeys() === undefined) refuse(existsSync(livekitDir()) ? OWN_KEYS_IN_SECRETS : OWN_NOT_INSTALLED);
+  const kept: Record<string, string> = {};
+  for (const name of ['LIVEKIT_API_KEY', 'LIVEKIT_API_SECRET']) {
+    const value = stored[name];
+    if (value) kept[name] = value;
+  }
+  return kept;
 }
 
 /**
@@ -456,7 +485,7 @@ async function checkSessionTrust(io: SetupIo, sessionDir: string): Promise<void>
 
 /** Creates the Twilio trunk through twilio_trunk.ensure, in the venv. The password and the token travel in the env. */
 async function createTrunk(io: SetupIo, python: string, dir: string, answers: Answers, fresh: boolean, undo: Undo): Promise<string> {
-  const result = await io.run(python, ['-c', TRUNK_SCRIPT], { cwd: dir, env: trunkEnvironment(answers.twilioToken, answers.secrets) });
+  const result = await io.run(python, ['-c', TRUNK_SCRIPT], { cwd: dir, env: trunkEnvironment(answers.twilioToken, livekitSecretsOf(answers)) });
   if (result.code !== 0) {
     const detail = lastLine(result.stderr, secretValues(answers)) || `exit ${result.code}`;
     refuse(await trunkRefusal(io, python, dir, answers, fresh, failedTrunkMessage(detail), undo));
@@ -491,7 +520,7 @@ async function trunkRefusal(
   undo: Undo,
 ): Promise<string> {
   if (!fresh) return `${cause} Run setup again.`;
-  const failure = await deleteTrunks(io, python, dir, answers.twilioToken, answers.secrets);
+  const failure = await deleteTrunks(io, python, dir, answers.twilioToken, livekitSecretsOf(answers));
   if (failure === null) return `${cause} The trunks this run made were removed. Run setup again.`;
   undo.retain(phonePaths().root);
   return `${cause} ${failure} The phone files are kept, so omc phone remove deletes the trunks; run it, then setup again. If it cannot, it asks whether to delete the files and names the trunks to delete by hand: ${TRUNKS_BY_HAND}.`;
@@ -499,6 +528,11 @@ async function trunkRefusal(
 
 function secretValues(answers: Answers): string[] {
   return [answers.twilioToken, ...Object.values(answers.secrets)];
+}
+
+/** The secrets of the Python steps that reach LiveKit: the LiveKit keys of this run's address, the other keys as they are. */
+function livekitSecretsOf(answers: Answers): Record<string, string> {
+  return keysForLivekit(answers.patch.livekitUrl ?? '', answers.secrets);
 }
 
 /** The environment of the Python steps that talk to Twilio and LiveKit: the runtime file, the token and the keys. */

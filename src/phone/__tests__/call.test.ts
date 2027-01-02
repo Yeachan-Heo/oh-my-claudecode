@@ -8,6 +8,7 @@ import { getRuntimePackageVersion } from '../../lib/version.js';
 import { isExternalLLMDisabled } from '../../lib/security-config.js';
 import { placeCall } from '../call.js';
 import { writePhoneConfig } from '../config.js';
+import { livekitDir } from '../livekit.js';
 import { phonePaths } from '../paths.js';
 import { callActive, venvPythonOf, voiceRunning, voiceVersionDir } from '../process.js';
 import { writeSecrets } from '../secrets.js';
@@ -54,6 +55,8 @@ const OTHER_OWNER = '+48600300400';
 const LIVEKIT_KEY = 'lk-test-key-0001';
 const LIVEKIT_SECRET = 'lk-test-secret-0001';
 const OPENAI_KEY = 'sk-test-openai-0001';
+const OWN_KEY = 'own-api-key-0001';
+const OWN_SECRET = 'own-api-secret-0001';
 const HOUR_LIMIT = 10;
 const ENV_KEYS = ['OMC_HOME', 'XDG_RUNTIME_DIR', 'CLAUDE_CONFIG_DIR'] as const;
 const saved: Record<string, string | undefined> = {};
@@ -179,6 +182,29 @@ describe('placeCall', () => {
     expect(call.env).not.toHaveProperty('OPENAI_API_KEY');
     expect(JSON.stringify(call.args)).not.toContain(LIVEKIT_KEY);
     expect(hourlyCount()).toBe(1);
+  });
+
+  it('dials the own server with its own pair and never the Cloud pair', async () => {
+    writePhoneConfig({ livekitUrl: 'ws://127.0.0.1:7880' });
+    mkdirSync(livekitDir(), { recursive: true, mode: 0o700 });
+    writeFileSync(join(livekitDir(), 'keys.json'), JSON.stringify({ apiKey: OWN_KEY, apiSecret: OWN_SECRET }), { mode: 0o600 });
+    const before = dial.calls.length;
+    const { driver } = fakeDriver();
+
+    expect(await placeCall(driver, { source: 'cli' })).toEqual({ ok: true });
+
+    const env = dial.calls[before].env;
+    expect(env).toMatchObject({ LIVEKIT_URL: 'ws://127.0.0.1:7880', LIVEKIT_API_KEY: OWN_KEY, LIVEKIT_API_SECRET: OWN_SECRET });
+    expect(JSON.stringify(env)).not.toContain(LIVEKIT_KEY);
+  });
+
+  it('refuses an own server without its pair and dials nothing with the Cloud pair', async () => {
+    writePhoneConfig({ livekitUrl: 'ws://127.0.0.1:7880' });
+    const before = dial.calls.length;
+    const { driver } = fakeDriver();
+
+    expect(await placeCall(driver, { source: 'cli' })).toMatchObject({ ok: false, reason: 'dial_failed' });
+    expect(dial.calls.length).toBe(before);
   });
 
   it('writes the settings file from calls.json before each dial, so the next call uses a changed owner number', async () => {

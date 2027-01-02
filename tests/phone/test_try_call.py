@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import array
 import contextlib
+import inspect
 import io
 import json
 import os
@@ -27,6 +28,7 @@ except ImportError as exc:
     raise unittest.SkipTest(f"livekit is not installed, the trial cannot be imported: {exc}") from None
 
 import agent  # noqa: E402
+import config  # noqa: E402
 import lang  # noqa: E402
 from fakes import FakeAgentSession, make_config  # noqa: E402
 from try_call import Caller, Heard, Step  # noqa: E402
@@ -265,9 +267,8 @@ class NoSipNoPhoneBridgeTest(unittest.IsolatedAsyncioTestCase):
             mock.patch.object(agent, "_session", return_value=session),
             mock.patch.object(agent, "_vad"),
             mock.patch.object(agent, "_on_close"),
-            mock.patch.object(agent, "_call_limit"),
-            mock.patch.object(agent, "_spawn"),
-            mock.patch.object(agent, "_speak_outside_turn"),
+            mock.patch.object(agent, "_call_limit", autospec=True) as call_limit,
+            mock.patch.object(agent, "_start_call_tasks"),
             mock.patch.object(agent, "Assistant"),
             mock.patch.object(agent, "_dial", new=dial),
             mock.patch.object(Caller, "wait_for_quiet", new=AsyncMock()),
@@ -286,6 +287,7 @@ class NoSipNoPhoneBridgeTest(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(agent_token.endswith(":agent"))
         self.assertEqual(caller_token.split(":")[0], agent_token.split(":")[0])
         self.assertIs(session.start.await_args.kwargs["room"], agent_room)
+        self.assertEqual(call_limit.call_args.args[3], agent.CALL_LIMIT_S)
 
 
 class MainTest(unittest.TestCase):
@@ -327,6 +329,63 @@ class MainTest(unittest.TestCase):
         self.assertEqual(code, 1)
         self.assertIn("RuntimeError", err.getvalue())
         self.assertNotIn("secret-token-0001", err.getvalue())
+
+
+class CallLimitTest(unittest.TestCase):
+    def test_call_limit_requires_its_limit(self) -> None:
+        parameter = inspect.signature(agent._call_limit).parameters["limit_s"]
+
+        self.assertIs(parameter.default, inspect.Parameter.empty)
+
+
+class TrialDirectModelTest(unittest.IsolatedAsyncioTestCase):
+    async def test_direct_model_is_built_as_in_a_call_and_refuses_commands(self) -> None:
+        cfg = make_config(model="openai")
+        pack = lang.load("pl-PL")
+        steps = (Step("Cześć, słyszysz mnie dobrze?"),)
+        lk = SimpleNamespace(
+            api=SimpleNamespace(sip=SimpleNamespace(create_sip_participant=AsyncMock())),
+            aclose=AsyncMock(),
+        )
+        agent_room = _fake_room()
+        caller_room = _fake_room()
+        source = SimpleNamespace(capture_frame=AsyncMock(), wait_for_playout=AsyncMock())
+        session = FakeAgentSession()
+
+        with (
+            mock.patch.dict(os.environ, {config.RUNTIME_ENV: os.path.join(tempfile.gettempdir(), "runtime.json")}),
+            mock.patch.object(try_call.api, "LiveKitAPI", return_value=lk),
+            mock.patch.object(try_call.rtc, "Room", side_effect=[agent_room, caller_room]),
+            mock.patch.object(try_call.rtc, "AudioSource", return_value=source),
+            mock.patch.object(try_call.rtc, "LocalAudioTrack"),
+            mock.patch.object(try_call.rtc, "TrackPublishOptions"),
+            mock.patch.object(try_call.rtc, "TrackSource"),
+            mock.patch.object(try_call.rtc, "AudioFrame"),
+            mock.patch.object(try_call.fishaudio, "TTS", _FakeTTS),
+            mock.patch.object(try_call, "_token", side_effect=lambda room, identity: f"{room}:{identity}"),
+            mock.patch.object(agent, "_session", return_value=session),
+            mock.patch.object(agent, "_vad"),
+            mock.patch.object(agent, "_on_close"),
+            mock.patch.object(agent, "_silence_guard"),
+            mock.patch.object(agent, "_call_limit", autospec=True) as call_limit,
+            mock.patch.object(agent, "_start_call_tasks") as start_tasks,
+            mock.patch.object(agent, "Assistant") as assistant_cls,
+            mock.patch.object(agent.State, "start", new=AsyncMock()),
+            mock.patch.object(agent.State, "stop", new=AsyncMock()),
+            mock.patch.object(Caller, "wait_for_quiet", new=AsyncMock()),
+            mock.patch.object(try_call, "run_steps", new=AsyncMock(return_value=([0.5], 0))),
+        ):
+            await try_call._converse(cfg, pack, steps)
+
+        context, built_pack, direct, consent = assistant_cls.call_args.args
+        self.assertIs(built_pack, pack)
+        self.assertIsInstance(direct.commands, try_call._TrialCommands)
+        self.assertIs(consent, direct.consent)
+        self.assertEqual(call_limit.call_args.args[3], agent.DIRECT_CALL_LIMIT_S)
+        self.assertIs(start_tasks.call_args.args[4], direct)
+        refused = direct.commands.request("omc-sesja", "projekt", "usun plik", refusal=None)
+        self.assertEqual((refused.asked, refused.text), (False, try_call.TRIAL_COMMAND_REFUSAL))
+        self.assertEqual(direct.commands.collect(), [])
 
 
 class _FakeTTS:

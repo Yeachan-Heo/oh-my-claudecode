@@ -1,14 +1,15 @@
 /**
- * `omc phone prompt` in src/phone/sessions.ts: the states of a reply, the body read from a file, and the turn waited for.
- * The coordinator is a fake; no session, no claude and no network is reached.
+ * `omc phone prompt` and `omc phone check` in src/phone/sessions.ts: the states of a reply, the body read from a file, the turn
+ * waited for, and the checks before a prompt. The coordinator is a fake, and the host is a fake `claude` script; no real session,
+ * claude or network is reached.
  */
-import { mkdtempSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
+import { chmodSync, mkdirSync, mkdtempSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { CoordinatorError } from '../../coordinator/envelope.js';
 import { registerSession, sendPrompt, waitTurn } from '../../coordinator/turns.js';
-import { promptSession, PROMPT_DEFAULT_WAIT_MS, PROMPT_MAX_WAIT_MS } from '../sessions.js';
+import { checkSession, promptSession, PROMPT_DEFAULT_WAIT_MS, PROMPT_MAX_WAIT_MS } from '../sessions.js';
 
 vi.mock('../../coordinator/turns.js', () => ({
   registerSession: vi.fn(),
@@ -128,5 +129,121 @@ describe('promptSession: the request', () => {
   it.each([0, -1, 1.5, PROMPT_MAX_WAIT_MS + 1])('refuses the wait %s', async (waitMs) => {
     await expect(promptSession({ session: SESSION, bodyFile, waitMs })).rejects.toThrow(RangeError);
     expect(registerSession).not.toHaveBeenCalled();
+  });
+});
+
+describe('checkSession: the checks before a prompt, with nothing registered and nothing sent', () => {
+  const SESSION_ID = '7c5dcf5d-1111-4222-8333-444455556666';
+  const ENV_KEYS = ['HOME', 'USERPROFILE', 'CLAUDE_CONFIG_DIR'] as const;
+  const saved: Record<string, string | undefined> = {};
+  let home: string;
+  let roots: string;
+  let projectDir: string;
+  let env: NodeJS.ProcessEnv;
+
+  /** One row of `claude agents --json`: a background session that is done, in a directory under the roots. */
+  function background(extra: Record<string, unknown> = {}): Record<string, unknown> {
+    return { id: 'bg1234', sessionId: SESSION_ID, state: 'done', cwd: projectDir, ...extra };
+  }
+
+  /** An interactive session: it has a status, and no state. */
+  function interactive(status: string): Record<string, unknown> {
+    return { id: 'ia5678', sessionId: SESSION_ID, status, cwd: projectDir };
+  }
+
+  /** A fake `claude` that prints the rows as `claude agents --json` does, or exits with the code given. */
+  function host(rows: Record<string, unknown>[], exitCode = 0): void {
+    const output = join(home, 'agents.json');
+    writeFileSync(output, JSON.stringify({ agents: rows }));
+    const starter = join(home, 'claude.cjs');
+    writeFileSync(
+      starter,
+      `#!${process.execPath}\nprocess.stdout.write(require('node:fs').readFileSync(${JSON.stringify(output)}, 'utf8'));\nprocess.exit(${exitCode});\n`,
+    );
+    chmodSync(starter, 0o755);
+    env = { ...process.env, OMC_JEV_SESSION_STARTER: starter, OMC_COORDINATOR_MCP_ROOTS: roots };
+  }
+
+  /** Writes the config the coordinator reads; coordinator.enabled is the value given. */
+  function coordinator(enabled: boolean): void {
+    mkdirSync(join(home, 'claude'), { recursive: true });
+    writeFileSync(join(home, 'claude', '.omc-config.json'), JSON.stringify({ coordinator: { enabled } }));
+  }
+
+  beforeEach(() => {
+    for (const key of ENV_KEYS) saved[key] = process.env[key];
+    home = realpathSync.native(mkdtempSync(join(tmpdir(), 'omc-phone-check-')));
+    roots = join(home, 'roots');
+    projectDir = join(roots, 'project');
+    mkdirSync(projectDir, { recursive: true });
+    process.env.HOME = home;
+    process.env.USERPROFILE = home;
+    process.env.CLAUDE_CONFIG_DIR = join(home, 'claude');
+    coordinator(true);
+    host([background()]);
+  });
+
+  afterEach(() => {
+    for (const key of ENV_KEYS) {
+      const value = saved[key];
+      if (value === undefined) delete process.env[key];
+      else process.env[key] = value;
+    }
+    rmSync(home, { recursive: true, force: true });
+  });
+
+  it('accepts a background session that is done, under the roots, and registers and sends nothing', () => {
+    expect(checkSession(SESSION_ID, env)).toEqual({ ok: true, code: null });
+    expect(registerSession).not.toHaveBeenCalled();
+    expect(sendPrompt).not.toHaveBeenCalled();
+  });
+
+  it.each([
+    ['working', 'session_busy'],
+    ['blocked', 'waiting_for_input'],
+    ['failed', 'session_not_running'],
+  ])('refuses a background session whose state is %s with %s', (state, code) => {
+    host([background({ state })]);
+    expect(checkSession(SESSION_ID, env)).toEqual({ ok: false, code });
+  });
+
+  it.each([
+    ['idle', 'session_not_background'],
+    ['busy', 'session_busy'],
+    ['waiting', 'waiting_for_input'],
+  ])('refuses an interactive session whose status is %s with %s', (status, code) => {
+    host([interactive(status)]);
+    expect(checkSession(SESSION_ID, env)).toEqual({ ok: false, code });
+  });
+
+  it('refuses a session that is not on the host list with session_not_found', () => {
+    host([background()]);
+    expect(checkSession('7c5dcf5d-9999-4222-8333-444455556666', env)).toEqual({ ok: false, code: 'session_not_found' });
+  });
+
+  it('takes the full session id as the address: the short id of a row is not found', () => {
+    host([background()]);
+    expect(checkSession('bg1234', env)).toEqual({ ok: false, code: 'session_not_found' });
+  });
+
+  it('refuses a session whose directory is outside the roots with root_not_allowed', () => {
+    const elsewhere = join(home, 'elsewhere');
+    mkdirSync(elsewhere);
+    host([background({ cwd: elsewhere })]);
+    expect(checkSession(SESSION_ID, env)).toEqual({ ok: false, code: 'root_not_allowed' });
+  });
+
+  it('refuses with hooks_not_enabled when coordinator.enabled is false', () => {
+    coordinator(false);
+    expect(checkSession(SESSION_ID, env)).toEqual({ ok: false, code: 'hooks_not_enabled' });
+  });
+
+  it('refuses a session id that is not a coordinator key with session_id_invalid', () => {
+    expect(checkSession('not a key', env)).toEqual({ ok: false, code: 'session_id_invalid' });
+  });
+
+  it('refuses with host_read_failed when claude agents --json fails', () => {
+    host([], 3);
+    expect(checkSession(SESSION_ID, env)).toEqual({ ok: false, code: 'host_read_failed' });
   });
 });

@@ -1,25 +1,27 @@
 /**
  * Incoming calls of the phone: a call from the owner's number to the Twilio number reaches the phone agent.
  *
- * `enableIncomingCall` refuses while the missed call is on, checks the number and the trunk, creates the LiveKit trunk and
- * rule of the owner's number (incoming_rule.py), then routes the number to the phone's Twilio trunk, and only then writes
- * incomingCall to calls.json. The number's previous trunk is saved before it moves. `disableIncomingCall` removes the LiveKit
- * rule first, puts the number back on the trunk it had, and writes incomingCall off. Both run again after an interruption and
- * end in the same state. Twilio, LiveKit and the Python step are injected, so the tests run without them.
+ * `enableIncomingCall` needs the PIN and the SIP address of the LiveKit Cloud project, checks the number and the trunk, and saves
+ * a copy of the number's trunk before anything changes. Then it creates the LiveKit trunk and rule of the owner's number
+ * (incoming_rule.py), routes the number to the phone's Twilio trunk, and only then writes incomingCall to calls.json. A failed
+ * step undoes the steps before it. When the undo fails too, the copy stays, and `disableIncomingCall` finishes the job.
+ * `disableIncomingCall` removes the LiveKit rule first, puts the number back on the trunk its copy names, and writes incomingCall
+ * off. Twilio, LiveKit and the Python step are injected, so the tests run without them.
  */
-import { mkdirSync, readFileSync, rmSync } from 'node:fs';
+import { existsSync, mkdirSync, readFileSync, rmSync } from 'node:fs';
 import { join } from 'node:path';
 import { atomicWriteJsonSync } from '../lib/atomic-write.js';
 import { readPhoneConfig, writePhoneConfig } from './config.js';
+import { keysForLivekit } from './livekit.js';
 import { phonePaths } from './paths.js';
 import { runProgram } from './python-env.js';
-import { readSecrets } from './secrets.js';
+import { INCOMING_PIN_NAME, INCOMING_PIN_RULE, readSecrets } from './secrets.js';
 
 const TWILIO_API = 'https://api.twilio.com';
 const TRUNKS_URL = 'https://trunking.twilio.com/v1/Trunks';
 /** The Twilio trunk that twilio_trunk.py makes in setup. Its termination side carries the outgoing calls. */
 const TRUNK_NAME = 'omc-phone';
-/** The name of the origination URL this module adds to that trunk. */
+/** The friendly name of the origination URLs this module adds to that trunk. Only URLs with this name are ever changed. */
 const ORIGINATION_NAME = 'omc-phone-incoming';
 const LIVEKIT_CLOUD = '.livekit.cloud';
 const REQUEST_TIMEOUT_MS = 15_000;
@@ -30,14 +32,27 @@ const HINT_MISSED_CALL = 'The missed call is on, and it cannot be on with the in
 const HINT_AGENT_MODEL = 'The agent model takes no incoming call. Choose a direct model first.';
 const HINT_NOT_SET = 'The incoming calls need the Twilio account, the number and the owner number. Run omc phone setup first.';
 const HINT_LIVEKIT_ADDRESS = 'The incoming calls need a LiveKit Cloud address, https://<project>.livekit.cloud.';
+const HINT_LIVEKIT_SIP =
+  'The incoming calls need the SIP address of your LiveKit Cloud project. Copy the SIP URI from the Project settings page ' +
+  '(https://cloud.livekit.io/projects/p_/settings/project), or run lk project list --json and take the ProjectId without its p_ ' +
+  'prefix: sip:<id>.sip.livekit.cloud. Put it in calls.json as phone.livekitSipUri, then run omc phone incoming-call on again. ' +
+  'Docs: https://docs.livekit.io/telephony/start/sip-trunk-setup/';
 const HINT_APP = 'A Twilio application answers this number, so the incoming calls cannot take it. Remove the application first.';
+const HINT_NO_NUMBER = 'The phone number is not in the Twilio account. Check phone.from in calls.json.';
+const HINT_NO_TRUNK = 'The Twilio trunk omc-phone is not in the account. Run omc phone setup first.';
+const HINT_PIN_MISSING =
+  `The incoming calls need a PIN of 6 to 12 digits in ${INCOMING_PIN_NAME}. Set it in the environment or in secrets.env of the phone, ` +
+  'then run omc phone incoming-call on again.';
+const HINT_PIN_FORMAT = `${INCOMING_PIN_NAME} must be 6 to 12 digits. Set it in the environment or in secrets.env of the phone, then run omc phone incoming-call on again.`;
 
 export type IncomingCallRefusal =
+  | 'pin'
   | 'already_on'
   | 'missed_call'
   | 'agent_model'
   | 'not_set'
   | 'livekit_address'
+  | 'livekit_sip'
   | 'number'
   | 'app_managed'
   | 'twilio'
@@ -55,18 +70,20 @@ export interface IncomingNumber {
 
 /** The Twilio calls of the incoming calls. Each one names the trunk and the number it changes, and nothing else. */
 export interface IncomingTwilio {
-  /** The number with that E.164 spelling. Throws when the account has no such number. */
-  number(number: string): Promise<IncomingNumber>;
-  /** The sid of the phone's trunk. Throws when the account has none. */
-  trunk(): Promise<string>;
+  /** The number with that E.164 spelling, or null when the account has no such number. */
+  number(number: string): Promise<IncomingNumber | null>;
+  /** The sid of the phone's trunk, or null when the account has none. */
+  trunk(): Promise<string | null>;
+  /** Whether the trunk with that sid is in the account. */
+  trunkExists(trunkSid: string): Promise<boolean>;
   /** Puts the number on the trunk. */
   attach(trunkSid: string, numberSid: string): Promise<void>;
   /** Takes the number off the trunk. */
   detach(trunkSid: string, numberSid: string): Promise<void>;
-  /** Adds the origination URL of the LiveKit address to the trunk, unless it is there. */
+  /** Adds the origination URL of the LiveKit address to the trunk, unless it is there. Earlier URLs of this module for another address go. */
   route(trunkSid: string, sipUrl: string): Promise<void>;
-  /** Removes the origination URLs of the trunk that name that LiveKit address. No other one is touched. */
-  unroute(trunkSid: string, sipUrl: string): Promise<void>;
+  /** Removes every origination URL this module added to the trunk, whatever address it names. No other URL is touched. */
+  unroute(trunkSid: string): Promise<void>;
 }
 
 /** The LiveKit rule of the owner's number, made and removed by incoming_rule.py. */
@@ -80,55 +97,89 @@ export interface IncomingCallDeps {
   livekit: IncomingLiveKit;
 }
 
-/** The trunk the number was on before the incoming calls moved it: '' when it was on none. */
+/** The trunk the number was on before the incoming calls moved it: '' when it was on none. Kept for the number with that sid only. */
 interface NumberCopy {
   sid: string;
   trunkSid: string;
 }
 
-/**
- * The SIP address of the LiveKit Cloud project behind the URL, as a Twilio origination URL, or null for any other address.
- * LiveKit Cloud serves SIP at <project>.sip.livekit.cloud.
- */
-export function sipAddressOf(livekitUrl: string): string | null {
+/** True while a copy of the number is kept: the incoming calls are on, or a run left them half done. */
+export function incomingCallPending(): boolean {
+  return existsSync(numberFilePath());
+}
+
+/** A refused Twilio request. Its message names the status and never the token. */
+class TwilioStatusError extends Error {
+  readonly status: number;
+
+  constructor(status: number) {
+    super(`twilio request failed with HTTP ${status}`);
+    this.status = status;
+  }
+}
+
+/** True for a LiveKit Cloud address: its project has a SIP address of its own, which phone.livekitSipUri names. */
+function isLivekitCloud(livekitUrl: string): boolean {
   let host: string;
   try {
     host = new URL(livekitUrl).hostname;
   } catch {
-    return null;
+    return false;
   }
-  if (!host.endsWith(LIVEKIT_CLOUD) || host.length === LIVEKIT_CLOUD.length) return null;
-  const project = host.slice(0, -LIVEKIT_CLOUD.length);
-  return `sip:${project}.sip.livekit.cloud;transport=tcp`;
+  return host.endsWith(LIVEKIT_CLOUD) && host.length > LIVEKIT_CLOUD.length;
 }
 
 /**
- * Turns the incoming calls on. A refusal leaves the config as it was; a LiveKit rule or a saved copy that a refusal left behind
- * is finished or replaced by the next run, so a rerun converges.
+ * The origination URL Twilio sends the incoming calls to: the SIP address of the LiveKit Cloud project, as its settings show it.
+ * The SIP address is not derived from the URL, since the project ID behind the URL differs. Null for an own LiveKit server or
+ * when no SIP address is set.
+ */
+export function sipAddressOf(livekitUrl: string, livekitSipUri: string): string | null {
+  if (!isLivekitCloud(livekitUrl) || livekitSipUri === '') return null;
+  return `${livekitSipUri};transport=tcp`;
+}
+
+/** Why the PIN of the incoming calls is not usable, or null when it is. It is read from the environment, then from secrets.env. */
+function incomingPinProblem(): string | null {
+  const fromEnvironment = process.env[INCOMING_PIN_NAME]?.trim();
+  const value = fromEnvironment !== undefined && fromEnvironment !== '' ? fromEnvironment : readSecrets()[INCOMING_PIN_NAME]?.trim();
+  if (value === undefined || value === '') return HINT_PIN_MISSING;
+  return INCOMING_PIN_RULE.test(value) ? null : HINT_PIN_FORMAT;
+}
+
+/**
+ * Turns the incoming calls on. A refusal leaves the config as it was. A failed step is undone; a step whose undo fails too
+ * leaves the copy of the number, and `disableIncomingCall` finishes the job.
  */
 export async function enableIncomingCall(deps: IncomingCallDeps): Promise<IncomingCallOutcome> {
+  const pinProblem = incomingPinProblem();
+  if (pinProblem !== null) return refuse('pin', pinProblem);
   const before = readPhoneConfig();
   if (before.incomingCall) return refuse('already_on', HINT_ALREADY_ON);
   if (before.missedCall) return refuse('missed_call', HINT_MISSED_CALL);
   if (before.model === 'agent') return refuse('agent_model', HINT_AGENT_MODEL);
   if (before.accountId === '' || before.from === '' || before.ownerNumber === '') return refuse('not_set', HINT_NOT_SET);
-  const sipUrl = sipAddressOf(before.livekitUrl);
-  if (sipUrl === null) return refuse('livekit_address', HINT_LIVEKIT_ADDRESS);
+  const sipUrl = sipAddressOf(before.livekitUrl, before.livekitSipUri);
+  if (sipUrl === null) {
+    return isLivekitCloud(before.livekitUrl) ? refuse('livekit_sip', HINT_LIVEKIT_SIP) : refuse('livekit_address', HINT_LIVEKIT_ADDRESS);
+  }
 
-  let number: IncomingNumber;
+  let number: IncomingNumber | null;
   try {
     number = await deps.twilio.number(before.from);
   } catch (error) {
     return refuse('number', `The Twilio number could not be read: ${reasonOf(error)}`);
   }
+  if (number === null) return refuse('number', HINT_NO_NUMBER);
   if (number.appManaged) return refuse('app_managed', HINT_APP);
 
-  let trunk: string;
+  let trunk: string | null;
   try {
     trunk = await deps.twilio.trunk();
   } catch (error) {
     return refuse('twilio', `The Twilio trunk could not be read: ${reasonOf(error)}`);
   }
+  if (trunk === null) return refuse('twilio', HINT_NO_TRUNK);
 
   // Read before anything changes: a copy that cannot be read refuses the run with nothing changed.
   let copy: NumberCopy | null;
@@ -138,36 +189,63 @@ export async function enableIncomingCall(deps: IncomingCallDeps): Promise<Incomi
     return refuse('twilio', `The saved settings of the number could not be read: ${reasonOf(error)}`);
   }
 
-  try {
-    await deps.livekit.ensure(before.ownerNumber, before.from);
-  } catch (error) {
-    return refuse('livekit', `The LiveKit rule was not created: ${reasonOf(error)}`);
+  // Saved before the LiveKit rule or the number changes, so an interrupted run leaves it for off or a rerun. A copy for this number
+  // is kept, so a rerun saves no trunk that this run set; a copy for another number is replaced.
+  const saved: NumberCopy =
+    copy !== null && copy.sid === number.sid ? copy : { sid: number.sid, trunkSid: number.trunkSid === trunk ? '' : number.trunkSid };
+  if (saved !== copy) {
+    try {
+      writeNumberCopy(saved);
+    } catch (error) {
+      return refuse('restore', `The saved settings of the number could not be written: ${reasonOf(error)}`);
+    }
   }
 
+  let step: IncomingCallRefusal = 'livekit';
   try {
+    await deps.livekit.ensure(before.ownerNumber, before.from);
+    step = 'twilio';
     await deps.twilio.route(trunk, sipUrl);
-    // Saved before the number moves, and only when no copy is kept: a rerun must not save the trunk this run set.
-    if (copy === null) {
-      writeNumberCopy({ sid: number.sid, trunkSid: number.trunkSid === trunk ? '' : number.trunkSid });
-    }
     if (number.trunkSid !== trunk) {
       if (number.trunkSid !== '') await deps.twilio.detach(number.trunkSid, number.sid);
       await deps.twilio.attach(trunk, number.sid);
     }
+    writePhoneConfig({ incomingCall: true });
   } catch (error) {
-    return refuse('twilio', `The Twilio number was not moved: ${reasonOf(error)}. Turn the incoming calls on again to finish.`);
+    return undoEnable(deps, before.from, saved, step, reasonOf(error));
   }
-
-  writePhoneConfig({ incomingCall: true });
   return { ok: true, hint: '' };
 }
 
-/** Turns the incoming calls off: the LiveKit rule goes first, then the number gets its saved trunk back. Runs on a rerun too. */
+/**
+ * Undoes the steps of an enable that failed: the LiveKit rule goes, the number gets its copy back, the origination URL goes. The
+ * copy goes only when the undo succeeds; otherwise it stays, and the next off or enable finishes the undo.
+ */
+async function undoEnable(
+  deps: IncomingCallDeps,
+  from: string,
+  saved: NumberCopy,
+  reason: IncomingCallRefusal,
+  problem: string,
+): Promise<IncomingCallOutcome> {
+  try {
+    await deps.livekit.remove();
+    await restoreNumber(deps.twilio, from, saved);
+  } catch (error) {
+    return refuse(
+      'restore',
+      `The incoming calls were not turned on (${problem}), and the steps already done could not be undone (${reasonOf(error)}). ` +
+        'Run omc phone incoming-call off to finish.',
+    );
+  }
+  removeNumberCopy();
+  return refuse(reason, `The incoming calls were not turned on (${problem}). The steps already done were undone.`);
+}
+
+/** Turns the incoming calls off: the LiveKit rule goes first, then the number gets its copy back. Runs on a rerun too. */
 export async function disableIncomingCall(deps: IncomingCallDeps): Promise<IncomingCallOutcome> {
   const before = readPhoneConfig();
   if (before.accountId === '' || before.from === '' || before.ownerNumber === '') return refuse('not_set', HINT_NOT_SET);
-  const sipUrl = sipAddressOf(before.livekitUrl);
-  if (sipUrl === null) return refuse('livekit_address', HINT_LIVEKIT_ADDRESS);
 
   // Read before anything changes: a copy that cannot be read refuses the run with nothing changed.
   let copy: NumberCopy | null;
@@ -183,21 +261,42 @@ export async function disableIncomingCall(deps: IncomingCallDeps): Promise<Incom
     return refuse('livekit', `The LiveKit rule was not removed: ${reasonOf(error)}.`);
   }
 
+  let hint: string;
   try {
-    const target = copy?.trunkSid ?? '';
-    const number = await deps.twilio.number(before.from);
-    const trunk = await deps.twilio.trunk();
-    // Only the phone's trunk is taken off. A number on another trunk, with no saved copy, is left alone.
-    if (number.trunkSid === trunk) await deps.twilio.detach(trunk, number.sid);
-    if (target !== '' && number.trunkSid !== target) await deps.twilio.attach(target, number.sid);
-    await deps.twilio.unroute(trunk, sipUrl);
-    removeNumberCopy();
+    hint = await restoreNumber(deps.twilio, before.from, copy);
   } catch (error) {
     return refuse('restore', `The Twilio number was not restored: ${reasonOf(error)}. Run omc phone incoming-call off again to finish.`);
   }
 
   writePhoneConfig({ incomingCall: false });
-  return { ok: true, hint: '' };
+  removeNumberCopy();
+  return { ok: true, hint };
+}
+
+/**
+ * Puts the number back on the trunk its copy names, and takes it off the phone trunk. The copy applies only to the number it was
+ * saved for. Without one, the number keeps its trunk, except the phone trunk, which it leaves. A trunk that is gone from Twilio is
+ * not restored to; the number is left where it is and the hint says so. Returns that hint, or '' when nothing was skipped.
+ */
+async function restoreNumber(twilio: IncomingTwilio, from: string, copy: NumberCopy | null): Promise<string> {
+  const number = await twilio.number(from);
+  const trunk = await twilio.trunk();
+  let hint = '';
+  if (number !== null) {
+    const onPhoneTrunk = trunk !== null && number.trunkSid === trunk;
+    let target = onPhoneTrunk ? '' : number.trunkSid;
+    if (copy !== null && copy.sid === number.sid) {
+      if (copy.trunkSid === '' || (await twilio.trunkExists(copy.trunkSid))) {
+        target = copy.trunkSid;
+      } else {
+        hint = 'The trunk the number was on before the incoming calls is no longer in Twilio, so the number is not moved back to it.';
+      }
+    }
+    if (trunk !== null && onPhoneTrunk && target !== trunk) await twilio.detach(trunk, number.sid);
+    if (target !== '' && target !== number.trunkSid) await twilio.attach(target, number.sid);
+  }
+  if (trunk !== null) await twilio.unroute(trunk);
+  return hint;
 }
 
 /** The production dependencies: the account's Twilio REST calls and the LiveKit step in the venv of the installed phone. */
@@ -214,7 +313,7 @@ export function incomingTwilio(accountSid: string, authToken: string, fetchFn: t
     const headers: Record<string, string> = { Authorization: authorization };
     if (body !== undefined) headers['Content-Type'] = 'application/x-www-form-urlencoded';
     const response = await fetchFn(url, { method, headers, body, signal: AbortSignal.timeout(REQUEST_TIMEOUT_MS) });
-    if (!response.ok) throw new Error(`twilio request failed with HTTP ${response.status}`);
+    if (!response.ok) throw new TwilioStatusError(response.status);
     const text = await response.text();
     return text === '' ? {} : JSON.parse(text);
   };
@@ -248,7 +347,7 @@ export function incomingTwilio(accountSid: string, authToken: string, fetchFn: t
       const data = await call(`${account}/IncomingPhoneNumbers.json?PhoneNumber=${encodeURIComponent(number)}`, 'GET');
       const list = isRecord(data) && Array.isArray(data.incoming_phone_numbers) ? (data.incoming_phone_numbers as unknown[]) : [];
       const found: unknown = list[0];
-      if (!isRecord(found) || typeof found.sid !== 'string') throw new Error('the number is not in this Twilio account');
+      if (!isRecord(found) || typeof found.sid !== 'string') return null;
       return {
         sid: found.sid,
         trunkSid: textOf(found.trunk_sid),
@@ -257,10 +356,16 @@ export function incomingTwilio(accountSid: string, authToken: string, fetchFn: t
     },
     async trunk() {
       const trunk = (await listAll(TRUNKS_URL, 'trunks')).find((item) => item.friendly_name === TRUNK_NAME);
-      if (trunk === undefined || typeof trunk.sid !== 'string') {
-        throw new Error(`no Twilio trunk named ${TRUNK_NAME} on the account`);
+      return trunk !== undefined && typeof trunk.sid === 'string' ? trunk.sid : null;
+    },
+    async trunkExists(trunkSid) {
+      try {
+        await call(trunkUrl(trunkSid), 'GET');
+        return true;
+      } catch (error) {
+        if (error instanceof TwilioStatusError && error.status === 404) return false;
+        throw error;
       }
-      return trunk.sid;
     },
     async attach(trunkSid, numberSid) {
       await call(`${trunkUrl(trunkSid)}/PhoneNumbers`, 'POST', new URLSearchParams({ PhoneNumberSid: numberSid }));
@@ -271,6 +376,12 @@ export function incomingTwilio(accountSid: string, authToken: string, fetchFn: t
     async route(trunkSid, sipUrl) {
       const url = `${trunkUrl(trunkSid)}/OriginationUrls`;
       const urls = await listAll(url, 'origination_urls');
+      // The project's SIP address may have changed: an URL this module added for another address goes.
+      for (const item of urls) {
+        if (item.friendly_name === ORIGINATION_NAME && item.sip_url !== sipUrl && typeof item.sid === 'string') {
+          await call(`${url}/${encodeURIComponent(item.sid)}`, 'DELETE');
+        }
+      }
       if (urls.some((item) => item.sip_url === sipUrl)) return;
       await call(
         url,
@@ -278,10 +389,10 @@ export function incomingTwilio(accountSid: string, authToken: string, fetchFn: t
         new URLSearchParams({ FriendlyName: ORIGINATION_NAME, SipUrl: sipUrl, Priority: '1', Weight: '1', Enabled: 'true' }),
       );
     },
-    async unroute(trunkSid, sipUrl) {
+    async unroute(trunkSid) {
       const url = `${trunkUrl(trunkSid)}/OriginationUrls`;
       for (const item of await listAll(url, 'origination_urls')) {
-        if (item.sip_url === sipUrl && typeof item.sid === 'string') {
+        if (item.friendly_name === ORIGINATION_NAME && typeof item.sid === 'string') {
           await call(`${url}/${encodeURIComponent(item.sid)}`, 'DELETE');
         }
       }
@@ -309,9 +420,10 @@ const REMOVE_SCRIPT = [
 ].join('\n');
 
 function livekitRule(python: string, dir: string): IncomingLiveKit {
-  // The Twilio token stays out: the LiveKit step does not read it.
-  const secrets = { ...readSecrets() };
+  // The Twilio token and the PIN stay out: the LiveKit step reads neither. The keys are those of the configured address.
+  const secrets = keysForLivekit(readPhoneConfig().livekitUrl, { ...readSecrets() });
   delete secrets.OMC_TWILIO_AUTH_TOKEN;
+  delete secrets[INCOMING_PIN_NAME];
   const env = { PATH: process.env.PATH, HOME: process.env.HOME, OMC_PHONE_RUNTIME: phonePaths().runtimeFile, ...secrets };
   const run = async (script: string, args: string[]): Promise<void> => {
     const result = await runProgram(python, ['-c', script, ...args], { cwd: dir, env });

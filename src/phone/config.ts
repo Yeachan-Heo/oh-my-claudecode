@@ -26,6 +26,8 @@ export interface PhoneConfig {
   language: string;
   /** LiveKit server address, ws:// or wss://. Empty until setup writes it. */
   livekitUrl: string;
+  /** SIP address of the LiveKit Cloud project, sip:<id>.sip.livekit.cloud. Empty until set by hand in calls.json. */
+  livekitSipUri: string;
   /** Twilio SIP trunk, written by setup. */
   trunkId?: string;
   /** Port of the voice process, on 127.0.0.1. */
@@ -193,6 +195,7 @@ function parsePhone(top: Raw): PhoneConfig {
     fishVoiceId: textOf(inherited('fishVoiceId')) ?? '',
     language: languageOf(inherited('language')) ?? '',
     livekitUrl: websocketUrlOf(own('livekitUrl')) ?? '',
+    livekitSipUri: livekitSipUriOf(own('livekitSipUri')) ?? '',
     trunkId: textOf(own('trunkId')),
     port,
     missedCallPort,
@@ -307,6 +310,20 @@ function websocketUrlOf(source: Source): string | undefined {
   }
   if (protocol !== 'ws:' && protocol !== 'wss:') throw new Error(`calls.json ${source.name} must be a ws:// or wss:// address`);
   return value;
+}
+
+/** The SIP host of a LiveKit Cloud project, as its project settings show it: <id>.sip.livekit.cloud, with or without sip:. */
+const LIVEKIT_SIP_HOST = /^(?:sip:)?([a-z0-9-]+\.sip\.livekit\.cloud)$/;
+
+/** The SIP address of the LiveKit Cloud project, stored with its sip: prefix. */
+function livekitSipUriOf(source: Source): string | undefined {
+  const value = textOf(source);
+  if (value === undefined) return undefined;
+  const match = LIVEKIT_SIP_HOST.exec(value.toLowerCase());
+  if (match === null) {
+    throw new Error(`calls.json ${source.name} must be the SIP address of the LiveKit project, such as sip:vjnxecm0tjk.sip.livekit.cloud`);
+  }
+  return `sip:${match[1]}`;
 }
 
 /**

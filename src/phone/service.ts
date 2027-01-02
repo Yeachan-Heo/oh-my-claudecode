@@ -9,7 +9,7 @@ import { spawnSync } from 'node:child_process';
 import { existsSync, mkdirSync, readFileSync, rmSync } from 'node:fs';
 import { userInfo } from 'node:os';
 import { dirname, resolve } from 'node:path';
-import { UNIT_MARKER } from '../features/service/units.js';
+import { stableNodePath, UNIT_MARKER } from '../features/service/units.js';
 import { atomicWriteFileSync } from '../lib/atomic-write.js';
 import { isExternalLLMDisabled } from '../lib/security-config.js';
 import { phoneEnabled } from './config.js';
@@ -17,6 +17,8 @@ import {
   EXTERNAL_REFUSED,
   PHONE_UNIT_NAME,
   STOP_LIMIT_MS,
+  SUPERVISOR_REFUSED_EXIT,
+  execWordsOf,
   phoneUnitInstalled,
   phoneUnitPath,
   systemctlUser,
@@ -41,6 +43,7 @@ const CARRIED_ENV = [
   'XDG_CONFIG_HOME',
   'XDG_STATE_HOME',
   'CLAUDE_CONFIG_DIR',
+  'OMC_COORDINATOR_MCP_ROOTS',
 ] as const;
 
 export interface EnableResult {
@@ -114,10 +117,14 @@ function unitText(node: string, program: string, env: Readonly<Record<string, st
     // ends first; the sessions and the command sends are not signalled.
     'KillMode=process',
     // The supervisor kills the voice process when the stop limit runs out; systemd gives up on the supervisor only after
-    // that, so the voice process is never left running.
+    // that, so the voice process is never left running. A voice process that a dead supervisor left is ended by the next
+    // supervisor before it starts its own (clearVoiceLeftovers).
     `TimeoutStopSec=${STOP_LIMIT_MS / 1000}`,
     'Restart=always',
     `RestartSec=${RESTART_DELAY_MS / 1000}`,
+    // The supervisor exits with 78 when it cannot run at all (the phone is off, external models are disabled, no version is
+    // installed); systemd then stops the unit instead of starting it again every few seconds.
+    `RestartPreventExitStatus=${SUPERVISOR_REFUSED_EXIT}`,
     '',
     '[Install]',
     'WantedBy=default.target',
@@ -144,17 +151,6 @@ async function undoInstall(path: string, previous: string | null): Promise<void>
     atomicWriteFileSync(path, previous);
   }
   await systemctlUser(['daemon-reload']).catch(() => undefined);
-}
-
-/** The words of the ExecStart line of a unit, as systemd reads them: plain words, and quoted words with \ escapes and $ and % doubled. */
-function execWordsOf(unit: string): string[] {
-  const line = unit.split('\n').find((item) => item.startsWith('ExecStart='));
-  if (line === undefined) return [];
-  return [...line.slice('ExecStart='.length).matchAll(/"((?:[^"\\]|\\.)*)"|(\S+)/g)].map(([, quoted, plain]) =>
-    quoted === undefined
-      ? (plain ?? '')
-      : quoted.replace(/\\(.)|\$\$|%%/g, (token: string, escaped?: string) => escaped ?? token[0]),
-  );
 }
 
 /** The reason when the unit starts a program that is gone, as after an update that moved the CLI. Null when both exist. */
@@ -193,7 +189,7 @@ export async function enablePhoneService(): Promise<EnableResult> {
   if (existsSync(path) && !phoneUnitInstalled()) {
     throw new Error(`${path} was not written by omc; left as it is.`);
   }
-  const text = unitText(process.execPath, resolve(program), unitEnvironment(process.env));
+  const text = unitText(stableNodePath(), resolve(program), unitEnvironment(process.env));
   const previous = existsSync(path) ? readFileSync(path, 'utf8') : null;
   const changed = previous !== text;
   const restarting = changed && previous !== null;

@@ -120,7 +120,7 @@ async def ensure(config: PhoneConfig, owner: str, number: str) -> str:
                 api.CreateSIPDispatchRuleRequest(
                     name=NAME,
                     trunk_ids=[trunk.sip_trunk_id],
-                    # One room per call. The prefix is the outgoing calls' one, so a call in progress blocks both.
+                    # One room per call. The prefix is the outgoing calls' one. Calls do not block each other: a question open in one is not ended by the other.
                     rule=sip.SIPDispatchRule(
                         dispatch_rule_individual=sip.SIPDispatchRuleIndividual(room_prefix=dial.ROOM_PREFIX)
                     ),

@@ -1,5 +1,7 @@
 # LiveKit SIP bridge config template. Setup renders it to sip.yaml next to compose.yaml.
 sip_port: 5060
+# Listen on the announced port for UDP and TCP; the trunk uses TCP.
+sip_port_listen: 5060
 rtp_port: 10000-10500
 use_external_ip: true
 api_key: "{{API_KEY}}"

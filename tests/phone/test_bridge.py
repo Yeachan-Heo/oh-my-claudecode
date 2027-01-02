@@ -220,6 +220,43 @@ class BridgeTest(unittest.TestCase):
         )
         self.assertIn("Not said", self.session.later("Jeszcze jedno."))
 
+    def _ask_permission(self) -> None:
+        question = {"id": "req-1", "kind": "delete", "description": "Usuwam katalog build."}
+        (self.directory / bridge.PERMISSION_QUESTION).write_text(json.dumps(question), encoding="utf-8")
+
+    def _answer_permission(self) -> None:
+        answer = {"id": "req-1", "allowed": True, "reason": "yes"}
+        (self.directory / bridge.PERMISSION_ANSWER).write_text(json.dumps(answer), encoding="utf-8")
+
+    def _pending_later(self) -> list[str]:
+        with mock.patch.dict(os.environ, {bridge.BRIDGE_DIR_ENV: str(self.directory)}):
+            return [path.read_text(encoding="utf-8") for path in bridge.pending_later()]
+
+    def test_permission_question_closes_the_turn_and_the_answer_goes_out_later(self) -> None:
+        self.session.wait(0)
+        self.phone.turn("Usuń build.")
+        self.session.wait()
+        self._ask_permission()
+        # The turn ends at once: the question is read while no reply of the model is waiting to finish.
+        self.assertEqual(self.pool.submit(self.phone.read_turn).result(timeout=10), "")
+        self.assertTrue((self.directory / "closed-2").exists())
+        answer = self.pool.submit(self.session.answer, 2, "Katalog usunięty.")
+        self._answer_permission()
+        self.phone.turn("Dzięki.")
+        self.assertIn("Dzięki.", answer.result(timeout=10))
+        self.assertEqual(self._pending_later(), ["Katalog usunięty."])
+        self.phone.close()
+
+    def test_sentences_not_said_before_a_question_go_out_later_in_order(self) -> None:
+        self._ask_permission()
+        (self.directory / "part-2-1").write_text("Sprawdzam.", encoding="utf-8")
+        (self.directory / "answer-2").write_text("Gotowe.", encoding="utf-8")
+        self.phone.turn("Usuń build.")
+        self.assertEqual(self.pool.submit(self.phone.read_turn).result(timeout=10), "")
+        self.assertEqual(self._pending_later(), ["Sprawdzam.", "Gotowe."])
+        self.assertFalse((self.directory / "answer-2").exists())
+        self.phone.close()
+
 
 class BridgeStateTest(unittest.TestCase):
     def setUp(self) -> None:

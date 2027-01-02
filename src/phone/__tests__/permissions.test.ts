@@ -484,4 +484,14 @@ describe('phoneSessionKey', () => {
     expect(phoneSessionKey()).toBe(key);
     expect(statSync(join(phonePaths().root, 'session-key')).mode & 0o777).toBe(0o600);
   });
+
+  it('gives a trial a key of its own, in a file of its own, apart from the call key', () => {
+    const call = phoneSessionKey('call');
+    const trial = phoneSessionKey('try');
+
+    expect(trial).not.toBe(call);
+    expect(phoneSessionKey('try')).toBe(trial);
+    expect(phoneSessionKey('call')).toBe(call);
+    expect(statSync(join(phonePaths().root, 'session-key-try')).mode & 0o777).toBe(0o600);
+  });
 });

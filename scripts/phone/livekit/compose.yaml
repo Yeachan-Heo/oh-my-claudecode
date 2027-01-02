@@ -5,7 +5,7 @@
 # sets OMC_PHONE_UID and OMC_PHONE_GID for every compose call; these are the only variables used here.
 services:
   omc-phone-redis:
-    image: redis:7.2.4-alpine
+    image: redis:8.2.13-alpine@sha256:c2f846a0f0768d6b8049518442de3de14b71e07e12a1450fcb2573602ac0dcf3
     container_name: omc-phone-redis
     network_mode: host
     user: "${OMC_PHONE_UID:?must be the numeric user id of the LiveKit files owner, set by OMC}:${OMC_PHONE_GID:?must be the numeric group id of the LiveKit files owner, set by OMC}"
@@ -16,7 +16,7 @@ services:
     restart: unless-stopped
 
   omc-phone-livekit:
-    image: livekit/livekit-server:v1.8.4
+    image: livekit/livekit-server:v1.14.1@sha256:d5156d09b1053fd51a11d4cb568031185813044ea6a93a19363705fa270b1b3c
     container_name: omc-phone-livekit
     network_mode: host
     user: "${OMC_PHONE_UID:?must be the numeric user id of the LiveKit files owner, set by OMC}:${OMC_PHONE_GID:?must be the numeric group id of the LiveKit files owner, set by OMC}"
@@ -28,7 +28,7 @@ services:
     restart: unless-stopped
 
   omc-phone-sip:
-    image: livekit/sip:v0.3.0
+    image: livekit/sip:v1.30.0@sha256:ef2433f46269281faba544e7d32a1ac48e0384781a0ae413ab12fd4b5504e423
     container_name: omc-phone-sip
     network_mode: host
     user: "${OMC_PHONE_UID:?must be the numeric user id of the LiveKit files owner, set by OMC}:${OMC_PHONE_GID:?must be the numeric group id of the LiveKit files owner, set by OMC}"

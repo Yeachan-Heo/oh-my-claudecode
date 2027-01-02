@@ -31,6 +31,7 @@ const FOREIGN_NUMBER = '+48600300401';
 const OUR_SID = `PN${'1'.repeat(32)}`;
 const FOREIGN_SID = `PN${'2'.repeat(32)}`;
 const TRUNK_ID = 'ST_testtrunk1';
+const OLD_TRUNK_ID = 'ST_testtrunk2';
 const RECEIVER_ADDRESS = 'https://phone.example.test';
 const LIVEKIT_URL = 'wss://omc-test.livekit.cloud';
 /** The voice settings of our number before the missed call: the copy restore puts back. */
@@ -41,7 +42,9 @@ const ENV_TOKEN = 'twilio-test-token-env-0001';
 const STORED_TOKEN = 'twilio-test-token-stored-0001';
 const TYPED_TOKEN = 'twilio-test-token-typed-0001';
 const ENV_KEYS = ['OMC_HOME', 'HOME', 'USERPROFILE', 'CLAUDE_CONFIG_DIR', 'OMC_TWILIO_AUTH_TOKEN'];
-const LIVEKIT_FILES = ['compose.yaml', 'livekit.yaml', 'sip.yaml', 'redis.conf'];
+const LIVEKIT_FILES = ['compose.yaml', 'livekit.yaml', 'sip.yaml', 'redis.conf', 'keys.json'];
+/** The own key pair an install writes to keys.json: a reader parses it, so the fixture is valid JSON with fake keys. */
+const OWN_KEYS = JSON.stringify({ apiKey: 'own-api-key-test-0001', apiSecret: 'own-api-secret-test-0001' });
 
 /** Shared by the fakes of one test: the order of the changes, and the token each Twilio step was given. */
 let events: string[];
@@ -172,16 +175,20 @@ interface Faults {
   livekitDown?: boolean;
   serviceStopFails?: boolean;
   incomingRuleRemoval?: boolean;
+  incomingAttachFails?: boolean;
 }
 
 /** The LiveKit rule and the Twilio calls of the incoming calls, recorded in `events`. The owner's number sits on the phone trunk. */
-function fakeIncomingCall(ruleRemovalFails: boolean): IncomingCallDeps {
+function fakeIncomingCall(faults: Faults): IncomingCallDeps {
+  const ruleRemovalFails = faults.incomingRuleRemoval === true;
   return {
     twilio: {
       number: async () => ({ sid: OUR_SID, trunkSid: TRUNK_ID, appManaged: false }),
       trunk: async () => TRUNK_ID,
+      trunkExists: async () => true,
       attach: async (trunkSid, numberSid) => {
         events.push(`incoming attach ${trunkSid} ${numberSid}`);
+        if (faults.incomingAttachFails === true) throw new Error('attach refused');
       },
       detach: async (trunkSid, numberSid) => {
         events.push(`incoming detach ${trunkSid} ${numberSid}`);
@@ -217,7 +224,7 @@ async function removeNow(answers: string[] = [], faults: Faults = {}): Promise<{
     },
     incomingCall: (accountSid, authToken, python, dir) => {
       incomingCalls.push({ accountSid, authToken, python, dir });
-      return fakeIncomingCall(faults.incomingRuleRemoval === true);
+      return fakeIncomingCall(faults);
     },
     livekit: livekitIo(faults.livekitDown === true),
   });
@@ -248,10 +255,16 @@ function savedNumberCopy(): void {
   );
 }
 
-/** Our own LiveKit, as an install leaves it: the four files, so the containers count as installed. */
+/** The copy of the incoming calls: the trunk the owner's number was on before the incoming calls moved it. */
+function savedIncomingCopy(trunkSid: string): void {
+  mkdirSync(phonePaths().runDir, { recursive: true, mode: 0o700 });
+  writeFileSync(join(phonePaths().runDir, 'incoming-call-number.json'), JSON.stringify({ sid: OUR_SID, trunkSid }));
+}
+
+/** Our own LiveKit, as an install leaves it: the five files, so the containers count as installed. */
 function ownLivekitInstalled(): void {
   mkdirSync(livekitDir(), { recursive: true });
-  for (const name of LIVEKIT_FILES) writeFileSync(join(livekitDir(), name), '');
+  for (const name of LIVEKIT_FILES) writeFileSync(join(livekitDir(), name), name === 'keys.json' ? OWN_KEYS : '');
 }
 
 /** The unit of the service as `omc phone service install` writes it: the OMC marker on its first line. */
@@ -461,6 +474,59 @@ describe('omc phone remove with the incoming calls on', () => {
     expect(incomingCalls).toEqual([]);
     expect(events).toEqual(['trunks']);
     expect(io.asked).toEqual([]);
+  });
+
+  it('turns them off after an enable that stopped short, when the setting is still off and the copy is kept', async () => {
+    await installedPhone({ trunk: true });
+    savedIncomingCopy(OLD_TRUNK_ID);
+
+    const { code, io } = await removeNow();
+
+    expect(code).toBe(0);
+    expect(incomingCalls.map((call) => call.accountSid)).toEqual([ACCOUNT_SID]);
+    expect(events).toEqual([
+      'incoming livekit remove',
+      `incoming detach ${TRUNK_ID} ${OUR_SID}`,
+      `incoming attach ${OLD_TRUNK_ID} ${OUR_SID}`,
+      `incoming unroute ${TRUNK_ID}`,
+      'trunks',
+    ]);
+    expect(io.text).toContain('the incoming calls are off');
+    expect(existsSync(phonePaths().root)).toBe(false);
+  });
+
+  it('keeps the copy and the files when the number cannot be restored, so a second remove finishes it', async () => {
+    await installedPhone({ trunk: true });
+    savedIncomingCopy(OLD_TRUNK_ID);
+
+    const first = await removeNow([], { incomingAttachFails: true });
+
+    expect(first.code).toBe(1);
+    expect(first.io.text).toContain('The Twilio number was not restored');
+    expect(first.io.text).toContain('The settings are kept; run omc phone remove again.');
+    expect(events).not.toContain('trunks');
+    expect(existsSync(join(phonePaths().runDir, 'incoming-call-number.json'))).toBe(true);
+    expect(existsSync(phonePaths().root)).toBe(true);
+    expect(readPhoneConfig().trunkId).toBe(TRUNK_ID);
+    events = [];
+
+    const second = await removeNow();
+
+    expect(second.code).toBe(0);
+    expect(events).toContain(`incoming attach ${OLD_TRUNK_ID} ${OUR_SID}`);
+    expect(existsSync(phonePaths().root)).toBe(false);
+  });
+
+  it.runIf(process.platform === 'linux')('after a removed service, a failed step says how to bring the service back', async () => {
+    await installedPhone({ incomingCall: true, trunk: true });
+    installedServiceUnit();
+
+    const { code, io } = await removeNow([], { incomingRuleRemoval: true });
+
+    expect(code).toBe(1);
+    expect(io.text).toContain('The LiveKit rule was not removed');
+    expect(io.text).toContain('The phone service is already removed: omc phone service install restores it.');
+    expect(existsSync(phoneUnitPath())).toBe(false);
   });
 });
 

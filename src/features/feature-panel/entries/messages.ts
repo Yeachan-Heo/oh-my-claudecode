@@ -1456,6 +1456,11 @@ const group: GroupFile = {
     },
     {
       kind: 'value',
+      name: 'OMC_PHONE_INCOMING_PIN',
+      feature: 'phone',
+    },
+    {
+      kind: 'value',
       name: 'OMC_PRESENCE_ACTIVE_SECONDS',
       feature: 'presence-gate',
     },

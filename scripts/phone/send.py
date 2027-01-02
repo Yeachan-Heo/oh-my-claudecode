@@ -37,6 +37,8 @@ RESULT_FILE = "result.json"
 SAID_FILE = "said.txt"
 WAIT_MS = 900_000  # one wait of `omc phone prompt`
 WAIT_GRACE_S = 60.0  # an omc call still running this long after its wait counts as lost
+CHECK_LIMIT_S = 120.0  # `omc phone check` reads the host's session list; this is more than it needs
+CHECK_FAILED = "check_failed"  # the code when no answer of `omc phone check` says whether the prompt may go
 STATES = ("done", "working", "blocked", "lost", "failed")
 _UNFINISHED_STATUS = {"blocked": "blokada", "lost": "utracono"}
 
@@ -111,6 +113,49 @@ def _omc_prompt(args: list[str]) -> Reply:
     if done.returncode != 0:
         return Reply("error", None)
     return _reply(done.stdout)
+
+
+def _check_reply(output: bytes) -> str | None:
+    """The last line of `omc phone check` is {"ok": true, "code": null} or {"ok": false, "code": "..."}.
+    None when the prompt may go; else the code of the check that refuses it."""
+    lines = output.decode("utf-8", errors="replace").strip().splitlines()
+    try:
+        data = json.loads(lines[-1]) if lines else None
+    except ValueError:
+        data = None
+    if not isinstance(data, dict) or not isinstance(data.get("ok"), bool):
+        return CHECK_FAILED
+    if data["ok"]:
+        return None
+    code = data.get("code")
+    return code if isinstance(code, str) and code else CHECK_FAILED
+
+
+def check(address: str) -> str | None:
+    """The coordinator's checks for a prompt to this session, run before the owner is asked for consent.
+
+    Returns the code of the refusal, or None when the prompt may go. `omc phone check` sends nothing. Any failure to get
+    an answer is CHECK_FAILED: nothing is asked for a session that cannot be checked.
+    """
+    if not address or address.startswith("-"):
+        return CHECK_FAILED
+    program = shutil.which("omc")
+    if program is None:
+        return CHECK_FAILED
+    try:
+        done = subprocess.run(
+            [program, "phone", "check", "--session", address],
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.DEVNULL,
+            timeout=CHECK_LIMIT_S,
+            check=False,
+        )
+    except (OSError, subprocess.TimeoutExpired):
+        return CHECK_FAILED
+    if done.returncode != 0:
+        return CHECK_FAILED
+    return _check_reply(done.stdout)
 
 
 def _session(folder: Path) -> str | None:

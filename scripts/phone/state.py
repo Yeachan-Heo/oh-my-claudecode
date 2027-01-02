@@ -1,5 +1,5 @@
 """Current work for a phone call: every Claude Code session, the pull requests of the logged-in GitHub
-user and an optional OMC journal. Read-only.
+user in the repositories those sessions work in, and an optional OMC journal. Read-only.
 
 State.start() refreshes the sources in the background until State.stop(). Each command is a fixed argument
 list, run without a shell and with a time limit. A failed read keeps the last good data and says so; it stops
@@ -38,13 +38,14 @@ SCREEN_LINES = 40  # the last lines of a session screen that go to the model
 REDACT_PATH = os.path.normpath(
     os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "provider", "lib", "redact.cjs")
 )
-# Reads the text from stdin and writes it masked by redact.cjs. The module path is an argument, not part of the code.
-SCREEN_MASK_SCRIPT = (
+# Reads a JSON list of texts from stdin and writes the same list masked by redact.cjs, as JSON.
+# The module path is an argument, not part of the code.
+MASK_SCRIPT = (
     "const { mask } = require(process.argv[1]);"
     "let text = '';"
     "process.stdin.setEncoding('utf8');"
     "process.stdin.on('data', (chunk) => { text += chunk; });"
-    "process.stdin.on('end', () => { process.stdout.write(mask(text)); });"
+    "process.stdin.on('end', () => { process.stdout.write(JSON.stringify(JSON.parse(text).map((item) => mask(item)))); });"
 )
 TITLE_PREFIX = "GJC: "
 JOURNAL_LINES = 40  # the last entries that go into the snapshot
@@ -52,8 +53,7 @@ JOURNAL_NEWEST = 6  # this many newest entries keep more text
 JOURNAL_NEWEST_CHARS = 500
 JOURNAL_OLDER_CHARS = 200
 JOURNAL_TAIL_BYTES = 64 * 1024  # 40 entries of about 600 bytes fit with room to spare
-PR_OWNER = "Yeachan-Heo"
-PR_REPO = "oh-my-claudecode"
+MAX_REPOS = 3  # the directories of the listed sessions whose repository is read; a directory that is not one is skipped
 
 PR_QUERY = """\
 query($owner: String!, $name: String!) {
@@ -81,6 +81,15 @@ STATE_KEYS = {
     "done": "state_done",
     "blocked": "state_blocked",
 }
+# The state of an interactive session has only a status, which is read as the state of the same meaning.
+STATUS_STATE = {"busy": "working", "waiting": "blocked", "idle": "idle"}
+# The reason a command cannot go to a session, said to the owner.
+REASON_KEYS = {
+    "busy": "state_reason_busy",
+    "waiting": "state_reason_waiting",
+    "not_background": "state_reason_not_background",
+    "unknown": "state_reason_unknown",
+}
 
 
 class ToolMissing(RuntimeError):
@@ -91,10 +100,6 @@ class ToolMissing(RuntimeError):
         self.tool = tool
 
 
-class SessionStateUnknown(RuntimeError):
-    """The state of a session cannot be told: the last sessions read failed, the session is not listed, or its state is not one this module knows."""
-
-
 @dataclass
 class _Reading:
     data: Any = None  # last good result
@@ -103,7 +108,20 @@ class _Reading:
     missing: str | None = None  # program that was missing at the last attempt
 
 
-async def _run(*argv: str, stdin: str | None = None) -> str:
+async def _mask(texts: list[str]) -> list[str]:
+    """The texts with their secrets masked by redact.cjs, in the same order. Without node, ToolMissing is raised; a failed
+    or timed-out masking raises RuntimeError. No text is returned unmasked."""
+    if not texts:
+        return []
+    if shutil.which("node") is None:
+        raise ToolMissing("node")
+    masked = json.loads(await _run("node", "-e", MASK_SCRIPT, REDACT_PATH, stdin=json.dumps(texts)))
+    if not isinstance(masked, list) or len(masked) != len(texts) or not all(isinstance(t, str) for t in masked):
+        raise RuntimeError("masking gave an unknown answer")
+    return masked
+
+
+async def _run(*argv: str, stdin: str | None = None, cwd: str | None = None) -> str:
     """Runs a program without a shell, with a time limit. `stdin` is sent to it as UTF-8. Stderr is dropped: it may carry private data."""
     program = shutil.which(argv[0])
     if program is None:
@@ -111,6 +129,7 @@ async def _run(*argv: str, stdin: str | None = None) -> str:
     process = await asyncio.create_subprocess_exec(
         program,
         *argv[1:],
+        cwd=cwd,
         stdin=None if stdin is None else asyncio.subprocess.PIPE,
         stdout=asyncio.subprocess.PIPE,
         stderr=asyncio.subprocess.DEVNULL,
@@ -154,19 +173,22 @@ def _status_ms(row: dict) -> float | None:
 
 
 def _session(row: object) -> dict:
-    """One row of `claude agents --json`. Raises on a row that cannot be read; the caller keeps the others."""
+    """One row of `claude agents --json`. The address is the full sessionId. A background session has a `state`;
+    an interactive one has only a `status`. Raises on a row that cannot be read; the caller keeps the others."""
     if not isinstance(row, dict):
         raise TypeError("row is not an object")
-    address = _text(row, "id")
+    address = _text(row, "sessionId")
     if not address:
-        raise ValueError("row has no id")
+        raise ValueError("row has no session id")
+    state = _text(row, "state")
     return {
         "address": address,
         "name": _text(row, "name") or None,
         "topic": _text(row, "topic") or None,
         "title": _text(row, "title") or "",
         "cwd": _text(row, "cwd") or "",
-        "state": _text(row, "state"),
+        "state": state if state is not None else STATUS_STATE.get(_text(row, "status") or "", ""),
+        "background": state is not None,
         "message": _message(row),
         "status_ms": _status_ms(row),
         "failed": False,
@@ -175,8 +197,8 @@ def _session(row: object) -> dict:
 
 
 def _failed_session(row: object) -> dict | None:
-    """Stand-in for a row that cannot be read. Kept only when its id is known, so it can still be named."""
-    address = row.get("id") if isinstance(row, dict) else None
+    """Stand-in for a row that cannot be read. Kept only when its session id is known, so it can still be named."""
+    address = row.get("sessionId") if isinstance(row, dict) else None
     if not isinstance(address, str) or not address:
         return None
     return {
@@ -185,12 +207,29 @@ def _failed_session(row: object) -> dict | None:
         "topic": None,
         "title": "",
         "cwd": "",
-        "state": None,
+        "state": "",
+        "background": False,
         "message": "",
         "status_ms": None,
         "failed": True,
         "speech": "",
     }
+
+
+def _refusal_of(s: dict) -> str | None:
+    """Why no command can go to this session, as a code from REASON_KEYS, or None when its state allows one.
+
+    A command goes only to a background session that is done: an interactive session has no background turn to take it.
+    """
+    if s["failed"]:
+        return "unknown"
+    if s["state"] == "working":
+        return "busy"
+    if s["state"] == "blocked":
+        return "waiting"
+    if not s["background"]:
+        return "not_background" if s["state"] == "idle" else "unknown"
+    return None if s["state"] == "done" else "unknown"
 
 
 def _directory(session: dict) -> str:
@@ -275,18 +314,61 @@ async def _read_sessions(lang: Language) -> list[dict]:
         try:
             sessions.append(_session(row))
         except (TypeError, ValueError) as exc:
-            # One broken row does not drop the others; it stays listed as unreadable when its id is known.
+            # One broken row does not drop the others; it stays listed as unreadable when its session id is known.
             logger.warning("session row unreadable: %s", type(exc).__name__)
             failed = _failed_session(row)
             if failed is not None:
                 sessions.append(failed)
+    # The waiting text goes to the model, so it is masked first. Without the masking it is left out; the sessions stay.
+    present = [s for s in sessions if s["message"]]
+    try:
+        masked = await _mask([s["message"] for s in present])
+    except (RuntimeError, ValueError):
+        logger.warning("waiting text not shown: masking failed")
+        masked = [""] * len(present)
+    for s, message in zip(present, masked):
+        s["message"] = message
     _name_sessions(sessions, lang)
     _tell_apart(sessions, lang)
     return sessions
 
 
-async def _read_pr() -> dict:
+def _session_directories(sessions: list[dict]) -> list[str]:
+    """The working directories of the first MAX_REPOS listed sessions that have one, each once."""
+    directories: list[str] = []
+    for s in sessions:
+        if s["cwd"] and s["cwd"] not in directories:
+            directories.append(s["cwd"])
+    return directories[:MAX_REPOS]
+
+
+async def _repo_of(directory: str) -> str | None:
+    """The GitHub repository `owner/name` of a directory, or None when it is not one. Without gh, ToolMissing is raised."""
+    if not os.path.isdir(directory):
+        return None
+    try:
+        text = await _run("gh", "repo", "view", "--json", "nameWithOwner", "--jq", ".nameWithOwner", cwd=directory)
+    except ToolMissing:
+        raise
+    except RuntimeError:
+        return None
+    name = text.strip()
+    return name if name.count("/") == 1 else None
+
+
+async def _read_prs(sessions: list[dict]) -> list[dict]:
+    """Pull requests of the repositories the listed sessions work in; none when no session is in one."""
+    repos: list[str] = []
+    for directory in _session_directories(sessions):
+        name = await _repo_of(directory)
+        if name is not None and name not in repos:
+            repos.append(name)
+    return [await _read_pr(name) for name in repos]
+
+
+async def _read_pr(full_name: str) -> dict:
     """Open pull requests of the repository, and the merged ones since local midnight. The author is the logged-in user."""
+    owner, _, name = full_name.partition("/")
     text = await _run(
         "gh",
         "api",
@@ -294,9 +376,9 @@ async def _read_pr() -> dict:
         "-f",
         f"query={PR_QUERY}",
         "-f",
-        f"owner={PR_OWNER}",
+        f"owner={owner}",
         "-f",
-        f"name={PR_REPO}",
+        f"name={name}",
     )
     data = json.loads(text)["data"]
     repo = data["repository"]
@@ -307,6 +389,7 @@ async def _read_pr() -> dict:
         if p["mergedAt"] and datetime.fromisoformat(p["mergedAt"]) >= midnight
     )
     return {
+        "repo": full_name,
         "open": repo["open"]["totalCount"],
         "nodes": repo["open"]["nodes"],
         "merged_today": merged_today,
@@ -327,18 +410,21 @@ def _read_journal(path: str) -> dict:
         # The first line may start mid-way, so it is dropped.
         lines = lines[1:]
     present = [line.strip() for line in lines if line.strip()]
-    last = present[-JOURNAL_LINES:]
+    return {"lines": present[-JOURNAL_LINES:], "mtime": mtime}
+
+
+def _journal_entries(lines: list[str]) -> list[str]:
+    """The entries the snapshot shows: the newest keep more text. Called after masking, so a cut never splits a secret."""
     # From this index on, the entries are the newest and keep more text.
-    newest_from = len(last) - JOURNAL_NEWEST
-    entries = [
-        entry[: JOURNAL_NEWEST_CHARS if i >= newest_from else JOURNAL_OLDER_CHARS]
-        for i, entry in enumerate(last)
-    ]
-    return {"entries": entries, "mtime": mtime}
+    newest_from = len(lines) - JOURNAL_NEWEST
+    return [entry[: JOURNAL_NEWEST_CHARS if i >= newest_from else JOURNAL_OLDER_CHARS] for i, entry in enumerate(lines)]
 
 
 async def _read_journal_file(path: str) -> dict:
-    return await asyncio.to_thread(_read_journal, path)
+    """The journal entries, masked, and the file's modification time. Without masking there is no journal text at all."""
+    data = await asyncio.to_thread(_read_journal, path)
+    masked = await _mask(data["lines"])
+    return {"entries": _journal_entries(masked), "mtime": data["mtime"]}
 
 
 def _matches_pr_author(pr: dict, login: str) -> bool:
@@ -360,11 +446,14 @@ class State:
     async def start(self) -> None:
         sources: list[tuple[_Reading, Callable[[], Awaitable[Any]], float]] = [
             (self._sessions, partial(_read_sessions, self._lang), SESSIONS_EVERY_S),
-            (self._pr, _read_pr, PR_EVERY_S),
+            (self._pr, self._fetch_prs, PR_EVERY_S),
         ]
         if self._journal is not None:
             sources.append((self._journal_reading, partial(_read_journal_file, self._journal), JOURNAL_EVERY_S))
         self._tasks = [asyncio.create_task(self._loop(reading, fetch, every)) for reading, fetch, every in sources]
+
+    async def _fetch_prs(self) -> list[dict]:
+        return await _read_prs(self._sessions.data or [])
 
     async def stop(self) -> None:
         for task in self._tasks:
@@ -419,21 +508,20 @@ class State:
         """Names to read aloud, when an address is ambiguous."""
         return [s["speech"] for s in self._sessions.data or []]
 
-    def working(self, address: str) -> bool:
-        """Whether the session at this address is working now.
+    def refusal(self, address: str) -> str | None:
+        """Why no command can go to the session at this address now, as a code, or None when its state allows one.
 
-        Raises SessionStateUnknown instead of answering when the last sessions read failed, the session is not in it,
-        or its state is not one of STATE_KEYS. A command must not go out on a guess.
+        Codes: unread (the last sessions read failed or never came), not_listed, and the codes of _refusal_of. A command
+        must not go out on a guess, so every case that is not a known idle background session gives a code. The checks of
+        the coordinator come after this one, in send.check().
         """
         reading = self._sessions
         if reading.failed or reading.data is None:
-            raise SessionStateUnknown("sessions not read")
+            return "unread"
         for s in reading.data:
             if s["address"] == address:
-                if s["state"] not in STATE_KEYS:
-                    raise SessionStateUnknown("state not known")
-                return s["state"] == "working"
-        raise SessionStateUnknown("session not listed")
+                return _refusal_of(s)
+        return "not_listed"
 
     def _matching(self, name: str) -> list[dict]:
         wanted = name.strip().casefold()
@@ -507,7 +595,7 @@ class State:
     def _session_state(self, s: dict) -> str:
         lang = self._lang
         if s["failed"]:
-            return lang.text("state_session_read_error")
+            return lang.text("state_session_read_error") + self._sendable_text(s)
         if s["state"] in STATE_KEYS:
             base = lang.text(STATE_KEYS[s["state"]])
         else:
@@ -519,7 +607,14 @@ class State:
         message = s["message"][:MESSAGE_MAX]
         if message:
             base += lang.text("state_message", message=message)
-        return base
+        return base + self._sendable_text(s)
+
+    def _sendable_text(self, s: dict) -> str:
+        lang = self._lang
+        reason = _refusal_of(s)
+        if reason is None:
+            return lang.text("state_sendable")
+        return lang.text("state_not_sendable", reason=lang.text(REASON_KEYS[reason]))
 
     def _pr_text(self) -> str:
         reading = self._pr
@@ -530,11 +625,16 @@ class State:
                 section=lang.text("state_pr_section"),
                 status=self._no_data(reading),
             )
-        d = reading.data
+        # No repository among the sessions: no section at all.
+        return "\n".join(self._repo_text(d) for d in reading.data)
+
+    def _repo_text(self, d: dict) -> str:
+        lang = self._lang
         lines = [
             lang.text(
                 "state_pr_head",
-                read=self._read_phrase(reading),
+                repo=d["repo"],
+                read=self._read_phrase(self._pr),
                 open=d["open"],
                 merged=d["merged_today"],
             )
@@ -604,5 +704,5 @@ async def screen(address: str, *, enabled: bool = False) -> str:
     if shutil.which("node") is None:
         raise ToolMissing("node")
     text = await _run("claude", "logs", address)
-    masked = await _run("node", "-e", SCREEN_MASK_SCRIPT, REDACT_PATH, stdin=text)
+    masked = (await _mask([text]))[0]
     return "\n".join(masked.splitlines()[-SCREEN_LINES:])

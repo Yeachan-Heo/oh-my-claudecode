@@ -1,9 +1,10 @@
 /**
  * A trial call without a phone line (`omc phone try`). scripts/phone/try_call.py plays a caller in a LiveKit room and
  * talks to the full session: no SIP participant is created and no number is dialed. The trial has its own session
- * (omc-phone-try), its own session folder, its own bridge inbox and its own launcher, so the phone's bridge and its
- * session are never used. The session must refuse Edit, Write and NotebookEdit: a trial refuses to start while the
- * session settings do not deny them. No owner answers in a trial, so each permission request of its session is refused at once.
+ * (omc-phone-try), its own session folder, its own bridge inbox, its own launcher and its own coordinator key, so the
+ * phone's bridge, its session and its permission desk are never used. The session must refuse Edit, Write and
+ * NotebookEdit: a trial refuses to start while the session settings do not deny them. No owner answers in a trial, so
+ * each permission request of its session is refused at once.
  */
 import { execFile } from 'node:child_process';
 import { chmodSync, mkdirSync } from 'node:fs';
@@ -12,20 +13,21 @@ import { atomicWriteFileSync } from '../lib/atomic-write.js';
 import { acquireFileLockSync, releaseFileLockSync } from '../lib/file-lock.js';
 import { isExternalLLMDisabled } from '../lib/security-config.js';
 import { SESSION_WAITS } from './call.js';
-import { readPhoneConfig, type PhoneConfig } from './config.js';
+import { readPhoneConfig, type PhoneConfig, type PhoneModel } from './config.js';
 import { bridgeAccess } from './drivers/bridge-access.js';
+import { keysForLivekit } from './livekit.js';
 import { writeRuntimeFile } from './python-env.js';
 import { phonePaths } from './paths.js';
 import { callActive, venvPythonOf, voiceEnvironment, voiceVersionDir } from './process.js';
 import { coordinatorPermissions, phoneSessionKey, type PermissionPort, type PermissionRequest } from './permissions.js';
-import { readSecrets } from './secrets.js';
+import { readSecrets, secretsForModel } from './secrets.js';
 import type { DriverContext, NotReadyReason, SessionDriver } from './session-driver.js';
 import { buildSessionSettings } from './session-settings.js';
 
 export const TRY_SESSION_NAME = 'omc-phone-try';
-/** Tools the trial session must not run: a trial listens and answers, and changes nothing. */
+/** Tools the trial session must not run: a trial listens and answers, and does not edit. */
 export const TRY_REFUSED_TOOLS = ['Edit', 'Write', 'NotebookEdit'] as const;
-/** The keys of the trial: LiveKit carries the room, OpenAI transcribes, Fish speaks the caller and the answers. */
+/** The keys every trial needs: LiveKit carries the room, OpenAI transcribes, Fish speaks the caller and the answers. */
 const TRIAL_KEYS = ['LIVEKIT_API_KEY', 'LIVEKIT_API_SECRET', 'OPENAI_API_KEY', 'FISH_API_KEY'] as const;
 const RESULT_PREFIX = 'WYNIK ';
 /** Seven turns, each up to 90 s for an answer, with the waits of the caller: this bounds a whole trial. */
@@ -36,7 +38,8 @@ const EXTERNAL_HINT = 'External models are disabled for OMC. The trial uses Open
 /** How often a trial looks for permission requests of its session. Each one is refused at the next look. */
 const REFUSAL_POLL_MS = 500;
 /** A trial has no owner on a call to ask, so every permission request of its session is refused with this reason. */
-const TRIAL_REFUSAL = 'A trial has no owner on a call to ask, so this action was refused. A trial changes nothing.';
+const TRIAL_REFUSAL =
+  'A trial has no owner on a call to ask, so this action was refused. A trial refuses every action that needs permission.';
 
 export interface TrialSummary {
   /** Turns of the trial, answered or not. */
@@ -88,6 +91,11 @@ export function tryAccess(ctx: DriverContext) {
   return { ...bridgeAccess(ctx), deny: [...TRY_REFUSED_TOOLS] };
 }
 
+/** The keys a trial of `model` needs, as config.py reads them: the trial's keys, and the Anthropic key for claude-api. */
+function trialKeysOf(model: PhoneModel): readonly string[] {
+  return model === 'claude-api' ? [...TRIAL_KEYS, 'ANTHROPIC_API_KEY'] : TRIAL_KEYS;
+}
+
 function tryContext(config: PhoneConfig): DriverContext {
   return {
     sessionName: TRY_SESSION_NAME,
@@ -109,8 +117,8 @@ export async function runTrial(driver: SessionDriver, options: { questions?: str
   if (callActive()) return refuse('active', 'A call is in progress. Run the trial after it ends.');
 
   const config = readPhoneConfig();
-  const keys = readSecrets();
-  const missing: string[] = TRIAL_KEYS.filter((name) => !keys[name]);
+  const keys = keysForLivekit(config.livekitUrl, secretsForModel(config.model, readSecrets()));
+  const missing: string[] = trialKeysOf(config.model).filter((name) => !keys[name]);
   if (!config.livekitUrl) missing.push('LIVEKIT_URL');
   if (missing.length > 0) return refuse('keys_missing', `Missing settings: ${missing.join(', ')}. Run omc phone setup.`);
 
@@ -173,22 +181,23 @@ function writeTryLauncher(dir: string): void {
   chmodSync(tryLauncher(), 0o700);
 }
 
-/** Runs try_call.py with the trial's bridge inbox and only the keys a trial needs. */
+/**
+ * Runs try_call.py with the environment of the voice process (its keys are those of the model), and the trial's bridge
+ * inbox. The trial never gets the incoming PIN of the phone.
+ */
 function runTrialProcess(
   dir: string,
   config: PhoneConfig,
   keys: Record<string, string>,
   questions: string | undefined,
 ): Promise<TryResult> {
-  const trialKeys = Object.fromEntries(TRIAL_KEYS.map((name) => [name, keys[name] ?? '']));
-  const env = {
-    ...voiceEnvironment(config, trialKeys, phonePaths(), process.env),
-    OMC_PHONE_BRIDGE_DIR: tryBridgeDir(),
-  };
+  const env = voiceEnvironment(config, keys, phonePaths(), process.env);
+  delete env.OMC_PHONE_INCOMING_PIN;
+  env.OMC_PHONE_BRIDGE_DIR = tryBridgeDir();
   const args = [join(dir, 'try_call.py'), ...(questions === undefined ? [] : ['--questions', questions])];
   return new Promise((resolve) => {
     // The trial has no permission desk: nobody answers its requests, so each one is refused while the trial runs.
-    const port = coordinatorPermissions(phoneSessionKey());
+    const port = coordinatorPermissions(phoneSessionKey('try'));
     refuseOpenRequests(port);
     const refusals = setInterval(() => refuseOpenRequests(port), REFUSAL_POLL_MS);
     execFile(
@@ -199,7 +208,7 @@ function runTrialProcess(
         clearInterval(refusals);
         if (error) {
           const last = stderr.trim().split('\n').pop() ?? '';
-          resolve(refuse('run_failed', redact(last, trialKeys) || 'The trial did not run.'));
+          resolve(refuse('run_failed', redact(last, keys) || 'The trial did not run.'));
           return;
         }
         const lines = stdout.split('\n').filter((line) => line.startsWith(RESULT_PREFIX));

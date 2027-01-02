@@ -6,13 +6,13 @@
  */
 
 import { execFileSync } from 'node:child_process';
-import { copyFileSync, existsSync, mkdirSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
+import { copyFileSync, existsSync, mkdirSync, rmSync, writeFileSync } from 'node:fs';
 import { homedir, userInfo } from 'node:os';
-import { basename, delimiter, dirname, isAbsolute, join } from 'node:path';
+import { dirname, join } from 'node:path';
 import { applyChangesWith, loadPanelWith, withoutOldSessionValues } from '../../features/feature-panel/panel.js';
 import { recordedEnv, type RecordedEnv } from '../../features/service/environment.js';
 import { serviceInstalled, serviceStatePath, serviceStatus, type ServiceStatus, servicesDir } from '../../features/service/status.js';
-import { renderUnit, type ServiceName, UNIT_MARKER } from '../../features/service/units.js';
+import { renderUnit, stableNodePath, type ServiceName, UNIT_MARKER } from '../../features/service/units.js';
 import { endTask, installTask, queryTaskXml, runSchtasks, taskPath, uninstallTask } from '../../features/service/windows-task.js';
 import type { NotificationPayload } from '../../notifications/types.js';
 import { getPackageDir } from '../../utils/package-dir.js';
@@ -213,32 +213,6 @@ function checkServiceManager(platform: Platform): void {
   } else {
     run('launchctl', ['print', `gui/${process.getuid?.() ?? 0}`]);
   }
-}
-
-/**
- * The node binary the services run: a PATH entry whose realpath is the running binary, so a Homebrew upgrade to a new
- * version directory keeps the unit valid. The entry may reach the binary through a directory link (Homebrew's opt/node@22).
- * Directories of fnm's per-shell multishells are skipped: they are removed when their shell ends, and the running binary
- * is then the stable choice.
- */
-function stableNodePath(): string {
-  const running = process.execPath;
-  let real: string;
-  try {
-    real = realpathSync.native(running);
-  } catch {
-    return running;
-  }
-  for (const dir of (process.env.PATH ?? '').split(delimiter)) {
-    if (!isAbsolute(dir) || dir.includes('fnm_multishells')) continue;
-    const candidate = join(dir, basename(running));
-    try {
-      if (realpathSync.native(candidate) === real) return candidate;
-    } catch {
-      // Not in this directory.
-    }
-  }
-  return running;
 }
 
 async function installServices(names: ServiceName[], childArgs: string[]): Promise<number> {

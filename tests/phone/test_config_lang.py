@@ -127,7 +127,7 @@ class LangTest(unittest.TestCase):
     def test_both_packs_have_the_same_unit_names(self):
         self.assertEqual(set(_pack_file("pl")["units"]), set(_pack_file("en")["units"]))
 
-    def test_trial_and_command_sentences_are_in_both_packs(self):
+    def test_trial_command_and_refusal_sentences_are_in_both_packs(self):
         keys = (
             "trial_questions",
             "command_description",
@@ -139,16 +139,41 @@ class LangTest(unittest.TestCase):
             "send_hangup",
             "send_result",
             "send_result_empty",
-            "send_no_result",
+            "send_too_long",
             "send_blocked",
             "send_lost",
             "send_not_sent",
+            "send_refused_not_background",
+            "send_refused_not_running",
+            "send_refused_hooks_not_enabled",
+            "send_refused_root_not_allowed",
+            "send_refused_not_listed",
+            "send_refused_check_failed",
+            "state_sendable",
+            "state_not_sendable",
+            "state_reason_busy",
+            "state_reason_waiting",
+            "state_reason_not_background",
+            "state_reason_unknown",
+            "pin_ask",
+            "pin_wrong",
+            "pin_refused",
+            "model_error",
         )
         for code in lang.SUPPORTED:
             texts = _pack_file(code)["texts"]
             for key in keys:
                 with self.subTest(code=code, key=key):
                     self.assertIn(key, texts)
+
+    def test_command_description_names_the_session_and_the_whole_command(self):
+        for code in lang.SUPPORTED:
+            with self.subTest(code=code):
+                template = _pack_file(code)["texts"]["command_description"]
+                self.assertEqual(_placeholders(template), frozenset({"name", "text"}))
+                pack = lang.load("pl-PL" if code == "pl" else "en-US")
+                whole = "Run the tests. " * 20
+                self.assertIn(whole, pack.text("command_description", name="X", text=whole))
 
     def test_unit_without_a_noun_for_every_plural_form_is_a_load_error(self):
         with self.assertRaises(ValueError) as caught:

@@ -47,6 +47,7 @@ describe('phone settings in calls.json', () => {
       fishVoiceId: '',
       language: '',
       livekitUrl: '',
+      livekitSipUri: '',
       port: 8092,
       missedCallPort: 8093,
       model: 'agent',
@@ -82,6 +83,7 @@ describe('phone settings in calls.json', () => {
     ['fishVoiceId', { fishVoiceId: 'voice-test-0001' }],
     ['language', { language: 'pl-PL' }],
     ['livekitUrl', { livekitUrl: 'wss://livekit.test.invalid' }],
+    ['livekitSipUri', { livekitSipUri: 'sip:vjnxecm0tjk.sip.livekit.cloud' }],
     ['trunkId', { trunkId: 'ST_testtrunk1' }],
     ['port', { port: 8094 }],
     ['missedCallPort', { missedCallPort: 8095 }],
@@ -214,6 +216,7 @@ describe('phone settings in calls.json', () => {
       [{ session: { effort: '' } }, /^calls\.json phone\.session\.effort must be a non-empty string$/],
       [{ session: 'medium' }, /^calls\.json phone\.session must be an object$/],
       [{ livekitUrl: 'https://example.com' }, /^calls\.json phone\.livekitUrl must be a ws:\/\/ or wss:\/\/ address$/],
+      [{ livekitSipUri: 'https://vjnxecm0tjk.sip.livekit.cloud' }, /^calls\.json phone\.livekitSipUri must be the SIP address of the LiveKit project, such as sip:vjnxecm0tjk\.sip\.livekit\.cloud$/],
       [{ language: 'polski' }, /^calls\.json phone\.language must be a language tag such as pl-PL$/],
       [{ destinationCountry: 'Poland' }, /^calls\.json phone\.destinationCountry must be a two-letter ISO country code$/],
       [{ storeText: 'yes' }, /^calls\.json phone\.storeText must be true or false$/],
@@ -226,6 +229,13 @@ describe('phone settings in calls.json', () => {
       write({ phone });
       expect(() => readPhoneConfig(file)).toThrow(expected);
     }
+  });
+
+  it('reads the LiveKit SIP address with its sip: prefix, whether or not the file has it', () => {
+    write({ phone: { livekitSipUri: 'VJNXECM0TJK.sip.livekit.cloud' } });
+    expect(readPhoneConfig(file).livekitSipUri).toBe('sip:vjnxecm0tjk.sip.livekit.cloud');
+    write({ phone: { livekitSipUri: 'sip:vjnxecm0tjk.sip.livekit.cloud' } });
+    expect(readPhoneConfig(file).livekitSipUri).toBe('sip:vjnxecm0tjk.sip.livekit.cloud');
   });
 
   it('refuses a calls.json that is not valid JSON, quoting none of it, and does not overwrite it', () => {

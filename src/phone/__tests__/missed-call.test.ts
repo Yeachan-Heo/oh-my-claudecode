@@ -1,4 +1,6 @@
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
+import { spawn, type ChildProcess, type SpawnOptions } from 'node:child_process';
+import { EventEmitter } from 'node:events';
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
@@ -10,17 +12,29 @@ import {
   MISSED_CALL_DELAY_MS,
   MISSED_CALL_HOUR_LIMIT,
   MISSED_CALL_PATH,
+  TwilioRejectedError,
   createMissedCallReceiver,
+  detachedReceiver,
   disableMissedCall,
   enableMissedCall,
+  keepMissedCallReceiver,
+  missedCallAuthToken,
+  missedCallReason,
   missedCallStatus,
   probeAddress,
+  runMissedCallKeeper,
   startMissedCallReceiver,
   twilioNumbers,
   type MissedCallDeps,
   type NumberSettings,
 } from '../missed-call.js';
 import { phonePaths } from '../paths.js';
+import { writeSecrets } from '../secrets.js';
+
+vi.mock('node:child_process', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('node:child_process')>();
+  return { ...actual, spawn: vi.fn(actual.spawn) };
+});
 
 // Made-up numbers and tokens only.
 const ACCOUNT = 'AC00000000000000000000000000000001';
@@ -32,7 +46,16 @@ const OTHER = '+48600100400';
 const OLD_URL = 'https://old-hook.example.test/voice';
 const PUBLIC = 'https://phone.example.test';
 const HOUR_MS = 3_600_000;
-const ENV_KEYS = ['HOME', 'USERPROFILE', 'OMC_HOME', 'XDG_RUNTIME_DIR', 'CLAUDE_CONFIG_DIR'] as const;
+const ENV_KEYS = [
+  'HOME',
+  'USERPROFILE',
+  'OMC_HOME',
+  'XDG_RUNTIME_DIR',
+  'CLAUDE_CONFIG_DIR',
+  'OMC_TWILIO_AUTH_TOKEN',
+  'OMC_SECRETS_HELPER',
+  'OMC_SECRETS_OP',
+] as const;
 const saved: Record<string, string | undefined> = {};
 let root: string;
 
@@ -44,6 +67,7 @@ beforeEach(() => {
   process.env.OMC_HOME = join(root, 'omc');
   process.env.XDG_RUNTIME_DIR = join(root, 'runtime');
   process.env.CLAUDE_CONFIG_DIR = join(root, 'claude');
+  for (const key of ['OMC_TWILIO_AUTH_TOKEN', 'OMC_SECRETS_HELPER', 'OMC_SECRETS_OP'] as const) delete process.env[key];
   writePhoneConfig({ accountId: ACCOUNT, from: FROM, ownerNumber: OWNER, language: 'pl-PL' });
 });
 
@@ -60,7 +84,7 @@ const copyPath = (): string => join(phonePaths().runDir, 'missed-call-number.jso
 
 /** The Twilio calls, the receiver process and the probe, all recorded in one log in the order they run. */
 function fakes(log: string[], settings: Partial<NumberSettings> = {}) {
-  const number: NumberSettings = { sid: SID, voiceUrl: OLD_URL, voiceMethod: 'GET', appManaged: false, ...settings };
+  const number: NumberSettings = { sid: SID, voiceUrl: OLD_URL, voiceMethod: 'GET', trunkSid: '', appManaged: false, ...settings };
   const find = vi.fn(async (_number: string) => {
     log.push('find');
     return { ...number };
@@ -140,10 +164,10 @@ describe('enabling the missed call', () => {
     expect(readPhoneConfig().publicBaseUrl).toBeUndefined();
   });
 
-  it('puts the number back and stops the receiver when the number cannot be changed', async () => {
+  it('puts the number back and stops the receiver when Twilio answers with an error', async () => {
     const log: string[] = [];
     const { deps, update, isUp } = fakes(log);
-    update.mockRejectedValueOnce(new Error('twilio request failed with HTTP 500'));
+    update.mockRejectedValueOnce(new TwilioRejectedError('twilio request failed with HTTP 500'));
 
     expect(await enableMissedCall(PUBLIC, deps)).toMatchObject({ ok: false, reason: 'twilio' });
     expect(isUp()).toBe(false);
@@ -191,7 +215,7 @@ describe('enabling the missed call', () => {
     const outcome = await enableMissedCall(PUBLIC, deps);
 
     expect(outcome).toMatchObject({ ok: false, reason: 'incoming_call' });
-    expect(outcome.hint).toContain('phone.incomingCall');
+    expect(outcome.hint).toContain('omc phone incoming-call off');
     expect(log).toEqual([]);
     expect(find).not.toHaveBeenCalled();
     expect(update).not.toHaveBeenCalled();
@@ -202,10 +226,12 @@ describe('enabling the missed call', () => {
     expect(readPhoneConfig().publicBaseUrl).toBeUndefined();
   });
 
-  it('refuses when the missed call is already on', async () => {
+  it('refuses when the missed call is already on and its receiver runs', async () => {
     writePhoneConfig({ missedCall: true, publicBaseUrl: PUBLIC });
     const log: string[] = [];
     const { deps } = fakes(log);
+    await deps.receiver.start();
+    log.length = 0;
 
     expect(await enableMissedCall(PUBLIC, deps)).toMatchObject({ ok: false, reason: 'already_on' });
     expect(log).toEqual([]);
@@ -218,6 +244,133 @@ describe('enabling the missed call', () => {
 
     expect(await enableMissedCall(PUBLIC, deps)).toMatchObject({ ok: false, reason: 'not_set' });
     expect(log).toEqual([]);
+  });
+
+  it('refuses a number on a SIP trunk before anything starts or changes', async () => {
+    const log: string[] = [];
+    const { deps, start, update } = fakes(log, { trunkSid: 'TK00000000000000000000000000000001' });
+
+    expect(await enableMissedCall(PUBLIC, deps)).toMatchObject({ ok: false, reason: 'trunk' });
+    expect(log).toEqual(['find']);
+    expect(start).not.toHaveBeenCalled();
+    expect(update).not.toHaveBeenCalled();
+    expect(readPhoneConfig()).toMatchObject({ missedCall: false });
+    expect(existsSync(copyPath())).toBe(false);
+  });
+
+  it('reads the SIP trunk of the number from the Twilio answer', async () => {
+    const fetchFn = (async () =>
+      new Response(
+        JSON.stringify({
+          incoming_phone_numbers: [
+            { sid: SID, voice_url: OLD_URL, voice_method: 'GET', trunk_sid: 'TK00000000000000000000000000000001', voice_application_sid: '' },
+          ],
+        }),
+        { status: 200, headers: { 'content-type': 'application/json' } },
+      )) as typeof fetch;
+
+    expect(await twilioNumbers(ACCOUNT, TOKEN, fetchFn).find(FROM)).toMatchObject({
+      trunkSid: 'TK00000000000000000000000000000001',
+      appManaged: false,
+    });
+  });
+
+  it('resumes a receiver that does not run, with the settings the number has, and changes nothing in Twilio', async () => {
+    writePhoneConfig({ missedCall: true, publicBaseUrl: PUBLIC });
+    const log: string[] = [];
+    const { deps, find, update, start, probe, isUp } = fakes(log);
+
+    const outcome = await enableMissedCall(PUBLIC, deps);
+
+    expect(outcome).toMatchObject({ ok: true });
+    expect(outcome.ok && outcome.hint).toMatch(/started again/);
+    expect(start).toHaveBeenCalledTimes(1);
+    expect(isUp()).toBe(true);
+    expect(find).not.toHaveBeenCalled();
+    expect(probe).not.toHaveBeenCalled();
+    expect(update).not.toHaveBeenCalled();
+    expect(readPhoneConfig()).toMatchObject({ missedCall: true, publicBaseUrl: PUBLIC });
+  });
+
+  it('refuses to resume with another public address, and starts nothing', async () => {
+    writePhoneConfig({ missedCall: true, publicBaseUrl: PUBLIC });
+    const log: string[] = [];
+    const { deps, start } = fakes(log);
+
+    expect(await enableMissedCall('https://other.example.test', deps)).toMatchObject({ ok: false, reason: 'address' });
+    expect(start).not.toHaveBeenCalled();
+  });
+
+  it('says that the voice URL the number had stops receiving calls, and says nothing when it had none', async () => {
+    const log: string[] = [];
+    const first = fakes(log);
+    const outcome = await enableMissedCall(PUBLIC, first.deps);
+    expect(outcome.ok && outcome.hint).toMatch(/missed-call off/);
+    expect(await disableMissedCall(first.deps)).toMatchObject({ ok: true });
+
+    expect(await enableMissedCall(PUBLIC, fakes(log, { voiceUrl: '' }).deps)).toEqual({ ok: true, hint: '' });
+  });
+
+  it('keeps the saved copy after an error with no answer, refuses the next on, and puts the settings back with off', async () => {
+    const log: string[] = [];
+    const { deps, update, isUp } = fakes(log);
+    update.mockRejectedValueOnce(new Error('the connection was reset'));
+
+    expect(await enableMissedCall(PUBLIC, deps)).toMatchObject({ ok: false, reason: 'twilio' });
+    expect(JSON.parse(readFileSync(copyPath(), 'utf8'))).toEqual({ sid: SID, voiceUrl: OLD_URL, voiceMethod: 'GET' });
+    expect(isUp()).toBe(false);
+
+    log.length = 0;
+    expect(await enableMissedCall(PUBLIC, deps)).toMatchObject({ ok: false, reason: 'copy' });
+    expect(log).toEqual([]);
+    expect(JSON.parse(readFileSync(copyPath(), 'utf8'))).toEqual({ sid: SID, voiceUrl: OLD_URL, voiceMethod: 'GET' });
+
+    expect(await disableMissedCall(deps)).toMatchObject({ ok: true });
+    expect(update).toHaveBeenLastCalledWith(SID, { url: OLD_URL, method: 'GET' });
+    expect(existsSync(copyPath())).toBe(false);
+  });
+
+  it('never overwrites a saved copy that is there: it refuses, and the copy stays as it was', async () => {
+    mkdirSync(phonePaths().runDir, { recursive: true });
+    writeFileSync(copyPath(), JSON.stringify({ sid: SID, voiceUrl: 'https://first.example.test/voice', voiceMethod: 'POST' }));
+    const before = readFileSync(copyPath(), 'utf8');
+    const log: string[] = [];
+    const { deps, find, update } = fakes(log);
+
+    expect(await enableMissedCall(PUBLIC, deps)).toMatchObject({ ok: false, reason: 'copy' });
+    expect(find).not.toHaveBeenCalled();
+    expect(update).not.toHaveBeenCalled();
+    expect(readFileSync(copyPath(), 'utf8')).toBe(before);
+  });
+
+  it('refuses to turn on over an unreadable saved copy, and changes nothing', async () => {
+    mkdirSync(phonePaths().runDir, { recursive: true });
+    writeFileSync(copyPath(), 'not a copy');
+    const log: string[] = [];
+    const { deps, find, update } = fakes(log);
+
+    expect(await enableMissedCall(PUBLIC, deps)).toMatchObject({ ok: false, reason: 'copy' });
+    expect(find).not.toHaveBeenCalled();
+    expect(update).not.toHaveBeenCalled();
+    expect(readPhoneConfig().missedCall).toBe(false);
+  });
+});
+
+describe('turning off over an unreadable saved copy', () => {
+  it('refuses, keeps the receiver and the switch on, and does not change the number', async () => {
+    writePhoneConfig({ missedCall: true, publicBaseUrl: PUBLIC });
+    mkdirSync(phonePaths().runDir, { recursive: true });
+    writeFileSync(copyPath(), 'not a copy');
+    const log: string[] = [];
+    const { deps, update, stop, isUp } = fakes(log);
+    await deps.receiver.start();
+
+    expect(await disableMissedCall(deps)).toMatchObject({ ok: false, reason: 'restore' });
+    expect(update).not.toHaveBeenCalled();
+    expect(stop).not.toHaveBeenCalled();
+    expect(isUp()).toBe(true);
+    expect(readPhoneConfig().missedCall).toBe(true);
+    expect(readFileSync(copyPath(), 'utf8')).toBe('not a copy');
   });
 });
 
@@ -442,6 +595,135 @@ describe('the receiver over HTTP', () => {
   });
 });
 
+/** A spawn that writes the receiver's listening line where a real receiver writes it, and returns a child of the given pid. */
+function spawnListening(pid: number): typeof spawn {
+  return (() => {
+    writeFileSync(join(phonePaths().runDir, 'missed-call.log'), 'omc voice serve: listening on 127.0.0.1:8093\n');
+    return Object.assign(new EventEmitter(), { pid, unref: () => undefined }) as unknown as ChildProcess;
+  }) as unknown as typeof spawn;
+}
+
+describe('the receiver process', () => {
+  beforeEach(() => {
+    vi.mocked(spawn).mockClear();
+  });
+
+  it('starts with the token in its environment, and neither the arguments nor any file of the run folder holds it', async () => {
+    vi.mocked(spawn).mockImplementationOnce(spawnListening(process.pid));
+
+    await detachedReceiver(TOKEN).start();
+
+    const [, args, options] = vi.mocked(spawn).mock.calls[0] as unknown as [string, string[], SpawnOptions];
+    const env = options.env as NodeJS.ProcessEnv;
+    expect(env.OMC_TWILIO_AUTH_TOKEN).toBe(TOKEN);
+    expect(env.OMC_PHONE).toBe('1');
+    expect(args.join(' ')).not.toContain(TOKEN);
+    for (const name of readdirSync(phonePaths().runDir)) {
+      expect(readFileSync(join(phonePaths().runDir, name), 'utf8')).not.toContain(TOKEN);
+    }
+  });
+
+  it('starts one receiver when two starts overlap: the second finds the first one running', async () => {
+    vi.mocked(spawn).mockImplementation(spawnListening(process.pid));
+    const first = detachedReceiver(TOKEN);
+    const second = detachedReceiver(TOKEN);
+
+    await Promise.all([first.start(), second.start()]);
+
+    expect(spawn).toHaveBeenCalledTimes(1);
+    expect(second.running()).toBe(true);
+  });
+});
+
+describe('the voice supervisor keeps the receiver', () => {
+  /** A receiver whose running state follows its start and its stop. */
+  function receiverStub() {
+    let up = false;
+    const start = vi.fn(async () => {
+      up = true;
+    });
+    const stop = vi.fn(async () => {
+      up = false;
+    });
+    return { running: () => up, start, stop };
+  }
+
+  it('starts the receiver with the token when the missed call is on and none runs', async () => {
+    writePhoneConfig({ missedCall: true, publicBaseUrl: PUBLIC });
+    const receiver = receiverStub();
+    const receiverFor = vi.fn((_authToken: string) => receiver);
+
+    await keepMissedCallReceiver({ readConfig: readPhoneConfig, authToken: () => TOKEN, receiver: receiverFor });
+
+    expect(receiverFor).toHaveBeenCalledWith(TOKEN);
+    expect(receiver.start).toHaveBeenCalledTimes(1);
+    expect(missedCallReason()).toBeNull();
+  });
+
+  it('starts nothing while the receiver runs, so a later check never starts a second one', async () => {
+    writePhoneConfig({ missedCall: true, publicBaseUrl: PUBLIC });
+    const receiver = receiverStub();
+    const deps = { readConfig: readPhoneConfig, authToken: () => TOKEN, receiver: () => receiver };
+
+    await keepMissedCallReceiver(deps);
+    await keepMissedCallReceiver(deps);
+
+    expect(receiver.start).toHaveBeenCalledTimes(1);
+  });
+
+  it('starts nothing while the missed call is off, and says why it does not start without a token', async () => {
+    const receiver = receiverStub();
+    const deps = { readConfig: readPhoneConfig, authToken: () => '', receiver: () => receiver };
+
+    await keepMissedCallReceiver(deps);
+    expect(receiver.start).not.toHaveBeenCalled();
+
+    writePhoneConfig({ missedCall: true, publicBaseUrl: PUBLIC });
+    await keepMissedCallReceiver(deps);
+    expect(receiver.start).not.toHaveBeenCalled();
+    expect(missedCallReason()).toMatch(/secrets\.env/);
+  });
+
+  it('writes the reason when the receiver does not start, and names no token', async () => {
+    writePhoneConfig({ missedCall: true, publicBaseUrl: PUBLIC });
+    const receiver = receiverStub();
+    receiver.start.mockRejectedValueOnce(new Error('The missed-call receiver did not start; its log is somewhere.'));
+
+    await keepMissedCallReceiver({ readConfig: readPhoneConfig, authToken: () => TOKEN, receiver: () => receiver });
+
+    expect(missedCallReason()).toMatch(/did not start/);
+    expect(missedCallReason()).not.toContain(TOKEN);
+  });
+
+  it('runs its checks until it is aborted', async () => {
+    writePhoneConfig({ missedCall: true, publicBaseUrl: PUBLIC });
+    const receiver = receiverStub();
+    const done = new AbortController();
+    const running = runMissedCallKeeper({ readConfig: readPhoneConfig, authToken: () => TOKEN, receiver: () => receiver }, done.signal, 1);
+
+    await vi.waitFor(() => expect(receiver.start).toHaveBeenCalled());
+    done.abort();
+    await running;
+
+    expect(receiver.start).toHaveBeenCalledTimes(1);
+  });
+});
+
+describe('the Twilio Auth Token of the receiver', () => {
+  it('is taken from the environment first, then from secrets.env', () => {
+    process.env.OMC_TWILIO_AUTH_TOKEN = 'env-token-0000000000000001';
+    expect(missedCallAuthToken()).toBe('env-token-0000000000000001');
+
+    delete process.env.OMC_TWILIO_AUTH_TOKEN;
+    writeSecrets({ OMC_TWILIO_AUTH_TOKEN: 'file-token-0000000000000001' });
+    expect(missedCallAuthToken()).toBe('file-token-0000000000000001');
+  });
+
+  it('is empty when no source has it', () => {
+    expect(missedCallAuthToken()).toBe('');
+  });
+});
+
 describe('the probe of the public address', () => {
   /** A fake of the public address: it answers 200 when the signature is the one the token makes, else the given status. */
   function receiverLike(status: number): typeof fetch {
@@ -484,6 +766,7 @@ describe('the Twilio number calls', () => {
       sid: SID,
       voiceUrl: OLD_URL,
       voiceMethod: 'GET',
+      trunkSid: '',
       appManaged: false,
     });
     expect(seen[0]).toContain(`PhoneNumber=${encodeURIComponent(FROM)}`);

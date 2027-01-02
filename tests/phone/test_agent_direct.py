@@ -32,6 +32,13 @@ from livekit.agents import StopResponse  # noqa: E402
 from livekit.agents import llm as lk_llm  # noqa: E402
 
 PACK = lang.load("pl-PL")
+CALLER = "sip-caller"  # the identity of the SIP participant that types the PIN
+OTHER = "sip-other"  # another participant in the same room
+PIN = "123456"
+
+
+def _llm_error() -> lk_llm.LLMError:
+    return lk_llm.LLMError(timestamp=0.0, label="test", error=RuntimeError("test"), recoverable=False)
 
 
 class _Clock:
@@ -62,6 +69,10 @@ class DirectCase(unittest.IsolatedAsyncioTestCase):
         start = mock.patch.object(send, "start", return_value=mock.MagicMock(**{"poll.return_value": None}))
         self.send_start = start.start()
         self.addCleanup(start.stop)
+        # The coordinator's checks pass unless a test says otherwise; the real check runs omc.
+        check = mock.patch.object(send, "check", return_value=None)
+        self.send_check = check.start()
+        self.addCleanup(check.stop)
         self.direct = self._direct(self.state)
 
     def _direct(self, state: FakeState) -> agent._Direct:
@@ -89,7 +100,7 @@ class DirectCase(unittest.IsolatedAsyncioTestCase):
 
     def _question_spoken_for(self, name: str = "praca", text: str = "Poluzuj rozmowę.") -> None:
         """A command whose question has been read: the consent window is open from now on."""
-        start = self.direct.commands.request("t1", name, text, working=False)
+        start = self.direct.commands.request("t1", name, text, refusal=None)
         self.assertTrue(start.asked)
         self.direct.consent.question_spoken()
 
@@ -120,12 +131,9 @@ class AgentModeTest(DirectCase):
 
 
 class DirectToolsTest(DirectCase):
-    def test_direct_mode_adds_the_two_tools(self):
+    def test_direct_mode_adds_only_the_command_tool(self):
         assistant = self._assistant()
-        self.assertEqual(
-            {t.id for t in assistant.tools},
-            {"end_call", "session_status", "prepare_command"},
-        )
+        self.assertEqual({t.id for t in assistant.tools}, {"end_call", "prepare_command"})
 
     def test_direct_instruction_names_the_language_of_the_pack(self):
         self.assertIn(f"Speak {PACK.text('model_language')}.", self._assistant().instructions)
@@ -134,6 +142,14 @@ class DirectToolsTest(DirectCase):
         for name in ("Bruno", "Maciej", "ACTIO"):
             with self.subTest(name=name):
                 self.assertNotIn(name, agent.DIRECT_INSTRUCTION)
+
+    def test_direct_instruction_assumes_no_work_on_omc_and_no_session_screen(self):
+        self.assertNotIn("owner of OMC", agent.DIRECT_INSTRUCTION)
+        self.assertNotIn("OMC work", agent.DIRECT_INSTRUCTION)
+        self.assertNotIn("session_status", agent.DIRECT_INSTRUCTION)
+
+    def test_the_assistant_has_no_session_screen_method(self):
+        self.assertFalse(hasattr(agent.Assistant, "session_status"))
 
 
 class TurnHookTest(DirectCase):
@@ -155,6 +171,18 @@ class TurnHookTest(DirectCase):
         self.assertIn(agent.NOTE_SENT, history)
         self.assertFalse(any("SNAPSHOT" in t for t in history))
 
+    async def test_consent_yes_whose_sender_does_not_start_tells_the_model_nothing_was_sent(self):
+        assistant = self._assistant()
+        self._question_spoken_for()
+        self.send_start.side_effect = OSError("no interpreter")
+        with self.assertRaises(StopResponse):
+            await self._owner(assistant, "tak", started=1001.0)
+        self.assertEqual(self.session.said, [PACK.text("send_not_sent", name="praca")])
+        history = _texts(assistant.chat_ctx.items)
+        self.assertIn(agent.NOTE_START_FAILED, history)
+        self.assertNotIn(agent.NOTE_SENT, history)
+        self.assertEqual(self._folders(), [])
+
     async def test_refusal_sends_nothing_and_notes_only_this_turn(self):
         assistant = self._assistant()
         self._question_spoken_for()
@@ -167,7 +195,7 @@ class TurnHookTest(DirectCase):
 
     async def test_answer_that_started_before_the_question_ended_is_not_consent(self):
         assistant = self._assistant()
-        self.direct.commands.request("t1", "praca", "Poluzuj.", working=False)
+        self.direct.commands.request("t1", "praca", "Poluzuj.", refusal=None)
         # The question is not read yet when the owner starts speaking: the answer does not count.
         turn_ctx = await self._owner(assistant, "tak", started=999.5)
         self.send_start.assert_not_called()
@@ -205,13 +233,13 @@ class PrepareCommandTest(DirectCase):
         result = await self._assistant().prepare_command(self._run(), "praca", "Poluzuj.")
         self.assertEqual(result, PACK.text("no_session"))
 
-    async def test_unknown_state_is_said_and_nothing_is_sent(self):
+    async def test_unknown_state_is_refused_before_the_check_and_nothing_is_sent(self):
         self.state = FakeState(unknown=("t1",))
         self.direct = self._direct(self.state)
-        assistant = self._assistant()
-        with self.assertRaises(StopResponse):
-            await assistant.prepare_command(self._run(), "praca", "Poluzuj.")
-        self.assertEqual(self.session.said, [PACK.text("state_unreadable")])
+        result = await self._assistant().prepare_command(self._run(), "praca", "Poluzuj.")
+        self.assertEqual(result, PACK.text("state_unreadable"))
+        self.send_check.assert_not_called()
+        self.assertEqual(self.session.said, [])
         self.assertEqual(self._folders(), [])
         self.assertFalse(self.direct.consent.pending())
 
@@ -229,10 +257,21 @@ class PrepareCommandTest(DirectCase):
         expected = PACK.text(
             "consent_question",
             kind=PACK.text("consent_kind_message"),
-            description=PACK.text("command_description", name="praca"),
+            description=PACK.text("command_description", name="praca", text="Poluzuj rozmowę."),
         )
         self.assertEqual(self.session.said, [expected])
+        # The whole command is in the question: the owner consents to what he hears.
+        self.assertIn("Poluzuj rozmowę.", self.session.said[0])
         self.assertTrue(self.direct.consent.pending())
+
+    async def test_coordinator_check_runs_before_the_question_and_its_refusal_is_said(self):
+        self.send_check.return_value = "hooks_not_enabled"
+        result = await self._assistant().prepare_command(self._run(), "praca", "Poluzuj.")
+        self.send_check.assert_called_once_with("t1")
+        self.assertEqual(result, PACK.text("send_refused_hooks_not_enabled"))
+        self.assertEqual(self.session.said, [])
+        self.assertFalse(self.direct.consent.pending())
+        self.assertEqual(self._folders(), [])
 
     async def test_question_cut_off_drops_the_command(self):
         self.session.say = mock.Mock(return_value=FakeHandle(self.session.said, "pytanie", interrupted=True))
@@ -252,29 +291,6 @@ class PrepareCommandTest(DirectCase):
             with self.assertRaises(StopResponse):
                 await asyncio.wait_for(task, 1)
         self.assertEqual(len(self.session.said), 1)
-
-
-class SessionStatusTest(DirectCase):
-    async def test_checking_is_said_once_per_turn(self):
-        assistant = self._assistant()
-        with mock.patch.object(agent, "screen", mock.AsyncMock(return_value="ekran")):
-            first = await assistant.session_status(self._run(), "praca")
-            second = await assistant.session_status(self._run(), "praca")
-            self.assertEqual((first, second), ("ekran", "ekran"))
-            self.assertEqual(self.session.said, [PACK.text("state_checking")])
-            await self._owner(assistant, "a co z tą sesją?")
-            await assistant.session_status(self._run(), "praca")
-        self.assertEqual(self.session.said, [PACK.text("state_checking"), PACK.text("state_checking")])
-
-    async def test_screen_is_off_so_the_owner_hears_it_could_not_be_read(self):
-        # screen() is off by default: nothing is read and the sentence for the owner is said.
-        result = await self._assistant().session_status(self._run(), "praca")
-        self.assertEqual(result, PACK.text("screen_unreadable"))
-
-    async def test_unknown_name_asks_and_checks_nothing(self):
-        result = await self._assistant().session_status(self._run(), "nieznana")
-        self.assertEqual(result, PACK.text("ambiguous_session", names="praca"))
-        self.assertEqual(self.session.said, [])
 
 
 class OutcomeLoopTest(DirectCase):
@@ -348,7 +364,7 @@ class OutcomeLoopTest(DirectCase):
         self.send_start.assert_not_called()
 
     async def test_hangup_before_consent_is_said_in_the_next_call(self):
-        self.direct.commands.request("t1", "praca", "Poluzuj.", working=False)
+        self.direct.commands.request("t1", "praca", "Poluzuj.", refusal=None)
         (folder,) = self._folders()
         ready, closed = asyncio.Event(), asyncio.Event()
         closed.set()
@@ -434,6 +450,9 @@ class _Reply:
     def __init__(self) -> None:
         self.ended = asyncio.Event()
 
+    def done(self) -> bool:
+        return self.ended.is_set()
+
     async def wait_for_playout(self) -> None:
         await self.ended.wait()
 
@@ -447,6 +466,7 @@ class SilenceGuardTest(unittest.IsolatedAsyncioTestCase):
         self.addCleanup(patch.stop)
         self.session = FakeAgentSession()
         self.session.generate_reply = mock.Mock()
+        self.session.current_speech = None
         self.consent = consent.Consent("pl-PL")
         agent._silence_guard(self.session, self.consent, PACK)
 
@@ -459,6 +479,7 @@ class SilenceGuardTest(unittest.IsolatedAsyncioTestCase):
         self.session.generate_reply.assert_called_once()
         instructions = self.session.generate_reply.call_args.kwargs["instructions"]
         self.assertIn("Apologize", instructions)
+        self.assertIn("You have been silent", instructions)
         self.assertIn(PACK.text("model_language"), instructions)
 
     async def test_silence_while_a_consent_question_is_open_is_kept(self):
@@ -491,6 +512,78 @@ class SilenceGuardTest(unittest.IsolatedAsyncioTestCase):
         await asyncio.sleep(0.05)
         self.session.generate_reply.assert_not_called()
 
+    async def test_a_reply_still_on_its_way_is_not_asked_for_a_second_time(self):
+        reply = _Reply()
+        self.session.current_speech = reply
+        self.session.emit("agent_state_changed", new_state="thinking")
+        await asyncio.sleep(0.05)
+        self.session.generate_reply.assert_not_called()
+        # Once that reply is over, a silence is the agent's again and the apology comes.
+        reply.ended.set()
+        self.session.emit("agent_state_changed", new_state="thinking")
+        await asyncio.sleep(0.05)
+        self.session.generate_reply.assert_called_once()
+
+    async def test_a_model_error_disarms_the_guard(self):
+        self._owner_spoke()
+        self.session.emit("error", error=SimpleNamespace(error=_llm_error()))
+        await asyncio.sleep(0.05)
+        self.session.generate_reply.assert_not_called()
+
+
+class ModelErrorTest(unittest.TestCase):
+    def test_a_model_error_is_told_in_the_pack_sentence_and_other_errors_are_not(self):
+        session = FakeAgentSession()
+        told = agent._model_failed(session, PACK)
+        told(SimpleNamespace(error=_llm_error()))
+        told(SimpleNamespace(error=RuntimeError("not a model error")))
+        self.assertEqual(session.said, [PACK.text("model_error")])
+
+
+class DialLimitTest(unittest.IsolatedAsyncioTestCase):
+    async def test_the_sip_call_limit_is_the_limit_of_the_model_plus_a_minute(self):
+        for model, limit in (("direct", agent.DIRECT_CALL_LIMIT_S), ("agent", agent.CALL_LIMIT_S)):
+            with self.subTest(model=model):
+                ctx = make_context()
+                await agent._dial(ctx, make_config(model=model))
+                request = ctx.api.sip.create_sip_participant.call_args.args[0]
+                self.assertEqual(request.max_call_duration.seconds, int(limit) + 60)
+
+
+class LlmNodeTest(DirectCase):
+    """Only words wait for an open consent question. A usage chunk or an empty one passes, so the stream ends."""
+
+    async def _collect(self, assistant) -> list:
+        return [chunk async for chunk in assistant.llm_node(lk_llm.ChatContext.empty(), [], None)]
+
+    def _model(self, *chunks) -> mock.Mock:
+        async def stream():
+            for chunk in chunks:
+                yield chunk
+
+        return mock.Mock(side_effect=lambda *_args: stream())
+
+    async def test_usage_after_a_tool_call_passes_while_the_question_waits(self):
+        assistant = self._assistant()
+        self.direct.consent.ask("action", "message", "Sending.")
+        tool_call = SimpleNamespace(delta=SimpleNamespace(content=None, tool_calls=[object()]), usage=None)
+        usage = SimpleNamespace(delta=None, usage=SimpleNamespace(prompt_tokens=10))
+        with mock.patch.object(agent.Agent.default, "llm_node", self._model(tool_call, usage)):
+            chunks = await asyncio.wait_for(self._collect(assistant), 1)
+        self.assertEqual(chunks, [tool_call, usage])
+
+    async def test_text_waits_for_the_answer_to_the_question(self):
+        assistant = self._assistant()
+        self.direct.consent.ask("action", "message", "Sending.")
+        text = SimpleNamespace(delta=SimpleNamespace(content="Tak.", tool_calls=None), usage=None)
+        with mock.patch.object(agent.Agent.default, "llm_node", self._model(text)):
+            task = asyncio.create_task(self._collect(assistant))
+            await asyncio.sleep(0.05)
+            self.assertFalse(task.done())
+            self.direct.consent.cancel("hangup")
+            chunks = await asyncio.wait_for(task, 1)
+        self.assertEqual(chunks, [text])
+
 
 class IncomingDirectTest(unittest.IsolatedAsyncioTestCase):
     """A call to the phone from outside: a direct model with incomingCall on answers the owner's number only."""
@@ -510,7 +603,7 @@ class IncomingDirectTest(unittest.IsolatedAsyncioTestCase):
         session_patch.start()
         self.addCleanup(session_patch.stop)
         warm_up = mock.patch.object(agent.models, "warm_up")
-        warm_up.start()
+        self.warm_up = warm_up.start()
         self.addCleanup(warm_up.stop)
         self.state = FakeState()
         consent_ = consent.Consent("pl-PL")
@@ -520,20 +613,97 @@ class IncomingDirectTest(unittest.IsolatedAsyncioTestCase):
             commands=commands.Commands("pl-PL", Path(self.tmp.name) / "commands", consent_),
         )
         self.cfg = make_config(model="direct", incoming_call=True)
+        pin_env = mock.patch.dict(os.environ, {agent.INCOMING_PIN_ENV: PIN})
+        pin_env.start()
+        self.addCleanup(pin_env.stop)
+        self.mark = Path(self.tmp.name) / bridge.INCOMING_CALL
 
     def _caller(self, number: str | None):
         """A call whose SIP caller joins with this number. None: the caller shows no number."""
         ctx = make_context()
         attributes = {} if number is None else {agent.ATTR_PHONE: number}
-        ctx.wait_for_participant = mock.AsyncMock(return_value=SimpleNamespace(attributes=attributes))
+        ctx.wait_for_participant = mock.AsyncMock(
+            return_value=SimpleNamespace(attributes=attributes, identity=CALLER)
+        )
         return ctx
 
-    async def test_the_owner_is_answered_with_the_incoming_greeting(self):
+    async def _until(self, condition) -> None:
+        for _ in range(500):
+            if condition():
+                return
+            await asyncio.sleep(0.01)
+        self.fail("the condition was not reached")
+
+    async def _type(self, ctx, keys: str, who: str = CALLER) -> None:
+        """Waits until the call listens for the keypad, then types `keys` ('#' ends a try) as DTMF of `who`."""
+        await self._until(lambda: ctx.room.on.called)
+        handler = ctx.room.on.call_args.args[1]
+        for key in keys:
+            handler(SimpleNamespace(digit=key, participant=SimpleNamespace(identity=who)))
+            await asyncio.sleep(0)
+
+    async def _answer(self, ctx, keys: str, who: str = CALLER) -> None:
+        """Answers the call and types `keys` on its keypad while it waits for the PIN."""
+        task = asyncio.create_task(agent._answer_incoming(ctx, self.cfg, self.direct))
+        await self._type(ctx, keys, who)
+        await asyncio.wait_for(task, 5)
+
+    async def test_the_owner_with_the_right_pin_is_answered_with_the_incoming_greeting(self):
         ctx = self._caller(OWNER)
-        await agent._answer_incoming(ctx, self.cfg, self.direct)
-        self.assertEqual(self.session.said, [PACK.text("greeting_incoming")])
+        await self._answer(ctx, f"{PIN}#")
+        self.assertEqual(self.session.said, [PACK.text("pin_ask"), PACK.text("greeting_incoming")])
         self.state.start.assert_awaited_once()
+        self.warm_up.assert_called_once()
+        self.assertEqual(self.session.input.set_audio_enabled.call_args_list, [mock.call(False), mock.call(True)])
         ctx.api.room.delete_room.assert_not_awaited()
+
+    async def test_a_wrong_try_is_followed_by_one_more_try(self):
+        ctx = self._caller(OWNER)
+        await self._answer(ctx, f"999999#{PIN}#")
+        self.assertEqual(
+            self.session.said,
+            [PACK.text("pin_ask"), PACK.text("pin_wrong"), PACK.text("pin_ask"), PACK.text("greeting_incoming")],
+        )
+        self.state.start.assert_awaited_once()
+
+    async def test_three_wrong_tries_refuse_the_caller_without_a_model(self):
+        ctx = self._caller(OWNER)
+        with self.assertLogs("omc.phone", level="WARNING") as logs:
+            await self._answer(ctx, "999999#" * 3)
+        ask, wrong, refused = PACK.text("pin_ask"), PACK.text("pin_wrong"), PACK.text("pin_refused")
+        self.assertEqual(self.session.said, [ask, wrong, ask, wrong, ask, refused])
+        self.assertNotIn(PIN, "\n".join(logs.output))
+        self.state.start.assert_not_awaited()
+        self.warm_up.assert_not_called()
+        ctx.api.room.delete_room.assert_awaited_once()
+        ctx.room.off.assert_called_once()
+
+    async def test_keys_of_another_participant_do_not_count(self):
+        ctx = self._caller(OWNER)
+        with mock.patch.object(agent, "PIN_TIME_S", 0.05):
+            await self._answer(ctx, f"{PIN}#", who=OTHER)
+        self.assertEqual(self.session.said, [PACK.text("pin_ask"), PACK.text("pin_refused")])
+        self.state.start.assert_not_awaited()
+        ctx.api.room.delete_room.assert_awaited_once()
+
+    async def test_the_right_pin_marks_the_call_until_the_call_ends(self):
+        ctx = self._caller(OWNER)
+        await self._answer(ctx, f"{PIN}#")
+        self.assertEqual(self.mark.read_text(encoding="utf-8"), str(os.getpid()))
+        self.session.emit("close")
+        await self._until(lambda: not self.mark.exists())
+
+    async def test_a_failed_incoming_call_removes_its_mark(self):
+        ctx = self._caller(OWNER)
+        self.state.start.side_effect = RuntimeError("state failed")
+        await self._answer(ctx, f"{PIN}#")
+        self.assertFalse(self.mark.exists())
+        self.state.stop.assert_awaited()
+
+    async def test_a_refused_pin_leaves_no_mark(self):
+        ctx = self._caller(OWNER)
+        await self._answer(ctx, "999999#" * 3)
+        self.assertFalse(self.mark.exists())
 
     async def test_a_foreign_or_hidden_number_gets_no_model(self):
         for number in (STRANGER, None, ""):
@@ -596,12 +766,52 @@ class IncomingDirectTest(unittest.IsolatedAsyncioTestCase):
             mock.patch.object(agent.config, "load", return_value=cfg),
             mock.patch.object(agent, "_direct_parts", return_value=self.direct),
         ):
-            await agent._entry(owner)
+            answered = asyncio.create_task(agent._entry(owner))
+            await self._type(owner, f"{PIN}#")
+            await asyncio.wait_for(answered, 5)
             await agent._entry(stranger)
-        self.assertEqual(self.session.said, [PACK.text("greeting_incoming")])
+        self.assertEqual(self.session.said, [PACK.text("pin_ask"), PACK.text("greeting_incoming")])
         owner.api.room.delete_room.assert_not_awaited()
         stranger.api.room.delete_room.assert_awaited_once()
         self.state.start.assert_awaited_once()
+
+    async def test_a_missing_pin_refuses_every_owner_call_before_the_caller_is_waited_for(self):
+        ctx = self._caller(OWNER)
+        with (
+            mock.patch.dict(os.environ, {agent.INCOMING_PIN_ENV: ""}),
+            mock.patch.object(agent, "_session", side_effect=AssertionError("model started")),
+        ):
+            await agent._answer_incoming(ctx, self.cfg, self.direct)
+        ctx.wait_for_participant.assert_not_awaited()
+        ctx.api.room.delete_room.assert_awaited_once()
+        self.state.start.assert_not_awaited()
+
+    async def test_a_pin_that_is_not_6_to_12_digits_refuses_every_owner_call(self):
+        for pin in ("12345", "1234567890123", "12a456", ""):
+            with self.subTest(pin=pin), mock.patch.dict(os.environ, {agent.INCOMING_PIN_ENV: pin}):
+                ctx = self._caller(OWNER)
+                await agent._answer_incoming(ctx, self.cfg, self.direct)
+                ctx.wait_for_participant.assert_not_awaited()
+                ctx.api.room.delete_room.assert_awaited_once()
+        self.state.start.assert_not_awaited()
+
+
+class PinTest(unittest.TestCase):
+    def test_the_pin_is_read_from_the_environment_only_when_it_is_6_to_12_digits(self):
+        cases = (("123456", "123456"), (" 123456789012 ", "123456789012"), ("12345", None), ("1234567890123", None))
+        for value, expected in (*cases, ("12345a", None), ("", None)):
+            with self.subTest(value=value), mock.patch.dict(os.environ, {agent.INCOMING_PIN_ENV: value}):
+                self.assertEqual(agent._incoming_pin(), expected)
+
+    def test_a_missing_pin_is_none(self):
+        with mock.patch.dict(os.environ, {}, clear=True):
+            self.assertIsNone(agent._incoming_pin())
+
+    def test_the_pin_is_compared_as_a_whole(self):
+        self.assertTrue(agent._same_pin("123456", "123456"))
+        self.assertFalse(agent._same_pin("12345", "123456"))
+        self.assertFalse(agent._same_pin("123457", "123456"))
+        self.assertFalse(agent._same_pin("", "123456"))
 
 
 class IncomingFlagTest(unittest.TestCase):
@@ -781,7 +991,7 @@ class PermissionTest(DirectCase):
         await self._end(task)
 
     async def test_a_command_question_open_keeps_the_permission_question_waiting(self):
-        self.direct.commands.request("t1", "praca", "Poluzuj.", working=False)
+        self.direct.commands.request("t1", "praca", "Poluzuj.", refusal=None)
         self._question()
         task = self._loop(self.direct)
         await asyncio.sleep(0.05)

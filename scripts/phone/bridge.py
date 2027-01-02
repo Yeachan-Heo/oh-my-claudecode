@@ -11,8 +11,9 @@ Both sides share the directory named by OMC_PHONE_BRIDGE_DIR:
 A turn is the file `turn-<n>`. The session takes it once (`taken-<n>`) and its text is emptied, so no later
 `wait` repeats it. Nothing stays on disk after the call: _clean() removes what the call left behind.
 
-A permission question (`permission-question`, written by the supervisor) silences the phone side until its answer
-(`permission-answer`, written by write_permission_answer) is there.
+A permission question (`permission-question`, written by the supervisor) closes the turn it meets: the phone side
+says nothing more of that turn, and the session's answer to it goes out as a later text, once the question is answered
+(`permission-answer`, written by write_permission_answer).
 
 Only the standard library and the phone's own lang and config modules are imported, so a session command starts fast.
 """
@@ -60,9 +61,11 @@ CALL_OVER = "Not said: the call has ended. Say it in the next one."
 SPOKE_AGAIN = "Not said, because he spoke again."
 
 # A permission question the supervisor writes for the voice process, and the answer write_permission_answer() gives.
-# While the question has no answer the phone side says nothing (_speak_turn waits).
+# An open question closes the turn it meets (_speak_turn); the question's answer is then said as a later text.
 PERMISSION_QUESTION = "permission-question"
 PERMISSION_ANSWER = "permission-answer"
+# A call from the owner's number that has its PIN right, while it runs (written by the voice process, see mark_incoming_call).
+INCOMING_CALL = "incoming-call"
 
 # Files a call leaves behind; they are removed when a call starts and when it ends.
 _REMOVED_AT_CLEAN = ("later-", "blocked", "agent-waiting", "permission-")
@@ -126,6 +129,16 @@ def _call_active() -> bool:
     except (OSError, ValueError):
         return False
     return True
+
+
+def mark_incoming_call() -> None:
+    """Marks a call from the owner's number that has its PIN right: the voice process's pid, in the format of `call`."""
+    _write(INCOMING_CALL, str(os.getpid()))
+
+
+def unmark_incoming_call() -> None:
+    """Removes the mark of an incoming call. A mark that is already gone is not an error."""
+    (_dir() / INCOMING_CALL).unlink(missing_ok=True)
 
 
 def _session_working(first: int) -> bool:
@@ -215,10 +228,34 @@ def _unheard(before: int) -> str:
     return "".join(f"{text.strip()}\n\n" for text in texts)
 
 
+def _close_for_question(number: int, spoken: int) -> None:
+    """Closes turn `number` for a permission question. Its sentences not said yet and its answer go out as later texts.
+
+    The voice process cuts off the model's reply when it asks the question, so the turn must end here: a reply that
+    waits for the question would never finish. The session's later `answer` sees the closed turn and writes a later text.
+    """
+    directory = _dir()
+    # Closed first: an `answer` that comes now is a later text too, not a file nothing reads.
+    _write(f"closed-{number}", "")
+    unsaid: list[Path] = []
+    index = spoken + 1
+    while (directory / f"part-{number}-{index}").exists():
+        unsaid.append(directory / f"part-{number}-{index}")
+        index += 1
+    if (directory / f"answer-{number}").exists():
+        unsaid.append(directory / f"answer-{number}")
+    for path in unsaid:
+        text = path.read_text(encoding="utf-8").strip()
+        path.unlink(missing_ok=True)
+        if text:
+            _write(f"later-{time.time_ns()}", text)
+
+
 def _speak_turn(number: int, first: int, lines: queue.Queue[str | None], texts: lang.Language) -> bool:
     """Says what the session gives for turn `number`.
 
-    Returns False when a newer owner line or the end of the call cut the turn short.
+    Returns False when a newer owner line or the end of the call cut the turn short. Returns True when the turn ended:
+    an answer, a blocked session, a permission question (the turn is closed for it) or a long task.
     """
     directory = _dir()
     start = last_speech = time.monotonic()
@@ -226,9 +263,8 @@ def _speak_turn(number: int, first: int, lines: queue.Queue[str | None], texts: 
     announced = False
     while True:
         if permission_waiting():
-            # A permission question is open: the phone side says nothing until it is answered. The clocks above keep running.
-            time.sleep(STEP_S)
-            continue
+            _close_for_question(number, spoken)
+            return True
         now = time.monotonic()
         part = directory / f"part-{number}-{spoken + 1}"
         answer = directory / f"answer-{number}"

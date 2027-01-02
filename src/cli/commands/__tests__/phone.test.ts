@@ -15,6 +15,7 @@ import { lockPathFor } from '../../../lib/file-lock.js';
 import { callsConfigPath } from '../../../voice/calls/config.js';
 import { placeCall, type CallResult } from '../../../phone/call.js';
 import { readPhoneConfig, writePhoneConfig } from '../../../phone/config.js';
+import { isExternalLLMDisabled } from '../../../lib/security-config.js';
 import { getRuntimePackageVersion } from '../../../lib/version.js';
 import { incomingCallDeps } from '../../../phone/incoming-call.js';
 import { installLivekit, livekitStatus, removeLivekit, startLivekit, stopLivekit } from '../../../phone/livekit.js';
@@ -91,6 +92,7 @@ const NEW_OWNER = '+48700500600';
 const ENV_KEYS = [
   'OMC_HOME',
   'OMC_PHONE',
+  'OMC_PHONE_INCOMING_PIN',
   'CLAUDE_CONFIG_DIR',
   'XDG_RUNTIME_DIR',
   'OMC_TWILIO_AUTH_TOKEN',
@@ -115,7 +117,7 @@ const TRUNK_SID = `TK${'c'.repeat(32)}`;
 const OLD_TRUNK = `TK${'d'.repeat(32)}`;
 /** The LiveKit Cloud address of the incoming calls, and the SIP address the Twilio trunk is routed to. */
 const CLOUD_URL = 'wss://phone-test.livekit.cloud';
-const SIP_URL = 'sip:phone-test.sip.livekit.cloud;transport=tcp';
+const SIP_URL = 'sip:vjnxecm0tjk.sip.livekit.cloud;transport=tcp';
 const OLD_VOICE_URL = 'https://old.test.invalid/voice';
 const FIREWALL_TEXT = '  ufw allow from 203.0.113.10 to any port 5060 proto tcp';
 const LIVEKIT_OFF = { installed: false, running: { livekit: false, sip: false, redis: false }, sip5060: 'unknown' as const, warnings: [] };
@@ -388,7 +390,57 @@ describe('omc phone call', () => {
   });
 });
 
+describe('omc phone check', () => {
+  const SESSION = 'f3b2c1d0-1111-4222-8333-444455556666';
+
+  it('answers hooks_not_enabled with exit 0 while the coordinator is off, as one JSON line', async () => {
+    expect(await run('check', '--session', SESSION)).toBe(0);
+    expect(JSON.parse(logs[logs.length - 1])).toMatchObject({ ok: false, code: 'hooks_not_enabled' });
+  });
+
+  it('answers session_id_invalid for an id that is not a key, and reads no host state', async () => {
+    mkdirSync(process.env.CLAUDE_CONFIG_DIR as string, { recursive: true });
+    writeFileSync(join(process.env.CLAUDE_CONFIG_DIR as string, '.omc-config.json'), JSON.stringify({ coordinator: { enabled: true } }));
+
+    expect(await run('check', '--session', 'not a session id')).toBe(0);
+    expect(JSON.parse(logs[logs.length - 1])).toMatchObject({ ok: false, code: 'session_id_invalid' });
+  });
+
+  it('exits 1 without --session', async () => {
+    expect(await run('check')).toBe(1);
+    expect(errors.join('\n')).toContain('Give --session');
+  });
+
+  it('exits 3 without OMC_PHONE=1, and prints no answer', async () => {
+    delete process.env.OMC_PHONE;
+    expect(await run('check', '--session', SESSION)).toBe(3);
+    expect(errors.join('\n')).toContain('OMC_PHONE=1');
+    expect(logs).toEqual([]);
+  });
+});
+
 describe('omc phone supervise', () => {
+  beforeEach(() => {
+    installPhone();
+  });
+
+  it('refuses with exit 78 while external models are disabled, and starts nothing', async () => {
+    vi.mocked(isExternalLLMDisabled).mockReturnValueOnce(true);
+    expect(await run('supervise')).toBe(78);
+    expect(errors.join('\n')).toContain('External models are disabled');
+    expect(runVoiceSupervisor).not.toHaveBeenCalled();
+    expect(existsSync(phonePaths().pidFile)).toBe(false);
+  });
+
+  it('exits 78 when no voice version is installed, and runs nothing', async () => {
+    vi.mocked(voiceVersionDir).mockImplementationOnce(() => {
+      throw new Error('The phone is not installed. Run omc phone setup.');
+    });
+    expect(await run('supervise')).toBe(78);
+    expect(errors.join('\n')).toContain('omc phone setup');
+    expect(runVoiceSupervisor).not.toHaveBeenCalled();
+  });
+
   it('runs the voice supervisor with the session driver', async () => {
     expect(await run('supervise')).toBe(0);
     expect(runVoiceSupervisor).toHaveBeenCalledWith({ driver });
@@ -412,9 +464,9 @@ describe('omc phone supervise', () => {
     }
   });
 
-  it('refuses without OMC_PHONE=1 and runs no supervisor', async () => {
+  it('exits 78 without OMC_PHONE=1 and runs no supervisor, so the unit does not start it again', async () => {
     delete process.env.OMC_PHONE;
-    expect(await run('supervise')).toBe(1);
+    expect(await run('supervise')).toBe(78);
     expect(errors.join('\n')).toContain('OMC_PHONE=1');
     expect(runVoiceSupervisor).not.toHaveBeenCalled();
   });
@@ -760,7 +812,7 @@ function writePrompt(): string {
 function fakeMissedDeps() {
   return {
     twilio: {
-      find: vi.fn(async () => ({ sid: NUMBER_SID, voiceUrl: OLD_VOICE_URL, voiceMethod: 'GET', appManaged: false })),
+      find: vi.fn(async () => ({ sid: NUMBER_SID, voiceUrl: OLD_VOICE_URL, voiceMethod: 'GET', trunkSid: '', appManaged: false })),
       update: vi.fn(async () => undefined),
     },
     receiver: {
@@ -776,8 +828,15 @@ function fakeMissedDeps() {
 function fakeIncomingDeps() {
   return {
     twilio: {
-      number: vi.fn(async () => ({ sid: NUMBER_SID, trunkSid: '', appManaged: false })),
-      trunk: vi.fn(async () => TRUNK_SID),
+      number: vi.fn(
+        async (): Promise<{ sid: string; trunkSid: string; appManaged: boolean } | null> => ({
+          sid: NUMBER_SID,
+          trunkSid: '',
+          appManaged: false,
+        }),
+      ),
+      trunk: vi.fn(async (): Promise<string | null> => TRUNK_SID),
+      trunkExists: vi.fn(async () => true),
       attach: vi.fn(async () => undefined),
       detach: vi.fn(async () => undefined),
       route: vi.fn(async () => undefined),
@@ -957,7 +1016,7 @@ describe('omc phone missed-call', () => {
   });
 
   it('refuses a number that a Twilio application answers, with exit 3, before anything starts', async () => {
-    deps.twilio.find.mockResolvedValueOnce({ sid: NUMBER_SID, voiceUrl: OLD_VOICE_URL, voiceMethod: 'GET', appManaged: true });
+    deps.twilio.find.mockResolvedValueOnce({ sid: NUMBER_SID, voiceUrl: OLD_VOICE_URL, voiceMethod: 'GET', trunkSid: '', appManaged: true });
     expect(await runPhone('missed-call', 'on', PUBLIC_URL)).toBe(3);
     expect(deps.receiver.start).not.toHaveBeenCalled();
     expect(deps.twilio.update).not.toHaveBeenCalled();
@@ -985,6 +1044,29 @@ describe('omc phone missed-call', () => {
     expect(allText()).not.toContain('twilio-stored-token-0001');
   });
 
+  it('passes a typed token to the receiver, prints no token, and says it is not stored and that the voice process is needed', async () => {
+    delete process.env.OMC_TWILIO_AUTH_TOKEN;
+    io = new FakeIo(['typed-token-0000000000000001']);
+
+    expect(await runPhone('missed-call', 'on', PUBLIC_URL)).toBe(0);
+    expect(io.asked).toEqual(['Twilio Auth Token']);
+    expect(vi.mocked(missedCallDeps)).toHaveBeenCalledWith(expect.anything(), 'typed-token-0000000000000001');
+    expect(logs.join('\n')).toContain('A token typed here is not stored.');
+    expect(logs.join('\n')).toContain('missed-call off');
+    expect(logs.join('\n')).toContain('omc phone start');
+    expect(allText()).not.toContain('typed-token-0000000000000001');
+  });
+
+  it('shows why the receiver does not run while the missed call is on', async () => {
+    writePhoneConfig({ missedCall: true, publicBaseUrl: PUBLIC_URL });
+    mkdirSync(phonePaths().runDir, { recursive: true, mode: 0o700 });
+    writeFileSync(join(phonePaths().runDir, 'missed-call-reason'), 'The Twilio Auth Token is not in any source.\n');
+
+    expect(await run('status')).toBe(0);
+    expect(logs).toContain('Missed-call receiver: stopped');
+    expect(logs).toContain('Missed-call receiver reason: The Twilio Auth Token is not in any source.');
+  });
+
   it('prints no token and no owner number', async () => {
     expect(await runPhone('missed-call', 'on', PUBLIC_URL)).toBe(0);
     expect(await runPhone('missed-call', 'off')).toBe(0);
@@ -1000,7 +1082,8 @@ describe('omc phone incoming-call', () => {
   beforeEach(() => {
     installPhone();
     installVenv(versionDir());
-    writePhoneConfig({ model: 'claude-p', livekitUrl: CLOUD_URL });
+    writePhoneConfig({ model: 'claude-p', livekitUrl: CLOUD_URL, livekitSipUri: 'vjnxecm0tjk.sip.livekit.cloud' });
+    process.env.OMC_PHONE_INCOMING_PIN = '123456';
     deps = fakeIncomingDeps();
     vi.mocked(incomingCallDeps).mockReturnValue(deps);
     vi.mocked(voiceRunning).mockReturnValue(true);
@@ -1026,13 +1109,22 @@ describe('omc phone incoming-call', () => {
 
     expect(await runPhone('incoming-call', 'off')).toBe(0);
     expect(deps.livekit.remove).toHaveBeenCalledTimes(1);
-    expect(deps.twilio.unroute).toHaveBeenCalledWith(TRUNK_SID, SIP_URL);
+    expect(deps.twilio.unroute).toHaveBeenCalledWith(TRUNK_SID);
     expect(deps.twilio.detach).toHaveBeenCalledWith(TRUNK_SID, NUMBER_SID);
     expect(deps.twilio.attach).toHaveBeenCalledWith(OLD_TRUNK, NUMBER_SID);
     expect(readPhoneConfig().incomingCall).toBe(false);
     expect(JSON.parse(readFileSync(phonePaths().runtimeFile, 'utf8'))).toMatchObject({ incomingCall: false });
     expect(stopVoice).toHaveBeenCalledTimes(1);
     expect(startVoice).toHaveBeenCalledTimes(1);
+  });
+
+  it('refuses the on without the PIN, with exit 3, before anything changes', async () => {
+    delete process.env.OMC_PHONE_INCOMING_PIN;
+    expect(await runPhone('incoming-call', 'on')).toBe(3);
+    expect(errors.join('\n')).toContain('OMC_PHONE_INCOMING_PIN');
+    expect(deps.twilio.number).not.toHaveBeenCalled();
+    expect(deps.livekit.ensure).not.toHaveBeenCalled();
+    expect(readPhoneConfig().incomingCall).toBe(false);
   });
 
   it('writes the setting and starts nothing when the voice process does not run', async () => {
@@ -1060,6 +1152,43 @@ describe('omc phone incoming-call', () => {
     expect(errors.join('\n')).toContain('Choose a direct model first.');
     expect(deps.twilio.number).not.toHaveBeenCalled();
     expect(stopVoice).not.toHaveBeenCalled();
+  });
+
+  it('refuses the off while a call is in progress, with exit 3, and changes nothing', async () => {
+    writePhoneConfig({ incomingCall: true });
+    vi.mocked(callActive).mockReturnValue(true);
+
+    expect(await runPhone('incoming-call', 'off')).toBe(3);
+    expect(errors.join('\n')).toContain('A call is in progress.');
+    expect(incomingCallDeps).not.toHaveBeenCalled();
+    expect(readPhoneConfig().incomingCall).toBe(true);
+    expect(stopVoice).not.toHaveBeenCalled();
+  });
+
+  /** callActive reads the bridge files, as the voice process does; the stub above would hide the incoming call's file. */
+  async function readBridgeFiles(): Promise<void> {
+    const actual = await vi.importActual<typeof import('../../../phone/process.js')>('../../../phone/process.js');
+    vi.mocked(callActive).mockImplementation(actual.callActive);
+  }
+
+  it('refuses the off while an incoming call is in progress, with exit 3, and changes nothing', async () => {
+    writePhoneConfig({ incomingCall: true });
+    await readBridgeFiles();
+    writeFileSync(join(phonePaths().bridgeDir, 'incoming-call'), String(process.pid));
+
+    expect(await runPhone('incoming-call', 'off')).toBe(3);
+    expect(errors.join('\n')).toContain('A call is in progress.');
+    expect(incomingCallDeps).not.toHaveBeenCalled();
+    expect(readPhoneConfig().incomingCall).toBe(true);
+    expect(stopVoice).not.toHaveBeenCalled();
+  });
+
+  it('status says a call is in progress while an incoming call runs', async () => {
+    await readBridgeFiles();
+    writeFileSync(join(phonePaths().bridgeDir, 'incoming-call'), String(process.pid));
+
+    expect(await runPhone('status')).toBe(0);
+    expect(logs).toContain('Call: in progress');
   });
 
   it('refuses while a call is in progress, before any change, and does not restart the voice process', async () => {

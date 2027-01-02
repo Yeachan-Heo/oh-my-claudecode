@@ -9,18 +9,21 @@
  * Beside the loop, PermissionDesk answers the phone session's permission requests. During a call it puts an
  * irreversible action to the owner through the bridge; every other case is refused (see PermissionDesk).
  */
-import { spawn, type ChildProcess } from 'node:child_process';
+import type { ChildProcess } from 'node:child_process';
 import { mkdirSync, rmSync } from 'node:fs';
 import { join } from 'node:path';
 import { setTimeout as sleep } from 'node:timers/promises';
 import { atomicWriteFileSync } from '../lib/atomic-write.js';
 import { readPhoneConfig } from './config.js';
+import { keysForLivekit } from './livekit.js';
+import { detachedReceiver, missedCallAuthToken, runMissedCallKeeper } from './missed-call.js';
 import { phonePaths } from './paths.js';
 import {
   STOP_WAIT_MS,
   callActive,
   callDriverContext,
-  venvPythonOf,
+  clearVoiceLeftovers,
+  spawnVoiceProcess,
   voiceEnvironment,
   voiceReadyPath,
   voiceVersionDir,
@@ -267,14 +270,20 @@ function clearBlocked(bridgeDir: string): void {
 
 /**
  * Entry of the detached supervisor: reads the settings and keys from their files, then supervises the voice process
- * until SIGTERM, with the permission desk beside it. The keys go into the environment of the voice process only.
+ * until SIGTERM, with the permission desk beside it and the missed-call receiver kept running while the missed call is on.
+ * The keys go into the environment of the voice process only.
  */
 export async function runVoiceSupervisor(options: { driver: SessionDriver }): Promise<void> {
   const { driver } = options;
   const paths = phonePaths();
   const config = readPhoneConfig();
   const dir = voiceVersionDir();
-  const env = voiceEnvironment(config, secretsForModel(config.model, readSecrets()), paths, process.env);
+  const env = voiceEnvironment(
+    config,
+    keysForLivekit(config.livekitUrl, secretsForModel(config.model, readSecrets())),
+    paths,
+    process.env,
+  );
   const context = callDriverContext(config);
   const stop = new AbortController();
   // Every SIGTERM asks for the stop; abort() does nothing once asked, so a repeated signal changes nothing.
@@ -288,14 +297,12 @@ export async function runVoiceSupervisor(options: { driver: SessionDriver }): Pr
   });
   // The desk runs while the voice process is supervised, so a call that is finishing keeps its permission questions.
   const supervisionDone = new AbortController();
+  // A voice process a dead supervisor left is ended, and the call files are cleared, before this supervisor starts its own.
+  await clearVoiceLeftovers(stop.signal);
   await Promise.all([
     superviseVoice(
       {
-        spawnVoice: () => spawn(venvPythonOf(dir), ['agent.py', 'start'], {
-          cwd: dir,
-          env,
-          stdio: ['ignore', 'inherit', 'inherit'],
-        }),
+        spawnVoice: () => spawnVoiceProcess(dir, env),
         callActive,
         statusOf: async () => driver.status(context),
         markBlocked: () => markBlocked(paths.bridgeDir),
@@ -308,5 +315,9 @@ export async function runVoiceSupervisor(options: { driver: SessionDriver }): Pr
       stop.signal,
     ).finally(() => supervisionDone.abort()),
     runPermissionDesk(desk, supervisionDone.signal),
+    runMissedCallKeeper(
+      { readConfig: readPhoneConfig, authToken: missedCallAuthToken, receiver: detachedReceiver },
+      supervisionDone.signal,
+    ),
   ]);
 }

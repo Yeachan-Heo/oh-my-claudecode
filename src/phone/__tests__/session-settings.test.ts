@@ -33,6 +33,7 @@ const ctx: DriverContext = {
     fishVoiceId: '',
     language: 'pl-PL',
     livekitUrl: '',
+    livekitSipUri: '',
     port: 8092,
     missedCallPort: 8093,
     model: 'agent',
@@ -123,6 +124,12 @@ describe('session settings of a phone call', () => {
       },
     ]);
     expect(settings.extraEnv.OMC_COORDINATOR_SESSION_KEY).toBe(phoneSessionKey());
+  });
+
+  it('gives a trial session the coordinator key of the trial, not the key of the call', () => {
+    const settings = buildSessionSettings({ ...ctx, purpose: 'try' }, access);
+    expect(settings.extraEnv.OMC_COORDINATOR_SESSION_KEY).toBe(phoneSessionKey('try'));
+    expect(settings.extraEnv.OMC_COORDINATOR_SESSION_KEY).not.toBe(phoneSessionKey('call'));
   });
 
   it('finds no key of the phone in the environment of the session, even when the bridge access names them', () => {

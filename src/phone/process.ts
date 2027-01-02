@@ -2,13 +2,13 @@
  * The voice process of the phone and the checks the rest of the phone makes on it. startVoice starts a detached
  * supervisor (supervisor.ts), which is this CLI run as `phone supervise`; the supervisor runs `agent.py start`. The pid
  * file holds the supervisor's pid, its start identity and the version folder it runs, so a pid that was reused never
- * counts as running. callActive reads the bridge's `call` file the way the bridge does.
+ * counts as running. callActive reads the bridge's `call` and `incoming-call` files the way bridge.py reads `call`.
  * Provider keys reach a child only through its environment, never through its arguments.
  */
 import { execFile, spawn, type ChildProcess } from 'node:child_process';
 import { closeSync, existsSync, mkdirSync, openSync, readdirSync, readFileSync, renameSync, rmSync, statSync } from 'node:fs';
 import { homedir } from 'node:os';
-import { join } from 'node:path';
+import { join, resolve } from 'node:path';
 import { promisify } from 'node:util';
 import { setTimeout as sleep } from 'node:timers/promises';
 import { UNIT_MARKER } from '../features/service/units.js';
@@ -19,6 +19,7 @@ import { getRuntimePackageVersion } from '../lib/version.js';
 import { getProcessStartIdentitySync, isProcessAlive } from '../platform/index.js';
 import { readPhoneConfig, type PhoneConfig } from './config.js';
 import { phonePaths, type PhonePaths } from './paths.js';
+import { INCOMING_PIN_NAME } from './secrets.js';
 import {
   ensurePythonEnv,
   installedAt,
@@ -44,12 +45,26 @@ const READY_POLL_MS = 250;
  * process exits, so a process that registers and dies inside the window makes the start fail.
  */
 const READY_SETTLE_MS = 6_000;
-/** The voice log is kept under this size: a larger one moves aside to voice.log.old when the voice process starts. */
+/**
+ * A voice log over this size moves aside to voice.log.old when a voice process starts. A run that writes more keeps growing
+ * until its next start.
+ */
 export const VOICE_LOG_MAX_BYTES = 1024 * 1024;
+
+/** The exit status of a supervisor that cannot run at all. The phone unit does not restart after it (RestartPreventExitStatus). */
+export const SUPERVISOR_REFUSED_EXIT = 78;
 
 const NOT_INSTALLED = 'The phone is not installed. Run omc phone setup.';
 export const EXTERNAL_REFUSED = 'External models are disabled for OMC. The phone uses OpenAI and Fish Audio.';
 const BASE_VARIABLES = ['PATH', 'HOME', 'LANG', 'LC_ALL', 'TMPDIR'] as const;
+/** Variables the voice process gets from its supervisor when they are set: the config folders and the coordinator roots. */
+const CONTRACT_VARIABLES = [
+  'CLAUDE_CONFIG_DIR',
+  'OMC_HOME',
+  'OMC_STATE_DIR',
+  'XDG_CONFIG_HOME',
+  'OMC_COORDINATOR_MCP_ROOTS',
+] as const;
 
 interface PidRecord {
   pid: number;
@@ -102,7 +117,11 @@ export function childBaseEnvironment(base: NodeJS.ProcessEnv): NodeJS.ProcessEnv
 /** The key the missed-call receiver reads. The voice process does not use it, so it is never passed on. */
 const TWILIO_TOKEN = 'OMC_TWILIO_AUTH_TOKEN';
 
-/** The environment of the voice process: the runtime file, the bridge inbox, LiveKit and the keys it is given. */
+/**
+ * The environment of the voice process: OMC_PHONE=1, the contract variables that are set, the runtime file, the bridge inbox,
+ * LiveKit and the keys it is given. The incoming-call PIN goes only when incomingCall is on; a PIN in the base environment
+ * wins over the one in keys, as the incoming-call setup reads it.
+ */
 export function voiceEnvironment(
   config: PhoneConfig,
   keys: Record<string, string>,
@@ -111,13 +130,22 @@ export function voiceEnvironment(
 ): NodeJS.ProcessEnv {
   const voiceKeys: Record<string, string> = { ...keys };
   delete voiceKeys[TWILIO_TOKEN];
-  return {
+  const pin = base[INCOMING_PIN_NAME]?.trim();
+  if (config.incomingCall && pin) voiceKeys[INCOMING_PIN_NAME] = pin;
+  if (!config.incomingCall) delete voiceKeys[INCOMING_PIN_NAME];
+  const env: NodeJS.ProcessEnv = {
     ...childBaseEnvironment(base),
+    OMC_PHONE: '1',
     ...voiceKeys,
     LIVEKIT_URL: config.livekitUrl,
     OMC_PHONE_RUNTIME: paths.runtimeFile,
     OMC_PHONE_BRIDGE_DIR: paths.bridgeDir,
   };
+  for (const name of CONTRACT_VARIABLES) {
+    const value = base[name];
+    if (value !== undefined && value !== '') env[name] = value;
+  }
+  return env;
 }
 
 /** The mark the voice process writes once LiveKit has registered its worker; a start waits for it. */
@@ -190,6 +218,106 @@ function recordPid(pid: number, dir: string): void {
 }
 
 /**
+ * The voice process a supervisor started. It keeps running if the supervisor dies without ending it, so its pid and start
+ * identity are kept in run/voice-child.json until it exits.
+ */
+interface VoiceChild {
+  pid: number;
+  /** Start identity of the process when it was recorded; null when the platform could not read it. */
+  start: string | null;
+}
+
+function voiceChildPath(): string {
+  return join(phonePaths().runDir, 'voice-child.json');
+}
+
+function readVoiceChild(): VoiceChild | null {
+  let value: unknown;
+  try {
+    value = JSON.parse(readFileSync(voiceChildPath(), 'utf8'));
+  } catch {
+    return null;
+  }
+  if (typeof value !== 'object' || value === null) return null;
+  const { pid, start } = value as Record<string, unknown>;
+  if (!Number.isInteger(pid) || (pid as number) <= 0) return null;
+  if (start !== null && typeof start !== 'string') return null;
+  return { pid: pid as number, start: start as string | null };
+}
+
+function recordVoiceChild(pid: number): void {
+  mkdirSync(phonePaths().runDir, { recursive: true, mode: 0o700 });
+  atomicWriteJsonSync(voiceChildPath(), { pid, start: getProcessStartIdentitySync(pid) }, undefined, undefined, true);
+}
+
+/** Removes the record; with a pid, only when the record still names that process. */
+function forgetVoiceChild(pid?: number): void {
+  if (pid !== undefined && readVoiceChild()?.pid !== pid) return;
+  rmSync(voiceChildPath(), { force: true });
+}
+
+/** gone: exited, or its pid now belongs to another process; ours: the recorded process; unknown: alive, identity unreadable. */
+type VoiceChildState = 'gone' | 'ours' | 'unknown';
+
+function voiceChildState(child: VoiceChild): VoiceChildState {
+  if (!isProcessAlive(child.pid) || isZombie(child.pid)) return 'gone';
+  const now = getProcessStartIdentitySync(child.pid);
+  // A process whose identity cannot be proven is never signalled: its pid may belong to another process now.
+  if (child.start === null || now === null) return 'unknown';
+  return now === child.start ? 'ours' : 'gone';
+}
+
+function signalVoiceChild(pid: number, signal: NodeJS.Signals): void {
+  try {
+    process.kill(pid, signal);
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code !== 'ESRCH') throw error;
+  }
+}
+
+const UNKNOWN_VOICE_CHILD = 'The voice process left running by a dead supervisor cannot be identified, so it was not stopped. Stop it by hand.';
+
+/**
+ * Ends the voice process a dead supervisor left running. SIGTERM lets the call in progress finish, as a stop of the supervisor
+ * does; after STOP_WAIT_MS it is killed. Returns at once when the recorded process is gone or is another one now.
+ */
+async function endOrphanVoice(stop?: AbortSignal): Promise<void> {
+  const child = readVoiceChild();
+  if (child === null) return;
+  let state = voiceChildState(child);
+  if (state === 'unknown') throw new Error(UNKNOWN_VOICE_CHILD);
+  if (state === 'gone') {
+    forgetVoiceChild();
+    return;
+  }
+  signalVoiceChild(child.pid, 'SIGTERM');
+  const began = Date.now();
+  let killed = false;
+  while (state === 'ours') {
+    if (stop?.aborted) return;
+    if (!killed && Date.now() - began >= STOP_WAIT_MS) {
+      signalVoiceChild(child.pid, 'SIGKILL');
+      killed = true;
+    }
+    if (Date.now() - began >= STOP_LIMIT_MS) throw new Error('The voice process did not stop.');
+    await sleep(STOP_POLL_MS);
+    state = voiceChildState(child);
+  }
+  if (state === 'unknown') throw new Error(UNKNOWN_VOICE_CHILD);
+  forgetVoiceChild();
+}
+
+/**
+ * Clears what a dead supervisor or a finished call left: the voice process it left running is ended first (see endOrphanVoice),
+ * then the call files of the bridge inbox are removed. Runs before a voice process starts, so no two run at once.
+ */
+export async function clearVoiceLeftovers(stop?: AbortSignal): Promise<void> {
+  await endOrphanVoice(stop);
+  if (stop?.aborted) return;
+  clearBridgeInbox(phonePaths().bridgeDir);
+}
+
+/**
  * True when the voice process keeps its mark and the supervisor keeps running for waitMs. A mark that goes away in the
  * window means the voice process exited; the supervisor restarts it after a delay, so the mark is seen missing.
  */
@@ -250,13 +378,58 @@ function rotateVoiceLog(path: string): void {
   }
 }
 
-/** Starts the supervisor as a detached process, in its own session, with its output in run/voice.log. */
-function spawnSupervisor(dir: string, program: string): ChildProcess {
+/** Opens run/voice.log for a process about to start, after an oversized log has moved aside. The caller closes the descriptor. */
+function voiceLogFd(): number {
   const paths = phonePaths();
   mkdirSync(paths.runDir, { recursive: true, mode: 0o700 });
   const voiceLog = join(paths.runDir, 'voice.log');
   rotateVoiceLog(voiceLog);
-  const log = openSync(voiceLog, 'a', 0o600);
+  return openSync(voiceLog, 'a', 0o600);
+}
+
+/** Where the voice process writes its log: the journal under the phone unit, run/voice.log otherwise. */
+export function voiceLogPlace(): string {
+  if (phoneUnitInstalled()) return `the journal (journalctl --user -u ${PHONE_UNIT_NAME})`;
+  return join(phonePaths().runDir, 'voice.log');
+}
+
+/** What `omc phone stop` adds when the service is installed: systemd starts it again at a login. Null without the service. */
+export function serviceStopNote(): string | null {
+  if (!phoneUnitInstalled()) return null;
+  return 'The phone service is installed, so it starts again at your next login (at boot when lingering is on). To turn it off for good, run: omc phone service uninstall';
+}
+
+/**
+ * Starts the voice process of `dir` (agent.py start) with `env`. Under the phone unit its output goes to the journal; otherwise
+ * to run/voice.log. The process is recorded as the voice child of its supervisor until it exits.
+ */
+export function spawnVoiceProcess(dir: string, env: NodeJS.ProcessEnv): ChildProcess {
+  const command = venvPythonOf(dir);
+  const args = ['agent.py', 'start'];
+  const child = phoneUnitInstalled()
+    ? spawn(command, args, { cwd: dir, env, stdio: ['ignore', 'inherit', 'inherit'] })
+    : spawnIntoVoiceLog(command, args, { cwd: dir, env });
+  if (child.pid !== undefined) {
+    const pid = child.pid;
+    recordVoiceChild(pid);
+    child.once('exit', () => forgetVoiceChild(pid));
+  }
+  return child;
+}
+
+/** Starts a child with its output in run/voice.log, opened for this start. */
+function spawnIntoVoiceLog(command: string, args: string[], options: { cwd: string; env: NodeJS.ProcessEnv }): ChildProcess {
+  const log = voiceLogFd();
+  try {
+    return spawn(command, args, { ...options, stdio: ['ignore', log, log] });
+  } finally {
+    closeSync(log);
+  }
+}
+
+/** Starts the supervisor as a detached process, in its own session, with its output in run/voice.log. */
+function spawnSupervisor(dir: string, program: string): ChildProcess {
+  const log = voiceLogFd();
   try {
     return spawn(process.execPath, [program, 'phone', 'supervise'], {
       cwd: dir,
@@ -283,8 +456,11 @@ async function installOwnVersion(run: RunCommand): Promise<string> {
   return own;
 }
 
-/** Files a call leaves in the bridge inbox: bridge.py writes them, and the session driver writes `incoming`. */
-const CALL_FILES = /^(call|blocked|agent-waiting|incoming|later-.+|part-.+|answer-.+)$/;
+/**
+ * Files a call leaves in the bridge inbox: bridge.py writes them, the session driver writes `incoming`, and the voice agent
+ * writes `incoming-call` for a call it takes from the owner's number.
+ */
+const CALL_FILES = /^(call|incoming-call|blocked|agent-waiting|incoming|later-.+|part-.+|answer-.+)$/;
 const TURN_FILE = /^turn-\d+$/;
 
 /**
@@ -318,6 +494,34 @@ export function phoneUnitInstalled(): boolean {
   } catch {
     return false;
   }
+}
+
+/** The words of the ExecStart line of a unit, as systemd reads them: plain words, and quoted words with \ escapes and $ and % doubled. */
+export function execWordsOf(unit: string): string[] {
+  const line = unit.split('\n').find((item) => item.startsWith('ExecStart='));
+  if (line === undefined) return [];
+  return [...line.slice('ExecStart='.length).matchAll(/"((?:[^"\\]|\\.)*)"|(\S+)/g)].map(([, quoted, plain]) =>
+    quoted === undefined
+      ? (plain ?? '')
+      : quoted.replace(/\\(.)|\$\$|%%/g, (token: string, escaped?: string) => escaped ?? token[0]),
+  );
+}
+
+/**
+ * Why the installed unit cannot start this voice process, or null. A unit of an older install names a node or a program that may
+ * be gone, or another CLI than this one; `omc phone service install` writes it again.
+ */
+function unitProblem(): string | null {
+  const [node, program] = execWordsOf(readFileSync(phoneUnitPath(), 'utf8'));
+  const stale =
+    node === undefined ||
+    program === undefined ||
+    program !== resolve(supervisorProgram()) ||
+    !existsSync(node) ||
+    !existsSync(program);
+  return stale
+    ? 'The phone service runs another program than this OMC, or one that is gone. Run omc phone service install, then start again.'
+    : null;
 }
 
 /** Runs systemctl as the user. A missing systemctl or a failed command throws, so the caller changes nothing it cannot undo. */
@@ -368,9 +572,13 @@ export async function startVoice(
     const again = runningRecord();
     if (again !== null) return { pid: again.pid, alreadyRunning: true };
     const program = supervisorProgram();
+    if (phoneUnitInstalled()) {
+      const problem = unitProblem();
+      if (problem !== null) throw new Error(problem);
+    }
     const dir = await installOwnVersion(options.run ?? runProgram);
-    // No supervisor runs, so no call does: what a call left behind is cleared before the next one.
-    clearBridgeInbox(paths.bridgeDir);
+    // A voice process a dead supervisor left is ended first, and what its call left is cleared, so none of them runs on.
+    await clearVoiceLeftovers();
     // A mark an earlier run left does not count: only the voice process this start starts can write one.
     rmSync(voiceReadyPath(), { force: true });
     writeRuntimeFile(readPhoneConfig());
@@ -394,7 +602,7 @@ export async function startVoice(
     if (record === null || !(await staysRegistered(settleMs, pollMs))) {
       // Stopped, so the supervisor restarts nothing; a supervisor that already exited has nothing to stop.
       await stopVoice();
-      const log = join(paths.runDir, 'voice.log');
+      const log = voiceLogPlace();
       throw new Error(
         registered
           ? `The voice process stopped after it registered with LiveKit; its log is ${log}.`
@@ -416,20 +624,20 @@ export async function stopVoice(): Promise<void> {
   // A unit omc installed is stopped by systemd: its stop is final, where a SIGTERM to its supervisor would be restarted.
   if (phoneUnitInstalled()) await stopPhoneUnit();
   const record = runningRecord();
-  if (record === null) {
-    forgetRun();
-    return;
+  if (record !== null) {
+    try {
+      process.kill(record.pid, 'SIGTERM');
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code !== 'ESRCH') throw error;
+    }
+    const deadline = Date.now() + STOP_LIMIT_MS;
+    while (runningRecord() !== null) {
+      if (Date.now() >= deadline) throw new Error('The voice process did not stop.');
+      await sleep(STOP_POLL_MS);
+    }
   }
-  try {
-    process.kill(record.pid, 'SIGTERM');
-  } catch (error) {
-    if ((error as NodeJS.ErrnoException).code !== 'ESRCH') throw error;
-  }
-  const deadline = Date.now() + STOP_LIMIT_MS;
-  while (runningRecord() !== null) {
-    if (Date.now() >= deadline) throw new Error('The voice process did not stop.');
-    await sleep(STOP_POLL_MS);
-  }
+  // A supervisor that died may have left its voice process running; the stop ends that one too.
+  await endOrphanVoice();
   forgetRun();
 }
 
@@ -450,14 +658,22 @@ export function otherSupervisorRunning(): boolean {
   return record !== null && record.pid !== process.pid;
 }
 
+/** The bridge files that hold the pid of the voice process of a call in progress: an outgoing call and an incoming one. */
+const CALL_PID_FILES = ['call', 'incoming-call'] as const;
+
 /**
- * True while the bridge's `call` file names a process that can be signalled: a call is in progress. A pid of another
- * user (EPERM) is not a call, as in bridge.py.
+ * True while a bridge file names a process that can be signalled: a call is in progress. A pid of another user (EPERM)
+ * is not a call, as in bridge.py.
  */
 export function callActive(): boolean {
+  return CALL_PID_FILES.some((name) => callPidAlive(join(phonePaths().bridgeDir, name)));
+}
+
+/** True when the file holds a pid that can be signalled. A missing or unreadable file is no call. */
+function callPidAlive(file: string): boolean {
   let text: string;
   try {
-    text = readFileSync(join(phonePaths().bridgeDir, 'call'), 'utf8');
+    text = readFileSync(file, 'utf8');
   } catch {
     return false;
   }

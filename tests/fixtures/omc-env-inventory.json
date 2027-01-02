@@ -1802,6 +1802,10 @@
       "class": "public"
     },
     {
+      "name": "OMC_PHONE_INCOMING_PIN",
+      "class": "public"
+    },
+    {
       "name": "OMC_PLANS",
       "class": "public"
     },

@@ -372,5 +372,70 @@ class OmcContractTest(unittest.TestCase):
                 self.assertIn(state, commands._STATE_KEYS)
 
 
+class CheckTest(unittest.TestCase):
+    """send.check runs `omc phone check` before the owner is asked for consent; its answer is a refusal code or None."""
+
+    SESSION = "7c5dcf5d-1111-4222-8333-444455556666"
+
+    def _check(self, *, code: int = 0, output: bytes = b'{"ok": true, "code": null}\n', omc: str | None = "/usr/bin/omc"):
+        completed = subprocess.CompletedProcess(args=[], returncode=code, stdout=output)
+        with (
+            mock.patch.object(send.shutil, "which", return_value=omc),
+            mock.patch.object(send.subprocess, "run", return_value=completed) as run,
+        ):
+            reply = send.check(self.SESSION)
+        return reply, run
+
+    def test_the_check_is_omc_phone_check_with_the_full_id_and_sends_nothing(self):
+        reply, run = self._check()
+        self.assertIsNone(reply)
+        self.assertEqual(run.call_args.args[0], ["/usr/bin/omc", "phone", "check", "--session", self.SESSION])
+
+    def test_each_refusal_code_of_the_coordinator_is_passed_on(self):
+        codes = (
+            "hooks_not_enabled",
+            "root_not_allowed",
+            "session_not_found",
+            "session_not_background",
+            "session_busy",
+            "waiting_for_input",
+            "session_not_running",
+            "session_id_invalid",
+            "host_read_failed",
+        )
+        for code in codes:
+            with self.subTest(code=code):
+                reply, _ = self._check(output=json.dumps({"ok": False, "code": code}).encode() + b"\n")
+                self.assertEqual(reply, code)
+
+    def test_no_usable_answer_is_check_failed(self):
+        cases = [
+            (1, b"", "exit 1"),
+            (3, b'{"ok": false, "code": "hooks_not_enabled"}\n', "phone off, exit 3"),
+            (0, b"not json\n", "not json"),
+            (0, b'{"ok": "yes"}\n', "ok is not a bool"),
+            (0, b'{"ok": false}\n', "refusal without a code"),
+            (0, b'{"ok": false, "code": ""}\n', "empty code"),
+        ]
+        for code, output, why in cases:
+            with self.subTest(why=why):
+                reply, _ = self._check(code=code, output=output)
+                self.assertEqual(reply, send.CHECK_FAILED)
+
+    def test_without_omc_or_a_bad_address_nothing_runs(self):
+        reply, _ = self._check(omc=None)
+        self.assertEqual(reply, send.CHECK_FAILED)
+        with mock.patch.object(send.subprocess, "run") as run:
+            self.assertEqual(send.check("-x"), send.CHECK_FAILED)
+        run.assert_not_called()
+
+    def test_a_timed_out_check_is_check_failed(self):
+        with (
+            mock.patch.object(send.shutil, "which", return_value="/usr/bin/omc"),
+            mock.patch.object(send.subprocess, "run", side_effect=subprocess.TimeoutExpired("omc", 120)),
+        ):
+            self.assertEqual(send.check(self.SESSION), send.CHECK_FAILED)
+
+
 if __name__ == "__main__":
     unittest.main()

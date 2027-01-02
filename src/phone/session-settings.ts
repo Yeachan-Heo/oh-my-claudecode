@@ -90,8 +90,8 @@ export function buildSessionSettings(ctx: DriverContext, access: BridgeAccess): 
       ...access.env,
       // The gate refuses a command that names this file; set after the bridge access, which cannot move it.
       OMC_PHONE_SECRETS_FILE: secretsFile,
-      // The coordinator key of the phone session: its permission requests are recorded under it, and the desk reads them.
-      OMC_COORDINATOR_SESSION_KEY: phoneSessionKey(),
+      // The coordinator key of this session's purpose: its permission requests are recorded under it, and its desk reads them.
+      OMC_COORDINATOR_SESSION_KEY: phoneSessionKey(ctx.purpose),
       // Last, so no bridge access can hand a secret to the session.
       ...Object.fromEntries(WITHHELD_ENV_KEYS.map((key) => [key, ''])),
     },

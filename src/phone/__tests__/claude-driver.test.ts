@@ -226,6 +226,7 @@ const CONFIG: PhoneConfig = {
   fishVoiceId: '',
   language: 'pl-PL',
   livekitUrl: '',
+  livekitSipUri: '',
   port: 8092,
   missedCallPort: 8093,
   model: 'agent',

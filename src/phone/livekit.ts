@@ -1,8 +1,9 @@
 /**
  * Self-hosted LiveKit for the phone: the LiveKit server, its SIP service and Redis, three Docker containers on the host
  * network, run by docker compose from the copy of scripts/phone/livekit/compose.yaml in the phone folder. Install writes
- * the filled config files next to that copy. The LiveKit keys live in secrets.env and the Redis password in redis.conf;
- * both are made once and kept by a later install. Nothing here changes the firewall: the rules Twilio needs are returned
+ * the filled config files next to that copy. The own key pair lives in keys.json in the LiveKit folder, apart from the
+ * LiveKit Cloud keys in secrets.env, and the Redis password lives in redis.conf; all are made once and kept by a later
+ * install. Nothing here changes the firewall: the rules Twilio needs are returned
  * as text for the operator to apply. The containers run as the account that owns the files (OMC_PHONE_UID and
  * OMC_PHONE_GID), so they can read the 0600 config files and write the Redis data folder.
  */
@@ -15,7 +16,7 @@ import { atomicWriteFileSync } from '../lib/atomic-write.js';
 import { getPackageDir } from '../utils/package-dir.js';
 import { type CommandResult, type RunCommand, runProgram } from './python-env.js';
 import { phonePaths } from './paths.js';
-import { readSecrets, writeSecrets } from './secrets.js';
+import { readSecrets } from './secrets.js';
 
 export const LIVEKIT_CONTAINERS = {
   livekit: 'omc-phone-livekit',
@@ -34,6 +35,7 @@ const PORT_CHECKS: ReadonlyArray<{ service: LivekitService; port: number; protoc
   { service: 'sip', port: 5060, protocol: 'udp' },
   { service: 'redis', port: 6379, protocol: 'tcp' },
   { service: 'livekit', port: 7880, protocol: 'tcp' },
+  { service: 'livekit', port: 7881, protocol: 'tcp' },
 ];
 
 /** SIP signalling addresses of Twilio, from https://www.twilio.com/docs/sip-trunking/ip-addresses. */
@@ -54,10 +56,14 @@ const COMPOSE_FILE = 'compose.yaml';
 const LIVEKIT_CONFIG = 'livekit.yaml';
 const SIP_CONFIG = 'sip.yaml';
 const REDIS_CONFIG = 'redis.conf';
+/** The own key pair as JSON, mode 0600. It stays in this folder, apart from the LiveKit Cloud keys in secrets.env. */
+const OWN_KEYS_FILE = 'keys.json';
+/** Hosts of the own server on this computer. Only an address with one of them takes the own key pair. */
+const LOOPBACK_HOSTS: ReadonlySet<string> = new Set(['127.0.0.1', 'localhost', '[::1]']);
 /** The Redis data folder in the LiveKit folder, mounted as /data. Mode 0700, owned by the account running the containers. */
 const REDIS_DATA_DIR = 'redis-data';
 /** Everything an install leaves in the LiveKit folder; all of them present means the install finished. */
-const INSTALLED_FILES = [COMPOSE_FILE, LIVEKIT_CONFIG, SIP_CONFIG, REDIS_CONFIG] as const;
+const INSTALLED_FILES = [COMPOSE_FILE, LIVEKIT_CONFIG, SIP_CONFIG, REDIS_CONFIG, OWN_KEYS_FILE] as const;
 /** Variables the docker and ufw commands get from the parent; the rest, such as the provider keys, stays out. */
 const TOOL_VARIABLES = ['PATH', 'HOME', 'LANG', 'LC_ALL', 'TMPDIR', 'DOCKER_HOST', 'DOCKER_CONFIG', 'DOCKER_CONTEXT'] as const;
 
@@ -66,6 +72,8 @@ export interface LivekitIo {
   readonly run: RunCommand;
   /** True when a program other than this one already uses the port on this host. */
   portBusy(port: number, protocol: 'tcp' | 'udp'): Promise<boolean>;
+  /** Milliseconds to wait after compose up, before the containers are checked. Tests use 0. */
+  readonly settleMs?: number;
   /** Folder with compose.yaml and the three .tpl files. Defaults to scripts/phone/livekit of this package. */
   readonly templateDir?: string;
 }
@@ -82,13 +90,61 @@ export interface LivekitStatus {
   warnings: string[];
 }
 
+/** How long a start waits before the containers are checked: a container that fails at once, or restarts, shows by then. */
+const CONTAINER_SETTLE_MS = 5_000;
+
 export function defaultLivekitIo(): LivekitIo {
-  return { platform: process.platform, run: runProgram, portBusy: portInUse };
+  return { platform: process.platform, run: runProgram, portBusy: portInUse, settleMs: CONTAINER_SETTLE_MS };
 }
 
 /** The folder of the self-hosted LiveKit files inside the phone folder. */
 export function livekitDir(): string {
   return join(phonePaths().root, 'livekit');
+}
+
+/** The own key pair of the LiveKit server, from the LiveKit folder. Undefined before the first install. */
+export interface OwnLivekitKeys {
+  apiKey: string;
+  apiSecret: string;
+}
+
+export function ownLivekitKeys(): OwnLivekitKeys | undefined {
+  const file = join(livekitDir(), OWN_KEYS_FILE);
+  if (!existsSync(file)) return undefined;
+  const parsed = JSON.parse(readFileSync(file, 'utf8')) as Partial<OwnLivekitKeys> | null;
+  if (parsed === null || typeof parsed.apiKey !== 'string' || typeof parsed.apiSecret !== 'string') return undefined;
+  return { apiKey: parsed.apiKey, apiSecret: parsed.apiSecret };
+}
+
+/** Whether a LiveKit address is the own server on this computer. */
+export function isOwnLivekitUrl(livekitUrl: string): boolean {
+  try {
+    return LOOPBACK_HOSTS.has(new URL(livekitUrl).hostname);
+  } catch {
+    return false;
+  }
+}
+
+/** The own key pair for this LiveKit address, when the address is the own server on this computer. Any other address gets none. */
+export function ownLivekitKeysFor(livekitUrl: string): OwnLivekitKeys | undefined {
+  return isOwnLivekitUrl(livekitUrl) ? ownLivekitKeys() : undefined;
+}
+
+/**
+ * The keys for a LiveKit address. The own server gets its own key pair from keys.json and never the LiveKit Cloud pair in
+ * secrets.env; without that file it gets no LiveKit key. Any other address gets the keys unchanged.
+ */
+export function keysForLivekit(livekitUrl: string, keys: Record<string, string>): Record<string, string> {
+  if (!isOwnLivekitUrl(livekitUrl)) return keys;
+  const own = ownLivekitKeys();
+  const result = { ...keys };
+  delete result.LIVEKIT_API_KEY;
+  delete result.LIVEKIT_API_SECRET;
+  if (own !== undefined) {
+    result.LIVEKIT_API_KEY = own.apiKey;
+    result.LIVEKIT_API_SECRET = own.apiSecret;
+  }
+  return result;
 }
 
 /** The text that tells the operator which firewall rules Twilio needs. Nothing is applied. */
@@ -117,12 +173,34 @@ export function renderTemplate(text: string, values: Record<TemplateSymbol, stri
   return out;
 }
 
-/** Reads ufw's verbose status. Only an active firewall whose answer is known counts; everything else is unknown. */
+/** Whether a ufw port field (`5060`, `5000:6000/udp`, `5060,5061/tcp`) covers the port. Null when the field is no port list, such as an application profile. */
+function portFieldCovers(field: string, port: number): boolean | null {
+  if (field === 'Anywhere') return true;
+  const ports = field.replace(/\/(tcp|udp)$/, '');
+  if (!/^\d+(:\d+)?(,\d+(:\d+)?)*$/.test(ports)) return null;
+  return ports.split(',').some((part) => {
+    const [low = Number.NaN, high = low] = part.split(':').map(Number);
+    return low <= port && port <= high;
+  });
+}
+
+/**
+ * Reads ufw's verbose status. Only an active firewall whose answer is known counts; everything else is unknown. A rule that
+ * allows from anywhere counts by its port field: a single port, a range or a list. An application profile cannot be read here.
+ */
 export function sipExposureFromUfw(output: string): SipExposure {
   if (!/^Status: active$/m.test(output)) return 'unknown';
   const incoming = /^Default: (\w+) \(incoming\)/m.exec(output)?.[1];
-  const allowedFromAll = /^5060(\/(tcp|udp))?\s+ALLOW(\s+IN)?\s+Anywhere/m.test(output);
-  if (allowedFromAll || incoming === 'allow') return 'open';
+  let unreadable = false;
+  for (const line of output.split('\n')) {
+    const rule = /^(\S+)(?: \(v6\))?\s+ALLOW(?: IN)?\s+Anywhere/.exec(line);
+    if (rule === null) continue;
+    const covers = portFieldCovers(rule[1] ?? '', SIP_PORT);
+    if (covers === true) return 'open';
+    if (covers === null) unreadable = true;
+  }
+  if (incoming === 'allow') return 'open';
+  if (unreadable) return 'unknown';
   if (incoming === 'deny' || incoming === 'reject') return 'restricted';
   return 'unknown';
 }
@@ -159,6 +237,13 @@ export async function startLivekit(io: LivekitIo = defaultLivekitIo()): Promise<
   if (busy.length > 0) return { ok: false, message: `Port ${busy.join(', ')} is in use, so LiveKit was not started.` };
   const up = await compose(io, ['up', '--detach']);
   if (up.code !== 0) return { ok: false, message: failure('LiveKit did not start', up, secretValuesOnDisk()) };
+  await new Promise<void>((resolve) => setTimeout(resolve, io.settleMs ?? 0));
+  const running = await runningServices(io);
+  const stopped = (Object.keys(running) as LivekitService[]).filter((service) => !running[service]);
+  if (stopped.length > 0) {
+    const names = stopped.map((service) => LIVEKIT_CONTAINERS[service]).join(', ');
+    return { ok: false, message: `LiveKit did not start: ${names} not running. See docker logs for the reason.` };
+  }
   return { ok: true };
 }
 
@@ -166,16 +251,16 @@ export async function startLivekit(io: LivekitIo = defaultLivekitIo()): Promise<
 export async function stopLivekit(io: LivekitIo = defaultLivekitIo()): Promise<LivekitResult> {
   const refusal = await preflight(io);
   if (refusal !== null) return { ok: false, message: refusal };
-  if (!installed()) return { ok: true };
+  if (!installed()) return { ok: false, message: NOT_INSTALLED };
   const stop = await compose(io, ['stop']);
   if (stop.code !== 0) return { ok: false, message: failure('LiveKit did not stop', stop, secretValuesOnDisk()) };
   return { ok: true };
 }
 
 /**
- * Removes the containers, their network and their anonymous volumes, then the LiveKit folder with the config files and
- * the Redis data. When the containers cannot be removed, the files stay so the next remove can try again. The keys in secrets.env stay too; the
- * phone removal deletes that file.
+ * Removes the containers, their network and their anonymous volumes, then the LiveKit folder with the config files, the
+ * own keys and the Redis data. When the containers cannot be removed, the files stay so the next remove can try again.
+ * The LiveKit Cloud keys in secrets.env are not touched here.
  */
 export async function removeLivekit(io: LivekitIo = defaultLivekitIo()): Promise<LivekitResult> {
   const dir = livekitDir();
@@ -212,24 +297,21 @@ const NO_COMPOSE = 'Docker Compose is not available. Install Docker with the com
 interface InstallPlan {
   /** Every value that must never reach output or arguments. */
   secretValues: string[];
-  /** Keys that did not exist yet and go to secrets.env. */
-  newSecrets: Record<string, string>;
+  /** The own key pair, written to keys.json. */
+  keys: OwnLivekitKeys;
   /** Contents of the four files, by name. */
   files: Record<string, string>;
 }
 
 function planInstall(io: LivekitIo): InstallPlan {
   const templates = io.templateDir ?? join(getPackageDir(), 'scripts', 'phone', 'livekit');
-  const stored = readSecrets();
-  const newSecrets: Record<string, string> = {};
-  const apiKey = stored.LIVEKIT_API_KEY || (newSecrets.LIVEKIT_API_KEY = token('API', 8));
-  const apiSecret = stored.LIVEKIT_API_SECRET || (newSecrets.LIVEKIT_API_SECRET = token('S', 32));
+  const keys = ownLivekitKeys() ?? { apiKey: token('API', 8), apiSecret: token('S', 32) };
   const redisPassword = storedRedisPassword(join(livekitDir(), REDIS_CONFIG)) ?? token('R', 24);
-  const values: Record<TemplateSymbol, string> = { API_KEY: apiKey, API_SECRET: apiSecret, REDIS_PASSWORD: redisPassword };
+  const values: Record<TemplateSymbol, string> = { API_KEY: keys.apiKey, API_SECRET: keys.apiSecret, REDIS_PASSWORD: redisPassword };
   const read = (name: string): string => readFileSync(join(templates, name), 'utf8');
   return {
-    secretValues: [apiKey, apiSecret, redisPassword],
-    newSecrets,
+    secretValues: [keys.apiKey, keys.apiSecret, redisPassword],
+    keys,
     files: {
       [COMPOSE_FILE]: read(COMPOSE_FILE),
       [LIVEKIT_CONFIG]: renderTemplate(read(`${LIVEKIT_CONFIG}.tpl`), values),
@@ -240,12 +322,12 @@ function planInstall(io: LivekitIo): InstallPlan {
 }
 
 function writeInstall(plan: InstallPlan): void {
-  if (Object.keys(plan.newSecrets).length > 0) writeSecrets({ ...readSecrets(), ...plan.newSecrets });
   const dir = livekitDir();
   mkdirSync(dir, { recursive: true, mode: 0o700 });
   const dataDir = join(dir, REDIS_DATA_DIR);
   mkdirSync(dataDir, { recursive: true, mode: 0o700 });
   chmodSync(dataDir, 0o700);
+  atomicWriteFileSync(join(dir, OWN_KEYS_FILE), JSON.stringify(plan.keys), undefined, undefined, true);
   for (const [name, content] of Object.entries(plan.files)) {
     atomicWriteFileSync(join(dir, name), content, undefined, undefined, true);
   }
@@ -269,8 +351,11 @@ function installed(): boolean {
 /** The keys of the last install, for redacting output. Empty when nothing is installed. */
 function secretValuesOnDisk(): string[] {
   const stored = readSecrets();
+  const own = ownLivekitKeys();
   const redis = storedRedisPassword(join(livekitDir(), REDIS_CONFIG));
-  return [stored.LIVEKIT_API_KEY, stored.LIVEKIT_API_SECRET, redis].filter((value): value is string => Boolean(value));
+  return [stored.LIVEKIT_API_KEY, stored.LIVEKIT_API_SECRET, own?.apiKey, own?.apiSecret, redis].filter((value): value is string =>
+    Boolean(value),
+  );
 }
 
 /** The reason a command cannot run here, or null when it can. */
@@ -294,8 +379,9 @@ async function busyPorts(io: LivekitIo): Promise<string[]> {
 async function runningServices(io: LivekitIo): Promise<Record<LivekitService, boolean>> {
   const running = noneRunning();
   for (const service of Object.keys(LIVEKIT_CONTAINERS) as LivekitService[]) {
-    const result = await tool(io, 'docker', ['inspect', '--format', '{{.State.Running}}', LIVEKIT_CONTAINERS[service]]);
-    running[service] = result.code === 0 && result.stdout.trim() === 'true';
+    // A container that restarts in a loop reads as restarting, so it does not count as running.
+    const result = await tool(io, 'docker', ['inspect', '--format', '{{.State.Status}}', LIVEKIT_CONTAINERS[service]]);
+    running[service] = result.code === 0 && result.stdout.trim() === 'running';
   }
   return running;
 }

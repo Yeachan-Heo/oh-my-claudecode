@@ -3,7 +3,9 @@
 The room holds the caller and the voice session of this process. No SIP participant is created and no number is
 dialed. The session answers through its own bridge inbox (OMC_PHONE_BRIDGE_DIR, set by src/phone/try.ts), so the
 phone's bridge is never used. The caller speaks the questions of the language pack, or the questions of a file given
-with --questions (one per line), in a Fish voice. Silence is measured from the loud frames of the agent's audio.
+with --questions (one per line). The text of the questions goes to Fish Audio, which speaks it; that synthetic voice
+goes to LiveKit and to OpenAI for recognition, and the answers go to Fish Audio to be spoken.
+Silence is measured from the loud frames of the agent's audio.
 
 The last line of stdout is `WYNIK ` followed by the summary as JSON.
 """
@@ -30,6 +32,8 @@ import config
 import lang
 import metrics
 import models
+from commands import Decided, Start
+from consent import Consent, Decision
 
 RESULT_MARK = "WYNIK "
 SAMPLE_RATE = 24000  # Hz of the caller's audio
@@ -42,6 +46,8 @@ FOLLOW_UP_WAIT_S = 5  # the caller goes on this long after a question, without w
 INTERRUPT_AFTER_S = 1.2  # the caller speaks over an answer this long after its first sound
 FIRST_SOUND_WAIT_S = 20  # the caller waits this long for the first sound of an answer it speaks over
 AFTER_INTERRUPT_SILENCE_S = 12  # silence after the interrupting turn, for the interrupted answer to repeat
+# What a trial's direct model is told when it prepares a command: no command reaches an OMC session in a trial.
+TRIAL_COMMAND_REFUSAL = "A trial sends no command to a session."
 
 # Roles of the default questions, by their place in the language pack. The words are in the pack, the roles here.
 DEFAULT_ROLES: tuple[dict[str, bool], ...] = (
@@ -204,6 +210,28 @@ def summary_of(answered: Sequence[float], unanswered: int) -> dict[str, Any]:
     return summary
 
 
+class _TrialCommands:
+    """The commands of a trial: each command is refused at once, so nothing reaches an OMC session."""
+
+    def request(self, address: str, name: str, text: str, refusal: str | None) -> Start:
+        return Start(False, TRIAL_COMMAND_REFUSAL)
+
+    def decided(self, decision: Decision) -> Decided:
+        return Decided(None, False)
+
+    def collect(self) -> list[tuple[str, str]]:
+        return []
+
+    def told(self, folder: str, sentence: str) -> None:
+        return None
+
+
+def _trial_direct(cfg: config.PhoneConfig, pack: lang.Language) -> agent._Direct | None:
+    """The direct model of a call, built as the call builds it, with its commands refused. None in agent mode."""
+    direct = agent._direct_parts(cfg, pack)
+    return None if direct is None else direct._replace(commands=_TrialCommands())
+
+
 def _token(room: str, identity: str) -> str:
     return (
         api.AccessToken()
@@ -227,7 +255,9 @@ async def _converse(cfg: config.PhoneConfig, pack: lang.Language, steps: Sequenc
     heard = Heard(time.perf_counter)
     tasks: list[asyncio.Task] = []
     session: Any = None
+    direct: agent._Direct | None = None
     try:
+        direct = _trial_direct(cfg, pack)
         clips: list[list[Any]] = []
         for step in steps:
             clips.append([chunk.frame async for chunk in tts.synthesize(step.text)])
@@ -242,15 +272,22 @@ async def _converse(cfg: config.PhoneConfig, pack: lang.Language, steps: Sequenc
         )
         await agent_room.connect(cfg.livekit_url, _token(room, "agent"))
 
-        # The session is the one of a call, minus the dialing: no SIP participant is created here.
+        # The session of a call, minus the dialing: no SIP participant is created here, and no turn of the call's
+        # metrics is written, so a trial leaves nothing in the phone's journal.
         context = SimpleNamespace(api=lk, job=SimpleNamespace(room=SimpleNamespace(name=room)))
+        consent = direct.consent if direct is not None else Consent(cfg.language, clock=time.time)
         session = agent._session(cfg, agent._vad())
         session.on("close", agent._on_close(context, closed))
-        assistant = agent.Assistant(context, pack)
+        if direct is not None:
+            session.on("close", lambda _ev: agent._spawn(direct.state.stop()))
+            # The guard hears the owner's words from the first one, so it is installed before the session starts.
+            agent._silence_guard(session, consent, pack)
+        assistant = agent.Assistant(context, pack, direct, consent)
+        if direct is not None:
+            await direct.state.start()
         await session.start(room=agent_room, agent=assistant, record=False)
-        models.warm_up(session.llm, instruction=agent.CALL_INSTRUCTION, tools=assistant.tools)
-        agent._call_limit(context, session, pack)
-        agent._spawn(agent._speak_outside_turn(session, closed, pack))
+        models.warm_up(session.llm, instruction=assistant.instructions, tools=assistant.tools)
+        agent._call_limit(context, session, pack, agent._call_limit_s(cfg))
 
         caller = Caller(
             source=source,
@@ -262,6 +299,7 @@ async def _converse(cfg: config.PhoneConfig, pack: lang.Language, steps: Sequenc
         )
         since = caller.now()
         await session.say(agent._greeting(cfg, pack), allow_interruptions=False).wait_for_playout()
+        agent._start_call_tasks(session, closed, pack, consent, direct, assistant)
         await caller.wait_for_quiet(since)
         return await run_steps(steps, clips, caller, heard)
     finally:
@@ -269,6 +307,8 @@ async def _converse(cfg: config.PhoneConfig, pack: lang.Language, steps: Sequenc
             task.cancel()
         if session is not None:
             await session.aclose()
+        if direct is not None:
+            await direct.state.stop()
         await agent_room.disconnect()
         await caller_room.disconnect()
         await lk.aclose()

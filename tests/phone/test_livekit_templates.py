@@ -92,8 +92,9 @@ class ComposeTest(unittest.TestCase):
             with self.subTest(service=name):
                 image = value_of(self.services[name], "image")
                 self.assertTrue(image.startswith(repository), image)
-                tag = image[len(repository):]
+                tag, _, digest = image[len(repository):].partition("@")
                 self.assertRegex(tag, PINNED_TAG)
+                self.assertRegex(digest, r"^sha256:[0-9a-f]{64}$")
 
     def test_host_network_in_every_service(self):
         for name in SERVICE_IMAGES:
@@ -182,6 +183,9 @@ class TemplatesTest(unittest.TestCase):
         for name in (LIVEKIT_TPL, SIP_TPL):
             with self.subTest(file=name):
                 self.assertEqual(value_of(read(name), "address"), "127.0.0.1:6379")
+
+    def test_api_binds_to_loopback_only(self):
+        self.assertRegex(read(LIVEKIT_TPL), r"(?m)^bind_addresses:\n  - 127\.0\.0\.1$")
 
     def test_redis_password_comes_from_the_config_file(self):
         self.assertRegex(read(REDIS_TPL), r'(?m)^requirepass "\{\{REDIS_PASSWORD\}\}"$')

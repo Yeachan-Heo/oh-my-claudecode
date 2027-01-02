@@ -1,21 +1,23 @@
 /**
  * `omc phone remove`: stops and removes the phone service when omc wrote its unit, ends the call and the session, gives the
- * Twilio number its saved voice settings back when the missed call is on, turns the incoming calls off when they are on,
+ * Twilio number its saved voice settings back when the missed call is on, turns the incoming calls off when they are on or a copy
+ * of the number is kept,
  * deletes the Twilio and LiveKit trunks, removes your own LiveKit when it is installed, then deletes the files of the phone.
  * The steps run in that order, and a failed step stops the rest. The settings stay in place, so a second remove can
  * finish the job, and the message names the step that failed. The one exception is an install that never finished: it has
  * no trunk id, so when its trunks cannot be removed the files go only after the operator agrees, and the message names the
  * trunks to delete by hand.
  * The phone object of calls.json goes with the files; every other key of calls.json stays. The trunks are deleted only
- * when setup may have made one, and with the account of the phone. Of the Twilio numbers, only the one named by the saved
- * settings of the missed call, and the owner's number of the incoming calls, are changed.
+ * when setup may have made one, and with the account of the phone. Of the Twilio numbers, only the phone's own number
+ * (phone.from) is changed: the missed call gives it its saved voice settings back, and the incoming calls take it off the phone
+ * trunk and put it on the trunk its copy names.
  */
 import { existsSync, readFileSync, rmSync } from 'node:fs';
 import { atomicWriteJsonSync, userFileWriteTarget } from '../lib/atomic-write.js';
 import { lockPathFor, withFileLockSync } from '../lib/file-lock.js';
 import { callsConfigPath } from '../voice/calls/config.js';
 import { CALLS_LOCK_TIMEOUT_MS, readPhoneConfig, type PhoneConfig } from './config.js';
-import { livekitDir, removeLivekit, type LivekitIo } from './livekit.js';
+import { keysForLivekit, livekitDir, removeLivekit, type LivekitIo } from './livekit.js';
 import { disableMissedCall, missedCallDeps, type MissedCallDeps } from './missed-call.js';
 import { phonePaths } from './paths.js';
 import {
@@ -29,7 +31,7 @@ import {
 } from './process.js';
 import { readSecrets, secretForRun } from './secrets.js';
 import type { SessionDriver } from './session-driver.js';
-import { disableIncomingCall, incomingCallDeps, type IncomingCallDeps } from './incoming-call.js';
+import { disableIncomingCall, incomingCallDeps, incomingCallPending, type IncomingCallDeps } from './incoming-call.js';
 import { disablePhoneService } from './service.js';
 import { deleteTrunks, TRUNKS_BY_HAND, type SetupIo } from './setup.js';
 
@@ -75,7 +77,9 @@ export async function removePhone({
   }
   const accountId = config.accountId !== '' ? config.accountId : runtimeAccountId;
   const trunks = config.trunkId !== undefined || existsSync(phonePaths().runtimeFile);
-  if (accountId === undefined && (trunks || config.missedCall || config.incomingCall)) return fail(io, ACCOUNT_UNKNOWN);
+  // A copy of the number is kept while the incoming calls are on, and also when an enable was cut short before it finished.
+  const incomingOn = config.incomingCall || incomingCallPending();
+  if (accountId === undefined && (trunks || config.missedCall || incomingOn)) return fail(io, ACCOUNT_UNKNOWN);
   // Every Twilio step below acts in the account of the phone, never in the top level of calls.json.
   config = { ...config, accountId: accountId ?? '' };
 
@@ -93,16 +97,20 @@ export async function removePhone({
     }
   }
 
+  // Once the service is removed, a failure says how to bring it back.
+  const stopped = (message: string): number =>
+    fail(io, serviceRemoved ? `${message} The phone service is already removed: omc phone service install restores it.` : message);
+
   try {
     await stopVoice();
   } catch {
-    return fail(io, 'The voice process did not stop. The settings are kept; run omc phone remove again.');
+    return stopped('The voice process did not stop. The settings are kept; run omc phone remove again.');
   }
 
   try {
     await driver.stop(callDriverContext(config));
   } catch (error) {
-    return fail(io, `The session did not stop (${errorName(error)}). The settings are kept; run omc phone remove again.`);
+    return stopped(`The session did not stop (${errorName(error)}). The settings are kept; run omc phone remove again.`);
   }
 
   const token = tokenOnce(io);
@@ -111,15 +119,14 @@ export async function removePhone({
   const missedOn = config.missedCall;
   if (missedOn) {
     const failure = await restoreNumber(io, config, token, missedCall);
-    if (failure !== null) return fail(io, failure);
+    if (failure !== null) return stopped(failure);
   }
 
   // The incoming calls come off before the trunks go: the number leaves the phone trunk, and the LiveKit rule is removed by
   // the Python step of the installed phone.
-  const incomingOn = config.incomingCall;
   if (incomingOn) {
-    const failure = await turnOffIncomingCall(config, token, incomingCall);
-    if (failure !== null) return fail(io, failure);
+    const failure = await turnOffIncomingCall(io, config, token, incomingCall);
+    if (failure !== null) return stopped(failure);
   }
 
   // Setup writes runtime.json before it creates the trunk, and names the trunk in calls.json only after that. A run that
@@ -131,13 +138,13 @@ export async function removePhone({
     const failure = await removeTrunks(io, config, token);
     if (failure !== null) {
       if (config.trunkId !== undefined || failure.answerNeeded) {
-        return fail(io, `${failure.message} The settings are kept; run omc phone remove again.`);
+        return stopped(`${failure.message} The settings are kept; run omc phone remove again.`);
       }
       io.print(
         `${failure.message} Setup did not finish, so calls.json has no trunk id. Answer no to keep the files and run omc phone remove again. After yes, omc phone remove cannot find these trunks, so delete any that still exist by hand: ${TRUNKS_BY_HAND}.`,
       );
       if ((await io.ask('Delete the phone files anyway? (yes/no)')).trim() !== 'yes') {
-        return fail(io, 'The settings are kept; run omc phone remove again.');
+        return stopped('The settings are kept; run omc phone remove again.');
       }
       trunksLeft = true;
     }
@@ -147,13 +154,13 @@ export async function removePhone({
   const ownLivekit = existsSync(livekitDir());
   if (ownLivekit) {
     const result = await removeLivekit(livekit);
-    if (!result.ok) return fail(io, `${result.message} The settings are kept; run omc phone remove again.`);
+    if (!result.ok) return stopped(`${result.message} The settings are kept; run omc phone remove again.`);
   }
 
   try {
     deleteFiles();
   } catch (error) {
-    return fail(io, `Deleting the files failed (${errorName(error)}). Run omc phone remove again.`);
+    return stopped(`Deleting the files failed (${errorName(error)}). Run omc phone remove again.`);
   }
   if (trunksLeft) {
     io.print('The phone files are deleted. Delete the trunks named above by hand if they still exist.');
@@ -208,7 +215,7 @@ async function removeTrunks(io: SetupIo, config: PhoneConfig, token: () => Promi
   const authToken = await token();
   if (authToken === '') return { message: 'The Twilio Auth Token is needed to remove the trunks.', answerNeeded: true };
 
-  const failure = await deleteTrunks(io, venvPythonOf(dir), dir, authToken, readSecrets());
+  const failure = await deleteTrunks(io, venvPythonOf(dir), dir, authToken, keysForLivekit(config.livekitUrl, readSecrets()));
   return failure === null ? null : { message: failure, answerNeeded: false };
 }
 
@@ -258,6 +265,7 @@ async function restoreNumber(
  * null when the incoming calls are off now. A refusal keeps the settings, so the next remove tries again.
  */
 async function turnOffIncomingCall(
+  io: SetupIo,
   config: PhoneConfig,
   token: () => Promise<string>,
   incomingCall: IncomingCallFactory,
@@ -271,8 +279,9 @@ async function turnOffIncomingCall(
     return 'The Twilio Auth Token is needed to turn the incoming calls off. The settings are kept; run omc phone remove again.';
   }
   const outcome = await disableIncomingCall(incomingCall(config.accountId, authToken, venvPythonOf(dir), dir));
-  if (outcome.ok) return null;
-  return `${outcome.hint} The settings are kept; run omc phone remove again.`;
+  if (!outcome.ok) return `${outcome.hint} The settings are kept; run omc phone remove again.`;
+  if (outcome.hint !== '') io.print(outcome.hint);
+  return null;
 }
 
 /** The folder of the version the phone uses now, or null when no install finished. */

@@ -3,17 +3,19 @@
  * one; the trial runs on the claude driver with the trial's access, unless the caller gives its own trial driver.
  *
  * Commands that start, change or call something need OMC_PHONE=1 and refuse without it, before anything is read or
- * changed: setup, start, call, supervise and service install exit 1; try, prompt, missed-call on, incoming-call on, livekit
+ * changed: setup, start, call and service install exit 1; supervise exits 78 without the switch; try, prompt, check, missed-call on, incoming-call on, livekit
  * install and start, and call-note on exit 3. stop, status, remove, missed-call off, livekit stop and remove, and call-note off
  * work without the switch, so a phone that is switched off can still be stopped, inspected, undone and removed. incoming-call
  * off works without the switch only while the voice process is stopped: its restart starts a process. service uninstall and
  * service status work without the switch too.
- * Exit codes: 0 done; 3 refused, with the reason and the next step printed; 1 any other failure.
+ * Exit codes: 0 done; 3 refused, with the reason and the next step printed; 1 any other failure; 78 the voice supervisor cannot
+ * run (phone off, external models disabled, no version installed); the phone unit does not restart it.
  */
 import { existsSync, readFileSync } from 'node:fs';
 import { userInfo } from 'node:os';
-import { join, resolve } from 'node:path';
+import { resolve } from 'node:path';
 import { Command } from 'commander';
+import { isExternalLLMDisabled } from '../../lib/security-config.js';
 import { placeCall, SESSION_WAITS, type CallSource } from '../../phone/call.js';
 import { phoneEnabled, readPhoneConfig, writePhoneConfig } from '../../phone/config.js';
 import { writeCallNote } from '../../phone/call-note.js';
@@ -25,25 +27,30 @@ import {
   disableMissedCall,
   enableMissedCall,
   missedCallDeps,
+  missedCallReason,
   missedCallStatus,
 } from '../../phone/missed-call.js';
 import { phonePaths } from '../../phone/paths.js';
 import {
+  EXTERNAL_REFUSED,
+  SUPERVISOR_REFUSED_EXIT,
   callActive,
   callDriverContext,
+  serviceStopNote,
   childBaseEnvironment,
   otherSupervisorRunning,
   recordOwnPid,
   startVoice,
   stopVoice,
   venvPythonOf,
+  voiceLogPlace,
   voiceRunning,
   voiceVersionDir,
 } from '../../phone/process.js';
 import { writeRuntimeFile } from '../../phone/python-env.js';
 import { removePhone } from '../../phone/remove.js';
-import { PROMPT_DEFAULT_WAIT_MS, promptSession } from '../../phone/sessions.js';
-import { secretForRun } from '../../phone/secrets.js';
+import { checkSession, PROMPT_DEFAULT_WAIT_MS, promptSession } from '../../phone/sessions.js';
+import { secretForRun, type SecretSource } from '../../phone/secrets.js';
 import { disablePhoneService, enablePhoneService, phoneServiceStatus } from '../../phone/service.js';
 import { runSetup, terminalSetupIo, type SetupIo } from '../../phone/setup.js';
 import type { Readiness, SessionDriver } from '../../phone/session-driver.js';
@@ -59,6 +66,10 @@ const SESSION_REASONS: readonly string[] = ['untrusted', 'limit', 'blocked', 'bu
 const SWITCH_OFF = 'The phone is off. Set OMC_PHONE=1 to use it.';
 const NOT_INSTALLED = 'The phone is not installed. Run omc phone setup.';
 const TOKEN_NEEDED = 'The Twilio Auth Token is needed. Set OMC_TWILIO_AUTH_TOKEN, keep it in secrets.env, or type it when asked.';
+/** Said after missed-call on: a restart starts the receiver on its own only from a token that is stored, never from a typed one. */
+const RESTART_TOKEN =
+  'After a restart of the computer the receiver starts by itself only when the token is in secrets.env or the secrets helper. A token typed here is not stored.';
+const VOICE_NEEDED = 'The voice process does not run, and a callback needs it. Run omc phone start.';
 /** The call ids that writeCallNote accepts. A turn record with another id gets no note. */
 const CALL_ID = /^[A-Za-z0-9_-]{1,128}$/;
 /** How often the supervisor checks whether a call has ended, to write its note. */
@@ -147,11 +158,22 @@ export function phoneCommand(options: PhoneCommandOptions): Command {
     .command('prompt')
     .description('Send one prompt to a session and wait for its answer; the prompt comes from a file and the reply is one JSON line')
     .option('--session <id>', 'the full session id of the session')
-    .option('--body-file <path>', 'file with the prompt; the prompt never goes on the command line')
+    .option(
+      '--body-file <path>',
+      'file with the prompt, so this command does not take it on its command line; the host gets it as an argument of its own command, which other users of the computer may see in the process list',
+    )
     .option('--turn <turn>', 'turn an earlier reply named as working: wait for it again, and send nothing')
     .option('--wait-ms <ms>', `how long to wait for the turn, in milliseconds (default ${PROMPT_DEFAULT_WAIT_MS})`)
     .action(async (flags: PromptFlags) => {
       process.exitCode = await switched(() => promptCommand(flags), EXIT_REFUSED);
+    });
+
+  cmd
+    .command('check')
+    .description('Say whether a prompt to a session could go now, with the coordinator checks; sends nothing')
+    .option('--session <id>', 'the full session id of the session')
+    .action(async (flags: { session?: string }) => {
+      process.exitCode = await switched(() => checkCommand(flags), EXIT_REFUSED);
     });
 
   cmd
@@ -178,7 +200,9 @@ export function phoneCommand(options: PhoneCommandOptions): Command {
 
   const incoming = cmd
     .command('incoming-call')
-    .description('Incoming calls: a call from the owner number reaches a direct model. Off by default');
+    .description(
+      'Incoming calls: a call from the owner number reaches a direct model. Off by default. On needs OMC_PHONE_INCOMING_PIN (6 to 12 digits)',
+    );
   incoming
     .command('on')
     .description('Turn on: the Twilio number routes its calls to the phone; needs LiveKit Cloud and a direct model, and no missed call')
@@ -218,10 +242,14 @@ export function phoneCommand(options: PhoneCommandOptions): Command {
       process.exitCode = await attempt(livekitRemove);
     });
 
-  const note = cmd.command('call-note').description('A note of each call in calls/notes: its start, end, length and turns. Off by default');
+  const note = cmd
+    .command('call-note')
+    .description(
+      'A note of each call in calls/notes: its start, end, length and turn count, from the turn records; the words of the call only when storeText is on. Off by default',
+    );
   note
     .command('on')
-    .description('Turn on: a note is written when each call ends, while the voice process runs')
+    .description('Turn on: a note is written when each call ends; the voice supervisor writes it, so the voice process must run')
     .action(async () => {
       process.exitCode = await switched(callNoteOn, EXIT_REFUSED);
     });
@@ -257,7 +285,7 @@ export function phoneCommand(options: PhoneCommandOptions): Command {
   cmd
     .command('remove')
     .description(
-      'End the call and the session, turn the missed call off on the Twilio number, delete the trunks, remove your own LiveKit and every file of the phone',
+      'End the call and the session, turn the missed call and the incoming calls off on the Twilio number, remove the service, delete the trunks, remove your own LiveKit and every file of the phone',
     )
     .action(async () => {
       process.exitCode = await attempt(() => removePhone({ io, driver }));
@@ -267,7 +295,7 @@ export function phoneCommand(options: PhoneCommandOptions): Command {
     .command('supervise', { hidden: true })
     .description('Run the voice supervisor in this process; start runs it detached')
     .action(async () => {
-      process.exitCode = await switched(() => superviseCommand(driver));
+      process.exitCode = await switched(() => superviseCommand(driver), SUPERVISOR_REFUSED_EXIT);
     });
 
   return cmd;
@@ -319,6 +347,8 @@ async function stopCommand(): Promise<number> {
   if (callActive()) console.log('A call is in progress. Waiting for it to end.');
   await stopVoice();
   console.log('The voice process is stopped.');
+  const note = serviceStopNote();
+  if (note !== null) console.log(note);
   return EXIT_DONE;
 }
 
@@ -347,6 +377,17 @@ async function serviceStatusCommand(): Promise<number> {
 
 /** The supervisor that start runs detached. It returns when SIGTERM ends it. */
 async function superviseCommand(driver: SessionDriver): Promise<number> {
+  // A supervisor that cannot run exits with SUPERVISOR_REFUSED_EXIT, which the phone unit does not start again.
+  if (isExternalLLMDisabled()) {
+    console.error(EXTERNAL_REFUSED);
+    return SUPERVISOR_REFUSED_EXIT;
+  }
+  try {
+    voiceVersionDir();
+  } catch (error) {
+    console.error(error instanceof Error ? error.message : 'The voice supervisor cannot run.');
+    return SUPERVISOR_REFUSED_EXIT;
+  }
   if (otherSupervisorRunning()) {
     console.error('Another voice supervisor already runs; stop it with omc phone stop first.');
     return EXIT_OTHER;
@@ -378,9 +419,8 @@ async function callCommand(driver: SessionDriver): Promise<number> {
   const result = await placeCall(driver, { source: callSource(process.env) });
   if (result.ok) {
     // The phone network decides after the dial; a refusal of it is logged by the voice process.
-    const voiceLog = join(phonePaths().runDir, 'voice.log');
     console.log(
-      `The call is requested. The phone network decides later; if the phone does not ring, look for its refusal in ${voiceLog}.`,
+      `The call is requested. The phone network decides later; if the phone does not ring, look for its refusal in ${voiceLogPlace()}.`,
     );
     return EXIT_DONE;
   }
@@ -424,16 +464,30 @@ async function promptCommand(flags: PromptFlags): Promise<number> {
   return EXIT_DONE;
 }
 
+/** One JSON line: {"ok": true, "code": null}, or {"ok": false, "code": ...} with the check that refuses. Exits 0 on any answer. */
+async function checkCommand(flags: { session?: string }): Promise<number> {
+  if (flags.session === undefined || flags.session.trim() === '') {
+    console.error('Give --session with the full id of the session.');
+    return EXIT_OTHER;
+  }
+  console.log(JSON.stringify(checkSession(flags.session)));
+  return EXIT_DONE;
+}
+
 /**
  * The Twilio Auth Token as setup and remove take it: the environment, then secrets.env, then a hidden question. It is used
  * for this run only and is never printed or stored. An empty answer gives an empty string.
  */
+async function twilioTokenRun(io: SetupIo): Promise<{ value: string; source: SecretSource }> {
+  return secretForRun(io, 'OMC_TWILIO_AUTH_TOKEN', 'OMC_TWILIO_AUTH_TOKEN', 'Twilio Auth Token');
+}
+
 async function twilioTokenOrAsk(io: SetupIo): Promise<string> {
-  return (await secretForRun(io, 'OMC_TWILIO_AUTH_TOKEN', 'OMC_TWILIO_AUTH_TOKEN', 'Twilio Auth Token')).value;
+  return (await twilioTokenRun(io)).value;
 }
 
 async function missedCallOn(address: string, io: SetupIo): Promise<number> {
-  const token = await twilioTokenOrAsk(io);
+  const { value: token } = await twilioTokenRun(io);
   if (token === '') {
     console.error(TOKEN_NEEDED);
     return EXIT_REFUSED;
@@ -444,6 +498,9 @@ async function missedCallOn(address: string, io: SetupIo): Promise<number> {
     return EXIT_REFUSED;
   }
   console.log('The missed call is on. A call from the owner number gets a busy reject and a callback after 10 seconds.');
+  if (outcome.hint !== '') console.log(outcome.hint);
+  console.log(RESTART_TOKEN);
+  if (!voiceRunning()) console.log(VOICE_NEEDED);
   return EXIT_DONE;
 }
 
@@ -517,7 +574,7 @@ async function incomingCallOff(io: SetupIo): Promise<number> {
  * anything changes. A restart starts a process, so a voice process that runs needs the switch for it.
  */
 function voiceChangeRefusal(): string | null {
-  if (callActive()) return 'A call is in progress. Run omc phone incoming-call after it ends.';
+  if (callActive()) return 'A call is in progress. Run the command again after it ends.';
   if (voiceRunning() && !phoneEnabled()) {
     return 'The voice process runs, and restarting it needs OMC_PHONE=1. Set OMC_PHONE=1, or run omc phone stop first.';
   }
@@ -679,10 +736,14 @@ async function sessionState(driver: SessionDriver): Promise<string> {
 function missedCallLines(): string[] {
   try {
     const state = missedCallStatus({ receiver: detachedReceiver() });
-    return [
+    const lines = [
       `Missed call: ${state.on ? 'on' : 'off'}`,
       `Missed-call receiver: ${state.receiverRunning ? 'running' : 'stopped'}`,
     ];
+    // The voice supervisor writes why the receiver does not run while the missed call is on.
+    const reason = state.on && !state.receiverRunning ? missedCallReason() : null;
+    if (reason !== null) lines.push(`Missed-call receiver reason: ${reason}`);
+    return lines;
   } catch {
     return ['Missed call: unknown'];
   }

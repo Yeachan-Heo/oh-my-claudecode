@@ -186,7 +186,8 @@ Prices are list prices from the providers' websites in USD, not checked against 
 - **Calls started by a session agent are limited to 10 an hour.** A shell under Claude Code, where `CLAUDECODE` or
   `CLAUDE_PID` is set, counts as an agent. The count survives a restart. Calls you start from your own shell are not
   counted against this limit.
-- **Who answers.** With the `agent` model, only the Claude Code session answers: every answer, tool call and file change happens in that session. With a direct model (`openai`, `claude-api`, `claude-p`), the model answers. Besides `end_call`, it has `session_status` and `prepare_command`; a command it prepares for a session waits for your consent by voice (see [Consent by voice](#consent-by-voice)).
+- **Who answers.** With the `agent` model, only the Claude Code session answers: every answer, tool call and file change happens in that session. With a direct model (`openai`, `claude-api`, `claude-p`), the model answers. Besides `end_call`, it has `prepare_command`; a command it prepares for a session waits for your consent by voice (see [Consent by voice](#consent-by-voice)).
+- **Sessions.** The phone reads the state of Claude Code sessions with `claude agents --json`. It does not read a session's screen: no tool of the model returns it.
 - **Language.** Polish is the checked language. English is not checked on a real call yet, so listen to the first call.
 - **Delay.** Silence is the time from the end of your speech to the first sound of the answer. The aim is a median of
   4.0 seconds or less. `omc phone status --latency` shows the median, the 90th percentile and the maximum from the saved
@@ -227,7 +228,8 @@ Other refusals exit with code 1 and print the reason:
 |---|---|
 | 0 | Done. For `omc phone prompt`, every state of the reply exits 0; the state is in its JSON line. |
 | 3 | Refused. The reason and the next step are printed. For `call` and `start` the session cannot answer. For `try`, `prompt`, `missed-call on`, `incoming-call on`, `livekit install`, `livekit start` and `call-note on`, any refusal, including the switch being off. For `incoming-call off`, a refusal when a call is in progress or when the voice process runs without the switch. |
-| 1 | Any other refusal or failure. For `setup`, `start`, `call`, `supervise` and `service install`, this includes the switch being off. |
+| 1 | Any other refusal or failure. For `setup`, `start`, `call` and `service install`, this includes the switch being off. |
+| 78 | The voice supervisor (`supervise`) cannot run: the phone is off, external models are disabled, or no version is installed. The phone service does not start it again. |
 
 ## Commands
 
@@ -268,8 +270,7 @@ no phone network is involved.
 
 - **Default:** seven fixed questions from the language pack. `--questions FILE` asks the questions of that text file instead,
   one per line.
-- **Sends:** your speech goes to the LiveKit room and to OpenAI for recognition, and the answers go to Fish Audio to be spoken.
-  These are the same services as in a call, with the same keys.
+- **Sends:** the text of the questions goes to Fish Audio, which speaks it in a synthetic voice. That voice goes to the LiveKit room and to OpenAI for recognition, and the answers go to Fish Audio to be spoken. These are the same services as in a call, with the same keys. With the model `claude-api` the trial also needs the Anthropic key.
 - **Needs:** `OMC_PHONE=1`, an installed phone with its keys and LiveKit address (see setup), external models enabled in OMC,
   a session folder that Claude Code trusts (see the first setup), and no call in progress. During a trial the session refuses
   `Edit`, `Write` and `NotebookEdit`, and it refuses at once any action that would need the owner's permission, since no owner
@@ -305,6 +306,7 @@ seconds later the phone calls you back. Any other caller, and a hidden number, g
 `omc phone incoming-call on` lets a call from your own number to your Twilio number reach a direct model, which answers you.
 Any other caller gets no model: the call ends.
 
+- **SIP address:** Incoming calls need the SIP address of your LiveKit Cloud project. Copy it from the SIP URI on the Project settings page, or run `lk project list --json`, take the ProjectId without its `p_` prefix and write `sip:<id>.sip.livekit.cloud`. Put it in calls.json as `phone.livekitSipUri`. It is not derived from `phone.livekitUrl`.
 - **Default:** off. The setting is `incomingCall` in the `phone` object of `calls.json`.
 - **Who can call:** only your own number (`phone.ownerNumber`). The LiveKit inbound trunk takes calls from that number only, and
   only from Twilio's signalling addresses. The voice process also checks the caller's number before a model starts. A caller
@@ -314,7 +316,7 @@ Any other caller gets no model: the call ends.
 - **Needs:** `OMC_PHONE=1`, a set up phone (account, number, your own number and the Twilio trunk `omc-phone` from setup), a LiveKit
   Cloud address, `https://<project>.livekit.cloud`, the Twilio Auth Token (`OMC_TWILIO_AUTH_TOKEN` in the environment, else in
   `secrets.env`, else typed hidden when asked; OMC does not store it), a number that no Twilio application answers, and the
-  missed call off. An address that is not LiveKit Cloud's is refused, so your own LiveKit (see [Your own LiveKit](#your-own-livekit)) cannot take incoming calls. A refusal changes nothing.
+  missed call off. An address that is not LiveKit Cloud's is refused, so your own LiveKit (see [Your own LiveKit](#your-own-livekit)) cannot take incoming calls. If turning the incoming calls on fails, the steps already done are undone. If the undo fails too, the saved trunk of the number stays in the phone folder and the command says so: run `omc phone incoming-call off` to finish.
 - **Sends:** to the Twilio REST API: it reads your number, adds the origination address of your LiveKit Cloud project to the
   trunk `omc-phone`, and moves your number onto that trunk. The number's previous trunk is saved in `run/incoming-call-number.json`.
   To LiveKit Cloud: it creates an inbound SIP trunk and a dispatch rule, both named `omc-phone-incoming`, which start the phone
@@ -325,10 +327,14 @@ Any other caller gets no model: the call ends.
   change before anything changes (exit 3); run it after the call ends. When the restart fails, the command exits 1 and names the
   next step: `omc phone stop`, then `omc phone start`.
 - **Undo:** `omc phone incoming-call off`. It removes the LiveKit rule, removes the origination address from the trunk, and puts
-  the number back on the trunk it had, or on none. It runs without `OMC_PHONE=1` only while the voice process is stopped.
+  the number back on the trunk it had, or on none. It runs without `OMC_PHONE=1` only while the voice process is stopped. It also works when the phone trunk or the number is no longer in Twilio. When the trunk the number had is gone, the number is not moved back to it, and the command says so.
+- **PIN:** `omc phone incoming-call on` needs `OMC_PHONE_INCOMING_PIN`, a PIN of 6 to 12 digits, set in the environment or in `secrets.env`. Without it the command refuses before it changes anything. The voice process takes the PIN from the environment, or from `secrets.env`, only while `incomingCall` is on. A service started by systemd does not see the variables of your shell, so there the PIN must be in `secrets.env`.
+- **Access code:** the voice process says the prompt before each try. The caller types the code on the keypad and ends each try with the hash key; there are three tries and 30 seconds in all. A call is answered only when the right code is typed. Without the variable, or with a value that is not 6 to 12 digits, no incoming call is answered. The code is never written to the log, to the notes of a call or to the model, and the digits typed are not kept.
+- **Caller's number:** the caller's number can be faked on the telephone network. The number alone does not prove who is calling: the voice process checks the number first, then the PIN, and answers only when both are right.
+- **Mark:** a call answered with the access code is marked in the bridge folder (`incoming-call`) until the call ends. If the voice process is killed before the call ends, the mark stays.
 - **Status:** `omc phone status` shows `Incoming calls: on` or `off`.
 - **Remove:** `omc phone remove` turns the incoming calls off when they are on, as `omc phone incoming-call off` does, before it
-  deletes the trunks. You do not need to run `omc phone incoming-call off` first.
+  deletes the trunks. You do not need to run `omc phone incoming-call off` first. It also turns the incoming calls off after an unfinished `incoming-call on`.
 
 ## Your own LiveKit
 
@@ -339,16 +345,17 @@ instead: its server, its SIP service and Redis, as three Docker containers named
 - **Default:** not installed.
 - **`install`:** needs Linux, Docker and the Docker Compose plugin. It writes the files to `livekit/` in the phone folder: the
   Compose file, the configuration of the server and of SIP, the Redis configuration (mode 0600) and the Redis data folder
-  (mode 0700). It makes a LiveKit API key and secret and keeps them in `secrets.env`; a second install keeps them. Then it
-  pulls the images. It checks ports 5060 (TCP and UDP), 6379 and 7880 first, and a busy port stops the install before any file
+  (mode 0700). It makes the own key pair and keeps it in `livekit/keys.json` (mode 0600), apart from the LiveKit Cloud keys in `secrets.env`; a second install keeps it. Then it
+  pulls the images. It checks ports 5060 (TCP and UDP), 6379, 7880 and 7881 first, and a busy port stops the install before any file
   is written. It starts nothing.
 - **Firewall:** `install` prints the firewall rules that let Twilio's SIP addresses reach port 5060. It applies none of them. Check
   the list against Twilio's own documentation before you apply it.
+- **Network:** the LiveKit API (port 7880) listens on 127.0.0.1 only. The RTC ports (7881, 50000-50100) and the SIP ports (5060, 10000-10500) listen on all addresses: keep them behind the firewall and allow SIP only from the Twilio addresses.
+- **Images:** livekit-server v1.14.1, livekit/sip v1.30.0 and redis 8.2.13, pinned by digest in `compose.yaml`.
 - **Sends:** nothing outside this computer, except that Docker pulls the images from its registry.
-- **`start`:** starts the three containers. It refuses when LiveKit is not installed or a port is busy.
-- **`stop`:** stops the containers and keeps the files, so `start` brings them back.
-- **`remove`:** removes the containers, their volumes and the `livekit/` folder. The keys in `secrets.env` stay until
-  `omc phone remove`.
+- **`start`:** starts the three containers. It refuses when LiveKit is not installed or a port is busy. Then it waits a few seconds, checks that the three containers run, and names any that does not.
+- **`stop`:** stops the containers and keeps the files, so `start` brings them back. Refused when LiveKit is not installed.
+- **`remove`:** removes the containers, their volumes and the `livekit/` folder. The LiveKit Cloud keys in `secrets.env` are not touched.
 - **Not checked:** the commands do not change `calls.json`, the Twilio trunk or the LiveKit address of the phone. A call through
   your own LiveKit has not been checked on a real line in this version.
 
@@ -359,7 +366,7 @@ With `omc phone call-note on` a note of each call is written in `calls/notes/` i
 - **Default:** off. The setting is `callNote` in the `phone` object of `calls.json`.
 - **When:** when a call ends, while `omc phone start` runs, and when that voice process stops. A call that is still in
   progress gets no note until it has ended.
-- **Content:** the start, the end in UTC, the length in seconds and the number of turns. The words of the call are in the
+- **Content:** the start and the end in UTC, the length in seconds and the number of turns. The start and the end are the earliest and the latest of the times in the turn records: the end of the owner's speech and the first sound of an answer. The length is the time between them. The words of the call are in the
   note only when `storeText` is on. The note says that decisions and open items are not recorded: the turn records hold
   neither, and no model is called to make the note.
 - **Sends:** nothing. The note is built from `calls/turns.jsonl` on this computer.
@@ -370,7 +377,7 @@ With `omc phone call-note on` a note of each call is written in `calls/notes/` i
 ## Prompts to a session
 
 `omc phone prompt --session <id> --body-file <file>` sends the text of the file as one prompt to the Claude Code session with
-that full id, and waits for the turn to end. The prompt is read from the file only: it never goes on the command line.
+that full id, and waits for the turn to end. The prompt is read from the file, and the coordinator passes it to `claude --bg --resume` as its last argument. While that command runs, the prompt is in the process list, where other users of the computer can see it, so do not put a secret in a prompt.
 
 - **Default wait:** 900000 milliseconds (15 minutes); `--wait-ms` sets another wait, at most 900000.
 - **`--turn <turn>`** takes the `turn` of an earlier reply that said `working`, and waits for that turn again. It sends nothing.
@@ -400,17 +407,18 @@ things lie outside it: the `phone` object of `calls.json`, and the transcript of
 | Bridge inbox | `run/bridge` in the phone folder | Short messages between the call and the session. The folder is cleared when the voice process starts. |
 | Trial | `session-try` and `run/try-bridge` in the phone folder | The session folder and the inbox of `omc phone try`. |
 | Call notes | `calls/notes` in the phone folder: a folder of mode 0700 with one file of mode 0600 per call | Written when `phone.callNote` is on. The words of a call are in them only with `storeText`. |
-| Your own LiveKit | `livekit` in the phone folder: the Compose file, the configuration files (mode 0600) and `redis-data` (mode 0700) | The keys of LiveKit are in `secrets.env`. |
+| Commands | `commands` in the phone folder: one folder of mode 0700 per command that is not finished, with files of mode 0600 | The text of a command until its outcome is said, whatever `storeText` says. Then only `sent-<digest>.json`, the time it was sent, kept for the ten-minute duplicate window, and only when the command was sent. |
+| Your own LiveKit | `livekit` in the phone folder: the Compose file, the configuration files (mode 0600) and `redis-data` (mode 0700) | The own LiveKit keys are in `livekit/keys.json`; the LiveKit Cloud keys are in `secrets.env`. |
 | Service unit | `~/.config/systemd/user/omc-phone.service` (Linux) | Written by `omc phone service install`, removed by `omc phone service uninstall` and by `omc phone remove`. It holds no keys. |
 | Transcript of the session | `projects/` in the Claude config directory, in the folder named after `session/` | The words of both sides of each call, whatever `storeText` says. |
 
 **Keys.** The keys lie in `secrets.env`, in a file that your own account can read. The session is refused reading that file:
 its permissions deny reading it, and the gate refuses a command that runs a program and names it. That guards against a mistake, not against
-someone who wants to get around it.
+someone who wants to get around it. The gate does not name `livekit/keys.json`, where the own LiveKit keys lie (mode 0600), so it does not refuse a command that reads that file.
 
 **Text of calls.** Setup asks whether to save the text of calls. By default the text is not saved: an empty answer, or a missing
 `storeText` key in the `phone` object of `calls.json`, means no. Answer yes, or set `"storeText": true` in that object, to save it;
-`"storeText": false` stops saving it. The timings are saved in every case. That setting covers only `calls/turns.jsonl`. The words of a call
+`"storeText": false` stops saving it. The timings are saved in every case. That setting covers only `calls/turns.jsonl`. A command the owner asks the session to run is kept as its text in `commands/` in the phone folder until its outcome is said, whatever `storeText` says; then only the time it was sent is kept, for the ten-minute duplicate window. The words of a call
 also stay in the transcript of the Claude Code session, under `projects/` in the Claude config directory, and `omc phone remove`
 does not delete them. The folder of that transcript is named after the session folder (`session/` in the phone folder), with
 every character other than a letter or a digit replaced by `-`; a name longer than 200 characters is cut and a hash is added.
@@ -429,8 +437,9 @@ Some actions need the owner's consent. When the session tries one of them during
 owner and waits for his answer.
 
 - **Which actions:** sending a message, a payment, a deletion, stopping production and publishing, as listed in
-  [What the session may do](#what-the-session-may-do-and-what-it-refuses). Sending a command to another Claude Code session
-  also asks for consent.
+  [What the session may do](#what-the-session-may-do-and-what-it-refuses). Sending a command to another Claude Code session asks for
+  consent only when a direct model prepares it with `prepare_command`. A session of the `agent` model sends its own prompts with
+  its own tools; the gate does not ask for consent for them, and the auto mode classifier decides.
 - **The answer:** a yes in the words that the language pack of the call counts as consent. In English these are "yes", "send",
   "confirm", "agreed" and "go", with only "good", "sure", "okay", "ok" and "please" besides. In Polish they are "tak",
   "wyślij", "wysyłaj", "potwierdzam", "dawaj" and "zgoda", with only "dobra", "jasne", "okej", "ok", "no", "to" and "proszę"
@@ -488,6 +497,11 @@ On Linux, `omc phone service install` runs the voice process as a systemd user s
   installed: run `omc phone stop` first. It refuses a unit file that omc did not write.
 - **Boot:** the service starts at login. To start it at boot as well, run `loginctl enable-linger <user>`. Install prints this
   line when lingering is off.
+- **Stop:** with the service installed, `omc phone stop` stops it until your next login (at boot when lingering is on). To turn it off for good, run `omc phone service uninstall`.
+- **Voice log:** with the service, the voice log is the journal: run `journalctl --user -u omc-phone.service`. Without it, the log is `run/voice.log` in the phone state folder, and a start of the voice process moves it aside to `voice.log.old` when it is over 1 MiB.
+- **After an update:** `omc phone start` refuses a service that starts another OMC or a program that is gone, and says to run `omc phone service install`. Run it, so that the service points at this version.
+- **Exit 78:** the unit does not start a supervisor again after exit code 78, which means the phone cannot run: it is off, external models are disabled, or no version is installed. Fix the cause, then run `omc phone service install`.
+- **Voice process left behind:** when a supervisor dies without ending its voice process, the next `omc phone start`, `omc phone stop` or restart of the service ends that process first: SIGTERM, then SIGKILL after about 91 minutes.
 - **Status:** `omc phone service status` prints the unit and its state: `running`, `stopped`, `not installed`,
   `not written by omc` or `unknown`. It adds `starts at login` when the unit is enabled, and a reason when the program of the
   unit no longer exists; then run `omc phone service install` again.

@@ -10,6 +10,11 @@ import { atomicWriteFileSync } from '../lib/atomic-write.js';
 import type { PhoneModel } from './config.js';
 import { phonePaths } from './paths.js';
 
+/** The PIN an incoming call asks the caller for. Only the voice process reads it, and only while incomingCall is on. */
+export const INCOMING_PIN_NAME = 'OMC_PHONE_INCOMING_PIN';
+/** The PIN is six to twelve digits. */
+export const INCOMING_PIN_RULE = /^[0-9]{6,12}$/;
+
 export const SECRET_NAMES = [
   'LIVEKIT_API_KEY',
   'LIVEKIT_API_SECRET',
@@ -18,6 +23,7 @@ export const SECRET_NAMES = [
   'FISH_API_KEY',
   'OMC_PHONE_SIP_PASSWORD',
   'OMC_TWILIO_AUTH_TOKEN',
+  INCOMING_PIN_NAME,
 ] as const;
 
 export type SecretName = (typeof SECRET_NAMES)[number];
@@ -87,6 +93,9 @@ export function writeSecrets(values: Record<string, string>): void {
     }
     if (value.length === 0 || value !== value.trim() || /[\r\n]/.test(value)) {
       throw new Error(`secret ${name} must be one non-empty line without surrounding spaces`);
+    }
+    if (name === INCOMING_PIN_NAME && !INCOMING_PIN_RULE.test(value)) {
+      throw new Error(`secret ${name} must be 6 to 12 digits`);
     }
     lines.push(`${name}=${value}`);
   }

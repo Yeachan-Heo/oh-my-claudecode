@@ -35,6 +35,7 @@ export const PHONE_PAYLOADS = Object.freeze([
   'scripts/phone/config.py',
   'scripts/phone/consent.py',
   'scripts/phone/dial.py',
+  'scripts/phone/incoming_rule.py',
   'scripts/phone/lang.py',
   'scripts/phone/lang/en.json',
   'scripts/phone/lang/pl.json',

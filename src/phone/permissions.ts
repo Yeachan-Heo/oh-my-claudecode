@@ -30,9 +30,12 @@ const DESCRIPTION_MAX_CHARS = 200;
 
 const SESSION_KEY_FILE = 'session-key';
 
-/** The coordinator key of the phone session. Created on first use and kept in a 0600 file, so every start reads the same key. */
-export function phoneSessionKey(): string {
-  const file = join(phonePaths().root, SESSION_KEY_FILE);
+/**
+ * The coordinator key of one purpose of the phone session: the call, or a trial. Created on first use and kept in a 0600 file
+ * of its own, so every start reads the same key. The call is the default.
+ */
+export function phoneSessionKey(purpose: 'call' | 'try' = 'call'): string {
+  const file = join(phonePaths().root, purpose === 'call' ? SESSION_KEY_FILE : `${SESSION_KEY_FILE}-${purpose}`);
   if (existsSync(file)) {
     const stored = readFileSync(file, 'utf8').trim();
     if (isCoordinatorKey(stored)) return stored;

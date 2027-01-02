@@ -5,7 +5,7 @@
  *
  * `enableMissedCall` refuses while incomingCall is on. Otherwise it checks the number, starts the receiver, checks the public
  * address with a good and a bad signature, copies the number's voice settings, and only then points the number at the
- * receiver. A number that a Twilio application answers is refused. `disableMissedCall` puts the copy back and stops the
+ * receiver. A number that a Twilio application answers, or that is on a SIP trunk, is refused. `disableMissedCall` puts the copy back and stops the
  * receiver. Twilio and the receiver process are injected, so the tests run without either.
  */
 import { spawn, type ChildProcess } from 'node:child_process';
@@ -13,12 +13,15 @@ import { closeSync, mkdirSync, openSync, readFileSync, rmSync } from 'node:fs';
 import { join } from 'node:path';
 import { setTimeout as sleep } from 'node:timers/promises';
 import { startIngress, type IngressRequest, type IngressResult } from '../ingress/http.js';
-import { atomicWriteJsonSync } from '../lib/atomic-write.js';
+import { atomicWriteFileSync, atomicWriteJsonSync } from '../lib/atomic-write.js';
+import { acquireFileLock, releaseFileLock } from '../lib/file-lock.js';
+import { NO_HOOK_BUDGET_MS, secretsEnvironment } from '../notifications/secrets-helper.js';
 import { getProcessStartIdentitySync, isProcessAlive } from '../platform/index.js';
 import { twilioSignature, verifyTwilioSignature } from '../voice/calls/twilio.js';
 import type { CallResult } from './call.js';
 import { publicAddressOf, readPhoneConfig, writePhoneConfig, type PhoneConfig } from './config.js';
 import { phonePaths } from './paths.js';
+import { readSecrets } from './secrets.js';
 
 /** The path Twilio posts a call to. The public address of the receiver is followed by it. */
 export const MISSED_CALL_PATH = '/voice/twilio';
@@ -40,18 +43,37 @@ const READY_WAIT_MS = 30_000;
 const READY_POLL_MS = 250;
 const STOP_WAIT_MS = 10_000;
 const STOP_POLL_MS = 250;
+/** How long a start or a stop waits for the receiver lock: a start takes up to READY_WAIT_MS, a stop up to STOP_WAIT_MS. */
+const RECEIVER_LOCK_WAIT_MS = 45_000;
+/** How often the voice supervisor checks that the receiver runs while the missed call is on. */
+export const MISSED_CALL_CHECK_MS = 10_000;
+const TWILIO_TOKEN_NAME = 'OMC_TWILIO_AUTH_TOKEN';
 
 const HINT_ALREADY_ON = 'The missed call is already on. Run omc phone missed-call off first.';
 const HINT_NOT_SET = 'The missed call needs the Twilio account, the number and the owner number. Run omc phone setup first.';
 const HINT_ADDRESS = 'The public address must be https://, or http:// on 127.0.0.1 or localhost, with no query or fragment.';
 const HINT_APP = 'A Twilio application answers this number, so the missed call cannot take it. Remove the application first.';
-const HINT_INCOMING = 'The incoming calls are on, and they cannot be on with the missed call. Set phone.incomingCall to false in calls.json, then run omc phone missed-call on again.';
+const HINT_INCOMING = 'The incoming calls are on, and they cannot be on with the missed call. Run omc phone incoming-call off first, then run omc phone missed-call on again.';
+const HINT_TRUNK =
+  'The Twilio number is on a SIP trunk, and Twilio does not send the calls of such a number to the voice URL. If incoming calls put it there, run omc phone incoming-call off; otherwise take the number off its trunk in Twilio.';
+const HINT_COPY_KEPT =
+  'The saved settings of the number are kept from an earlier change. Run omc phone missed-call off first: it puts them back.';
+const HINT_REPLACED =
+  'The number had a voice URL before. That URL stops receiving calls until omc phone missed-call off puts it back.';
+const HINT_RESUMED = 'The missed-call receiver was not running, so it is started again.';
+const HINT_OTHER_ADDRESS =
+  'The missed call is on with another public address. Run omc phone missed-call off first, then on with the new address.';
+const HINT_NO_ADDRESS = 'The missed call is on, but its public address is not set. Run omc phone missed-call off, then on with the address.';
+const NO_TOKEN_REASON =
+  'The Twilio Auth Token is not in the environment, the secrets helper or secrets.env, so the receiver cannot start. Store it in secrets.env; the supervisor starts the receiver at its next check.';
 
 /** The voice settings of the number as Twilio holds them. */
 export interface NumberSettings {
   sid: string;
   voiceUrl: string;
   voiceMethod: string;
+  /** The SIP trunk the number is on; empty when it is on none. Twilio does not send a trunk number's calls to its voice URL. */
+  trunkSid: string;
   /** True when a Twilio application answers the number. The missed call does not take such a number. */
   appManaged: boolean;
 }
@@ -84,6 +106,8 @@ export type MissedCallRefusal =
   | 'address'
   | 'number'
   | 'app_managed'
+  | 'trunk'
+  | 'copy'
   | 'incoming_call'
   | 'receiver'
   | 'probe'
@@ -116,10 +140,18 @@ interface Accepted {
 export async function enableMissedCall(publicBaseUrl: string, deps: MissedCallDeps): Promise<MissedCallOutcome> {
   const before = readPhoneConfig();
   if (before.incomingCall) return refuse('incoming_call', HINT_INCOMING);
-  if (before.missedCall) return refuse('already_on', HINT_ALREADY_ON);
+  if (before.missedCall) return resumeReceiver(publicBaseUrl, before, deps);
   if (before.accountId === '' || before.from === '' || before.ownerNumber === '') return refuse('not_set', HINT_NOT_SET);
   const address = publicAddressOf(publicBaseUrl);
   if (address === null) return refuse('address', HINT_ADDRESS);
+  // A saved copy is the only record of the settings the number had before. A new one never replaces it.
+  let saved: NumberCopy | null;
+  try {
+    saved = readNumberCopy();
+  } catch (error) {
+    return refuse('copy', copyUnreadable(error));
+  }
+  if (saved !== null) return refuse('copy', HINT_COPY_KEPT);
   let number: NumberSettings;
   try {
     number = await deps.twilio.find(before.from);
@@ -127,6 +159,7 @@ export async function enableMissedCall(publicBaseUrl: string, deps: MissedCallDe
     return refuse('number', `The Twilio number could not be read: ${reasonOf(error)}`);
   }
   if (number.appManaged) return refuse('app_managed', HINT_APP);
+  if (number.trunkSid) return refuse('trunk', HINT_TRUNK);
 
   // The receiver reads the address and the switch from calls.json when it starts, so both are written before it starts.
   writePhoneConfig({ publicBaseUrl: address, missedCall: true });
@@ -150,17 +183,48 @@ export async function enableMissedCall(publicBaseUrl: string, deps: MissedCallDe
   }
   try {
     writeNumberCopy({ sid: number.sid, voiceUrl: number.voiceUrl, voiceMethod: number.voiceMethod });
+  } catch (error) {
+    return fail('twilio', `The saved settings of the number could not be written, so the number was not changed: ${reasonOf(error)}`);
+  }
+  try {
     await deps.twilio.update(number.sid, { url: address + MISSED_CALL_PATH, method: 'POST' });
   } catch (error) {
-    removeNumberCopy();
-    return fail('twilio', `The Twilio number was not changed: ${reasonOf(error)}`);
+    if (error instanceof TwilioRejectedError) {
+      // Twilio answered with an error, so it applied nothing: the copy is of no use and goes.
+      removeNumberCopy();
+      return fail('twilio', `The Twilio number was not changed: ${reasonOf(error)}`);
+    }
+    // No answer may still have changed the number: the copy stays, and missed-call off puts the settings back.
+    return fail('twilio', `The Twilio number may have changed, so its saved settings are kept. Run omc phone missed-call off to put them back: ${reasonOf(error)}`);
   }
-  return { ok: true, hint: '' };
+  return { ok: true, hint: number.voiceUrl !== '' ? HINT_REPLACED : '' };
+}
+
+/**
+ * The missed call is on: a receiver that does not run is started again with the token it has, and the number keeps the
+ * settings it has. The public address must be the one the switch was turned on with.
+ */
+async function resumeReceiver(publicBaseUrl: string, before: PhoneConfig, deps: MissedCallDeps): Promise<MissedCallOutcome> {
+  if (deps.receiver.running()) return refuse('already_on', HINT_ALREADY_ON);
+  const address = publicAddressOf(publicBaseUrl);
+  if (address === null) return refuse('address', HINT_ADDRESS);
+  if (address !== before.publicBaseUrl) return refuse('address', HINT_OTHER_ADDRESS);
+  try {
+    await deps.receiver.start();
+  } catch (error) {
+    return refuse('receiver', `The missed-call receiver did not start: ${reasonOf(error)}`);
+  }
+  return { ok: true, hint: HINT_RESUMED };
 }
 
 /** Turns the missed call off: the number gets its saved settings back, then the receiver stops. */
 export async function disableMissedCall(deps: Pick<MissedCallDeps, 'twilio' | 'receiver'>): Promise<MissedCallOutcome> {
-  const copy = readNumberCopy();
+  let copy: NumberCopy | null;
+  try {
+    copy = readNumberCopy();
+  } catch (error) {
+    return refuse('restore', `${copyUnreadable(error)} The missed call stays on.`);
+  }
   if (copy !== null) {
     try {
       await deps.twilio.update(copy.sid, { url: copy.voiceUrl, method: copy.voiceMethod });
@@ -199,18 +263,38 @@ function textOf(value: unknown): string {
   return typeof value === 'string' ? value : '';
 }
 
-/** The voice settings the number had, and the sid they belong to. Null when no copy is kept. */
+/**
+ * The voice settings the number had, and the sid they belong to. Null when no copy is kept. Throws when the file is there but
+ * is not a copy: a change is then refused, so nothing is written over it.
+ */
 function readNumberCopy(): NumberCopy | null {
+  let text: string;
+  try {
+    text = readFileSync(numberFilePath(), 'utf8');
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === 'ENOENT') return null;
+    throw error;
+  }
   let value: unknown;
   try {
-    value = JSON.parse(readFileSync(numberFilePath(), 'utf8'));
+    value = JSON.parse(text);
   } catch {
-    return null;
+    throw new Error('the file is not valid JSON');
   }
-  if (!isRecord(value) || typeof value.sid !== 'string' || typeof value.voiceUrl !== 'string' || typeof value.voiceMethod !== 'string') {
-    return null;
+  if (
+    !isRecord(value) ||
+    typeof value.sid !== 'string' ||
+    value.sid === '' ||
+    typeof value.voiceUrl !== 'string' ||
+    typeof value.voiceMethod !== 'string'
+  ) {
+    throw new Error('the file holds no settings of the number');
   }
   return { sid: value.sid, voiceUrl: value.voiceUrl, voiceMethod: value.voiceMethod };
+}
+
+function copyUnreadable(error: unknown): string {
+  return `The saved settings of the number are unreadable (${reasonOf(error)}). Check the number in Twilio, then delete the file missed-call-number.json in the phone's run folder.`;
 }
 
 function writeNumberCopy(copy: NumberCopy): void {
@@ -257,6 +341,9 @@ export function probeAddress(
   };
 }
 
+/** A Twilio request that Twilio answered with an error status. Twilio applied nothing. */
+export class TwilioRejectedError extends Error {}
+
 /** The Twilio REST calls of the number, with the account's Basic authorization. The error names no token. */
 export function twilioNumbers(accountSid: string, authToken: string, fetchFn: typeof fetch = fetch): TwilioNumbers {
   const account = `${TWILIO_API}/2010-04-01/Accounts/${encodeURIComponent(accountSid)}`;
@@ -268,7 +355,7 @@ export function twilioNumbers(accountSid: string, authToken: string, fetchFn: ty
       body,
       signal: AbortSignal.timeout(REQUEST_TIMEOUT_MS),
     });
-    if (!response.ok) throw new Error(`twilio request failed with HTTP ${response.status}`);
+    if (!response.ok) throw new TwilioRejectedError(`twilio request failed with HTTP ${response.status}`);
     return response.json();
   };
   return {
@@ -281,6 +368,7 @@ export function twilioNumbers(accountSid: string, authToken: string, fetchFn: ty
         sid: found.sid,
         voiceUrl: textOf(found.voice_url),
         voiceMethod: textOf(found.voice_method) || 'POST',
+        trunkSid: textOf(found.trunk_sid),
         appManaged: textOf(found.voice_application_sid) !== '',
       };
     },
@@ -525,76 +613,176 @@ async function awaitListening(child: ChildProcess): Promise<boolean> {
 
 /**
  * The receiver as a detached `omc voice serve` process of its own, with OMC_PHONE=1 and its output in run/missed-call.log.
- * A start waits until the log names the port; a stop sends SIGTERM and waits until the process is gone.
+ * The token, when given, goes in the receiver's environment. A start waits until the log names the port; a stop sends SIGTERM
+ * and waits until the process is gone. Starts and stops run one at a time under the receiver lock.
  */
-export function detachedReceiver(): MissedCallReceiverProcess {
+export function detachedReceiver(authToken = ''): MissedCallReceiverProcess {
   return {
     running: () => runningRecord() !== null,
-    async start() {
-      if (runningRecord() !== null) return;
-      const program = process.argv[1];
-      if (program === undefined || program === '') {
-        throw new Error('the receiver cannot start: the program path is missing from the process arguments.');
-      }
-      mkdirSync(phonePaths().runDir, { recursive: true, mode: 0o700 });
-      const log = openSync(logFilePath(), 'w', 0o600);
-      const env: NodeJS.ProcessEnv = { ...process.env, OMC_PHONE: '1' };
-      // The switch of the voice_call tools must not pick the receiver: this process serves the phone's missed call only.
-      delete env.OMC_VOICE_CALL;
-      let child: ChildProcess;
-      try {
-        child = spawn(process.execPath, [program, 'voice', 'serve'], {
-          detached: true,
-          stdio: ['ignore', log, log],
-          env,
-          windowsHide: true,
-        });
-      } finally {
-        closeSync(log);
-      }
-      // A failed child is reported through the wait below; the error event must not crash the command.
-      child.on('error', () => {});
-      const pid = child.pid;
-      if (pid === undefined) throw new Error(`The missed-call receiver did not start; its log is ${logFilePath()}.`);
-      // Recorded at once, so a stop finds the receiver even while the start waits.
-      recordPid(pid);
-      if (!(await awaitListening(child))) {
-        try {
-          process.kill(pid, 'SIGTERM');
-        } catch {
-          // The receiver already exited.
-        }
-        rmSync(pidFilePath(), { force: true });
-        throw new Error(`The missed-call receiver did not start; its log is ${logFilePath()}.`);
-      }
-      child.unref();
-    },
-    async stop() {
-      const record = runningRecord();
-      if (record === null) {
-        rmSync(pidFilePath(), { force: true });
-        return;
-      }
-      try {
-        process.kill(record.pid, 'SIGTERM');
-      } catch (error) {
-        if ((error as NodeJS.ErrnoException).code !== 'ESRCH') throw error;
-      }
-      const deadline = Date.now() + STOP_WAIT_MS;
-      while (runningRecord() !== null) {
-        if (Date.now() >= deadline) throw new Error('The missed-call receiver did not stop.');
-        await sleep(STOP_POLL_MS);
-      }
-      rmSync(pidFilePath(), { force: true });
-    },
+    start: () => underReceiverLock(() => startReceiver(authToken)),
+    stop: () => underReceiverLock(stopReceiver),
   };
 }
 
-/** The production dependencies: the account's Twilio REST calls, the detached receiver and the signed probe. */
+/** Runs one start or stop under the receiver lock, so the second of two sees the receiver the first one made. */
+async function underReceiverLock(change: () => Promise<void>): Promise<void> {
+  mkdirSync(phonePaths().runDir, { recursive: true, mode: 0o700 });
+  const handle = await acquireFileLock(join(phonePaths().runDir, 'missed-call-receiver.lock'), {
+    timeoutMs: RECEIVER_LOCK_WAIT_MS,
+  });
+  if (handle === null) throw new Error('The missed-call receiver is being changed by another command.');
+  try {
+    await change();
+  } finally {
+    releaseFileLock(handle);
+  }
+}
+
+async function startReceiver(authToken: string): Promise<void> {
+  if (runningRecord() !== null) return;
+  const program = process.argv[1];
+  if (program === undefined || program === '') {
+    throw new Error('the receiver cannot start: the program path is missing from the process arguments.');
+  }
+  mkdirSync(phonePaths().runDir, { recursive: true, mode: 0o700 });
+  const log = openSync(logFilePath(), 'w', 0o600);
+  const env: NodeJS.ProcessEnv = { ...process.env, OMC_PHONE: '1' };
+  // The switch of the voice_call tools must not pick the receiver: this process serves the phone's missed call only.
+  delete env.OMC_VOICE_CALL;
+  // The token travels in the environment only: the receiver reads it from there, and it is never in the arguments.
+  if (authToken !== '') env[TWILIO_TOKEN_NAME] = authToken;
+  let child: ChildProcess;
+  try {
+    child = spawn(process.execPath, [program, 'voice', 'serve'], {
+      detached: true,
+      stdio: ['ignore', log, log],
+      env,
+      windowsHide: true,
+    });
+  } finally {
+    closeSync(log);
+  }
+  // A failed child is reported through the wait below; the error event must not crash the command.
+  child.on('error', () => {});
+  const pid = child.pid;
+  if (pid === undefined) throw new Error(`The missed-call receiver did not start; its log is ${logFilePath()}.`);
+  // Recorded at once, so a stop finds the receiver even while the start waits.
+  recordPid(pid);
+  if (!(await awaitListening(child))) {
+    try {
+      process.kill(pid, 'SIGTERM');
+    } catch {
+      // The receiver already exited.
+    }
+    rmSync(pidFilePath(), { force: true });
+    throw new Error(`The missed-call receiver did not start; its log is ${logFilePath()}.`);
+  }
+  child.unref();
+}
+
+async function stopReceiver(): Promise<void> {
+  const record = runningRecord();
+  if (record === null) {
+    rmSync(pidFilePath(), { force: true });
+    return;
+  }
+  try {
+    process.kill(record.pid, 'SIGTERM');
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code !== 'ESRCH') throw error;
+  }
+  const deadline = Date.now() + STOP_WAIT_MS;
+  while (runningRecord() !== null) {
+    if (Date.now() >= deadline) throw new Error('The missed-call receiver did not stop.');
+    await sleep(STOP_POLL_MS);
+  }
+  rmSync(pidFilePath(), { force: true });
+}
+
+/** The production dependencies: the account's Twilio REST calls, the detached receiver with the token, and the signed probe. */
 export function missedCallDeps(config: PhoneConfig, authToken: string): MissedCallDeps {
   return {
     twilio: twilioNumbers(config.accountId, authToken),
-    receiver: detachedReceiver(),
+    receiver: detachedReceiver(authToken),
     probe: probeAddress(authToken),
   };
+}
+
+/**
+ * The Twilio Auth Token the receiver starts with, from the sources voice serve reads: the environment, the secrets helper,
+ * then secrets.env. Empty when none of them has it. The value is never printed.
+ */
+export function missedCallAuthToken(): string {
+  const fromEnvironment = (secretsEnvironment(NO_HOOK_BUDGET_MS)[TWILIO_TOKEN_NAME] ?? '').trim();
+  if (fromEnvironment !== '') return fromEnvironment;
+  return (readSecrets()[TWILIO_TOKEN_NAME] ?? '').trim();
+}
+
+function reasonFilePath(): string {
+  return join(phonePaths().runDir, 'missed-call-reason');
+}
+
+/** Why the receiver does not run while the missed call is on, as the last check found it; null when it runs or is off. */
+export function missedCallReason(): string | null {
+  try {
+    const text = readFileSync(reasonFilePath(), 'utf8').trim();
+    return text === '' ? null : text;
+  } catch {
+    return null;
+  }
+}
+
+/** Writes the reason, or removes it when null. A reason that cannot be written is logged, never thrown. */
+function writeReason(reason: string | null): void {
+  try {
+    if (reason === null) {
+      rmSync(reasonFilePath(), { force: true });
+      return;
+    }
+    mkdirSync(phonePaths().runDir, { recursive: true, mode: 0o700 });
+    atomicWriteFileSync(reasonFilePath(), `${reason}\n`);
+  } catch (error) {
+    console.error(`[omc-phone] the missed-call reason cannot be written: ${reasonOf(error)}`);
+  }
+}
+
+/** What one check of the receiver reads and starts: the settings, the token, and the receiver the token starts. */
+export interface MissedCallKeeperDeps {
+  readConfig: () => PhoneConfig;
+  /** The Twilio Auth Token the receiver starts with; empty when no source has it. */
+  authToken: () => string;
+  receiver: (authToken: string) => MissedCallReceiverProcess;
+}
+
+/**
+ * One check of the receiver, run by the voice supervisor. While the missed call is on, a receiver that does not run is started
+ * with the token; a receiver that runs is left alone, so a check never starts a second one. Why it does not run is written for
+ * status. Never throws.
+ */
+export async function keepMissedCallReceiver(deps: MissedCallKeeperDeps): Promise<void> {
+  try {
+    const config = deps.readConfig();
+    if (!config.missedCall) return writeReason(null);
+    if (config.publicBaseUrl === undefined) return writeReason(HINT_NO_ADDRESS);
+    const authToken = deps.authToken();
+    const receiver = deps.receiver(authToken);
+    if (receiver.running()) return writeReason(null);
+    if (authToken === '') return writeReason(NO_TOKEN_REASON);
+    await receiver.start();
+    writeReason(null);
+  } catch (error) {
+    writeReason(`The missed-call receiver did not start: ${reasonOf(error)}`);
+  }
+}
+
+/** Runs keepMissedCallReceiver every MISSED_CALL_CHECK_MS until `done` aborts. */
+export async function runMissedCallKeeper(
+  deps: MissedCallKeeperDeps,
+  done: AbortSignal,
+  intervalMs: number = MISSED_CALL_CHECK_MS,
+): Promise<void> {
+  while (!done.aborted) {
+    await keepMissedCallReceiver(deps);
+    await sleep(intervalMs, undefined, { signal: done }).catch(() => undefined);
+  }
 }

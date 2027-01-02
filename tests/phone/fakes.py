@@ -11,7 +11,6 @@ from unittest import mock
 
 import config
 import lang
-from state import SessionStateUnknown
 
 OWNER = "+48500100200"
 STRANGER = "+48600300400"
@@ -112,7 +111,7 @@ class FakeAgentSession:
 
 
 class FakeState:
-    """Stands in for state.State: sessions by address, their speech names, which ones work now, which state is unknown."""
+    """Stands in for state.State: sessions by address, their speech names, the refusal of each session that has one."""
 
     def __init__(
         self,
@@ -137,10 +136,12 @@ class FakeState:
     def speech_names(self) -> list[str]:
         return list(self.names.values())
 
-    def working(self, address: str) -> bool:
+    def refusal(self, address: str) -> str | None:
         if address in self.unknown:
-            raise SessionStateUnknown("state not known")
-        return address in self.busy
+            return "unknown"
+        if address in self.busy:
+            return "busy"
+        return None
 
     def text(self) -> str:
         return "SNAPSHOT"

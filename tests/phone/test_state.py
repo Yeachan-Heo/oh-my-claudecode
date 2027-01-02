@@ -10,6 +10,7 @@ Sessions, pull requests and journal entries are invented.
 from __future__ import annotations
 
 import asyncio
+import atexit
 import json
 import os
 import re
@@ -30,6 +31,10 @@ import state as state_mod  # noqa: E402
 from state import ScreenUnmasked, State, ToolMissing, screen  # noqa: E402
 
 REAL_RUN = state_mod._run  # the real runner: node is run for real, so the masking is checked as it is
+# The directory of the one background session the fake host lists by default; its repository is the fake `gh` one.
+PR_DIR = os.path.realpath(tempfile.mkdtemp(prefix="telefon-pr-"))
+atexit.register(shutil.rmtree, PR_DIR, ignore_errors=True)
+PR_REPO = "Yeachan-Heo/oh-my-claudecode"
 
 
 class FakeLang:
@@ -56,8 +61,8 @@ def _row(
 ) -> dict:
     """A row of `claude agents --json`. since_s=None leaves statusMs out."""
     row = {
-        "id": address,
-        "sessionId": f"{address}-full",
+        "id": f"{address}-short",
+        "sessionId": address,
         "name": name,
         "cwd": cwd,
         "state": state,
@@ -80,15 +85,22 @@ class FakeCommands:
         screen_text: str = "",
         pr: dict | None = None,
         missing: tuple[str, ...] = (),
+        repo: str | None = PR_REPO,
     ) -> None:
-        self.rows = [] if rows is None else rows
+        # By default the host lists one background session that works in PR_DIR, so its repository is read.
+        if rows is None:
+            rows = [_row("pr1", name="praca", cwd=PR_DIR, state="done")]
+        self.rows = rows
         self.screen_text = screen_text
         self.pr = pr
+        self.repo = repo
         self.missing = set(missing)
         self.calls: list[tuple[str, ...]] = []
+        self.cwds: list[str | None] = []  # the directory each command ran in, in the order of calls
 
-    async def __call__(self, *argv: str, stdin: str | None = None) -> str:
+    async def __call__(self, *argv: str, stdin: str | None = None, cwd: str | None = None) -> str:
         self.calls.append(argv)
+        self.cwds.append(cwd)
         if argv[0] in self.missing:
             raise ToolMissing(argv[0])
         if argv[0] == "node":
@@ -97,6 +109,10 @@ class FakeCommands:
             return json.dumps(self.rows)
         if argv[:2] == ("claude", "logs"):
             return self.screen_text
+        if argv[:3] == ("gh", "repo", "view"):
+            if self.repo is None:
+                raise RuntimeError("not a GitHub repository")
+            return self.repo + "\n"
         if argv[:3] == ("gh", "api", "graphql"):
             if self.pr is None:
                 raise RuntimeError("gh failed")
@@ -140,8 +156,10 @@ async def _read_sessions(st: State, commands: FakeCommands) -> None:
 
 
 async def _read_pr(st: State, commands: FakeCommands) -> None:
+    # The pull requests come from the repositories of the listed sessions, so the sessions are read first.
     with mock.patch.object(state_mod, "_run", commands):
-        await st._refresh(st._pr, state_mod._read_pr)
+        await st._refresh(st._sessions, partial(state_mod._read_sessions, st._lang))
+        await st._refresh(st._pr, st._fetch_prs)
 
 
 class SesjeTest(unittest.IsolatedAsyncioTestCase):
@@ -446,6 +464,7 @@ class MigawkaTest(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(st._sessions.data, [])
 
 
+@unittest.skipUnless(shutil.which("node"), "the journal is masked by node")
 class DziennikTest(unittest.IsolatedAsyncioTestCase):
     def setUp(self) -> None:
         tmp = tempfile.TemporaryDirectory()
@@ -456,35 +475,35 @@ class DziennikTest(unittest.IsolatedAsyncioTestCase):
         with open(self.plik, "w", encoding="utf-8") as f:
             f.write(tekst)
 
-    def test_krotszy_dziennik_bez_pustych_linii(self):
+    async def test_krotszy_dziennik_bez_pustych_linii(self):
         # Non-empty entries are l1, l3, ..., l19 (ten of them), well under 40: all are kept.
         self._zapisz("\n".join(f"l{i}" if i % 2 else "" for i in range(1, 21)))
-        entries = state_mod._read_journal(self.plik)["entries"]
+        entries = (await state_mod._read_journal_file(self.plik))["entries"]
         self.assertEqual(entries, [f"l{i}" for i in range(1, 20, 2)])
 
-    def test_najnowsze_szesc_do_500_znakow_starsze_do_200(self):
+    async def test_najnowsze_szesc_do_500_znakow_starsze_do_200(self):
         self._zapisz("\n".join(f"- 10:{i:02d} " + "x" * 700 for i in range(10)))
-        entries = state_mod._read_journal(self.plik)["entries"]
+        entries = (await state_mod._read_journal_file(self.plik))["entries"]
         self.assertEqual([len(e) for e in entries], [200] * 4 + [500] * 6)
         self.assertTrue(entries[0].startswith("- 10:00 "))
         self.assertTrue(entries[-1].startswith("- 10:09 "))
 
-    def test_40_wpisow_z_dwiema_dlugosciami(self):
+    async def test_40_wpisow_z_dwiema_dlugosciami(self):
         self._zapisz("\n".join(f"- 10:{i:02d} " + "x" * 700 for i in range(50)))
-        entries = state_mod._read_journal(self.plik)["entries"]
+        entries = (await state_mod._read_journal_file(self.plik))["entries"]
         self.assertEqual(len(entries), 40)
         self.assertEqual([len(e) for e in entries], [200] * 34 + [500] * 6)
         self.assertTrue(entries[0].startswith("- 10:10 "))
         self.assertTrue(entries[-1].startswith("- 10:49 "))
 
-    def test_kazdy_wpis_ucinany_do_500_znakow(self):
+    async def test_kazdy_wpis_ucinany_do_500_znakow(self):
         self._zapisz("x" * 600 + "\n")
-        self.assertEqual(len(state_mod._read_journal(self.plik)["entries"][0]), 500)
+        self.assertEqual(len((await state_mod._read_journal_file(self.plik))["entries"][0]), 500)
 
-    def test_czyta_ogon_duzego_pliku(self):
+    async def test_czyta_ogon_duzego_pliku(self):
         self._zapisz("\n".join(f"linia {i:06d}" for i in range(20000)))
         self.assertGreater(os.path.getsize(self.plik), state_mod.JOURNAL_TAIL_BYTES)
-        entries = state_mod._read_journal(self.plik)["entries"]
+        entries = (await state_mod._read_journal_file(self.plik))["entries"]
         self.assertEqual(entries[-1], "linia 019999")
         self.assertEqual(entries[0], "linia 019960")
         self.assertEqual(len(entries), 40)
@@ -530,8 +549,8 @@ class PrTest(unittest.IsolatedAsyncioTestCase):
         )
         st = State(FakeLang())
         await _read_pr(st, FakeCommands(pr=answer))
-        self.assertEqual(st._pr.data["open"], 2)
-        self.assertEqual(st._pr.data["merged_today"], 1)
+        self.assertEqual(st._pr.data[0]["open"], 2)
+        self.assertEqual(st._pr.data[0]["merged_today"], 1)
         text = st.text()
         self.assertIn("<state_pr_author author=moj count=1>", text)
         self.assertIn("title=zmiana 1", text)
@@ -545,8 +564,7 @@ class PrTest(unittest.IsolatedAsyncioTestCase):
     async def test_pr_zapytanie_bez_powloki_ze_stalymi_argumentami(self):
         commands = FakeCommands(pr=_gh_answer("x", [], "2000-01-01T00:00:00Z"))
         await _read_pr(State(FakeLang()), commands)
-        argv = commands.calls[0]
-        self.assertEqual(argv[:3], ("gh", "api", "graphql"))
+        argv = next(call for call in commands.calls if call[:3] == ("gh", "api", "graphql"))
         self.assertIn("owner=Yeachan-Heo", argv)
         self.assertIn("name=oh-my-claudecode", argv)
         self.assertIn("viewer { login }", argv[4][len("query=") :])
@@ -797,7 +815,7 @@ class KeysTest(unittest.IsolatedAsyncioTestCase):
         )
         with mock.patch.object(state_mod, "_run", FakeCommands(rows, pr=pr)):
             await st._refresh(st._sessions, partial(state_mod._read_sessions, lang))
-            await st._refresh(st._pr, state_mod._read_pr)
+            await st._refresh(st._pr, st._fetch_prs)
         await st._refresh(st._journal_reading, partial(state_mod._read_journal_file, dziennik))
         st.text()
 
@@ -862,7 +880,13 @@ STATE_FIELDS = {
     "state_none": (),
     "state_with_since": ("state", "minutes"),
     "state_message": ("message",),
-    "state_pr_head": ("read", "open", "merged"),
+    "state_pr_head": ("repo", "read", "open", "merged"),
+    "state_sendable": (),
+    "state_not_sendable": ("reason",),
+    "state_reason_busy": (),
+    "state_reason_waiting": (),
+    "state_reason_not_background": (),
+    "state_reason_unknown": (),
     "state_pr_author": ("author", "count"),
     "state_pr_line": ("number", "title", "summary"),
     "state_pr_summary": ("draft", "conflict", "tests"),
@@ -905,43 +929,171 @@ class StateTextTest(unittest.TestCase):
                     self.assertIsNone(re.search(r"\b(min|sek|godz|np|tzn|itd|itp|sec|hrs|etc)\b", plain))
 
 
-class WorkingTest(unittest.IsolatedAsyncioTestCase):
-    async def test_working_only_for_a_session_that_works_now(self):
-        st = State(FakeLang())
-        await _read_sessions(st, FakeCommands([_row("t1", name="praca", state="working"), _row("t2", name="druga", state="idle")]))
-        self.assertTrue(st.working("t1"))
-        self.assertFalse(st.working("t2"))
+def _interactive(address: str, status: str, name: str | None = None, waiting: str | None = None) -> dict:
+    """A row of an interactive session: the host gives its sessionId and a status, and no id and no state."""
+    row = {"sessionId": address, "name": name, "cwd": "/root/inne", "status": status}
+    if waiting is not None:
+        row["waitingFor"] = waiting
+    return row
 
-    async def test_unknown_state_raises_instead_of_guessing(self):
-        st = State(FakeLang())
-        await _read_sessions(st, FakeCommands([_row("t1", name="praca", state="running")]))
-        with self.assertRaises(state_mod.SessionStateUnknown):
-            st.working("t1")
 
-    async def test_missing_state_raises_instead_of_guessing(self):
-        st = State(FakeLang())
-        await _read_sessions(st, FakeCommands([_row("t1", name="praca", state=None)]))
-        with self.assertRaises(state_mod.SessionStateUnknown):
-            st.working("t1")
+class RefusalTest(unittest.IsolatedAsyncioTestCase):
+    """Only a background session that is done takes a command; every other state gives its reason as a code."""
 
-    async def test_failed_read_raises(self):
+    async def test_done_background_session_takes_a_command(self):
+        st = State(FakeLang())
+        await _read_sessions(st, FakeCommands([_row("t1", name="praca", state="done")]))
+        self.assertIsNone(st.refusal("t1"))
+        self.assertIn("<state_sendable>", st.text())
+
+    async def test_working_and_blocked_give_their_reason(self):
+        st = State(FakeLang())
+        await _read_sessions(
+            st,
+            FakeCommands(
+                [
+                    _row("t1", name="praca", state="working"),
+                    _row("t2", name="druga", state="blocked", message="permission prompt"),
+                ]
+            ),
+        )
+        self.assertEqual(st.refusal("t1"), "busy")
+        self.assertEqual(st.refusal("t2"), "waiting")
+        self.assertIn("<state_not_sendable reason=<state_reason_waiting>>", st.text())
+
+    async def test_interactive_session_is_listed_and_cannot_take_a_command(self):
+        st = State(FakeLang())
+        await _read_sessions(st, FakeCommands([_interactive("ses-1111", "idle", name="terminal")]))
+        self.assertEqual(st.refusal("ses-1111"), "not_background")
+        self.assertIn("address=ses-1111", st.text())
+        self.assertIn("<state_not_sendable reason=<state_reason_not_background>>", st.text())
+
+    async def test_interactive_busy_and_waiting_give_their_reason(self):
+        st = State(FakeLang())
+        await _read_sessions(
+            st,
+            FakeCommands(
+                [
+                    _interactive("ses-2222", "busy", name="a"),
+                    _interactive("ses-3333", "waiting", name="b", waiting="permission prompt"),
+                ]
+            ),
+        )
+        self.assertEqual(st.refusal("ses-2222"), "busy")
+        self.assertEqual(st.refusal("ses-3333"), "waiting")
+
+    async def test_address_is_the_full_session_id_of_the_host_row(self):
+        # A row of `claude agents --json` as src/coordinator/__tests__ writes it: the short id is not the address.
+        full = "7c5dcf5d-1111-4222-8333-444455556666"
+        st = State(FakeLang())
+        await _read_sessions(
+            st, FakeCommands([{"id": "7c5dcf5d", "sessionId": full, "name": "alpha", "state": "done", "cwd": "/root/inne"}])
+        )
+        self.assertEqual([s["address"] for s in st._sessions.data], [full])
+        self.assertIsNone(st.refusal(full))
+        self.assertEqual(st.refusal("7c5dcf5d"), "not_listed")
+
+    async def test_row_without_session_id_is_not_listed(self):
+        st = State(FakeLang())
+        await _read_sessions(st, FakeCommands([{"id": "7c5dcf5d", "name": "alpha", "state": "done"}]))
+        self.assertEqual(st._sessions.data, [])
+
+    async def test_unread_sessions_give_unread(self):
         st = State(FakeLang())
         await _read_sessions(st, FakeCommands(missing=("claude",)))
-        with self.assertRaises(state_mod.SessionStateUnknown):
-            st.working("t1")
+        self.assertEqual(st.refusal("t1"), "unread")
 
-    async def test_failed_read_keeps_old_data_but_still_raises(self):
+    async def test_failed_read_keeps_old_data_but_still_refuses(self):
         st = State(FakeLang())
-        await _read_sessions(st, FakeCommands([_row("t1", name="praca", state="working")]))
+        await _read_sessions(st, FakeCommands([_row("t1", name="praca", state="done")]))
         await _read_sessions(st, FakeCommands({"other": []}))
-        with self.assertRaises(state_mod.SessionStateUnknown):
-            st.working("t1")
+        self.assertEqual(st.refusal("t1"), "unread")
 
-    async def test_session_not_in_the_last_read_raises(self):
+    async def test_unknown_state_gives_unknown(self):
         st = State(FakeLang())
-        await _read_sessions(st, FakeCommands([_row("t2", name="druga", state="idle")]))
-        with self.assertRaises(state_mod.SessionStateUnknown):
-            st.working("t1")
+        await _read_sessions(st, FakeCommands([_row("t1", name="praca", state="running")]))
+        self.assertEqual(st.refusal("t1"), "unknown")
+
+
+class RepoTest(unittest.IsolatedAsyncioTestCase):
+    """The repositories are those of the listed sessions' directories, named in the snapshot."""
+
+    def _dirs(self, count: int) -> list[str]:
+        dirs = [os.path.realpath(tempfile.mkdtemp()) for _ in range(count)]
+        for d in dirs:
+            self.addCleanup(shutil.rmtree, d, ignore_errors=True)
+        return dirs
+
+    async def test_the_first_three_session_directories_are_asked_for_their_repository(self):
+        dirs = self._dirs(4)
+        rows = [_row(f"s{i}", name=f"n{i}", cwd=d, state="done") for i, d in enumerate(dirs)]
+        commands = FakeCommands(rows, pr=_gh_answer("moj", [], "2000-01-01T00:00:00Z"))
+        st = State(FakeLang())
+        await _read_pr(st, commands)
+        asked = [cwd for argv, cwd in zip(commands.calls, commands.cwds) if argv[:3] == ("gh", "repo", "view")]
+        self.assertEqual(asked, dirs[:3])
+
+    async def test_repository_is_named_and_not_the_one_of_omc(self):
+        commands = FakeCommands(pr=_gh_answer("moj", [], "2000-01-01T00:00:00Z"), repo="moj/projekt")
+        st = State(FakeLang())
+        await _read_pr(st, commands)
+        text = st.text()
+        self.assertIn("repo=moj/projekt", text)
+        self.assertNotIn("Yeachan-Heo", text)
+        self.assertTrue(any(c[:3] == ("gh", "api", "graphql") for c in commands.calls))
+
+    async def test_no_session_in_a_repository_means_no_section(self):
+        commands = FakeCommands(
+            [_row("s1", name="n", cwd="/nie/ma/takiego/katalogu", state="done")],
+            pr=_gh_answer("moj", [], "2000-01-01T00:00:00Z"),
+        )
+        st = State(FakeLang())
+        await _read_pr(st, commands)
+        self.assertEqual(st._pr.data, [])
+        self.assertNotIn("state_pr_head", st.text())
+        self.assertFalse(any(c[:3] == ("gh", "api", "graphql") for c in commands.calls))
+
+    async def test_directory_that_is_not_a_github_repository_is_skipped(self):
+        st = State(FakeLang())
+        await _read_pr(st, FakeCommands(pr=_gh_answer("moj", [], "2000-01-01T00:00:00Z"), repo=None))
+        self.assertEqual(st._pr.data, [])
+        self.assertNotIn("state_pr_head", st.text())
+
+
+@unittest.skipUnless(shutil.which("node"), "node runs redact.cjs")
+class WaitingAndJournalMaskTest(unittest.IsolatedAsyncioTestCase):
+    """The waiting text of a session and the journal go to the model, so they are masked before they are kept."""
+
+    async def test_waiting_text_is_masked(self):
+        st = State(FakeLang())
+        await _read_sessions(st, FakeCommands([_row("t1", name="praca", state="blocked", message="api_key=sekret-0007")]))
+        self.assertNotIn("sekret-0007", st.text())
+
+    async def test_journal_entry_is_masked(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        path = os.path.join(os.path.realpath(tmp.name), "dziennik.md")
+        with open(path, "w", encoding="utf-8") as f:
+            f.write("zwykla linia\napi_key=sekret-0008 w dzienniku\n")
+        st = State(FakeLang(), journal=path)
+        await st._refresh(st._journal_reading, partial(state_mod._read_journal_file, path))
+        text = st.text()
+        self.assertNotIn("sekret-0008", text)
+        self.assertIn("w dzienniku", text)
+
+    async def test_without_node_the_waiting_text_is_left_out_and_the_sessions_stay(self):
+        real_which = shutil.which
+
+        def which_without_node(name: str, *args: object, **kwargs: object) -> str | None:
+            return None if name == "node" else real_which(name, *args, **kwargs)
+
+        st = State(FakeLang())
+        with mock.patch.object(state_mod.shutil, "which", side_effect=which_without_node):
+            await _read_sessions(st, FakeCommands([_row("t1", name="praca", state="blocked", message="api_key=sekret-0009")]))
+        self.assertFalse(st._sessions.failed)
+        self.assertIn("address=t1", st.text())
+        self.assertNotIn("sekret-0009", st.text())
+        self.assertNotIn("state_message", st.text())
 
 
 if __name__ == "__main__":

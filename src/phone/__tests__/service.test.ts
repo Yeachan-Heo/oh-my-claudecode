@@ -1,6 +1,6 @@
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync, chmodSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, symlinkSync, writeFileSync, chmodSync } from 'node:fs';
 import { tmpdir } from 'node:os';
-import { dirname, join } from 'node:path';
+import { basename, dirname, join } from 'node:path';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { isExternalLLMDisabled } from '../../lib/security-config.js';
 import { getRuntimePackageVersion } from '../../lib/version.js';
@@ -21,6 +21,7 @@ const TOUCHED_ENV = [
   'PATH',
   'OMC_HOME',
   'OMC_PHONE',
+  'OMC_COORDINATOR_MCP_ROOTS',
   'FAKE_LOG',
   'FAKE_UNIT',
   'FAKE_ACTIVE',
@@ -165,6 +166,36 @@ describe.runIf(process.platform === 'linux')('phone service on Linux', () => {
       'systemctl --user enable omc-phone.service',
       'systemctl --user start omc-phone.service',
     ]);
+  });
+
+  it('runs the node that the PATH names with this same binary, so an upgrade that moves the node keeps the unit valid', async () => {
+    installPhone();
+    const node = join(bin, basename(process.execPath));
+    symlinkSync(process.execPath, node);
+
+    await enablePhoneService();
+
+    const execStart = readFileSync(unitPath(), 'utf8').split('\n').find((line) => line.startsWith('ExecStart='));
+    expect(execStart).toBe(`ExecStart=${node} ${process.argv[1]} phone supervise`);
+  });
+
+  it('stops the unit from restarting after exit 78, the exit of a supervisor that cannot run', async () => {
+    installPhone();
+
+    await enablePhoneService();
+
+    const unit = readFileSync(unitPath(), 'utf8');
+    expect(unit).toContain('Restart=always\n');
+    expect(unit).toContain('RestartPreventExitStatus=78\n');
+  });
+
+  it('carries the coordinator roots the shell sets, so the voice process and its sessions see them', async () => {
+    installPhone();
+    process.env.OMC_COORDINATOR_MCP_ROOTS = '/srv/projects';
+
+    await enablePhoneService();
+
+    expect(readFileSync(unitPath(), 'utf8')).toContain('Environment="OMC_COORDINATOR_MCP_ROOTS=/srv/projects"');
   });
 
   it('keeps every key out of the unit', async () => {
