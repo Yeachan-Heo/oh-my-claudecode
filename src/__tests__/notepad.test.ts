@@ -1097,6 +1097,71 @@ describe('Working Memory session markers', () => {
     expect(file).toContain('<!-- S:sess-a -->\nkept');
   });
 
+  it('keeps the notes of two sessions in two worktrees of one repository apart', () => {
+    const identity = { GIT_AUTHOR_NAME: 'notepad-test', GIT_AUTHOR_EMAIL: 'notepad-test@example.invalid', GIT_COMMITTER_NAME: 'notepad-test', GIT_COMMITTER_EMAIL: 'notepad-test@example.invalid' };
+    const git = (cwd: string, args: string[]) => execFileSync('git', args, { cwd, env: { ...process.env, ...identity }, stdio: 'pipe' });
+    const repo = join(testDir, 'repo');
+    mkdirSync(repo);
+    git(repo, ['init', '-q']);
+    git(repo, ['commit', '-q', '--allow-empty', '-m', 'initial']);
+    const worktreeA = join(testDir, 'worktree-a');
+    const worktreeB = join(testDir, 'worktree-b');
+    git(repo, ['worktree', 'add', '-q', '--detach', worktreeA]);
+    git(repo, ['worktree', 'add', '-q', '--detach', worktreeB]);
+
+    // A linked worktree belongs to the main worktree of its repository: both worktrees share one notepad.
+    expect(getNotepadPath(worktreeA)).toBe(getNotepadPath(repo));
+    expect(getNotepadPath(worktreeB)).toBe(getNotepadPath(repo));
+
+    addWorkingMemoryEntry(worktreeA, 'alpha one', 'sess-a');
+    addWorkingMemoryEntry(worktreeB, 'beta one', 'sess-b');
+    addWorkingMemoryEntry(worktreeA, 'alpha two', 'sess-a');
+
+    expect(sessionWorkingMemory(worktreeA, 'sess-a')).toEqual({
+      entries: [
+        { timestamp: stamp, content: 'alpha two' },
+        { timestamp: stamp, content: 'alpha one' },
+      ],
+      others: 1,
+    });
+    expect(sessionWorkingMemory(worktreeB, 'sess-b')).toEqual({
+      entries: [{ timestamp: stamp, content: 'beta one' }],
+      others: 2,
+    });
+  });
+
+  it('writes no marker for an entry with no session id, and counts it for every session', async () => {
+    const previous = process.env.CLAUDE_CODE_SESSION_ID;
+    const cwd = vi.spyOn(process, 'cwd').mockReturnValue(folder);
+    try {
+      delete process.env.CLAUDE_CODE_SESSION_ID;
+      expect((await notepadWriteWorkingTool.handler({ content: 'unset note' })).isError).toBeUndefined();
+      process.env.CLAUDE_CODE_SESSION_ID = '';
+      expect((await notepadWriteWorkingTool.handler({ content: 'empty note' })).isError).toBeUndefined();
+      expect(addWorkingMemoryEntry(folder, 'direct note', '')).toBe(true);
+      expect(readFileSync(getNotepadPath(folder), 'utf-8')).not.toContain('<!-- S:');
+      expect(sessionWorkingMemory(folder, 'sess-a')).toEqual({ entries: [], others: 3 });
+
+      process.env.CLAUDE_CODE_SESSION_ID = 'sess-a';
+      expect((await notepadWriteWorkingTool.handler({ content: 'session note' })).isError).toBeUndefined();
+      expect(sessionWorkingMemory(folder, 'sess-a')).toEqual({
+        entries: [{ timestamp: stamp, content: 'session note' }],
+        others: 3,
+      });
+    } finally {
+      cwd.mockRestore();
+      if (previous === undefined) delete process.env.CLAUDE_CODE_SESSION_ID;
+      else process.env.CLAUDE_CODE_SESSION_ID = previous;
+    }
+  });
+
+  it('keeps an entry with no session id out of every session, when its text begins with a marker line', () => {
+    expect(addWorkingMemoryEntry(folder, '<!-- S:sess-a -->\nlooks like a session note')).toBe(true);
+
+    expect(sessionWorkingMemory(folder, 'sess-a')).toEqual({ entries: [], others: 1 });
+    expect(getWorkingMemory(folder)).toContain('looks like a session note');
+  });
+
   it('returns null for a location with no notepad', () => {
     expect(sessionWorkingMemory(testDir, 'sess-a')).toBeNull();
   });
