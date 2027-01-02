@@ -103,8 +103,14 @@ const isNaming = (line: string): boolean => (
   || /^(?:import\b(?!\s*[(.])|(?:\p{L}+\s+)*(?:function|class|def|func|fn|interface|type|enum|namespace|module|struct|trait)\b)/u.test(line)
 );
 
-/** A text in quotes, or a regular expression: one begins where a value can. */
-const TEXT = /"(?:[^"\\]|\\.)*"|'(?:[^'\\]|\\.)*'|`(?:[^`\\]|\\.)*`|(?<=(?:^|[(=,:!&|?{};]|\breturn)\s*)\/(?![*/])(?:[^/\\[]|\\.|\[(?:[^\]\\]|\\.)*\])+\//u;
+/** A text in quotes. */
+const QUOTED = /"(?:[^"\\]|\\.)*"|'(?:[^'\\]|\\.)*'|`(?:[^`\\]|\\.)*`/u.source;
+/** What is between the brackets of a condition, with up to two more levels of brackets. */
+const CONDITION = ['', '', ''].reduce((inner) => `(?:[^()"'\`]|${QUOTED}${inner && `|\\(${inner}\\)`})*`, '');
+/** Where a value can begin, and so a regular expression: also after a word such as `else`, or after the condition of an `if`. */
+const VALUE_START = `(?:^|[(=,:!&|?{};[]|=>|\\b(?:await|case|delete|do|else|return|throw|typeof|void|yield)|\\b(?:if|for|while|with)\\s*\\(${CONDITION}\\))\\s*`;
+/** A text in quotes, or a regular expression. */
+const TEXT = new RegExp(`${QUOTED}|(?<=${VALUE_START})\\/(?![*/])(?:[^/\\\\[]|\\\\.|\\[(?:[^\\]\\\\]|\\\\.)*\\])+\\/`, 'u');
 /** A closed block comment, which code can follow, or a comment up to the end of the line. The `//` of a URL is not one. */
 const COMMENT = /\/\*.*?\*\/\s*|\s*(?:(?<!\p{L}:)\/\/|\/\*).*$|(?:^|\s+)#.*$/u;
 const TEXT_OR_COMMENT = new RegExp(`(${TEXT.source})|${COMMENT.source}`, 'gu');
@@ -189,7 +195,8 @@ const hasSpacedTemplate = (code: string, isValue: boolean): boolean => {
  * that goes on below. The head of a function or method names something instead.
  */
 export const hasCall = (line: string): boolean => {
-  const whole = withoutComments(line);
+  // `yield* run (1)` calls in the same way as `yield run (1)`.
+  const whole = withoutComments(line.replace(/\byield\s*\*(?!\/)\s*/g, 'yield '));
   const code = assignedIn(whole);
   if (isNaming(code)) return false;
   if (hasSpacedTemplate(code, code !== whole)) return true;
