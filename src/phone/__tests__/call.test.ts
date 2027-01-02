@@ -200,11 +200,23 @@ describe('placeCall', () => {
 
   it('refuses an own server without its pair and dials nothing with the Cloud pair', async () => {
     writePhoneConfig({ livekitUrl: 'ws://127.0.0.1:7880' });
+    mkdirSync(livekitDir(), { recursive: true, mode: 0o700 });
     const before = dial.calls.length;
     const { driver } = fakeDriver();
 
     expect(await placeCall(driver, { source: 'cli' })).toMatchObject({ ok: false, reason: 'dial_failed' });
     expect(dial.calls.length).toBe(before);
+  });
+
+  it('dials a loopback server that omc did not install with the pair in secrets.env', async () => {
+    writePhoneConfig({ livekitUrl: 'ws://127.0.0.1:7880' });
+    const before = dial.calls.length;
+    const { driver } = fakeDriver();
+
+    expect(await placeCall(driver, { source: 'cli' })).toEqual({ ok: true });
+
+    const env = dial.calls[before].env;
+    expect(env).toMatchObject({ LIVEKIT_URL: 'ws://127.0.0.1:7880', LIVEKIT_API_KEY: LIVEKIT_KEY, LIVEKIT_API_SECRET: LIVEKIT_SECRET });
   });
 
   it('writes the settings file from calls.json before each dial, so the next call uses a changed owner number', async () => {

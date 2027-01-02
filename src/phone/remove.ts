@@ -9,7 +9,7 @@
  * trunks to delete by hand.
  * The phone object of calls.json goes with the files; every other key of calls.json stays. The trunks are deleted only
  * when setup may have made one, and with the account of the phone. Of the Twilio numbers, only the phone's own number
- * Twilio number (phone.from) is changed: the missed call gives it its saved voice settings back, and the incoming calls take it off the phone
+ * (phone.from) is changed: the missed call gives it its saved voice settings back, and the incoming calls take it off the phone
  * trunk and put it on the trunk its copy names.
  */
 import { existsSync, readFileSync, rmSync } from 'node:fs';
@@ -217,8 +217,9 @@ async function removeTrunks(io: SetupIo, config: PhoneConfig, token: () => Promi
   const authToken = await token();
   if (authToken === '') return { message: 'The Twilio Auth Token is needed to remove the trunks.', answerNeeded: true };
 
-  // calls.json may have lost its LiveKit address; the runtime file holds the one the phone was set up with.
-  const livekitUrl = config.livekitUrl !== '' ? config.livekitUrl : (runtimeStringOf('livekitUrl') ?? '');
+  // The Python step connects to the address of runtime.json, so the keys are chosen for that address. calls.json is the fallback
+  // when the runtime file names none.
+  const livekitUrl = runtimeStringOf('livekitUrl') ?? config.livekitUrl;
   const failure = await deleteTrunks(io, venvPythonOf(dir), dir, authToken, keysForLivekit(livekitUrl, readSecrets()));
   return failure === null ? null : { message: failure, answerNeeded: false };
 }

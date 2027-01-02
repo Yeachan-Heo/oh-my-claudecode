@@ -36,7 +36,7 @@ import {
   writeRuntimeFile,
   type RunCommand,
 } from './python-env.js';
-import { INCOMING_PIN_NAME, readSecrets, secretForRun, writeSecrets } from './secrets.js';
+import { INCOMING_PIN_NAME, INCOMING_PIN_RULE, readSecrets, secretForRun, writeSecrets } from './secrets.js';
 import type { DriverContext, SessionDriver } from './session-driver.js';
 
 /** The least Claude Code version that starts background sessions the phone can use. */
@@ -313,6 +313,11 @@ interface Answers {
 async function collect(io: SetupIo): Promise<Answers> {
   const current = readPhoneConfig();
   const stored = readSecrets();
+  // Checked before any question: writeSecrets would refuse the same PIN only after the questions and the installs.
+  const storedPin = stored[INCOMING_PIN_NAME] || undefined;
+  if (storedPin !== undefined && !INCOMING_PIN_RULE.test(storedPin)) {
+    refuse(`${INCOMING_PIN_NAME} in secrets.env must be 6 to 12 digits with no spaces. Correct it there, then run setup again. Its value is not printed.`);
+  }
   const fromEnvironment: string[] = [];
   const fromEnv = (name: string): string | undefined => {
     const value = process.env[name]?.trim();
@@ -347,7 +352,6 @@ async function collect(io: SetupIo): Promise<Answers> {
   }
   // writeSecrets replaces the whole file, so the token and the incoming PIN already there are kept. This run's token is not written.
   if (storedToken !== undefined) secrets[TWILIO_TOKEN] = storedToken;
-  const storedPin = stored[INCOMING_PIN_NAME] || undefined;
   if (storedPin !== undefined) secrets[INCOMING_PIN_NAME] = storedPin;
 
   let from = current.from;
@@ -396,25 +400,28 @@ async function secretValue(
 }
 
 /**
- * A LiveKit key for this run, from the environment, else typed in hidden. secrets.env is not read: its value is not the answer.
- * An empty answer is a refusal.
+ * A LiveKit key for this run, from the environment, else typed in hidden. An empty answer takes the key in kept when there is one,
+ * and is a refusal otherwise. kept is the key stored in secrets.env: its value is never printed.
  */
-async function askedLivekitKey(io: SetupIo, fromEnvironment: string[], name: string, label: string): Promise<string> {
+async function askedLivekitKey(io: SetupIo, fromEnvironment: string[], name: string, label: string, kept?: string): Promise<string> {
   const fromEnv = process.env[name]?.trim();
   if (fromEnv) {
     fromEnvironment.push(name);
     return fromEnv;
   }
+  const keep = kept?.trim() ?? '';
+  if (keep !== '') io.print(`${label}: press Enter to keep the one stored in secrets.env. Its value is not shown.`);
   const value = (await io.ask(label, { secret: true })).trim();
-  if (value === '') refuse(`${label} is needed.`);
-  return value;
+  if (value !== '') return value;
+  if (keep !== '') return keep;
+  refuse(`${label} is needed.`);
 }
 
 /**
  * The LiveKit pair of this run, for secrets.env. The own server takes its pair from livekit/keys.json, so nothing is asked and a
- * Cloud pair already stored stays as it is. A loopback address omc did not install is asked for, since a pair stored for a
- * loopback server may be its own. So is any address after such a server when no keys.json exists, for the same reason. Any other
- * address takes the pair as secretValue does.
+ * Cloud pair already stored stays as it is. Only a move of the address is asked for: onto a loopback address, since a pair stored
+ * for a loopback server may be its own, and off a loopback server, where Enter keeps the pair stored in secrets.env. Any other
+ * case, including a setup that keeps the same address, takes the pair as secretValue does.
  */
 async function livekitPairOf(
   io: SetupIo,
@@ -424,10 +431,17 @@ async function livekitPairOf(
   stored: Record<string, string>,
 ): Promise<Record<string, string>> {
   if (!isOwnLivekitUrl(livekitUrl)) {
-    if (isLoopbackLivekitUrl(livekitUrl) || (isLoopbackLivekitUrl(previousUrl) && ownLivekitKeys() === undefined)) {
+    const moved = previousUrl !== '' && previousUrl !== livekitUrl;
+    if (moved && isLoopbackLivekitUrl(livekitUrl)) {
       return {
         LIVEKIT_API_KEY: await askedLivekitKey(io, fromEnvironment, 'LIVEKIT_API_KEY', 'LiveKit API key'),
         LIVEKIT_API_SECRET: await askedLivekitKey(io, fromEnvironment, 'LIVEKIT_API_SECRET', 'LiveKit API secret'),
+      };
+    }
+    if (moved && isLoopbackLivekitUrl(previousUrl)) {
+      return {
+        LIVEKIT_API_KEY: await askedLivekitKey(io, fromEnvironment, 'LIVEKIT_API_KEY', 'LiveKit API key', stored.LIVEKIT_API_KEY),
+        LIVEKIT_API_SECRET: await askedLivekitKey(io, fromEnvironment, 'LIVEKIT_API_SECRET', 'LiveKit API secret', stored.LIVEKIT_API_SECRET),
       };
     }
     return {

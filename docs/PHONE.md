@@ -77,7 +77,7 @@ it, so you do not start it again for each call.
 
 The settings are the `phone` object of `calls.json`, in `.omc/voice/` of the Claude config directory (`CLAUDE_CONFIG_DIR`, by
 default `~/.claude`), outside the phone folder. Change them there. Setup asks only for what is missing and keeps the saved
-settings. The exception is a value taken from the environment (see the table above): it replaces the saved key or LiveKit address. Setup asks for the LiveKit Cloud key and secret only when `secrets.env` has no pair, or when the address was your own server before: then a pair in `secrets.env` may be the own server's pair, which an earlier version kept there, so setup asks even when a pair is stored, unless the environment sets them.
+settings. The exception is a value taken from the environment (see the table above): it replaces the saved key or LiveKit address. Setup asks for the LiveKit key and secret when the address moves onto a loopback address, where you type the pair. When the address moves off a loopback address, setup asks too, and Enter keeps the pair stored in `secrets.env`: its value is not shown, because that pair may be the loopback server's own. When the address does not move, the first setup included, setup takes the stored pair and asks only when there is none, so a loopback server that omc did not install keeps using the pair in `secrets.env`. The environment sets the pair whenever it has it.
 The voice process reads them as follows:
 
 - The voice settings, the owner number and `storeText` apply to the next call. `omc phone call` writes them to the phone
@@ -226,8 +226,8 @@ Other refusals exit with code 1 and print the reason:
 
 | Code | Meaning |
 |---|---|
-| 0 | Done. For `omc phone prompt`, every state of the reply exits 0; the state is in its JSON line. |
-| 3 | Refused. The reason and the next step are printed. For `call` and `start` the session cannot answer. For `try`, `prompt`, `check`, `missed-call on`, `incoming-call on`, `livekit install`, `livekit start` and `call-note on`, any refusal, including the switch being off. For `incoming-call off`, a refusal when a call is in progress or when the voice process runs without the switch. |
+| 0 | Done. For `omc phone prompt`, every state of the reply exits 0; the state is in its JSON line. For `omc phone check`, every answer exits 0, `ok: false` included; the answer is in its JSON line. |
+| 3 | Refused. The reason and the next step are printed. For `call` and `start` the session cannot answer. For `try`, `prompt`, `missed-call on`, `incoming-call on`, `livekit install`, `livekit start` and `call-note on`, any refusal, including the switch being off. For `check`, only the switch being off. For `incoming-call off`, a refusal when a call is in progress or when the voice process runs without the switch. |
 | 1 | Any other refusal or failure. For `setup`, `start`, `call` and `service install`, this includes the switch being off. |
 | 78 | The voice supervisor (`supervise`) cannot run: the phone is off, external models are disabled, or no version is installed. The phone service does not start it again. |
 
@@ -247,7 +247,7 @@ work without it, so a phone that is switched off can still be stopped, inspected
 | `omc phone status --latency` | Also shows the silence before the answers, from the saved turns. | no |
 | `omc phone call` | Calls your own number. An agent runs it only when you asked for a call in this conversation. | yes |
 | `omc phone prompt` | Sends one prompt to a session and prints its answer as one JSON line. See [Prompts to a session](#prompts-to-a-session). | yes |
-| `omc phone check --session <id>` | Says whether a prompt to that session could go now, with the coordinator checks, and sends nothing. Prints one JSON line: `ok`, and the `code` of the check that refuses. See [Prompts to a session](#prompts-to-a-session). | yes |
+| `omc phone check --session <id>` | Says whether a prompt to that session could go now, with the coordinator checks, and sends nothing. Prints one JSON line: `ok`, and the `code` of the check that refuses. It exits 0 on every answer, `ok: false` included, and 3 only when the switch is off. See [Prompts to a session](#prompts-to-a-session). | yes |
 | `omc phone try [--questions FILE]` | Runs a trial call that dials no number. See [Trial call](#trial-call). | yes |
 | `omc phone missed-call on <address>` | Answers a call from your own number with a busy signal, then calls you back. See [Missed call](#missed-call). | yes |
 | `omc phone missed-call off` | Gives the Twilio number its saved settings back and stops the receiver. | no |
@@ -298,7 +298,7 @@ seconds later the phone calls you back. Any other caller, and a hidden number, g
 - **SIP trunk:** a number that is on a SIP trunk is refused, because Twilio does not send the calls of such a number to the voice address. If the incoming calls put it there, run `omc phone incoming-call off`.
 - **Limit:** ten callbacks an hour. The count is kept in `run/missed-call-count.json`, so a restart does not reset it.
 - **Undo:** `omc phone missed-call off`. The number gets the voice settings it had before, and the receiver stops. The copy of
-  those settings is in `run/`. If there is no copy, the number is not changed, and the command says so. When Twilio gave no answer to the change, the copy stays, and `missed-call off` puts the settings back; when Twilio refused the change with an error, the copy is removed. `omc phone remove` does the same when the missed call is on.
+  those settings is in `run/`. If there is no copy, the number is not changed, and the command says so. When Twilio gave no answer to the change, the copy stays, and `missed-call off` puts the settings back; when Twilio refused the change with an error, the copy is removed. `omc phone remove` does the same when the missed call is on, or when only the copy of the number's voice settings is kept.
 - **Status:** `omc phone status` shows `Missed call` and `Missed-call receiver`. While the missed call is on and the receiver does not run, it also shows `Missed-call receiver reason:`, the last reason the voice supervisor wrote.
 - **With incoming calls:** the two cannot be on together. `missed-call on` is refused while the incoming calls are on, and
   `incoming-call on` is refused while the missed call is on.
@@ -330,7 +330,7 @@ Any other caller gets no model: the call ends.
   change before anything changes (exit 3); run it after the call ends. When the restart fails, the command exits 1 and names the
   next step: `omc phone stop`, then `omc phone start`.
 - **Undo:** `omc phone incoming-call off`. It removes the LiveKit rule, removes the origination address from the trunk, and puts
-  the number back on the trunk it had, or on none. It runs without `OMC_PHONE=1` only while the voice process is stopped. It also works when the phone trunk or the number is no longer in Twilio. When the trunk the number had is gone, the number is not moved back to it, and the command says so.
+  the number back on the trunk it had, or on none. It runs without `OMC_PHONE=1` only while the voice process is stopped. It also works when the phone trunk or the number is no longer in Twilio. When the trunk the number had is gone, the number is not moved back to it, and the command says so. `omc phone remove` does the same when the incoming calls are on, or when only a copy of the number is kept.
 - **PIN:** `omc phone incoming-call on` needs `OMC_PHONE_INCOMING_PIN`, a PIN of 6 to 12 digits, set in the environment or in `secrets.env`. Without it the command refuses before it changes anything. The voice process takes the PIN from the environment, or from `secrets.env`, only while `incomingCall` is on. A service started by systemd does not see the variables of your shell, so there the PIN must be in `secrets.env`.
 - **Access code:** the voice process says the prompt before each try. The caller types the code on the keypad and ends each try with the hash key; there are three tries and 30 seconds in all. A call is answered only when the right code is typed. Without the variable, or with a value that is not 6 to 12 digits, no incoming call is answered. The code is never written to the log, to the notes of a call or to the model, and the digits typed are not kept.
 - **Caller's number:** the caller's number can be faked on the telephone network. The number alone does not prove who is calling: the voice process checks the number first, then the PIN, and answers only when both are right.
@@ -390,6 +390,7 @@ that full id, and waits for the turn to end. The prompt is read from the file, a
 - **Needs:** `OMC_PHONE=1`, and the session registered with the coordinator, which needs `coordinator.enabled` in
   `.omc-config.json`.
 - **Sends:** the prompt to that session only. The session runs it with its own permissions.
+- **Check:** `omc phone check --session <id>` runs the same coordinator checks and sends nothing. It prints one JSON line, with `ok` and the `code` of the check that refuses, and exits 0 on every answer, so a script reads `ok` rather than the exit code.
 - **Undo:** none. A prompt that was sent cannot be taken back; the session keeps its turn in its log.
 
 ## What is stored, and how to switch it off
@@ -410,7 +411,7 @@ things lie outside it: the `phone` object of `calls.json`, and the transcript of
 | Bridge inbox | `run/bridge` in the phone folder | Short messages between the call and the session. The folder is cleared when the voice process starts. |
 | Trial | `session-try` and `run/try-bridge` in the phone folder | The session folder and the inbox of `omc phone try`. |
 | Call notes | `calls/notes` in the phone folder: a folder of mode 0700 with one file of mode 0600 per call | Written when `phone.callNote` is on. The words of a call are in them only with `storeText`. |
-| Commands | `commands` in the phone folder: one folder of mode 0700 per command that is not finished, with files of mode 0600 | The text of a command until its outcome is said, whatever `storeText` says. A command that is blocked or has no result keeps its text until the result comes or `omc phone remove` runs. Then only `sent-<digest>.json`, the time it was sent, kept for the ten-minute duplicate window, and only when the command was sent. |
+| Commands | `commands` in the phone folder: one folder of mode 0700 per command that is not finished, with files of mode 0600 | The text of a command until its outcome is said in a later call with the direct model, whatever `storeText` says. A command that is blocked or has no result keeps its text until that outcome is said in a later call with the direct model, or until `omc phone remove` runs. Then only `sent-<digest>.json`, the time it was sent, kept for the ten-minute duplicate window, and only when the command was sent. |
 | Your own LiveKit | `livekit` in the phone folder: the Compose file, the configuration files (mode 0600) and `redis-data` (mode 0700) | The own LiveKit keys are in `livekit/keys.json`, and the same pair is in `livekit/livekit.yaml` and `livekit/sip.yaml`; the LiveKit Cloud keys are in `secrets.env`. |
 | Service unit | `~/.config/systemd/user/omc-phone.service` (Linux) | Written by `omc phone service install`, removed by `omc phone service uninstall` and by `omc phone remove`. It holds no keys. |
 | Transcript of the session | `projects/` in the Claude config directory, in the folder named after `session/` | The words of both sides of each call, whatever `storeText` says. |
@@ -419,7 +420,7 @@ things lie outside it: the `phone` object of `calls.json`, and the transcript of
 
 **Text of calls.** Setup asks whether to save the text of calls. By default the text is not saved: an empty answer, or a missing
 `storeText` key in the `phone` object of `calls.json`, means no. Answer yes, or set `"storeText": true` in that object, to save it;
-`"storeText": false` stops saving it. The timings are saved in every case. That setting covers only `calls/turns.jsonl`. A command the owner asks the session to run is kept as its text in `commands/` in the phone folder until its outcome is said, whatever `storeText` says; a command that is blocked or has no result keeps its text until the result comes or `omc phone remove` runs. Then only the time it was sent is kept, for the ten-minute duplicate window. The words of a call
+`"storeText": false` stops saving it. The timings are saved in every case. That setting covers only `calls/turns.jsonl`. A command the owner asks the session to run is kept as its text in `commands/` in the phone folder until its outcome is said in a later call with the direct model, whatever `storeText` says; a command that is blocked or has no result keeps its text until that outcome is said in a later call with the direct model, or until `omc phone remove` runs. Then only the time it was sent is kept, for the ten-minute duplicate window. The words of a call
 also stay in the transcript of the Claude Code session, under `projects/` in the Claude config directory, and `omc phone remove`
 does not delete them. The folder of that transcript is named after the session folder (`session/` in the phone folder), with
 every character other than a letter or a digit replaced by `-`; a name longer than 200 characters is cut and a hash is added.
@@ -522,8 +523,8 @@ Remove does this, in order:
 1. Stops and removes the service of `omc phone service install`, when omc wrote its unit: it disables the unit, stops it and removes the file, as `omc phone service uninstall` does. A call in progress ends first. A unit that omc did not write is left as it is.
 2. Waits for a call in progress to end, and stops the voice process.
 3. Ends the session.
-4. Turns the missed call off, when it is on: the Twilio number gets the voice settings it had before, and the receiver stops. See [Missed call](#missed-call).
-5. Turns the incoming calls off, when they are on, as `omc phone incoming-call off` does. It takes the Twilio Auth Token as step 6
+4. Turns the missed call off, when it is on or when only a copy of the number's voice settings is kept: the Twilio number gets the voice settings it had before, and the receiver stops. See [Missed call](#missed-call).
+5. Turns the incoming calls off, when they are on or when only a copy of the number is kept, as `omc phone incoming-call off` does. It takes the Twilio Auth Token as step 6
    does, and needs the phone's Python environment; a refusal keeps the settings. See [Incoming calls](#incoming-calls).
 6. Deletes the trunks, when setup may have made one: the Twilio trunk `omc-phone` with its credential list `omc-phone`, and the LiveKit trunk `omc-phone-twilio`. Setup may have made one when `calls.json` names a trunk or `runtime.json` exists, because setup writes `runtime.json` before it creates the trunk. Without either, this step is skipped and prints nothing. It takes the Twilio Auth Token from `OMC_TWILIO_AUTH_TOKEN`, then from `secrets.env`, and asks for it only when neither has it; it is not stored. The LiveKit trunk is deleted through LiveKit, so when your own LiveKit is installed and stopped, start it first with `OMC_PHONE=1 omc phone livekit start`.
 7. Removes your own LiveKit, when `omc phone livekit install` made one: its containers, their volumes and the `livekit/` folder.
