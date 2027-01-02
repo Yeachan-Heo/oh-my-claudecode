@@ -273,6 +273,8 @@ function isScaleUpAttempt(value: unknown): boolean {
   return isRecord(value) && isNonEmptyString(value.operation_id) && ['reserved', 'effects', 'committed', 'failed'].includes(value.phase as string)
     && (value.instance_id === undefined || isValidTeamInstanceId(value.instance_id))
     && isSafeCounter(value.pid) && value.pid > 0 && isNonEmptyString(value.process_started_at) && isSafeCounter(value.state_revision)
+    && (value.descendant_marker === undefined || (typeof value.descendant_marker === 'string' && /^[A-Za-z0-9._-]{1,200}$/.test(value.descendant_marker)))
+    && (value.process_groups === undefined || (Array.isArray(value.process_groups) && value.process_groups.every(group => isSafeCounter(group) && group > 0)))
     && isTimestamp(value.created_at) && isTimestamp(value.updated_at)
     && (value.failure_reason === undefined || typeof value.failure_reason === 'string');
 }
@@ -280,7 +282,11 @@ function isScaleUpAttempt(value: unknown): boolean {
 function isScaleDownAttempt(value: unknown): boolean {
   return isRecord(value) && isNonEmptyString(value.operation_id) && ['draining', 'effects', 'failed'].includes(value.phase as string)
     && (value.instance_id === undefined || isValidTeamInstanceId(value.instance_id))
-    && isSafeCounter(value.pid) && value.pid > 0 && isNonEmptyString(value.process_started_at) && Array.isArray(value.workers)
+    && isSafeCounter(value.pid) && value.pid > 0 && isNonEmptyString(value.process_started_at)
+    && (value.first_process_started_at === undefined || isNonEmptyString(value.first_process_started_at))
+    && (value.descendant_marker === undefined || (typeof value.descendant_marker === 'string' && /^[A-Za-z0-9._-]{1,200}$/.test(value.descendant_marker)))
+    && (value.process_groups === undefined || (Array.isArray(value.process_groups) && value.process_groups.every(group => isSafeCounter(group) && group > 0)))
+    && Array.isArray(value.workers)
     && value.workers.every(worker => isRecord(worker) && isNonEmptyString(worker.name)
       && (worker.pane_id === undefined || typeof worker.pane_id === 'string')
       && (worker.worktree_path === undefined || typeof worker.worktree_path === 'string')
@@ -300,7 +306,9 @@ function isServiceDescriptor(value: unknown): boolean {
 }
 
 function isShutdownAttempt(value: unknown): boolean {
-  return isRecord(value) && isNonEmptyString(value.nonce) && isSafeCounter(value.pid) && value.pid > 0
+  return isRecord(value) && (value.force === undefined || typeof value.force === 'boolean')
+    && (value.timeout_ms === undefined || Number.isFinite(value.timeout_ms))
+    && isNonEmptyString(value.nonce) && isSafeCounter(value.pid) && value.pid > 0
     && isNonEmptyString(value.process_started_at) && isSafeCounter(value.state_revision) && isTimestamp(value.created_at)
     && (value.instance_id === undefined || isValidTeamInstanceId(value.instance_id));
 }
@@ -740,7 +748,8 @@ function phaseIndex(phases: readonly string[], phase: unknown): number {
 }
 
 function sameScaleOwner(a: Record<string, unknown>, b: Record<string, unknown>): boolean {
-  return a.operation_id === b.operation_id && a.pid === b.pid && a.process_started_at === b.process_started_at;
+  return a.operation_id === b.operation_id && a.pid === b.pid && a.process_started_at === b.process_started_at
+    && a.descendant_marker === b.descendant_marker;
 }
 
 function sameRecoveryAttempt(a: Record<string, unknown>, b: Record<string, unknown>): boolean {

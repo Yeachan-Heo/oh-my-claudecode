@@ -5,7 +5,8 @@ import { join } from 'node:path';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 
 import { canonicalRecoveryPayloadHash, reserveRecoveryRequest } from '../recovery-request-store.js';
-import { recoveryOwnerBootstrapTestHooks, type RecoveryOwnerBootstrap, type RecoverDeadWorkerOwnerInput } from '../runtime-owner-client.js';
+import { recoveryOwnerBootstrapTestHooks } from '../runtime-owner-bootstrap-candidates.js';
+import type { RecoveryOwnerBootstrap, RecoverDeadWorkerOwnerInput } from '../runtime-owner-client.js';
 import { prepareRecoveryOwnerBootstrap } from '../runtime-v2.js';
 import { absPath, TeamPaths } from '../state-paths.js';
 import { createTeamInstanceBinding } from '../team-instance.js';

@@ -19,7 +19,7 @@ function git(cwd: string, ...args: string[]): Buffer {
 }
 
 /** Paths that differ between two commits, each with its old and new side. Renames are a removal and an addition. */
-function changedPaths(repoRoot: string, from: string, to: string): Map<string, { from: Side; to: Side }> {
+export function changedPaths(repoRoot: string, from: string, to: string): Map<string, { from: Side; to: Side }> {
   const fields = git(
     repoRoot, 'diff-tree', '-r', '-z', '--raw', '--no-abbrev', '--no-renames', '--ignore-submodules=none', from, to,
   ).toString('utf-8').split('\0');

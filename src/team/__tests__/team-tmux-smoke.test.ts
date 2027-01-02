@@ -12,7 +12,7 @@ import { shutdownTeamV2, startTeamV2 } from '../runtime-v2.js';
 import { executeTeamApiOperation } from '../api-interop.js';
 import { readTeamConfig } from '../monitor.js';
 import { createTeamInstanceBinding } from '../team-instance.js';
-import { observeProcessIdentity } from '../team-owner-epoch.js';
+import { currentProcessStartIdentity, isProcessIdentityDead, observeProcessIdentity } from '../team-owner-epoch.js';
 import type { TeamEvent } from '../types.js';
 import { createTeamSession, observeTmuxServerIdentity, paneHasActiveTask, paneLooksReady, TeamSessionCreationError } from '../tmux-session.js';
 import { absPath, TeamPaths } from '../state-paths.js';
@@ -283,7 +283,7 @@ describe.skipIf(!SMOKE_ENABLED)('team tmux smoke: fake claude worker lifecycle',
     if (ownerTeam) {
       const owner = (await readTeamConfig(ownerTeam.teamName, ownerTeam.cwd).catch(() => null))?.runtime_owner_epoch;
       ownerTeam = null;
-      if (owner && observeProcessIdentity({ pid: owner.pid, process_started_at: owner.process_started_at }) === 'matching') {
+      if (owner && currentProcessStartIdentity(owner.pid) === owner.process_started_at) {
         try { process.kill(owner.pid, 'SIGKILL'); } catch { /* exited concurrently */ }
         await waitFor('recovery owner to exit', () => isProcessAlive(owner.pid), alive => !alive, 5_000)
           .catch(() => leftovers.push(`recovery owner pid ${owner.pid} still alive`));
@@ -446,6 +446,58 @@ describe.skipIf(!SMOKE_ENABLED)('team tmux smoke: fake claude worker lifecycle',
       10_000,
     );
   }, 180_000);
+
+  it.skipIf(FAKE_PROVIDER_SCENARIO)('merges worker commits after the launching CLI exits and shuts down from another CLI', async () => {
+    const git = (dir: string, ...args: string[]) => execFileSync('git', args, { cwd: dir, encoding: 'utf8' }).trim();
+    git(cwd, 'init', '-q', '-b', 'feature');
+    git(cwd, 'config', 'user.email', 'smoke@example.org');
+    git(cwd, 'config', 'user.name', 'Smoke');
+    await writeFile(join(cwd, '.git/info/exclude'), '.claude/\nAGENTS.md\n');
+    git(cwd, 'commit', '-qm', 'baseline', '--allow-empty');
+
+    // Hold the fake provider between claiming and completing its task.
+    const release = join(fixtureRoot, 'release');
+    const omc = join(binDir, 'omc');
+    await writeExecutable(omc, [
+      '#!/bin/sh',
+      'if [ "$3" = transition-task-status ]; then',
+      `  while [ ! -e ${shellQuote(release)} ]; do sleep 0.1; done`,
+      'fi',
+      `exec ${shellQuote(process.execPath)} --import ${shellQuote(TSX_LOADER_URL)} ${shellQuote(OMC_CLI_ENTRY)} "$@"`,
+    ]);
+    const teamName = 'verify-service';
+    ownerTeam = { teamName, cwd };
+    let socketPath: string | undefined;
+    try {
+      const { stdout } = await execFileAsync(omc, ['team', '1:claude', '--auto-merge', '--json', '--task', 'verify service'],
+        { cwd, timeout: 90_000 });
+      const config = await readTeamConfig(teamName, cwd);
+      socketPath = config?.tmux_server_identity?.socket_path;
+      expect(JSON.parse(stdout), await traceDiagnostics()).toMatchObject({ ok: true, teamName, instanceId: config?.instance_id });
+      const worker = config!.workers[0]!.worktree_path!;
+      await writeFile(join(worker, 'change.txt'), 'worker change\n');
+      git(worker, 'add', 'change.txt');
+      git(worker, 'commit', '-qm', 'post-launch change');
+      const commit = git(worker, 'rev-parse', 'HEAD');
+      await waitFor('worker commit on leader branch',
+        () => git(cwd, 'branch', '--contains', commit, '--format=%(refname:short)', 'feature'),
+        branch => branch === 'feature', 15_000, traceDiagnostics);
+      const owner = config!.runtime_owner_epoch!;
+      expect(currentProcessStartIdentity(owner.pid)).toBe(owner.process_started_at);
+
+      await writeFile(release, '');
+      await waitFor('provider ready for shutdown', readTrace,
+        entries => entries.some(entry => entry.step === 'await-shutdown-request'), 30_000, traceDiagnostics);
+      await execFileAsync(omc, ['team', 'shutdown', teamName], { cwd, timeout: 60_000 });
+      await waitFor('owner exit', () => isProcessIdentityDead(owner), dead => dead, 10_000);
+      expect(await readTeamConfig(teamName, cwd)).toBeNull();
+    } finally {
+      await writeFile(release, '');
+      // This server belongs to the child CLI, outside the test PID's socket sweep.
+      if (socketPath) await tmuxCmdAsync(['-S', socketPath, 'kill-server'], { stripTmux: true }).catch(() => undefined);
+    }
+  }, 210_000);
+
   it.skipIf(STOP_SCENARIO)('runs a gemini worker over ACP from start to completed, then shuts it down', async () => {
     await writeExecutable(join(binDir, 'gemini'), [
       '#!/bin/sh',

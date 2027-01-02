@@ -354,6 +354,12 @@ export interface TeamScaleUpAttempt {
   phase: 'reserved' | 'effects' | 'committed' | 'failed';
   pid: number;
   process_started_at: string;
+  /** Token inherited by this operation's child processes (Git/hooks) and read from their environment. */
+  descendant_marker?: string;
+  /** Linux process groups this operation ran in. A hook that clears its environment is still in one of them. */
+  process_groups?: number[];
+  /** Workspace roots this operation's Git and hooks run in, for a hook that also started a new session. */
+  operation_roots?: string[];
   state_revision: number;
   created_at: string;
   updated_at: string;
@@ -599,6 +605,14 @@ export interface TeamScaleDownAttempt {
   phase: 'draining' | 'effects' | 'failed';
   pid: number;
   process_started_at: string;
+  /** Start of the process that made the first attempt, once another process resumed it. Children of that attempt can be older than `process_started_at`. */
+  first_process_started_at?: string;
+  /** Token inherited by this operation's child processes (Git/hooks) and read from their environment. */
+  descendant_marker?: string;
+  /** Linux process groups this operation ran in. A hook that clears its environment is still in one of them. */
+  process_groups?: number[];
+  /** Workspace roots this operation's Git and hooks run in, for a hook that also started a new session. */
+  operation_roots?: string[];
   workers: Array<{
     name: string;
     pane_id?: string;
@@ -615,6 +629,9 @@ export interface TeamScaleDownAttempt {
 }
 
 export interface TeamShutdownAttempt {
+  /** Preserve graceful worker vetoes when a persistent owner resumes cleanup. */
+  force?: boolean;
+  timeout_ms?: number;
   /** Required by instance-bound shutdown; older records are read-only evidence. */
   instance_id?: TeamInstanceId;
   nonce: string;

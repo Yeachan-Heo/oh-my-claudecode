@@ -42,3 +42,4 @@ export function validateTeamName(teamName: string): string {
   }
   return teamName;
 }
+

@@ -1327,7 +1327,7 @@ async function handleTeamStart(parsed: ParsedTeamArgs, cwd: string): Promise<voi
       newWindow: parsed.newWindow,
       workerRoles: parsed.workerSpecs.map((spec) => spec.role ?? spec.agentType),
       ...rolePromptOptions,
-      ...(parsed.autoMerge ? { autoMerge: true } : {}),
+      ...(parsed.autoMerge ? { autoMerge: true, persistentOwner: true } : {}),
       ...(parsed.repos !== undefined ? { repos: parsed.repos } : {}),
       ...(workerHosts !== undefined ? { workerHosts } : {}),
     });
@@ -1354,7 +1354,8 @@ async function handleTeamStart(parsed: ParsedTeamArgs, cwd: string): Promise<voi
   // Auto-merge outlives this command: a detached owner takes the service over, so the caller gets its shell back.
   let autoMergeError: string | undefined;
   let autoMergeWarning: string | undefined;
-  if (parsed.autoMerge) {
+  // A persistent owner already owns the service; otherwise hand the local service to the detached owner.
+  if (parsed.autoMerge && !runtime.config.runtime_owner_epoch) {
     try {
       const handOff = await handOffAutoMergeService(runtime.teamName, cwd, runtime.instanceId);
       if (!handOff.ready) {

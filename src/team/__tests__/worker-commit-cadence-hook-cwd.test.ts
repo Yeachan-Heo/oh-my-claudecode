@@ -1,7 +1,7 @@
 import { describe, it, expect, beforeEach, afterEach } from 'vitest';
-import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'fs';
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'fs';
 import { tmpdir } from 'os';
-import { join } from 'path';
+import { join, resolve } from 'path';
 import { execFileSync, spawnSync } from 'child_process';
 import { installPostToolUseHook, pauseHookViaSentinel } from '../worker-commit-cadence.js';
 
@@ -50,6 +50,47 @@ describe('auto-commit hook run from a subdirectory of the worktree', () => {
 
     expect(run.status).toBe(0);
     expect(trackedFiles()).not.toContain('sub/a.txt');
+  });
+
+  it('refuses to stage or commit when git rev-parse cannot resolve the git dir', async () => {
+    const root = mkdtempSync(join(tmpdir(), 'omc-cadence-parse-fail-'));
+    try {
+      const main = join(root, 'main');
+      mkdirSync(main);
+      execFileSync('git', ['init', '-q', main], { env: cleanEnv });
+      execFileSync('git', ['-C', main, 'config', 'user.name', 'Test'], { env: cleanEnv });
+      execFileSync('git', ['-C', main, 'config', 'user.email', 'test@example.com'], { env: cleanEnv });
+      writeFileSync(join(main, 'base.txt'), 'base\n');
+      execFileSync('git', ['-C', main, 'add', 'base.txt'], { env: cleanEnv });
+      execFileSync('git', ['-C', main, 'commit', '-qm', 'base'], { env: cleanEnv });
+      const wt = join(root, 'linked');
+      execFileSync('git', ['-C', main, 'worktree', 'add', '-q', '-b', 'linked', wt], { env: cleanEnv });
+      await installPostToolUseHook(wt, 'worker');
+      const rebaseDir = execFileSync('git', ['-C', wt, 'rev-parse', '--git-path', 'rebase-merge'], {
+        encoding: 'utf-8',
+        env: cleanEnv,
+      }).trim();
+      mkdirSync(resolve(wt, rebaseDir), { recursive: true });
+      writeFileSync(join(wt, 'change.txt'), 'work\n');
+      const realGit = execFileSync('/bin/sh', ['-c', 'command -v git'], { encoding: 'utf-8', env: cleanEnv }).trim();
+      const shimDir = join(root, 'shim');
+      mkdirSync(shimDir);
+      const marker = join(root, 'failed-once');
+      const shim = join(shimDir, 'git');
+      writeFileSync(shim, `#!/bin/sh\nif [ "$1" = "rev-parse" ] && [ "$2" = "--git-path" ] && [ "$3" = "rebase-merge" ] && [ ! -e '${marker}' ]; then\n  : > '${marker}'\n  exit 1\nfi\nexec '${realGit}' "$@"\n`);
+      chmodSync(shim, 0o755);
+      const before = execFileSync('git', ['-C', wt, 'rev-parse', 'HEAD'], { encoding: 'utf-8', env: cleanEnv }).trim();
+      const run = spawnSync('/bin/sh', ['-c', hookCommand(wt)], {
+        cwd: wt,
+        env: { ...cleanEnv, PATH: `${shimDir}:${cleanEnv.PATH ?? ''}` },
+        encoding: 'utf-8',
+      });
+      expect(run.status).toBe(0);
+      expect(existsSync(marker)).toBe(true);
+      expect(execFileSync('git', ['-C', wt, 'rev-parse', 'HEAD'], { encoding: 'utf-8', env: cleanEnv }).trim()).toBe(before);
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+    }
   });
 
   it('stages the subdirectory file when nothing is paused (positive control)', async () => {

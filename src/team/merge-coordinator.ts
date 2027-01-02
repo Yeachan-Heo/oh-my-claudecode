@@ -395,10 +395,27 @@ export function mergeWorkerBranch(
       cwd: repoRoot, stdio: 'pipe', windowsHide: true, env: hookEnv
     });
 
-    // Get merge commit hash
-    const mergeCommit = execFileSync('git', ['rev-parse', 'HEAD'], {
-      cwd: repoRoot, encoding: 'utf-8', stdio: 'pipe', windowsHide: true
-    }).trim();
+    // Get merge commit hash. A post-merge hook can make HEAD unreadable after the merge committed; the merge still happened.
+    let mergeCommit: string | undefined;
+    try {
+      mergeCommit = execFileSync('git', ['rev-parse', 'HEAD'], {
+        cwd: repoRoot, encoding: 'utf-8', stdio: 'pipe', windowsHide: true
+      }).trim();
+    } catch {
+      // Git recorded the merge commit as the last HEAD reflog entry before the hook broke the ref.
+      try {
+        const logPath = execFileSync('git', ['rev-parse', '--git-path', 'logs/HEAD'], {
+          cwd: repoRoot, encoding: 'utf-8', stdio: 'pipe', windowsHide: true
+        }).trim();
+        const fullPath = isAbsolute(logPath) ? logPath : join(repoRoot, logPath);
+        const last = readFileSync(fullPath, 'utf-8').trim().split('\n').pop() ?? '';
+        const recorded = last.match(/^[0-9a-f]+ ([0-9a-f]{40,64}) /)?.[1];
+        if (recorded && !/^0+$/.test(recorded)) mergeCommit = recorded;
+      } catch {
+        // Without a readable reflog the merge result is unknown.
+      }
+      if (!mergeCommit) return { workerName, branch: workerBranch, success: true, conflicts: [] };
+    }
 
     return {
       workerName,

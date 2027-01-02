@@ -17,7 +17,8 @@ import {
   type WorkerInfo,
 } from './types.js';
 
-export type TeamClosedBy = 'command' | 'leader-session-ended' | 'api' | 'mcp' | 'runtime-exit' | 'unknown';
+export const TEAM_CLOSED_BY = ['command', 'leader-session-ended', 'api', 'mcp', 'runtime-exit', 'unknown'] as const;
+export type TeamClosedBy = typeof TEAM_CLOSED_BY[number];
 
 export interface TeamHistoryWorker {
   name: string;

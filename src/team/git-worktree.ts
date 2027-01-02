@@ -207,7 +207,7 @@ function canonicalPathForComparison(path: string): string {
   }
 }
 
-function getRegisteredWorktreeBranch(repoRoot: string, wtPath: string): string | undefined {
+export function getRegisteredWorktreeBranch(repoRoot: string, wtPath: string): string | undefined {
   try {
     const output = git(repoRoot, ['worktree', 'list', '--porcelain']);
     const resolvedWtPath = canonicalPathForComparison(wtPath);
@@ -387,21 +387,34 @@ function getRootAgentsBackupPath(repoRoot: string, teamName: string, workerName:
   return join(getWorkerStateDir(repoRoot, teamName, workerName), 'worktree-root-agents.json');
 }
 
+function isMissingPathError(error: unknown): boolean {
+  return typeof error === 'object' && error !== null && (error as { code?: unknown }).code === 'ENOENT';
+}
+
 function readRootAgentsBackup(
   repoRoot: string,
   teamName: string,
   workerName: string,
 ): WorktreeRootAgentsBackup | null {
   const backupPath = getRootAgentsBackupPath(repoRoot, teamName, workerName);
-  if (!existsSync(backupPath)) return null;
-  try {
-    return JSON.parse(readFileSync(backupPath, 'utf-8')) as WorktreeRootAgentsBackup;
-  } catch (err) {
+  const unreadable = (err: unknown, kind: string): Error => {
     const msg = err instanceof Error ? err.message : String(err);
-    process.stderr.write(`[omc] warning: worktree root AGENTS backup parse error: ${msg}\n`);
+    process.stderr.write(`[omc] warning: worktree root AGENTS backup ${kind} error: ${msg}\n`);
     const error = new Error(`worktree_root_agents_backup_unreadable:${backupPath}:${msg}`);
     (error as Error & { code?: string }).code = 'worktree_root_agents_backup_unreadable';
-    throw error;
+    return error;
+  };
+  let raw: string;
+  try {
+    raw = readFileSync(backupPath, 'utf-8');
+  } catch (err) {
+    if (isMissingPathError(err)) return null;
+    throw unreadable(err, 'read');
+  }
+  try {
+    return JSON.parse(raw) as WorktreeRootAgentsBackup;
+  } catch (err) {
+    throw unreadable(err, 'parse');
   }
 }
 
@@ -669,17 +682,25 @@ export function autoCommitWorkerWorktree(
 }
 
 /**
- * Whether the worktree root AGENTS.md still holds the overlay the leader installed, unchanged by the worker. False without a readable
- * install record, so an edit that cannot be verified counts as work.
+ * Whether the worktree root AGENTS.md still holds the overlay the leader installed, unchanged by the worker. False is a confirmed
+ * non-overlay: no install record, no root AGENTS.md, or a worker edit. Undefined when the record or file could not be read, so the
+ * caller does not mistake an unreadable overlay for worker output.
  */
-export function isInstalledRootAgentsOverlay(repoRoot: string, teamName: string, workerName: string, wtPath: string): boolean {
+export function isInstalledRootAgentsOverlay(repoRoot: string, teamName: string, workerName: string, wtPath: string): boolean | undefined {
+  let backup: WorktreeRootAgentsBackup | null;
   try {
-    const backup = readRootAgentsBackup(repoRoot, teamName, workerName);
-    const agentsPath = join(wtPath, 'AGENTS.md');
-    return backup !== null && existsSync(agentsPath) && readFileSync(agentsPath, 'utf-8') === backup.installedContent;
+    backup = readRootAgentsBackup(repoRoot, teamName, workerName);
   } catch {
-    return false;
+    return undefined;
   }
+  if (backup === null) return false;
+  let current: string;
+  try {
+    current = readFileSync(join(wtPath, 'AGENTS.md'), 'utf-8');
+  } catch (err) {
+    return isMissingPathError(err) ? false : undefined;
+  }
+  return current === backup.installedContent;
 }
 
 /**
@@ -894,6 +915,11 @@ export function ensureWorkerWorktree(
         : ['worktree', 'add', '-b', branch, wtPath, options.baseRef ?? 'HEAD'])
     : ['worktree', 'add', '--detach', wtPath, options.baseRef ?? 'HEAD'];
   execFileSync('git', args, { cwd: repoRoot, stdio: 'pipe', windowsHide: true });
+  if (options.resumeBranch === undefined) {
+    // Creating a worktree saves its start commit as ORIG_HEAD. Without it, a later ORIG_HEAD shows that the worker was
+    // rebased, merged or reset. A resumed branch can have been moved before, so it keeps the entry.
+    execFileSync('git', ['update-ref', '-d', 'ORIG_HEAD'], { cwd: wtPath, stdio: 'pipe', windowsHide: true });
+  }
 
   const info: EnsureWorkerWorktreeResult = {
     path: wtPath,

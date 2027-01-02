@@ -3,6 +3,7 @@ import { mkdtempSync, rmSync, existsSync, readFileSync, mkdirSync, writeFileSync
 import { join } from 'path';
 import { readFile as readFileAsync, writeFile as writeFileAsync } from 'node:fs/promises';
 import { tmpdir } from 'os';
+import * as worktree from '../git-worktree.js';
 import {
   installPostToolUseHook,
   installCommitCadence,
@@ -12,6 +13,7 @@ import {
   isHookPaused,
   startFallbackPoller,
 } from '../worker-commit-cadence.js';
+import type { ServiceOwnershipStatus } from '../merge-orchestrator.js';
 
 vi.mock('../git-worktree.js', async (importOriginal) => ({
   ...(await importOriginal<typeof import('../git-worktree.js')>()),
@@ -256,6 +258,90 @@ describe('startFallbackPoller – debounce', () => {
     handle.stop();
   });
 
+  it('retries a failed initial sweep on the debounce without another filesystem event', () => {
+    const commit = vi.spyOn(worktree, 'autoCommitWorkerWorktree')
+      .mockReturnValueOnce('unstage failed')
+      .mockReturnValue(undefined);
+    const handle = startFallbackPoller(worktreePath, 'writer', {
+      intervalMs: 100,
+      checkServiceOwnership: vi.fn<() => ServiceOwnershipStatus>(() => 'owned').mockReturnValueOnce('unknown'),
+      initialSweep: { repoRoot: worktreePath, teamName: 'team' },
+    });
+    try {
+      vi.advanceTimersByTime(100);
+      expect(commit).not.toHaveBeenCalled();
+      vi.advanceTimersByTime(300);
+      expect(commit).toHaveBeenCalledTimes(2);
+      expect(commit.mock.calls[1][1]).toEqual(['.claude/settings.local.json']);
+      expect(vi.getTimerCount()).toBe(0);
+    } finally {
+      handle.stop();
+      commit.mockRestore();
+    }
+  });
+
+  it('stops for good when ownership is confirmed lost during a pending initial sweep', () => {
+    const commit = vi.spyOn(worktree, 'autoCommitWorkerWorktree').mockReturnValue(undefined);
+    const ownership = vi.fn<() => ServiceOwnershipStatus>(() => 'lost');
+    const handle = startFallbackPoller(worktreePath, 'writer', {
+      intervalMs: 100,
+      checkServiceOwnership: ownership,
+      initialSweep: { repoRoot: worktreePath, teamName: 'team' },
+    });
+    try {
+      vi.advanceTimersByTime(500);
+      expect(commit).not.toHaveBeenCalled();
+      expect(ownership).toHaveBeenCalledTimes(1);
+      expect(vi.getTimerCount()).toBe(0);
+      expect(handle.isStopped?.()).toBe(true);
+    } finally {
+      handle.stop();
+      commit.mockRestore();
+    }
+  });
+
+  it('retries a pending initial sweep once a Git operation block clears', () => {
+    rmSync(join(worktreePath, '.git'), { force: true });
+    mkdirSync(join(worktreePath, '.git', 'rebase-merge'), { recursive: true });
+    const commit = vi.spyOn(worktree, 'autoCommitWorkerWorktree').mockReturnValue(undefined);
+    const handle = startFallbackPoller(worktreePath, 'writer', {
+      intervalMs: 100,
+      initialSweep: { repoRoot: worktreePath, teamName: 'team' },
+    });
+    try {
+      vi.advanceTimersByTime(100);
+      expect(commit).not.toHaveBeenCalled();
+      rmSync(join(worktreePath, '.git'), { recursive: true, force: true });
+      vi.advanceTimersByTime(100);
+      expect(commit).toHaveBeenCalledTimes(1);
+    } finally {
+      handle.stop();
+      commit.mockRestore();
+    }
+  });
+
+  it('keeps an initial sweep pending when git cannot resolve linked-worktree metadata', () => {
+    const root = mkdtempSync(join(tmpdir(), 'omc-cadence-gitdir-'));
+    const wtPath = join(root, 'worktree');
+    const gitdir = join(root, 'actual-gitdir');
+    mkdirSync(wtPath, { recursive: true });
+    mkdirSync(gitdir, { recursive: true });
+    writeFileSync(join(wtPath, '.git'), `gitdir: ${gitdir}\n`);
+    const commit = vi.spyOn(worktree, 'autoCommitWorkerWorktree').mockReturnValue(undefined);
+    const handle = startFallbackPoller(wtPath, 'writer', {
+      intervalMs: 100,
+      initialSweep: { repoRoot: wtPath, teamName: 'team' },
+    });
+    try {
+      vi.advanceTimersByTime(100);
+      expect(commit).not.toHaveBeenCalled();
+    } finally {
+      handle.stop();
+      commit.mockRestore();
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
+
   it('does not commit immediately on fs event — waits for debounce', async () => {
     const { exec } = await import('child_process');
     const execMock = vi.mocked(exec);
@@ -315,6 +401,63 @@ describe('startFallbackPoller – debounce', () => {
     // Just verify it does not throw with default opts
     const handle = startFallbackPoller(worktreePath, 'writer', worktreePath);
     handle.stop();
+  });
+});
+
+describe('startFallbackPoller – service ownership', () => {
+  let worktreePath: string;
+
+  beforeEach(() => {
+    worktreePath = mkPollerWorktree();
+  });
+
+  afterEach(() => {
+    rmSync(worktreePath, { recursive: true, force: true });
+  });
+
+  it('retries an edit auto-commit after an inconclusive ownership read without committing while unknown', async () => {
+    const { exec } = await import('child_process');
+    const execMock = vi.mocked(exec);
+    execMock.mockClear();
+    let status: ServiceOwnershipStatus = 'unknown';
+    const ownership = vi.fn(() => status);
+    const handle = startFallbackPoller(worktreePath, 'writer', worktreePath, {
+      intervalMs: 20,
+      checkServiceOwnership: ownership,
+    });
+    try {
+      writeFileSync(join(worktreePath, 'edit.txt'), 'edited');
+      await vi.waitFor(() => expect(ownership).toHaveBeenCalled(), { timeout: 2000 });
+      await new Promise((resolve) => setTimeout(resolve, 100));
+      expect(execMock).not.toHaveBeenCalled();
+      status = 'owned';
+      await vi.waitFor(() => expect(execMock).toHaveBeenCalled(), { timeout: 2000 });
+    } finally {
+      handle.stop();
+    }
+  });
+
+  it('closes the watcher and stops checking after a confirmed ownership loss', async () => {
+    const { exec } = await import('child_process');
+    const execMock = vi.mocked(exec);
+    execMock.mockClear();
+    const ownership = vi.fn<() => ServiceOwnershipStatus>(() => 'lost');
+    const handle = startFallbackPoller(worktreePath, 'writer', worktreePath, {
+      intervalMs: 20,
+      checkServiceOwnership: ownership,
+    });
+    try {
+      writeFileSync(join(worktreePath, 'edit.txt'), 'edited');
+      await vi.waitFor(() => expect(handle.isStopped?.()).toBe(true), { timeout: 2000 });
+      expect(ownership).toHaveBeenCalledTimes(1);
+      expect(execMock).not.toHaveBeenCalled();
+      writeFileSync(join(worktreePath, 'edit-2.txt'), 'edited again');
+      await new Promise((resolve) => setTimeout(resolve, 100));
+      expect(ownership).toHaveBeenCalledTimes(1);
+      expect(execMock).not.toHaveBeenCalled();
+    } finally {
+      handle.stop();
+    }
   });
 });
 
@@ -623,130 +766,3 @@ describe('user PostToolUse hooks sharing the auto-commit matcher', () => {
   });
 });
 
-// ---------------------------------------------------------------------------
-// 8. Ownership is keyed by the normalized worktree path
-// ---------------------------------------------------------------------------
-
-describe('cadence ownership keyed by the normalized worktree path', () => {
-  let worktreePath: string;
-
-  const ctx = (serviceGeneration: number, attemptId: string, path: string) => ({
-    teamName: 'cadence-alias', workerName: 'writer', worktreePath: path, agentType: 'claude' as const,
-    enabled: true, serviceGeneration, attemptId,
-  });
-
-  beforeEach(() => {
-    worktreePath = mkWorktree();
-  });
-
-  afterEach(() => {
-    rmSync(worktreePath, { recursive: true, force: true });
-  });
-
-  it('rejects a stale generation that installs through a trailing-slash alias', async () => {
-    await expect(installCommitCadence(ctx(7, '7:new', worktreePath))).resolves.toEqual({ method: 'hook' });
-    await expect(installCommitCadence(ctx(6, '6:stale', `${worktreePath}/`))).resolves.toEqual({ method: 'none' });
-  });
-
-  it('does not let a stale generation remove the newer hook through a path alias', async () => {
-    await installCommitCadence(ctx(7, '7:new', worktreePath));
-
-    await uninstallCommitCadence(ctx(6, '6:stale', `${worktreePath}/`));
-
-    const postToolUse = (readSettings(worktreePath).hooks as Record<string, unknown>)['PostToolUse'] as unknown[];
-    expect(postToolUse).toHaveLength(1);
-  });
-
-  it('serializes an install and an uninstall that name the same worktree through an alias', async () => {
-    await Promise.all([
-      installCommitCadence(ctx(7, '7:new', worktreePath)),
-      uninstallCommitCadence(ctx(7, '7:new', `${worktreePath}/`)),
-    ]);
-
-    const postToolUse = (readSettings(worktreePath).hooks as Record<string, unknown>)['PostToolUse'] as unknown[];
-    expect(postToolUse).toEqual([]);
-  });
-});
-
-// ---------------------------------------------------------------------------
-// 9. A stale uninstall cannot erase a newer install that lands during its read
-// ---------------------------------------------------------------------------
-
-describe('uninstallCommitCadence racing a newer install', () => {
-  let worktreePath: string;
-
-  beforeEach(() => {
-    worktreePath = mkWorktree();
-  });
-
-  afterEach(() => {
-    rmSync(worktreePath, { recursive: true, force: true });
-  });
-
-  it('keeps the newer generation hook and ownership when the stale uninstall read is still pending', async () => {
-    const stale = {
-      teamName: 'cadence-race', workerName: 'writer', worktreePath, agentType: 'claude' as const,
-      enabled: true, serviceGeneration: 7, attemptId: '7:old',
-    };
-    await installCommitCadence(stale);
-
-    let openGate!: () => void;
-    const gate = new Promise<void>((open) => { openGate = open; });
-    const gatedReadFile = (async (path: string, options: BufferEncoding) => {
-      await gate;
-      return readFileAsync(path, options);
-    }) as typeof readFileAsync;
-
-    const staleUninstall = uninstallCommitCadence(stale, { readFile: gatedReadFile, writeFile: writeFileAsync });
-    const newer = installCommitCadence({ ...stale, serviceGeneration: 8, attemptId: '8:new' });
-    // Keep the stale read pending while the newer install is already queued behind it.
-    await new Promise((resolve) => setTimeout(resolve, 20));
-    openGate();
-    await Promise.all([staleUninstall, newer]);
-
-    const postToolUse = (readSettings(worktreePath).hooks as Record<string, unknown>)['PostToolUse'] as unknown[];
-    expect(postToolUse).toHaveLength(1);
-    await expect(installCommitCadence({ ...stale, serviceGeneration: 6, attemptId: '6:older' }))
-      .resolves.toEqual({ method: 'none' });
-  });
-});
-
-// ---------------------------------------------------------------------------
-// 10. A direct installPostToolUseHook waits behind an uninstall on the same worktree
-// ---------------------------------------------------------------------------
-
-describe('installPostToolUseHook serialized with uninstallCommitCadence', () => {
-  let worktreePath: string;
-
-  beforeEach(() => {
-    worktreePath = mkWorktree();
-  });
-
-  afterEach(() => {
-    rmSync(worktreePath, { recursive: true, force: true });
-  });
-
-  it('does not lose its hook when an uninstall reading the same settings resumes after it', async () => {
-    await installPostToolUseHook(worktreePath, 'writer');
-
-    let openGate!: () => void;
-    const gate = new Promise<void>((open) => { openGate = open; });
-    const gatedReadFile = (async (path: string, options: BufferEncoding) => {
-      await gate;
-      return readFileAsync(path, options);
-    }) as typeof readFileAsync;
-
-    const uninstall = uninstallCommitCadence(
-      { teamName: 'cadence-direct', workerName: 'writer', worktreePath, agentType: 'claude', enabled: true },
-      { readFile: gatedReadFile, writeFile: writeFileAsync },
-    );
-    const install = installPostToolUseHook(worktreePath, 'writer');
-    // Without the queue, the direct install writes its hook while the uninstall is still reading.
-    await new Promise((resolve) => setTimeout(resolve, 20));
-    openGate();
-    await Promise.all([uninstall, install]);
-
-    const postToolUse = (readSettings(worktreePath).hooks as Record<string, unknown>)['PostToolUse'] as unknown[];
-    expect(postToolUse).toHaveLength(1);
-  });
-});

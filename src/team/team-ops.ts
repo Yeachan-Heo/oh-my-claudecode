@@ -954,7 +954,7 @@ async function completionRefusalFor(
     const blocked = workerWorktreeCommitBlock(wtPath);
     const agentsIsOverlay = isInstalledRootAgentsOverlay(cwd, teamName, ownerName, wtPath);
     let commitError: string | undefined;
-    if (blocked === undefined && autoMerge) {
+    if (blocked === undefined && autoMerge && agentsIsOverlay !== undefined) {
       // AGENTS.md is never committed, as the commit cadence hook does not commit it: a worker edit to it would carry the overlay
       // block into the commit. Such an edit stays uncommitted and is reported as a change below.
       commitError = autoCommitWorkerWorktree(
@@ -963,13 +963,14 @@ async function completionRefusalFor(
         COMPLETION_COMMIT_MESSAGE,
       );
     }
-    const check = workerWorktreeChangesOutside(wtPath, (statusPath) => isHarnessOverlayEntry(statusPath, agentsIsOverlay));
-    const retry = blocked !== undefined || INDEX_LOCK_FAILURE.test(commitError ?? check.error ?? '');
+    const check = workerWorktreeChangesOutside(wtPath, (statusPath) => isHarnessOverlayEntry(statusPath, agentsIsOverlay === true));
+    const retry = blocked !== undefined || agentsIsOverlay === undefined || INDEX_LOCK_FAILURE.test(commitError ?? check.error ?? '');
     if (retry && attempt < COMPLETION_ATTEMPTS) {
       await new Promise<void>((resolve) => setTimeout(resolve, COMPLETION_RETRY_MS));
       continue;
     }
     if (blocked !== undefined) return `worker ${ownerName} has ${blocked} at completion`;
+    if (agentsIsOverlay === undefined) return `worker ${ownerName} could not verify its root AGENTS.md overlay at completion`;
     // A commit that fails on a clean worktree lost a race to the poller: the work is already in HEAD, so it is not refused.
     if (commitError !== undefined && (check.error !== undefined || check.changed)) return `worker ${ownerName} could not commit its work at completion: ${commitError}`;
     if (check.error !== undefined) return `worker ${ownerName} could not read its worktree at completion: ${check.error}`;

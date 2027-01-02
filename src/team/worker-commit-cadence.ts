@@ -11,12 +11,13 @@
 // Both mechanisms respect a sentinel file (.hook-paused in the worktree root) that
 // suppresses commits during rebase conflict resolution.
 
-import { existsSync, watch as fsWatch } from 'fs';
+import { lstatSync, readFileSync, watch as fsWatch } from 'fs';
 import { readFile, writeFile, mkdir, unlink, lstat } from 'fs/promises';
 import { join, dirname, resolve } from 'path';
 import type { CliAgentType } from './model-contract.js';
 import { exec, execFileSync } from 'child_process';
-import { untrustedWorktreeGit } from './git-worktree.js';
+import { autoCommitWorkerWorktree, CLAUDE_HOOK_SETTINGS_PATH, isInstalledRootAgentsOverlay, untrustedWorktreeGit } from './git-worktree.js';
+import type { ServiceOwnershipStatus } from './merge-orchestrator.js';
 
 // ---------------------------------------------------------------------------
 // Public types
@@ -125,10 +126,10 @@ function buildHookCommand(workerName: string): string {
   // under the worktree root, because the hook runs from the agent's cwd, which may be a
   // subdirectory, while the pause writes the sentinel to the root.
   return (
-    `sh -c 'top=$(git rev-parse --show-toplevel 2>/dev/null || printf %s .); ` +
-    `rebase_dir=$(git rev-parse --git-path rebase-merge 2>/dev/null || printf %s .git/rebase-merge); ` +
-    `apply_dir=$(git rev-parse --git-path rebase-apply 2>/dev/null || printf %s .git/rebase-apply); ` +
-    `merge_head=$(git rev-parse --git-path MERGE_HEAD 2>/dev/null || printf %s .git/MERGE_HEAD); ` +
+    `sh -c 'top=$(git rev-parse --show-toplevel 2>/dev/null) || exit 0; ` +
+    `rebase_dir=$(git rev-parse --git-path rebase-merge 2>/dev/null) || exit 0; ` +
+    `apply_dir=$(git rev-parse --git-path rebase-apply 2>/dev/null) || exit 0; ` +
+    `merge_head=$(git rev-parse --git-path MERGE_HEAD 2>/dev/null) || exit 0; ` +
     `if [ -d "$rebase_dir" ] || [ -d "$apply_dir" ] || [ -f "$merge_head" ] || [ -e "$top/${SENTINEL_FILENAME}" ]; then exit 0; fi; ` +
     `git add -A && git reset -q -- ":(top)AGENTS.md" ":(top).claude/settings.local.json" && (git diff --cached --quiet || git commit -m "${AUTO_COMMIT_MARKER}${workerName} at $(date -Iseconds)")'`
   );
@@ -347,33 +348,75 @@ export async function resumeHookViaSentinel(worktreePath: string): Promise<void>
  * Synchronous for use inside shell-hook preamble checks and tight loops.
  */
 export function isHookPaused(worktreePath: string): boolean {
-  return existsSync(join(worktreePath, SENTINEL_FILENAME));
+  return lstatSync(join(worktreePath, SENTINEL_FILENAME), { throwIfNoEntry: false }) !== undefined;
 }
 
 /**
  * Why a worker worktree must not be committed right now, undefined when it may be. It applies the preamble of the auto-commit hook:
- * an unfinished rebase or merge, or the `.hook-paused` sentinel the leader sets while it rebases the worktree.
+ * an unfinished rebase or merge, or the `.hook-paused` sentinel the leader sets while it rebases the worktree. An unreadable check
+ * blocks instead of reporting the worktree clear.
  */
 export function workerWorktreeCommitBlock(worktreePath: string): string | undefined {
-  if (isHookPaused(worktreePath)) return 'a paused auto-commit (.hook-paused)';
+  try {
+    if (isHookPaused(worktreePath)) return 'a paused auto-commit (.hook-paused)';
+  } catch {
+    return 'an unreadable auto-commit state (.hook-paused)';
+  }
   const gitDirEntries: Array<[string, string]> = [
     ['rebase-merge', 'a rebase in progress (rebase-merge)'],
     ['rebase-apply', 'a rebase in progress (rebase-apply)'],
     ['MERGE_HEAD', 'a merge in progress (MERGE_HEAD)'],
   ];
   for (const [name, reason] of gitDirEntries) {
-    if (existsSync(gitDirEntryPath(worktreePath, name))) return reason;
+    const state = gitDirEntryState(worktreePath, name);
+    if (state === 'present') return reason;
+    if (state === 'unreadable') return `an unreadable git metadata state (${name})`;
   }
   return undefined;
 }
 
-/** Path of a git-dir entry of a worktree as `git rev-parse --git-path` resolves it; the hook's fallback when git cannot say. */
-function gitDirEntryPath(worktreePath: string, name: string): string {
+/**
+ * Whether a git-dir entry of a worktree exists. `git rev-parse --git-path` resolves linked worktree metadata; when git cannot answer,
+ * only a plain `.git` directory or a worktree pointer to no repository is a confirmed absence. Anything else is unreadable.
+ */
+function gitDirEntryState(worktreePath: string, name: string): 'present' | 'absent' | 'unreadable' {
   try {
     const resolved = execFileSync('git', ['rev-parse', '--git-path', name], { cwd: worktreePath, encoding: 'utf-8', stdio: 'pipe', windowsHide: true }).trim();
-    return resolve(worktreePath, resolved);
+    if (!resolved) return 'unreadable';
+    try {
+      return lstatSync(resolve(worktreePath, resolved), { throwIfNoEntry: false }) === undefined ? 'absent' : 'present';
+    } catch {
+      return 'unreadable';
+    }
   } catch {
-    return join(worktreePath, '.git', name);
+    // Git could not resolve the metadata path; inspect the plain layout below.
+  }
+  const dotGit = join(worktreePath, '.git');
+  let isDirectory = false;
+  let isFile = false;
+  try {
+    const entry = lstatSync(dotGit, { throwIfNoEntry: false });
+    if (entry === undefined) return 'absent';
+    isDirectory = entry.isDirectory();
+    isFile = entry.isFile();
+  } catch {
+    return 'unreadable';
+  }
+  if (isDirectory) {
+    try {
+      return lstatSync(join(dotGit, name), { throwIfNoEntry: false }) === undefined ? 'absent' : 'present';
+    } catch {
+      return 'unreadable';
+    }
+  }
+  if (!isFile) return 'unreadable';
+  try {
+    const pointer = /^gitdir:\s*(.+?)\s*$/m.exec(readFileSync(dotGit, 'utf-8'));
+    if (!pointer) return 'unreadable';
+    const gitdir = resolve(worktreePath, pointer[1]);
+    return lstatSync(gitdir, { throwIfNoEntry: false }) === undefined ? 'absent' : 'unreadable';
+  } catch {
+    return 'unreadable';
   }
 }
 
@@ -383,6 +426,7 @@ function gitDirEntryPath(worktreePath: string, name: string): string {
 
 export interface FallbackPollerHandle {
   stop: () => void;
+  isStopped?: () => boolean;
 }
 
 /**
@@ -392,30 +436,120 @@ export interface FallbackPollerHandle {
  *
  * Intended for codex/gemini workers that lack PostToolUse hook support.
  */
+export interface FallbackPollerOptions {
+  intervalMs?: number;
+  checkServiceOwnership?: () => ServiceOwnershipStatus;
+  initialSweep?: { repoRoot: string; teamName: string };
+}
+
 export function startFallbackPoller(
   worktreePath: string,
   workerName: string,
   repoRoot: string,
-  opts?: { intervalMs?: number },
+  opts?: FallbackPollerOptions,
+): FallbackPollerHandle;
+export function startFallbackPoller(
+  worktreePath: string,
+  workerName: string,
+  opts?: FallbackPollerOptions,
+): FallbackPollerHandle;
+export function startFallbackPoller(
+  worktreePath: string,
+  workerName: string,
+  repoRootOrOpts?: string | FallbackPollerOptions,
+  maybeOpts?: FallbackPollerOptions,
 ): FallbackPollerHandle {
   // Validate up-front so a malicious name cannot reach `buildHookCommand` from
   // a debounce-timer callback (where the throw would be lost to the runtime).
   assertSafeWorkerName(workerName);
 
+  const repoRoot = typeof repoRootOrOpts === 'string' ? repoRootOrOpts : repoRootOrOpts?.initialSweep?.repoRoot;
+  const opts = typeof repoRootOrOpts === 'string' ? maybeOpts : repoRootOrOpts;
   const debounceMs = opts?.intervalMs ?? DEFAULT_POLL_DEBOUNCE_MS;
+  const retryMs = debounceMs > 0 ? debounceMs : DEFAULT_POLL_DEBOUNCE_MS;
   let debounceTimer: ReturnType<typeof setTimeout> | null = null;
   let stopped = false;
+  const watcherRef: { current?: ReturnType<typeof fsWatch> } = {};
+  let initialSweep = opts?.initialSweep && { ...opts.initialSweep };
+
+  const stop = (): void => {
+    if (stopped) return;
+    stopped = true;
+    if (debounceTimer !== null) {
+      clearTimeout(debounceTimer);
+      debounceTimer = null;
+    }
+    try {
+      watcherRef.current?.close();
+    } catch {
+      // A watcher that failed to close must not throw out of a timer or event callback.
+    }
+  };
 
   const runAutoCommit = (): void => {
     if (stopped) return;
-    if (isHookPaused(worktreePath)) return;
+    if (opts?.checkServiceOwnership) {
+      let ownership: ServiceOwnershipStatus;
+      try {
+        ownership = opts.checkServiceOwnership();
+      } catch {
+        ownership = 'unknown';
+      }
+      if (ownership !== 'owned') {
+        // An inconclusive read keeps the pending commit timer alive; a confirmed loss stops for good.
+        if (ownership === 'unknown') scheduleDebounce(retryMs);
+        else stop();
+        return;
+      }
+    }
+    let paused: boolean;
+    try {
+      paused = isHookPaused(worktreePath);
+    } catch (error) {
+      process.stderr.write(`[worker-commit-cadence] cannot check auto-commit pause for ${workerName}: ${error instanceof Error ? error.message : String(error)}\n`);
+      scheduleDebounce(retryMs);
+      return;
+    }
+    if (paused) {
+      // A paused worktree produces no event when it resumes, so a pending sweep needs its own retry.
+      if (initialSweep) scheduleDebounce(retryMs);
+      return;
+    }
     // The worker can rewrite the .git file of its worktree. Git run here would then read that repository's config and hooks, so refuse and log instead.
-    const foreign = untrustedWorktreeGit(repoRoot, worktreePath);
+    const foreign = repoRoot ? untrustedWorktreeGit(repoRoot, worktreePath) : undefined;
     if (foreign) {
       console.warn(`[team] auto-commit refused for ${workerName}: ${worktreePath}/.git names ${foreign}, not ${repoRoot}`);
       return;
     }
 
+    if (initialSweep) {
+      // A rebase or merge finishing changes only refs and .git metadata, which the watcher ignores: retry the pending sweep.
+      if (workerWorktreeCommitBlock(worktreePath)) {
+        scheduleDebounce(retryMs);
+        return;
+      }
+      // A launched worktree can contain leader-installed instructions. Only commit worker output.
+      const { repoRoot: sweepRoot, teamName } = initialSweep;
+      const overlay = isInstalledRootAgentsOverlay(sweepRoot, teamName, workerName, worktreePath);
+      if (overlay === undefined) {
+        // The overlay could not be verified: commit nothing and keep the sweep pending until it can be read.
+        process.stderr.write(`[worker-commit-cadence] initial sweep deferred for ${workerName}: root AGENTS overlay could not be read\n`);
+        scheduleDebounce(retryMs);
+        return;
+      }
+      const error = autoCommitWorkerWorktree(
+        worktreePath,
+        [...(overlay ? ['AGENTS.md'] : []), CLAUDE_HOOK_SETTINGS_PATH],
+        `${AUTO_COMMIT_MARKER}${workerName} at ${new Date().toISOString()}`,
+      );
+      if (error) {
+        process.stderr.write(`[worker-commit-cadence] initial sweep failed for ${workerName}: ${error}\n`);
+        scheduleDebounce(retryMs);
+      } else {
+        initialSweep = undefined;
+      }
+      return;
+    }
     const cmd = buildHookCommand(workerName);
     exec(cmd, { cwd: worktreePath }, (_err) => {
       // Errors are intentionally swallowed here — empty-diff case exits non-zero
@@ -424,15 +558,24 @@ export function startFallbackPoller(
     });
   };
 
-  const scheduleDebounce = (): void => {
+  const scheduleDebounce = (delayMs = debounceMs): void => {
     if (stopped) return;
     if (debounceTimer !== null) {
       clearTimeout(debounceTimer);
     }
     debounceTimer = setTimeout(() => {
       debounceTimer = null;
-      runAutoCommit();
-    }, debounceMs);
+      try {
+        runAutoCommit();
+      } catch (error) {
+        try {
+          process.stderr.write(`[worker-commit-cadence] auto-commit failed for ${workerName}: ${error instanceof Error ? error.message : String(error)}\n`);
+        } catch {
+          // best-effort report
+        }
+        scheduleDebounce(retryMs);
+      }
+    }, delayMs);
   };
 
   // Watch the worktree root recursively (node:fs.watch with recursive flag).
@@ -444,17 +587,21 @@ export function startFallbackPoller(
     if (filename && filename.split(/[\\/]/)[0] === '.git') return;
     scheduleDebounce();
   });
+  watcher.on('error', (error) => {
+    if (stopped) return;
+    try {
+      process.stderr.write(`[worker-commit-cadence] watcher failed for ${workerName}: ${error instanceof Error ? error.message : String(error)}\n`);
+    } catch {
+      // best-effort report
+    }
+    stop();
+  });
+  watcherRef.current = watcher;
 
-  return {
-    stop(): void {
-      stopped = true;
-      if (debounceTimer !== null) {
-        clearTimeout(debounceTimer);
-        debounceTimer = null;
-      }
-      watcher.close();
-    },
-  };
+  // Attach first so edits during the handoff share the same debounce as the initial sweep.
+  if (initialSweep) scheduleDebounce();
+
+  return { stop, isStopped: () => stopped };
 }
 
 // ---------------------------------------------------------------------------

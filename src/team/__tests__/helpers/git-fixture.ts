@@ -136,6 +136,7 @@ export async function createGitFixture(opts: CreateGitFixtureOpts): Promise<GitF
 
     // Create a new branch and worktree
     git(repoRoot, ['worktree', 'add', '-b', branch, wtPath, leaderBranchName]);
+    git(wtPath, ['update-ref', '-d', 'ORIG_HEAD']); // as ensureWorkerWorktree() does
     git(wtPath, ['config', 'user.email', 'test@example.com']);
     git(wtPath, ['config', 'user.name', 'Test User']);
     git(wtPath, ['config', 'commit.gpgsign', 'false']);

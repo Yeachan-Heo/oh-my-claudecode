@@ -314,6 +314,7 @@ jobs:
           src/installer/__tests__/claude-md-transaction.test.ts
           src/team/__tests__/cli-detection.windows.integration.test.ts
           src/team/__tests__/worker-launch-windows-supervisor.test.ts
+          src/team/__tests__/runtime-owner-windows-suspend.test.ts
           src/tools/lsp/__tests__/devcontainer.test.ts
           src/tools/lsp/__tests__/client-devcontainer.test.ts
           src/utils/__tests__/windows-search.test.ts
@@ -512,6 +513,14 @@ jobs:
       - name: Run Unix state-lock tests
         if: runner.os != 'Windows'
         run: npx vitest run src/lib/__tests__/atomic-write.test.ts
+
+      # The native addon and the process sessions that the team owner reads with it exist only on macOS.
+      - name: Run macOS process session tests
+        if: runner.os == 'macOS'
+        run: >-
+          npx vitest run
+          src/graph/__tests__/runtime/native-contained-fs.test.ts
+          src/team/__tests__/runtime-owner-darwin-session.test.ts
 
   phone-python:
     name: Phone Python tests (Python 3.13)

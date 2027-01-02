@@ -1,9 +1,8 @@
 import { spawn, type ChildProcess } from 'node:child_process';
 import { createHash, randomUUID } from 'node:crypto';
-import { existsSync, readdirSync, readFileSync } from 'node:fs';
+import { closeSync, existsSync, openSync, readFileSync, readdirSync } from 'node:fs';
 import { link, mkdir, open, readFile, unlink } from 'node:fs/promises';
 import { basename, dirname, join } from 'node:path';
-
 
 import {
   aliasActiveRecoveryRequest,
@@ -17,17 +16,29 @@ import {
   type RecoveryRequestPayload,
   type RecoveryRequestReservation,
 } from './recovery-request-store.js';
-import { absPath, TeamPaths } from './state-paths.js';
+import type { TeamSessionMode } from './tmux-session.js';
+import {
+  hasLiveOrUnknownBootstrapCandidate,
+  publishRecoveryOwnerBootstrapCandidate,
+  recoveryOwnerSpawn,
+} from './runtime-owner-bootstrap-candidates.js';
+import { inspectServiceOwnerGroup, ownerTeamTreePaths, terminateServiceOwnerProcessGroup, type ServiceOwnerGroupTermination } from './runtime-owner-process-tree.js';
+import { RESIDENT_RUNTIME_INSTANCE_ENV_KEY } from './scale-up-descendants.js';
+import { absPath, assertTeamStatePathSafeSync, TeamPaths } from './state-paths.js';
 import { assertTeamInstanceUnderLock, createTeamInstanceBinding, withTeamInstanceLifecycleLock } from './team-instance.js';
 import {
   checkOwnerFence,
+  publishOwnerEpoch,
+  requireOwnerProcessIdentity,
   currentProcessStartIdentity,
+  currentStrictProcessStartIdentity,
   isProcessIdentityDead,
   readLatestOwnerEpoch,
 } from './team-owner-epoch.js';
 import { isValidTeamInstanceId, type RecoverDeadWorkerV2Failure, type RecoverDeadWorkerV2Result, type TeamInstanceId } from './types.js';
 import { withProcessIdentityFileLock } from './process-identity-lock.js';
-import { readRevisionedTeamConfig, validateLegacyTeamConfig } from './monitor.js';
+import type { TeamConfig } from './types.js';
+import { saveTeamConfig, readRevisionedTeamConfig, validateLegacyTeamConfig } from './monitor.js';
 
 const MIN_RECOVERY_TIMEOUT_MS = 180_000;
 const MAX_RECOVERY_TIMEOUT_MS = 300_000;
@@ -170,181 +181,6 @@ export interface RecoveryIntentRecord {
   resume_conversation?: true;
   created_at: string;
 }
-interface RecoveryOwnerBootstrapCandidate {
-  schema_version: 1;
-  request_id: string;
-  recovery_id: string;
-  team_name: string;
-  worker_name: string;
-  instance_id: string;
-  expected_epoch: number;
-  nonce: string;
-  pid: number;
-  process_started_at: string;
-  predecessor_epoch: number;
-  predecessor_nonce: string | null;
-  predecessor_pid: number | null;
-  predecessor_process_started_at: string | null;
-  created_at: string;
-  payload_hash: string;
-}
-
-function canonicalBootstrapCandidate(value: Omit<RecoveryOwnerBootstrapCandidate, 'payload_hash'>): string {
-  return JSON.stringify(value);
-}
-
-function recoveryOwnerBootstrapCandidatePath(cwd: string, teamName: string, expectedEpoch: number, nonce: string): string {
-  return absPath(cwd, TeamPaths.recoveryOwnerBootstrapCandidate(teamName, expectedEpoch, nonce));
-}
-
-async function syncParentDirectory(path: string): Promise<void> {
-  const directory = await open(dirname(path), 'r');
-  try {
-    await directory.sync();
-  } finally {
-    await directory.close();
-  }
-}
-
-function validateBootstrapCandidate(
-  value: unknown,
-  input: RecoverDeadWorkerOwnerInput,
-  recoveryId: string,
-  expectedEpoch: number,
-  nonce: string,
-  pid: number,
-  processStartedAt: string,
-  predecessor: ReturnType<typeof readLatestOwnerEpoch>,
-): value is RecoveryOwnerBootstrapCandidate {
-  const candidate = value as Partial<RecoveryOwnerBootstrapCandidate> | null;
-  if (!candidate || candidate.schema_version !== 1 || candidate.request_id !== input.requestId
-    || candidate.recovery_id !== recoveryId || candidate.team_name !== input.teamName
-    || candidate.worker_name !== input.workerName
-    || typeof candidate.instance_id !== 'string'
-    || candidate.instance_id.toLowerCase() !== normalizeRecoveryInstanceId(input.instanceId)
-    || candidate.expected_epoch !== expectedEpoch
-    || candidate.nonce !== nonce || candidate.pid !== pid || candidate.process_started_at !== processStartedAt
-    || candidate.predecessor_epoch !== (predecessor?.epoch ?? 0)
-    || candidate.predecessor_nonce !== (predecessor?.nonce ?? null)
-    || candidate.predecessor_pid !== (predecessor?.pid ?? null)
-    || candidate.predecessor_process_started_at !== (predecessor?.process_started_at ?? null)
-    || typeof candidate.created_at !== 'string' || !Number.isFinite(Date.parse(candidate.created_at))
-    || typeof candidate.payload_hash !== 'string') return false;
-  const { payload_hash, ...unsigned } = candidate;
-  return createHash('sha256').update(canonicalBootstrapCandidate(unsigned as Omit<RecoveryOwnerBootstrapCandidate, 'payload_hash'>)).digest('hex') === payload_hash;
-}
-
-async function publishRecoveryOwnerBootstrapCandidate(
-  input: RecoverDeadWorkerOwnerInput,
-  recoveryId: string,
-  expectedEpoch: number,
-  nonce: string,
-  pid: number,
-  processStartedAt: string,
-  predecessor: ReturnType<typeof readLatestOwnerEpoch>,
-): Promise<void> {
-  const unsigned = {
-    schema_version: 1 as const,
-    request_id: input.requestId,
-    recovery_id: recoveryId,
-    team_name: input.teamName,
-    worker_name: input.workerName,
-    instance_id: normalizeRecoveryInstanceId(input.instanceId),
-    expected_epoch: expectedEpoch,
-    nonce,
-    pid,
-    process_started_at: processStartedAt,
-    predecessor_epoch: predecessor?.epoch ?? 0,
-    predecessor_nonce: predecessor?.nonce ?? null,
-    predecessor_pid: predecessor?.pid ?? null,
-    predecessor_process_started_at: predecessor?.process_started_at ?? null,
-    created_at: new Date().toISOString(),
-  };
-  const candidate: RecoveryOwnerBootstrapCandidate = {
-    ...unsigned,
-    payload_hash: createHash('sha256').update(canonicalBootstrapCandidate(unsigned)).digest('hex'),
-  };
-  const path = recoveryOwnerBootstrapCandidatePath(input.cwd, input.teamName, expectedEpoch, nonce);
-  await mkdir(dirname(path), { recursive: true, mode: 0o700 });
-  const temporary = `${path}.${process.pid}.${randomUUID()}.candidate`;
-  const handle = await open(temporary, 'wx', 0o600);
-  try {
-    await handle.writeFile(JSON.stringify(candidate), 'utf8');
-    await handle.sync();
-  } finally {
-    await handle.close();
-  }
-  try {
-    await link(temporary, path);
-    const linked = JSON.parse(await readFile(path, 'utf8')) as unknown;
-    if (!validateBootstrapCandidate(linked, input, recoveryId, expectedEpoch, nonce, pid, processStartedAt, predecessor)) {
-      throw new Error('runtime_owner_bootstrap_candidate_mismatch');
-    }
-    await syncParentDirectory(path);
-  } catch (error: unknown) {
-    if ((error as NodeJS.ErrnoException).code !== 'EEXIST') throw error;
-    const linked = JSON.parse(await readFile(path, 'utf8')) as unknown;
-    if (!validateBootstrapCandidate(linked, input, recoveryId, expectedEpoch, nonce, pid, processStartedAt, predecessor)) {
-      throw new Error('runtime_owner_bootstrap_candidate_mismatch');
-    }
-    await syncParentDirectory(path);
-  } finally {
-    await unlink(temporary).catch(() => undefined);
-  }
-}
-
-function hasLiveOrUnknownBootstrapCandidate(
-  input: RecoverDeadWorkerOwnerInput,
-  recoveryId: string,
-  expectedEpoch: number,
-  predecessor: ReturnType<typeof readLatestOwnerEpoch>,
-): boolean {
-  const candidateDirectory = dirname(recoveryOwnerBootstrapCandidatePath(input.cwd, input.teamName, expectedEpoch, 'candidate'));
-  const legacyCandidate = join(dirname(candidateDirectory), `${expectedEpoch}.json`);
-  if (existsSync(legacyCandidate)) return true;
-  let entries: string[];
-  try {
-    entries = readdirSync(candidateDirectory);
-  } catch {
-    return false;
-  }
-  for (const entry of entries) {
-    if (!entry.endsWith('.json')) continue;
-    let value: Partial<RecoveryOwnerBootstrapCandidate> | null;
-    try {
-      value = JSON.parse(readFileSync(join(candidateDirectory, entry), 'utf8')) as Partial<RecoveryOwnerBootstrapCandidate>;
-    } catch {
-      return true;
-    }
-    if (!value || typeof value.nonce !== 'string' || typeof value.pid !== 'number'
-      || typeof value.process_started_at !== 'string'
-      || typeof value.request_id !== 'string' || typeof value.recovery_id !== 'string'
-      || typeof value.worker_name !== 'string') return true;
-    // A candidate of this request is checked against the caller's recovery and worker, as before. A candidate
-    // of another request is checked against its own request, recovery and worker, so a dead one does not block.
-    const ownRequest = value.request_id === input.requestId;
-    if (!validateBootstrapCandidate(value,
-      ownRequest ? input : { ...input, requestId: value.request_id, workerName: value.worker_name },
-      ownRequest ? recoveryId : value.recovery_id,
-      expectedEpoch, value.nonce, value.pid, value.process_started_at, predecessor)
-      || !isProcessIdentityDead({ pid: value.pid, process_started_at: value.process_started_at })) return true;
-  }
-  return false;
-}
-
-/** Narrow white-box hooks for deterministic crash/retry protocol tests. */
-
-/** Narrow white-box hooks for deterministic crash/retry protocol tests. */
-export const recoveryOwnerBootstrapTestHooks = {
-  publishCandidate: publishRecoveryOwnerBootstrapCandidate,
-  hasLiveOrUnknownCandidate: hasLiveOrUnknownBootstrapCandidate,
-  spawn: (implementation?: typeof spawn): typeof spawn => {
-    recoveryOwnerSpawn = implementation ?? spawn;
-    return recoveryOwnerSpawn;
-  },
-};
-
-let recoveryOwnerSpawn: typeof spawn = spawn;
 
 export function parseRecoveryIntent(raw: string): RecoveryIntentRecord {
   let value: unknown;
@@ -516,11 +352,16 @@ function persistTerminalResult(input: RecoverDeadWorkerOwnerInput, recoveryId: s
 
 type OwnerAvailability = 'missing' | 'dead' | 'live' | 'unknown';
 
-function ownerAvailability(cwd: string, teamName: string): OwnerAvailability {
+async function ownerAvailability(cwd: string, teamName: string, instanceId: string): Promise<OwnerAvailability> {
   let owner;
   try { owner = readLatestOwnerEpoch(cwd, teamName); } catch { return 'unknown'; }
   if (!owner) return 'missing';
-  if (isProcessIdentityDead(owner)) return 'dead';
+  let config: TeamConfig | undefined;
+  try { config = (await readRevisionedTeamConfig(teamName, cwd))?.config; } catch { config = undefined; }
+  const group = inspectServiceOwnerGroup(owner.pid, owner.process_started_at, owner.service_owner_started_at, ownerTeamTreePaths(cwd, config ?? { name: teamName }), instanceId);
+  if (group.status === 'stopped') return 'dead';
+  if (group.status === 'ours-running') return group.leaderAlive ? 'live' : 'unknown';
+  if (isProcessIdentityDead(owner)) return 'unknown';
   try {
     process.kill(owner.pid, 0);
     return currentProcessStartIdentity(owner.pid) === owner.process_started_at ? 'live' : 'unknown';
@@ -539,6 +380,110 @@ export function resolveRuntimeCliPath(): string {
   const entry = process.argv[1];
   if (entry && basename(entry) === 'runtime-cli.cjs') return entry;
   throw new Error('runtime_owner_bootstrap_path_unavailable');
+}
+
+export interface StartupOwnerInput {
+  sessionMode: TeamSessionMode;
+  teamName: string;
+  cwd: string;
+  instanceId: string;
+  generation: number;
+  attemptId: string;
+  bases: Record<string, string>;
+}
+
+export interface StartServiceOwnerOptions {
+  startupTimeoutMs?: number;
+}
+
+/** The launcher holds the instance lock until the child acknowledges registration. */
+export async function startServiceOwner(
+  config: TeamConfig, cwd: string, bases: Record<string, string>, sessionMode: TeamSessionMode = 'detached-session',
+  options: StartServiceOwnerOptions = {},
+): Promise<void> {
+  const service = config.service_descriptor!;
+  const input: StartupOwnerInput = {
+    teamName: config.name, cwd, instanceId: config.instance_id!,
+    generation: service.service_generation, attemptId: service.service_attempt_id, bases, sessionMode,
+  };
+  const logPath = join(absPath(cwd, TeamPaths.root(config.name)), 'service-owner.log');
+  assertTeamStatePathSafeSync(cwd, logPath);
+  const log = openSync(logPath, 'ax', 0o600);
+  let child: ChildProcess;
+  try {
+    child = spawn(process.execPath, [resolveRuntimeCliPath(), '--service-owner', input.instanceId], {
+      cwd, detached: true, stdio: ['ignore', 'ignore', log, 'ipc'],
+      // Git hooks inherit this, so shutdown still finds one that has left the owner's session.
+      env: { ...process.env, [RESIDENT_RUNTIME_INSTANCE_ENV_KEY]: input.instanceId },
+    });
+  } finally {
+    closeSync(log);
+  }
+  const ready = new Promise<void>((resolve, reject) => {
+    child.once('error', reject);
+    child.once('exit', () => reject(new Error('service_owner_exited')));
+    child.once('message', message => {
+      if (message === input.attemptId) resolve();
+      else reject(new Error('service_owner_registration_failed'));
+    });
+  });
+  // An early exit can race the config write.
+  void ready.catch(() => undefined);
+  let timer: NodeJS.Timeout | undefined;
+  let publishedOwner: ReturnType<typeof publishOwnerEpoch> | undefined;
+  let childProcessStartedAt: string | undefined;
+  let childStrictStartedAt: string | undefined;
+  try {
+    if (!child.pid) throw new Error('service_owner_spawn_failed');
+    childProcessStartedAt = currentProcessStartIdentity(child.pid) ?? undefined;
+    childStrictStartedAt = currentStrictProcessStartIdentity(child.pid) ?? undefined;
+    publishedOwner = publishOwnerEpoch(cwd, config.name, 1, {
+      pid: child.pid, processStartedAt: childProcessStartedAt,
+      serviceOwnerStartedAt: childStrictStartedAt,
+    });
+    requireOwnerProcessIdentity(publishedOwner, child.pid);
+    config.runtime_owner_epoch = publishedOwner;
+    await saveTeamConfig(config, cwd, config.state_revision);
+    child.send(input);
+    await Promise.race([ready, new Promise<never>((_, reject) => {
+      timer = setTimeout(() => reject(new Error('service_owner_timeout')), options.startupTimeoutMs ?? 15_000);
+    })]);
+    for (let retry = 0; ; retry += 1) {
+      if (child.exitCode !== null || child.signalCode !== null) throw new Error('service_owner_fence_lost');
+      const fence = checkOwnerFence(cwd, config.name, publishedOwner);
+      if (fence.ok) break;
+      // A malformed epoch read is inconclusive; retry briefly before killing the registered owner.
+      if (fence.reason !== 'malformed' || retry >= 20) throw new Error('service_owner_fence_lost');
+      await new Promise(resolve => setTimeout(resolve, 25));
+    }
+  } catch (error) {
+    const pid = child.pid;
+    if (pid) {
+      const startedAt = publishedOwner?.process_started_at ?? childProcessStartedAt;
+      const strictStartedAt = publishedOwner?.service_owner_started_at ?? childStrictStartedAt;
+      let termination: ServiceOwnerGroupTermination | 'identity-unavailable' = 'unknown';
+      try {
+        termination = startedAt
+          ? await terminateServiceOwnerProcessGroup(pid, startedAt, strictStartedAt, undefined, ownerTeamTreePaths(cwd, config), config.instance_id)
+          : 'identity-unavailable';
+      } catch {
+        termination = 'unknown';
+      }
+      if (termination !== 'terminated' && termination !== 'already-dead') {
+        const failure = new Error(
+          `service_owner_process_group_alive: owner process group ${pid} was not confirmed gone (${termination}): ${error instanceof Error ? error.message : String(error)}`,
+        ) as Error & { code?: string; cause?: unknown };
+        failure.code = 'service_owner_process_group_alive';
+        failure.cause = error;
+        throw failure;
+      }
+    }
+    throw error;
+  } finally {
+    clearTimeout(timer);
+    if (child.connected) child.disconnect();
+    child.unref();
+  }
 }
 
 export function isExpectedRecoveryOwnerSuccessor(
@@ -574,8 +519,10 @@ async function bootstrapPersistentOwner(input: RecoverDeadWorkerOwnerInput, prio
       let predecessor;
       try { predecessor = readLatestOwnerEpoch(input.cwd, input.teamName); } catch { return null; }
       const reservation = readRecoveryRequestReservation(input.cwd, input.requestId);
+      let teamConfig: TeamConfig | undefined;
+      try { teamConfig = (await readRevisionedTeamConfig(input.teamName, input.cwd))?.config; } catch { teamConfig = undefined; }
       if (priorEpoch !== (predecessor?.epoch ?? null)
-        || (predecessor && !isProcessIdentityDead(predecessor))
+        || (predecessor && inspectServiceOwnerGroup(predecessor.pid, predecessor.process_started_at, predecessor.service_owner_started_at, ownerTeamTreePaths(input.cwd, teamConfig ?? { name: input.teamName }), input.instanceId).status !== 'stopped')
         || !reservation || reservation.kind !== 'reservation' || reservation.recovery_id.length === 0
         || reservation.team_name !== input.teamName || reservation.worker_name !== input.workerName
         || reservation.instance_id.toLowerCase() !== normalizeRecoveryInstanceId(input.instanceId)) return null;
@@ -586,7 +533,7 @@ async function bootstrapPersistentOwner(input: RecoverDeadWorkerOwnerInput, prio
       }
       const predecessorEpoch = predecessor?.epoch ?? 0;
       const expectedEpoch = predecessorEpoch + 1;
-      if (hasLiveOrUnknownBootstrapCandidate(input, reservation.recovery_id, expectedEpoch, predecessor)) return null;
+      if (hasLiveOrUnknownBootstrapCandidate(input, reservation.recovery_id, expectedEpoch, predecessor, teamConfig)) return null;
       const bootstrapNonce = randomUUID();
       let child: ChildProcess;
       try {
@@ -596,6 +543,7 @@ async function bootstrapPersistentOwner(input: RecoverDeadWorkerOwnerInput, prio
           stdio: 'ignore',
           env: {
             ...process.env,
+            [RESIDENT_RUNTIME_INSTANCE_ENV_KEY]: input.instanceId,
             OMC_RECOVERY_OWNER_INPUT: JSON.stringify(input),
             OMC_RECOVERY_OWNER_EXPECTED_EPOCH: String(expectedEpoch),
             OMC_RECOVERY_OWNER_PREDECESSOR_EPOCH: String(predecessorEpoch),
@@ -680,7 +628,7 @@ export function createRecoveryOwnerClient(
    */
   const raiseOwner = async (ownerInput: RecoverDeadWorkerOwnerInput): Promise<void> => {
     if (await teamRecoveryState(ownerInput.cwd, ownerInput.teamName) !== 'v2') return;
-    const availability = ownerAvailability(ownerInput.cwd, ownerInput.teamName);
+    const availability = await ownerAvailability(ownerInput.cwd, ownerInput.teamName, ownerInput.instanceId);
     if (availability === 'unknown' || availability === 'live') return;
     let priorEpoch: number | null = null;
     try { priorEpoch = readLatestOwnerEpoch(ownerInput.cwd, ownerInput.teamName)?.epoch ?? null; } catch { priorEpoch = null; }
@@ -874,3 +822,4 @@ export async function requestRuntimeOwnerRecovery(input: RecoverDeadWorkerOwnerI
   });
   return createRecoveryOwnerClient(dispatch, { persistentOwnerBootstrap: !installedRecoveryOwnerDispatch }).recoverDeadWorker(input);
 }
+

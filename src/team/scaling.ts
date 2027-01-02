@@ -138,6 +138,7 @@ import {
   currentProcessStartIdentity,
   isProcessIdentityDead,
 } from "./team-owner-epoch.js";
+import { SCALE_UP_DESCENDANT_ENV_KEY, withCurrentProcessGroup, withDescendantMarkerTurn, withOperationRoots } from "./scale-up-descendants.js";
 import { resolveRuntimeCliPath } from "./runtime-owner-client.js";
 import {
   addToWorkerLaunchFencedCapture,
@@ -549,7 +550,7 @@ export async function scaleUpOwned(
   const sanitized = sanitizeTeamName(teamName);
   const leaderCwd = resolve(cwd);
 
-  return await withScalingLock(
+  return await withDescendantMarkerTurn(() => withScalingLock(
     sanitized,
     leaderCwd,
     async (): Promise<ScaleUpResult | ScaleError> => {
@@ -594,6 +595,12 @@ export async function scaleUpOwned(
       const processStartedAt = currentProcessStartIdentity();
       if (!processStartedAt)
         return { ok: false, error: "process_start_identity_unavailable" };
+      // Children spawned during the effects phase (Git, hooks) inherit this token so shutdown
+      // can prove them stopped even after this scaling process is killed. Provider launches
+      // build their own allowlisted environment and do not receive it.
+      const previousDescendantMarker = process.env[SCALE_UP_DESCENDANT_ENV_KEY];
+      process.env[SCALE_UP_DESCENDANT_ENV_KEY] = operationId;
+      try {
       const withScaleUpFenceRevision = (
         next: TeamConfig,
         stateRevision: number,
@@ -777,6 +784,9 @@ export async function scaleUpOwned(
                 phase: "reserved" as const,
                 pid: process.pid,
                 process_started_at: processStartedAt,
+                descendant_marker: operationId,
+                ...withCurrentProcessGroup(),
+                ...withOperationRoots([workCwd, leaderCwd, teamOmcRoot(leaderCwd), current.config.team_state_root]),
                 state_revision: nextRevision,
                 created_at: new Date().toISOString(),
                 updated_at: new Date().toISOString(),
@@ -2200,8 +2210,12 @@ export async function scaleUpOwned(
         nextWorkerIndex: nextIndex,
         servicesSync,
       };
+      } finally {
+        if (previousDescendantMarker === undefined) delete process.env[SCALE_UP_DESCENDANT_ENV_KEY];
+        else process.env[SCALE_UP_DESCENDANT_ENV_KEY] = previousDescendantMarker;
+      }
     },
-  );
+  ));
 }
 
 // ── Scale Down ────────────────────────────────────────────────────────────────
@@ -2267,7 +2281,16 @@ export async function scaleDownOwned(
   const leaderCwd = resolve(cwd);
   const force = options.force === true;
   const drainTimeoutMs = options.drainTimeoutMs ?? 30_000;
+  // Children spawned during the effects phase (Git, hooks) inherit this token so shutdown
+  // can prove them stopped even after this scaling process is killed.
+  return await withDescendantMarkerTurn(async () => {
+  const previousDescendantMarker = process.env[SCALE_UP_DESCENDANT_ENV_KEY];
+  const restoreDescendantMarker = (): void => {
+    if (previousDescendantMarker === undefined) delete process.env[SCALE_UP_DESCENDANT_ENV_KEY];
+    else process.env[SCALE_UP_DESCENDANT_ENV_KEY] = previousDescendantMarker;
+  };
 
+  try {
   return await withScalingLock(
     sanitized,
     leaderCwd,
@@ -2362,6 +2385,7 @@ export async function scaleDownOwned(
           return { ok: false, error: `scale_down_worker_liveness_unknown:missing_pane_id:${unproven.join(",")}` };
       }
       let operationId = randomUUID();
+      process.env[SCALE_UP_DESCENDANT_ENV_KEY] = operationId;
       let selectedNames = targetWorkers.map((worker) => worker.name);
       const workerIdentity = (
         worker: WorkerInfo,
@@ -2502,6 +2526,9 @@ export async function scaleDownOwned(
                   phase: "draining" as const,
                   pid: process.pid,
                   process_started_at: processStartedAt,
+                  first_process_started_at: resumeFailed.first_process_started_at ?? resumeFailed.process_started_at,
+                  ...withCurrentProcessGroup(resumeFailed.process_groups),
+                  ...withOperationRoots([leaderCwd, teamOmcRoot(leaderCwd), current.config.team_state_root]),
                   workers: resumeWorkers,
                   state_revision: nextRevision,
                   updated_at: now,
@@ -2558,6 +2585,9 @@ export async function scaleDownOwned(
                 pid: process.pid,
                 instance_id: originalInstanceId,
                 process_started_at: processStartedAt,
+                descendant_marker: operationId,
+                ...withCurrentProcessGroup(),
+                ...withOperationRoots([leaderCwd, teamOmcRoot(leaderCwd), current.config.team_state_root]),
                 workers: (selected as WorkerInfo[]).map(workerIdentity),
                 state_revision: nextRevision,
                 created_at: now,
@@ -2600,6 +2630,7 @@ export async function scaleDownOwned(
         return { ok: false, error: "team_mutation_busy" };
       }
       operationId = activeFence.operation_id as typeof operationId;
+      process.env[SCALE_UP_DESCENDANT_ENV_KEY] = activeFence.descendant_marker ?? operationId;
       selectedNames = activeFence.workers.map((w) => w.name);
       targetWorkers = selectedNames
         .map((name) => config.workers.find((worker) => worker.name === name)!)
@@ -3493,6 +3524,10 @@ export async function scaleDownOwned(
       };
     },
   );
+  } finally {
+    restoreDescendantMarker();
+  }
+  });
 }
 
 /**

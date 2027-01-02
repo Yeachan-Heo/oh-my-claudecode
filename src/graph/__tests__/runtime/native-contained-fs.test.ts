@@ -1,4 +1,6 @@
 import { closeSync, constants, fstatSync, linkSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, renameSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { spawn } from "node:child_process";
+import { once } from "node:events";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
@@ -96,5 +98,67 @@ describe.runIf(process.platform === "darwin")("real Darwin directory-relative ba
     expect(api.processStartTime(2_147_483_647)).toBeNull();
     expect(() => api.processStartTime(1.5)).toThrow();
     expect(() => api.processStartTime(Number.MAX_SAFE_INTEGER)).toThrow();
+  });
+
+  it("returns the session of a process, also of one in another session", async () => {
+    const api = getNativeContainedFs();
+    const child = spawn(process.execPath, ["-e", "setInterval(() => {}, 1000)"], { detached: true, stdio: "ignore" });
+    try {
+      expect(api.processSession(child.pid!)).toBe(child.pid);
+      expect(api.processSession(process.pid)).not.toBe(child.pid);
+    } finally {
+      const exited = once(child, "exit");
+      child.kill("SIGKILL");
+      await exited;
+    }
+    expect(api.processSession(child.pid!)).toBeNull();
+    expect(() => api.processSession(1.5)).toThrow();
+  });
+
+  it("returns the environment of this process and a child, and null once the process is gone", async () => {
+    const api = getNativeContainedFs();
+    const own = api.processEnvironment(process.pid);
+    expect(Array.isArray(own)).toBe(true);
+    expect(own).not.toBe("unavailable");
+    if (process.env.PATH !== undefined) expect(own).toContain(`PATH=${process.env.PATH}`);
+    const child = spawn(process.execPath, ["-e", "console.log('ready'); setInterval(() => {}, 1000)"], {
+      env: { ...process.env, OMC_NATIVE_ENVIRONMENT_TEST: "child-value" },
+      stdio: ["ignore", "pipe", "ignore"],
+    });
+    try {
+      await once(child.stdout!, "data");
+      const entries = api.processEnvironment(child.pid!);
+      expect(entries).not.toBeNull();
+      expect(entries).not.toBe("unavailable");
+      if (!Array.isArray(entries)) throw new Error("expected environment entries");
+      expect(entries).toContain("OMC_NATIVE_ENVIRONMENT_TEST=child-value");
+    } finally {
+      const exited = once(child, "exit");
+      child.kill("SIGKILL");
+      await exited;
+    }
+    expect(api.processEnvironment(child.pid!)).toBeNull();
+    expect(api.processEnvironment(2_147_483_647)).toBeNull();
+    expect(() => api.processEnvironment(1.5)).toThrow();
+  });
+
+  it("returns the working directory of this process and a child, and null once the process is gone", async () => {
+    const api = getNativeContainedFs();
+    const base = root();
+    expect(api.processCwd(process.pid)).toBe(realpathSync(process.cwd()));
+    const child = spawn(process.execPath, ["-e", "console.log('ready'); setInterval(() => {}, 1000)"], {
+      cwd: base, stdio: ["ignore", "pipe", "ignore"],
+    });
+    try {
+      await once(child.stdout!, "data");
+      expect(api.processCwd(child.pid!)).toBe(base);
+    } finally {
+      const exited = once(child, "exit");
+      child.kill("SIGKILL");
+      await exited;
+    }
+    expect(api.processCwd(child.pid!)).toBeNull();
+    expect(api.processCwd(2_147_483_647)).toBeNull();
+    expect(() => api.processCwd(1.5)).toThrow();
   });
 });

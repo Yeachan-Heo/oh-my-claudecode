@@ -3,6 +3,8 @@ import { createRequire } from "node:module";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 
+export type NativeProcessEnvironment = string[] | null | "unavailable";
+
 export interface NativeContainedFs {
   openAt(directoryFd: number, name: string, flags: number, mode: number): number;
   mkdirAt(directoryFd: number, name: string, mode: number): void;
@@ -22,6 +24,12 @@ export interface NativeContainedFs {
   realpathFd(fd: number): string;
   /** Read the kernel process birth time; null means unavailable or not found. */
   processStartTime(pid: number): { seconds: number; microseconds: number } | null;
+  /** The session of a process; null when it does not exist. */
+  processSession(pid: number): number | null;
+  /** The environment of a process; null when it does not exist, `unavailable` when the kernel hides it. */
+  processEnvironment(pid: number): NativeProcessEnvironment;
+  /** The working directory of a process; null when it does not exist. */
+  processCwd(pid: number): string | null;
 }
 
 let loaded: NativeContainedFs | undefined;

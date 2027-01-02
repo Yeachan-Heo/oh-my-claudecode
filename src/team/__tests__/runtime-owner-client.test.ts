@@ -1,16 +1,20 @@
+import { execFileSync } from 'node:child_process';
 import { EventEmitter } from 'node:events';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import { existsSync, mkdirSync, mkdtempSync as createTempDir, readFileSync, realpathSync, rmSync, unlinkSync, writeFileSync } from 'node:fs';
+import { chmodSync, existsSync, mkdirSync, mkdtempSync as createTempDir, readFileSync, realpathSync, rmSync, unlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
-import { join } from 'node:path';
+import { dirname, join } from 'node:path';
 import { createHash } from 'node:crypto';
 
 import { canonicalRecoveryPayloadHash, readRecoveryOutcome, readRecoveryRequestReservation, reserveRecoveryRequest, writeRecoveryFinal } from '../recovery-request-store.js';
-import { createRecoveryOwnerClient, isExpectedRecoveryOwnerSuccessor, recoveryOwnerBootstrapTestHooks, requestRuntimeOwnerRecovery, setRuntimeOwnerDispatch, withRecoveryAdmissionLock, type RecoverDeadWorkerOwnerInput } from '../runtime-owner-client.js';
+import { processOwnerShutdown, requestOwnerShutdown } from '../runtime-owner-shutdown.js';
+import { recoveryOwnerBootstrapTestHooks } from '../runtime-owner-bootstrap-candidates.js';
+import { startServiceOwner, createRecoveryOwnerClient, isExpectedRecoveryOwnerSuccessor, requestRuntimeOwnerRecovery, setRuntimeOwnerDispatch, withRecoveryAdmissionLock, type RecoverDeadWorkerOwnerInput } from '../runtime-owner-client.js';
 import type { RecoverDeadWorkerV2Result } from '../types.js';
-import { absPath, TeamPaths } from '../state-paths.js';
+import { absPath, canonicalTeamStatePath, TeamPaths } from '../state-paths.js';
 
-import { currentProcessStartIdentity, isProcessIdentityDead, isValidProcessStartIdentity, publishOwnerEpoch } from '../team-owner-epoch.js';
+import { currentProcessStartIdentity, currentStrictProcessStartIdentity, isProcessIdentityDead, isValidProcessStartIdentity, publishOwnerEpoch } from '../team-owner-epoch.js';
+import * as ownerEpoch from '../team-owner-epoch.js';
 import { createTeamInstanceBinding } from '../team-instance.js';
 import { executeRecoverDeadWorkerV2Owner, finalizeRecoveryOwnerResult, prepareRecoveryOwnerBootstrap } from '../runtime-v2.js';
 import { readRevisionedTeamConfig, saveTeamConfigAtRevision } from '../monitor.js';
@@ -713,6 +717,27 @@ describe('runtime owner bootstrap spawn lifecycle regressions', () => {
     } finally { rmSync(cwd, { recursive: true, force: true }); }
   });
 
+  it('names the team instance in the environment of a recovery owner', async () => {
+    const cwd = mkdtempSync(join(tmpdir(), 'runtime-owner-child-marker-'));
+    try {
+      seed(cwd, 'child-marker-request', 'child-marker-recovery');
+      vi.stubEnv('OMC_TEAM_RUNTIME_INSTANCE_ID', 'another-instance');
+      const environments: Array<NodeJS.ProcessEnv | undefined> = [];
+      recoveryOwnerBootstrapTestHooks.spawn(((_file: string, _args: string[], options: { env?: NodeJS.ProcessEnv }) => {
+        environments.push(options.env);
+        throw new Error('spawn failed');
+      }) as any);
+      const client = createRecoveryOwnerClient(vi.fn(), { persistentOwnerBootstrap: true,
+        minTimeoutMs: 100, maxTimeoutMs: 100, pollIntervalMs: 10 });
+      await client.recoverDeadWorker({ teamName: 'recovery-team', cwd, workerName: 'worker-1',
+        requestId: 'child-marker-request', instanceId: INSTANCE_ID, timeoutMs: 100 });
+      expect(environments.map(env => env?.OMC_TEAM_RUNTIME_INSTANCE_ID)).toEqual([INSTANCE_ID]);
+    } finally {
+      vi.unstubAllEnvs();
+      rmSync(cwd, { recursive: true, force: true });
+    }
+  });
+
   it('fails closed and stops the child when its identity is missing', async () => {
     const cwd = mkdtempSync(join(tmpdir(), 'runtime-owner-child-identity-'));
     try {
@@ -862,9 +887,14 @@ describe('recovery owner bootstrap candidates', () => {
         process.pid, processStartedAt!, null);
       await expect(prepareRecoveryOwnerBootstrap(input)).resolves.toBeUndefined();
       expect(readRecoveryOutcome(cwd, requestId)).toBeNull();
-      const bound = JSON.parse(readFileSync(configPath, 'utf8')) as { active_recovery?: { request_id: string }; runtime_owner_epoch?: { nonce: string } };
+      const bound = JSON.parse(readFileSync(configPath, 'utf8')) as {
+        active_recovery?: { request_id: string };
+        runtime_owner_epoch?: { nonce: string; service_owner_started_at?: string };
+      };
       expect(bound.runtime_owner_epoch?.nonce).toBe('successor-child');
       expect(bound.active_recovery?.request_id).toBe(requestId);
+      const expectedStrict = currentStrictProcessStartIdentity();
+      if (expectedStrict) expect(bound.runtime_owner_epoch?.service_owner_started_at).toBe(expectedStrict);
 
       await expect(executeRecoverDeadWorkerV2Owner(input)).resolves.toMatchObject({ outcome: 'failed', error: 'worker_not_found' });
       expect(readRecoveryOutcome(cwd, requestId)).toMatchObject({ kind: 'final', result: { error: 'worker_not_found' } });
@@ -1228,4 +1258,184 @@ describe('recovery owner bootstrap candidates', () => {
       rmSync(cwd, { recursive: true, force: true });
     }
   });
+});
+
+it('rejects an acknowledgement from the wrong service attempt', async () => {
+  const cwd = mkdtempSync(join(tmpdir(), 'runtime-owner-handoff-'));
+  try {
+    seedV2Team(cwd);
+    const { config } = (await readRevisionedTeamConfig('recovery-team', cwd))!;
+    config.service_descriptor = {
+      schema_version: 1, service_generation: 1, service_attempt_id: 'launch',
+      workspace_root: cwd, leader_branch: 'feature', auto_merge_enabled: true, cadence_policy: 'worker-auto-commit-v1',
+    };
+    const child = join(cwd, 'wrong-attempt.cjs');
+    writeFileSync(child, "process.once('message', () => { require('fs').writeSync(2, 'registration failed'); process.send('another-attempt'); });");
+    vi.stubEnv('OMC_RUNTIME_CLI_PATH', child);
+    await expect(startServiceOwner(config, cwd, {})).rejects.toThrow('service_owner_registration_failed');
+    await vi.waitFor(() => expect(isProcessIdentityDead(config.runtime_owner_epoch!)).toBe(true));
+    expect(readFileSync(join(absPath(cwd, TeamPaths.root(config.name)), 'service-owner.log'), 'utf8')).toContain('registration failed');
+  } finally {
+    vi.unstubAllEnvs();
+    rmSync(cwd, { recursive: true, force: true });
+  }
+});
+
+it('terminates the owner process group and its git hook before returning a startup failure', async () => {
+  const cwd = mkdtempSync(join(tmpdir(), 'runtime-owner-group-timeout-'));
+  try {
+    seedV2Team(cwd);
+    const { config } = (await readRevisionedTeamConfig('recovery-team', cwd))!;
+    config.service_descriptor = {
+      schema_version: 1, service_generation: 1, service_attempt_id: 'launch',
+      workspace_root: cwd, leader_branch: 'feature', auto_merge_enabled: true, cadence_policy: 'worker-auto-commit-v1',
+    };
+    execFileSync('git', ['init', '-q'], { cwd });
+    execFileSync('git', ['config', 'user.name', 'test'], { cwd });
+    execFileSync('git', ['config', 'user.email', 'test@example.invalid'], { cwd });
+    writeFileSync(join(cwd, 'base.txt'), 'base\n');
+    execFileSync('git', ['add', 'base.txt'], { cwd });
+    execFileSync('git', ['commit', '-qm', 'init'], { cwd });
+    execFileSync('git', ['checkout', '-qb', 'feature'], { cwd });
+    const initialHead = execFileSync('git', ['rev-parse', 'HEAD'], { cwd, encoding: 'utf8' }).trim();
+    const hookStarted = join(cwd, 'hook-started');
+    const hookFinished = join(cwd, 'hook-finished');
+    writeFileSync(join(cwd, '.git', 'hooks', 'pre-commit'), [
+      '#!/bin/sh',
+      `printf 'started\\n' > '${hookStarted}'`,
+      // Well past the startup timeout, so the hook cannot finish before the group is terminated.
+      'sleep 4',
+      `printf 'finished\\n' > '${hookFinished}'`,
+      '',
+    ].join('\n'), { mode: 0o755 });
+    const child = join(cwd, 'hooked-owner.cjs');
+    writeFileSync(child, `
+      process.once('message', () => {
+        const git = require('node:child_process').spawn('git', ['commit', '--allow-empty', '-m', 'blocked'], {
+          cwd: process.cwd(), stdio: 'ignore',
+          env: { ...process.env, GIT_AUTHOR_NAME: 'test', GIT_AUTHOR_EMAIL: 'test@example.invalid',
+            GIT_COMMITTER_NAME: 'test', GIT_COMMITTER_EMAIL: 'test@example.invalid' },
+        });
+        git.on('error', () => {});
+      });
+      setInterval(() => {}, 1000);
+    `);
+    vi.stubEnv('OMC_RUNTIME_CLI_PATH', child);
+    const pending = startServiceOwner(config, cwd, {}, undefined, { startupTimeoutMs: 1_500 });
+    await vi.waitFor(() => expect(existsSync(hookStarted)).toBe(true), { timeout: 1_200, interval: 20 });
+    await expect(pending).rejects.toThrow('service_owner_timeout');
+    await new Promise(resolve => setTimeout(resolve, 3_500));
+    expect(existsSync(hookFinished)).toBe(false);
+    expect(execFileSync('git', ['rev-parse', 'HEAD'], { cwd, encoding: 'utf8' }).trim()).toBe(initialHead);
+  } finally {
+    vi.unstubAllEnvs();
+    rmSync(cwd, { recursive: true, force: true });
+  }
+}, 15_000);
+
+it('keeps a registered service owner when a post-handshake fence read is malformed before retrying', async () => {
+  const cwd = mkdtempSync(join(tmpdir(), 'runtime-owner-fence-retry-'));
+  let owner: { pid: number; process_started_at: string } | undefined;
+  try {
+    seedV2Team(cwd);
+    const { config } = (await readRevisionedTeamConfig('recovery-team', cwd))!;
+    config.service_descriptor = {
+      schema_version: 1, service_generation: 1, service_attempt_id: 'launch',
+      workspace_root: cwd, leader_branch: 'feature', auto_merge_enabled: true, cadence_policy: 'worker-auto-commit-v1',
+    };
+    const child = join(cwd, 'ready-owner.cjs');
+    writeFileSync(child, "process.once('message', input => { process.send(input.attemptId); setInterval(() => {}, 1000); });");
+    vi.stubEnv('OMC_RUNTIME_CLI_PATH', child);
+    const check = vi.spyOn(ownerEpoch, 'checkOwnerFence')
+      .mockImplementationOnce(() => ({ ok: false, reason: 'malformed' }));
+    try {
+      await startServiceOwner(config, cwd, {});
+      owner = config.runtime_owner_epoch;
+      expect(check).toHaveBeenCalled();
+      expect(owner).toBeDefined();
+      expect(isProcessIdentityDead(owner!)).toBe(false);
+    } finally {
+      check.mockRestore();
+      if (owner && currentProcessStartIdentity(owner.pid) === owner.process_started_at) process.kill(owner.pid, 'SIGKILL');
+    }
+  } finally {
+    vi.unstubAllEnvs();
+    rmSync(cwd, { recursive: true, force: true });
+  }
+});
+
+it('allows retry after an abandoned reply while protecting a pending shutdown', async () => {
+  const cwd = mkdtempSync(join(tmpdir(), 'omc-shutdown-retry-'));
+  try {
+    const teamName = 'recovery-team';
+    const binding = createTeamInstanceBinding({ teamName, cwd, instanceId: INSTANCE_ID });
+    const owner = publishOwnerEpoch(cwd, teamName, 1);
+    const shutdown = vi.fn().mockRejectedValueOnce(new Error('shutdown_gate_blocked'))
+      .mockResolvedValueOnce({ outcome: 'cleaned' });
+    requestOwnerShutdown(binding, owner, {});
+    expect(() => requestOwnerShutdown(binding, owner, {})).toThrow('shutdown_in_progress');
+    await processOwnerShutdown(teamName, cwd, INSTANCE_ID, shutdown, owner);
+    const wait = requestOwnerShutdown(binding, owner, { force: true });
+    await processOwnerShutdown(teamName, cwd, INSTANCE_ID, shutdown, owner);
+    await expect(wait()).resolves.toEqual({ outcome: 'cleaned' });
+  } finally {
+    rmSync(cwd, { recursive: true, force: true });
+  }
+});
+
+it.skipIf(process.platform === 'win32' || process.getuid?.() === 0)(
+  'retries shutdown reply publication after a transient mailbox failure',
+  async () => {
+    const cwd = mkdtempSync(join(tmpdir(), 'omc-shutdown-reply-retry-'));
+    try {
+      const teamName = 'recovery-team';
+      const binding = createTeamInstanceBinding({ teamName, cwd, instanceId: INSTANCE_ID });
+      const owner = publishOwnerEpoch(cwd, teamName, 1);
+      const shutdown = vi.fn().mockResolvedValue({ outcome: 'cleaned' });
+      const wait = requestOwnerShutdown(binding, owner, {});
+      const key = createHash('sha256')
+        .update(JSON.stringify([binding.instance_id, owner.epoch, owner.nonce]))
+        .digest('hex');
+      const mailboxPath = canonicalTeamStatePath(
+        cwd, join(TeamPaths.teamInstanceAuthorityRoot(binding.workspace_hash, teamName), `shutdown-${key}.json`),
+      );
+      const mailboxDir = dirname(mailboxPath);
+      chmodSync(mailboxDir, 0o500);
+      const restore = setTimeout(() => chmodSync(mailboxDir, 0o700), 20);
+      try {
+        await expect(processOwnerShutdown(teamName, cwd, INSTANCE_ID, shutdown, owner)).resolves.toBe(true);
+        await expect(wait()).resolves.toEqual({ outcome: 'cleaned' });
+      } finally {
+        clearTimeout(restore);
+        chmodSync(mailboxDir, 0o700);
+      }
+    } finally {
+      rmSync(cwd, { recursive: true, force: true });
+    }
+  },
+);
+
+it('relays gate failures and preserved work to the shutdown caller without retiring the owner', async () => {
+  const cwd = mkdtempSync(join(tmpdir(), 'omc-shutdown-'));
+  try {
+    const teamName = 'recovery-team';
+    const binding = createTeamInstanceBinding({ teamName, cwd, instanceId: INSTANCE_ID });
+    const owner = publishOwnerEpoch(cwd, teamName, 1);
+    const shutdown = vi.fn().mockRejectedValueOnce(new Error('shutdown_gate_blocked'))
+      .mockResolvedValueOnce({ outcome: 'preserved', reason: 'worktrees_preserved', workers: ['worker-1'] });
+    const wait = requestOwnerShutdown(binding, owner, { closedBy: 'not a reason' as never });
+    await processOwnerShutdown(teamName, cwd, '44444444-4444-4444-8444-444444444444', shutdown, owner);
+    expect(shutdown).not.toHaveBeenCalled();
+    expect(await processOwnerShutdown(teamName, cwd, INSTANCE_ID, shutdown, owner)).toBe(false);
+    await expect(wait()).rejects.toThrow('shutdown_gate_blocked');
+    expect(shutdown.mock.lastCall![2].closedBy).toBeUndefined();
+    const retry = requestOwnerShutdown(binding, owner, { force: true, timeoutMs: 0, closedBy: 'command' });
+    expect(await processOwnerShutdown(teamName, cwd, INSTANCE_ID, shutdown, owner)).toBe(false);
+    expect(shutdown).toHaveBeenLastCalledWith(teamName, cwd, expect.objectContaining({
+      instanceId: INSTANCE_ID, force: true, timeoutMs: 0, closedBy: 'command',
+    }));
+    await expect(retry()).resolves.toEqual({ outcome: 'preserved', reason: 'worktrees_preserved', workers: ['worker-1'] });
+  } finally {
+    rmSync(cwd, { recursive: true, force: true });
+  }
 });
