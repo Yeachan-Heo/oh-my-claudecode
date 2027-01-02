@@ -37,8 +37,8 @@ OTHER = "sip-other"  # another participant in the same room
 PIN = "123456"
 
 
-def _llm_error() -> lk_llm.LLMError:
-    return lk_llm.LLMError(timestamp=0.0, label="test", error=RuntimeError("test"), recoverable=False)
+def _llm_error(recoverable: bool = False) -> lk_llm.LLMError:
+    return lk_llm.LLMError(timestamp=0.0, label="test", error=RuntimeError("test"), recoverable=recoverable)
 
 
 class _Clock:
@@ -63,8 +63,6 @@ class DirectCase(unittest.IsolatedAsyncioTestCase):
         self.root = Path(self.base) / "commands"
         self.clock = _Clock()
         self.session = FakeAgentSession()
-        # The model's reply in flight. A test that needs one sets it; the fake session has no speech of its own.
-        self.session.current_speech = None
         self.state = FakeState()
         start = mock.patch.object(send, "start", return_value=mock.MagicMock(**{"poll.return_value": None}))
         self.send_start = start.start()
@@ -97,6 +95,16 @@ class DirectCase(unittest.IsolatedAsyncioTestCase):
 
     def _folders(self) -> list[str]:
         return os.listdir(self.root) if self.root.is_dir() else []
+
+    def _status(self, folder: str) -> dict:
+        return json.loads((self.root / folder / send.STATUS_FILE).read_text(encoding="utf-8"))
+
+    def _tell_outcomes(self) -> list[str]:
+        """Says the outcomes on disk as the call does: each sentence, then told. Returns the sentences."""
+        pairs = self.direct.commands.collect()
+        for folder, sentence in pairs:
+            self.direct.commands.told(folder, sentence)
+        return [sentence for _, sentence in pairs]
 
     def _question_spoken_for(self, name: str = "praca", text: str = "Poluzuj rozmowę.") -> None:
         """A command whose question has been read: the consent window is open from now on."""
@@ -190,6 +198,10 @@ class TurnHookTest(DirectCase):
         self.assertTrue(any(agent.NOTE_NOT_SENT in t for t in _texts(turn_ctx.items)))
         self.assertEqual(self.session.said, [])
         self.send_start.assert_not_called()
+        # The refusal stays on disk until its sentence is told, as every outcome does.
+        (folder,) = self._folders()
+        self.assertEqual(self._status(folder), {"state": "odmowa", "reason": "refused"})
+        self.assertEqual(self._tell_outcomes(), [PACK.text("send_refused")])
         self.assertEqual(self._folders(), [])
         self.assertFalse(self.direct.consent.pending())
 
@@ -206,6 +218,9 @@ class TurnHookTest(DirectCase):
         self._question_spoken_for()
         await self._owner(assistant, "tak", started=None)
         self.send_start.assert_not_called()
+        (folder,) = self._folders()
+        self.assertEqual(self._status(folder), {"state": "odmowa", "reason": "early"})
+        self.assertEqual(self._tell_outcomes(), [PACK.text("consent_reason_early")])
         self.assertEqual(self._folders(), [])
 
 
@@ -278,6 +293,9 @@ class PrepareCommandTest(DirectCase):
         result = await self._assistant().prepare_command(self._run(), "praca", "Poluzuj.")
         self.assertEqual(result, PACK.text("question_not_heard"))
         self.assertFalse(self.direct.consent.pending())
+        (folder,) = self._folders()
+        self.assertEqual(self._status(folder), {"state": "odmowa", "reason": "interrupted"})
+        self.assertEqual(self._tell_outcomes(), [PACK.text("consent_reason_interrupted")])
         self.assertEqual(self._folders(), [])
 
     async def test_question_waits_until_the_owner_stops_speaking(self):
@@ -291,6 +309,56 @@ class PrepareCommandTest(DirectCase):
             with self.assertRaises(StopResponse):
                 await asyncio.wait_for(task, 1)
         self.assertEqual(len(self.session.said), 1)
+
+    async def test_command_the_tts_would_change_is_refused_before_the_question(self):
+        for text in (
+            "Napisz **wynik** testów.",
+            "Uruchom ~~stare~~ testy.",
+            "Zobacz [dokument](https://example.com/a).",
+        ):
+            with self.subTest(text=text):
+                result = await self._assistant().prepare_command(self._run(), "praca", text)
+                self.assertEqual(result, PACK.text("send_refused_spoken"))
+                self.assertEqual(self.session.said, [])
+                self.assertFalse(self.direct.consent.pending())
+                self.assertEqual(self._folders(), [])
+
+    async def test_owner_speaking_during_the_sender_check_is_waited_out(self):
+        def check(address: str) -> None:
+            self.session.user_state = "speaking"
+
+        self.send_check.side_effect = check
+        assistant = self._assistant()
+        with mock.patch.object(agent, "SILENCE_STEP_S", 0.01):
+            task = asyncio.create_task(assistant.prepare_command(self._run(), "praca", "Poluzuj."))
+            await asyncio.sleep(0.05)
+            self.assertEqual(self.session.said, [])
+            self.session.user_state = "listening"
+            with self.assertRaises(StopResponse):
+                await asyncio.wait_for(task, 1)
+        self.assertEqual(len(self.session.said), 1)
+
+
+class ReadAloudTest(unittest.IsolatedAsyncioTestCase):
+    """The command is checked against the session's default text filters: the ones the TTS runs."""
+
+    def test_every_default_filter_is_known_here(self):
+        for name in agent.DEFAULT_TTS_TEXT_TRANSFORMS:
+            with self.subTest(name=name):
+                self.assertIn(name, agent._TEXT_FILTERS)
+
+    async def test_plain_command_is_read_unchanged(self):
+        self.assertEqual(await agent._read_aloud("Poluzuj rozmowę."), "Poluzuj rozmowę.")
+
+    async def test_strikethrough_and_link_address_are_not_read(self):
+        cases = (("Uruchom ~~stare~~ testy.", "stare"), ("Zobacz [dokument](https://example.com/a).", "https"))
+        for text, removed in cases:
+            with self.subTest(text=text):
+                self.assertNotIn(removed, await agent._read_aloud(text))
+
+    def test_only_white_space_differs_is_the_same_words(self):
+        self.assertTrue(agent._same_words("Poluzuj  rozmowę.\n", "Poluzuj rozmowę."))
+        self.assertFalse(agent._same_words("Poluzuj rozmowę.", "Poluzuj rozmowę!"))
 
 
 class OutcomeLoopTest(DirectCase):
@@ -360,6 +428,9 @@ class OutcomeLoopTest(DirectCase):
         closed.set()
         await asyncio.wait_for(task, 1)
         self.assertFalse(self.direct.consent.pending())
+        (folder,) = self._folders()
+        self.assertEqual(self._status(folder), {"state": "odmowa", "reason": "timeout"})
+        self.assertEqual(self._tell_outcomes(), [PACK.text("consent_reason_timeout")])
         self.assertEqual(self._folders(), [])
         self.send_start.assert_not_called()
 
@@ -466,7 +537,6 @@ class SilenceGuardTest(unittest.IsolatedAsyncioTestCase):
         self.addCleanup(patch.stop)
         self.session = FakeAgentSession()
         self.session.generate_reply = mock.Mock()
-        self.session.current_speech = None
         self.consent = consent.Consent("pl-PL")
         agent._silence_guard(self.session, self.consent, PACK)
 
@@ -530,6 +600,12 @@ class SilenceGuardTest(unittest.IsolatedAsyncioTestCase):
         await asyncio.sleep(0.05)
         self.session.generate_reply.assert_not_called()
 
+    async def test_a_recoverable_model_error_keeps_the_guard(self):
+        self._owner_spoke()
+        self.session.emit("error", error=SimpleNamespace(error=_llm_error(recoverable=True)))
+        await asyncio.sleep(0.05)
+        self.session.generate_reply.assert_called_once()
+
 
 class ModelErrorTest(unittest.TestCase):
     def test_a_model_error_is_told_in_the_pack_sentence_and_other_errors_are_not(self):
@@ -538,6 +614,12 @@ class ModelErrorTest(unittest.TestCase):
         told(SimpleNamespace(error=_llm_error()))
         told(SimpleNamespace(error=RuntimeError("not a model error")))
         self.assertEqual(session.said, [PACK.text("model_error")])
+
+    def test_a_recoverable_model_error_is_not_told(self):
+        session = FakeAgentSession()
+        told = agent._model_failed(session, PACK)
+        told(SimpleNamespace(error=_llm_error(recoverable=True)))
+        self.assertEqual(session.said, [])
 
 
 class DialLimitTest(unittest.IsolatedAsyncioTestCase):
@@ -598,7 +680,6 @@ class IncomingDirectTest(unittest.IsolatedAsyncioTestCase):
         env.start()
         self.addCleanup(env.stop)
         self.session = FakeAgentSession()
-        self.session.current_speech = None
         session_patch = mock.patch.object(agent, "_session", return_value=self.session)
         session_patch.start()
         self.addCleanup(session_patch.stop)

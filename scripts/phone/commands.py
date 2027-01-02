@@ -11,7 +11,8 @@ name, digest of session and text, time of sending), status.json (state, the send
 for a question still open its owner: the pid of the call's process and the start of that process), prompt.txt,
 result.json (written by the session) and said.txt (the sentence last said). A finished command leaves one
 small file, sent-<digest>.json, with the time it was sent: that is the shortcut for the duplicate window.
-The only things kept in memory are the one open question and the processes of the senders this process started.
+The only things kept in memory are the one open question, the processes of the senders this process started and
+the refused commands of this call, which the next question removes.
 
 The rules are in code: one command waits for consent at a time; a question open in another call belongs to
 that call and is not ended while that call's process lives; the same command to the same session is not sent
@@ -51,7 +52,8 @@ _STATE_KEYS = {
     "nie_wyslano": "send_not_sent",
     "rozlaczono": "send_hangup",
 }
-# The refusal codes of State.refusal() and send.check(), each with the sentence that says why nothing is sent.
+# The refusal codes of State.refusal(), send.check() and the read-aloud check of agent.prepare_command, each with the
+# sentence that says why nothing is sent.
 _REFUSAL_KEYS = {
     "unread": "state_unreadable",
     "unknown": "state_unreadable",
@@ -69,8 +71,9 @@ _REFUSAL_KEYS = {
     "root_not_allowed": "send_refused_root_not_allowed",
     "host_read_failed": "send_refused_check_failed",
     "check_failed": "send_refused_check_failed",
+    "spoken_changed": "send_refused_spoken",
 }
-_WAITING_STATES = ("blokada", "bez_wyniku")  # the session may still write its result, so the folder stays
+_WAITING_STATES = ("blokada", "bez_wyniku", "utracono")  # a result may still come, so the folder stays
 _SENT_PREFIX = "sent-"
 _PROCESS_QUERY_LIMITED_INFORMATION = 0x1000
 _STILL_ACTIVE = 259
@@ -269,12 +272,13 @@ class Commands:
         self._clock = clock
         self._open: _Open | None = None
         self._procs: dict[str, subprocess.Popen[bytes]] = {}
+        self._refused: list[str] = []  # folders of the refusals of this call, removed by the next question
 
     def request(self, address: str, name: str, text: str, refusal: str | None) -> Start:
         """Checks a command and asks for consent. `refusal` is the code of the check that refuses the session, or None.
 
-        The code comes from State.refusal() or send.check(). Returns the question to read (asked), or the sentence that
-        refuses the command.
+        The code comes from State.refusal(), send.check() or the read-aloud check of prepare_command. Returns the
+        question to read (asked), or the sentence that refuses the command.
         """
         if not address or address.startswith("-"):
             raise ValueError("bad session address")
@@ -286,7 +290,9 @@ class Commands:
             return Start(False, self._lang.text(_REFUSAL_KEYS.get(refusal, "send_refused_check_failed"), name=name))
         if self._open is not None:
             return Start(False, self._lang.text("send_consent_busy", name=self._open.name))
-        digest = _digest(address, text)
+        # The body is the command as the owner hears it in the question: the two never differ.
+        command = _spoken_text(text)
+        digest = _digest(address, command)
         if self._sent_recently(digest):
             return Start(False, self._lang.text("send_duplicate", name=name))
         folder_name = f"command-{uuid.uuid4().hex}"
@@ -294,17 +300,21 @@ class Commands:
         self._root.mkdir(mode=0o700, parents=True, exist_ok=True)
         os.chmod(self._root, 0o700)
         folder.mkdir(mode=0o700)
-        send.write_private(folder / send.BODY_FILE, text)
+        send.write_private(folder / send.BODY_FILE, command)
         _write_meta(folder, {"session": address, "name": name, "digest": digest})
         send.write_private(folder / send.STATUS_FILE, json.dumps({"state": "czeka", "owner": _owner()}))
         try:
             question = self._consent.ask(
-                folder_name, "message", self._lang.text("command_description", name=name, text=_spoken_text(text))
+                folder_name, "message", self._lang.text("command_description", name=name, text=command)
             )
         except ConsentBusy:
             shutil.rmtree(folder, ignore_errors=True)
             return Start(False, self._lang.text("send_consent_busy", name=name))
         self._open = _Open(folder_name, name)
+        # The owner has moved on to this question: the refusals of this call are not said after a yes to it.
+        for refused in self._refused:
+            shutil.rmtree(self._root / refused, ignore_errors=True)
+        self._refused.clear()
         return Start(True, question)
 
     def decided(self, decision: Decision) -> Decided:
@@ -323,6 +333,7 @@ class Commands:
                 outcome = {"state": "rozlaczono"}
             else:
                 outcome = {"state": "odmowa", "reason": decision.reason}
+                self._refused.append(opened.folder)
             send.write_private(folder / send.STATUS_FILE, json.dumps(outcome))
             return Decided(None, False)
         meta = _read_json(folder / send.META_FILE) or {}
@@ -365,14 +376,22 @@ class Commands:
         """Records that the sentence was said, so the next collect() does not repeat it.
 
         A final outcome then goes with its folder: only a shortcut for the duplicate window stays. A command whose
-        session was blocked or gave no result keeps its folder, because its result can still come.
+        session was blocked, gave no result or lost the command keeps its folder, because its result can still come.
+        The folder also stays when its outcome changed while the sentence was spoken, and a folder that is already gone
+        is left alone.
         """
         path = self._root / folder
+        if not path.is_dir():
+            return
         send.write_private(path / send.SAID_FILE, sentence)
         outcome = self._outcome(path, _read_json(path / send.STATUS_FILE) or {})
         if outcome is None or outcome[0] in _WAITING_STATES:
             return
         meta = _read_json(path / send.META_FILE) or {}
+        name = meta.get("name")
+        if not isinstance(name, str) or self._sentence(outcome[0], name, outcome[1]) != sentence:
+            # A new outcome came while the sentence was spoken: collect() says it next.
+            return
         digest = meta.get("digest")
         if outcome[0] != "nie_wyslano" and isinstance(digest, str) and _is_number(meta.get("sent_at")):
             self._remember(digest, float(meta["sent_at"]))

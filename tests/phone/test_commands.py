@@ -188,6 +188,7 @@ class CommandsTest(unittest.TestCase):
             "root_not_allowed": "send_refused_root_not_allowed",
             "host_read_failed": "send_refused_check_failed",
             "check_failed": "send_refused_check_failed",
+            "spoken_changed": "send_refused_spoken",
         }
         for language in ("pl-PL", "en-US"):
             owner, consent = self.fresh_in(language)
@@ -217,6 +218,13 @@ class CommandsTest(unittest.TestCase):
         start = self.ask()
         self.assertIn(NAME, start.text)
         self.assertIn(TEXT, start.text)
+
+    def test_question_and_body_hold_the_same_text(self):
+        start = self.ask("Poluzuj rozmowę")
+        (folder,) = self.folders()
+        body = (Path(self.root) / "commands" / folder / send.BODY_FILE).read_text(encoding="utf-8")
+        self.assertEqual(body, "Poluzuj rozmowę.")
+        self.assertIn(self.texts.text("command_description", name=NAME, text=body), start.text)
 
     def test_command_of_the_limit_is_asked_whole_in_both_packs(self):
         words = {
@@ -330,20 +338,49 @@ class CommandsTest(unittest.TestCase):
         self.procs[-1].poll.return_value = 0
         self.assertEqual(self.spoken(), [self.texts.text("send_lost", name=NAME)])
 
-    def test_folder_said_before_but_not_removed_is_removed_by_the_next_collect(self):
+    def test_lost_folder_said_before_stays_for_a_late_result(self):
         self.ask()
         self.answer("tak")
         self.sender_writes("utracono")
         send.write_private(self.folder / send.SAID_FILE, self.texts.text("send_lost", name=NAME))
         self.assertEqual(self.spoken(), [])
-        self.assertEqual(self.folders(), [])
+        self.assertEqual(len(self.folders()), 1)
 
-    def test_lost_command_goes_with_its_folder_once_said(self):
+    def test_lost_command_keeps_its_folder_until_a_late_result(self):
         self.ask()
         self.answer("tak")
         self.sender_writes("utracono")
         self.assertEqual(self.spoken(), [self.texts.text("send_lost", name=NAME)])
+        self.assertEqual(len(self.folders()), 1)
+        self.write_result("Jednak wyszło.")
+        self.assertEqual(self.spoken(), [self.texts.text("send_result", name=NAME, result="Jednak wyszło.")])
         self.assertEqual(self.folders(), [])
+
+    def test_result_that_came_while_the_old_sentence_was_spoken_is_kept(self):
+        self.ask()
+        self.answer("tak")
+        self.sender_writes("bez_wyniku")
+        ((folder, sentence),) = self.commands.collect()
+        self.write_result("Po czasie.")
+        self.commands.told(folder, sentence)
+        self.assertEqual(self.folders(), [folder])
+        self.assertEqual(self.spoken(), [self.texts.text("send_result", name=NAME, result="Po czasie.")])
+        self.assertEqual(self.folders(), [])
+
+    def test_told_for_a_folder_that_is_gone_returns_quietly(self):
+        self.commands.told("command-gone", self.texts.text("send_lost", name=NAME))
+        self.assertEqual(self.folders(), [])
+
+    def test_a_new_question_drops_the_refused_commands_of_this_call(self):
+        self.ask()
+        self.answer("nie")
+        (refused,) = self.folders()
+        self.assertTrue(self.ask().asked)
+        (asked,) = self.folders()
+        self.assertNotEqual(asked, refused)
+        self.answer("tak")
+        self.write_result("Gotowe.")
+        self.assertEqual(self.spoken(), [self.texts.text("send_result", name=NAME, result="Gotowe.")])
 
     def test_after_restart_a_dead_sender_with_pid_is_lost(self):
         self.ask()

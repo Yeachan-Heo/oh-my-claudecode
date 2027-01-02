@@ -94,6 +94,8 @@ class FakeAgentSession:
         self.history = SimpleNamespace(items=[])
         self.agent_state = "listening"
         self.user_state = "listening"
+        # The model's reply in flight: None when no reply is on its way.
+        self.current_speech = None
         self.say = mock.Mock(side_effect=lambda text, **_: FakeHandle(self.said, text))
 
     def owner_says(self, text: str) -> None:
