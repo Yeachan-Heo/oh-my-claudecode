@@ -148,6 +148,11 @@ describe('phone settings in calls.json', () => {
     });
   });
 
+  it('does not read the Twilio account from the top level of calls.json: phone.accountId is the only source', () => {
+    write({ accountId: 'AC-top-only', phone: { port: 8092 } });
+    expect(readPhoneConfig(file).accountId).toBe('');
+  });
+
   it('needs no public address: a phone object without publicBaseUrl reads fine under a twilio calls file', () => {
     write({ provider: 'twilio', phone: { from: '+48600300400', ownerNumber: '+48500100200' } });
     expect(readPhoneConfig(file)).toMatchObject({ from: '+48600300400', ownerNumber: '+48500100200' });
