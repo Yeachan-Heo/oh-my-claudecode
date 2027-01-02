@@ -1,6 +1,6 @@
 /**
- * The one memory write rule. skills/remember/SKILL.md carries an exact copy of MEMORY_WRITE_RULE between the two markers;
- * tests/lint/memory-write-rule.test.ts fails when that copy drifts from this text. The memory_save tool description and the
+ * The one memory write rule. docs/CLAUDE.md, CLAUDE.md and skills/remember/SKILL.md each carry an exact copy of MEMORY_WRITE_RULE
+ * between the two markers; tests/lint/memory-write-rule.test.ts fails when a copy drifts from this text. The memory_save tool description and the
  * save reminder before a compaction carry the same rule too; the reminder uses it on one line.
  */
 

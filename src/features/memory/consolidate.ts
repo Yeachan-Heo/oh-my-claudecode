@@ -101,9 +101,12 @@ function pageTextOf(title: string, body: string): string {
   return lf(`\n# ${title}\n\n${body}\n`);
 }
 
-/** The request id of a lifecycle operation of one note in one run: a repeat of the run names the same request. */
-function requestIdOf(prefix: string, runId: string, id: string): string {
-  return `${prefix}-${runId}-${sha256Hex(id).slice(0, 12)}`;
+/**
+ * The request id of a lifecycle operation of one note in one run, on one revision of its page: a repeat of the same step on the same
+ * page names the same request, and a later step on that page, after its revision moved, names another one.
+ */
+function requestIdOf(prefix: string, runId: string, id: string, page: EntryRecord): string {
+  return `${prefix}-${runId}-${sha256Hex(`${id}\n${page.id}\n${page.revision}`).slice(0, 12)}`;
 }
 
 function errorText(error: unknown): string {
@@ -239,7 +242,7 @@ async function moveNote(
           page: page.id,
           state: { kind: 'active' },
           expectedRevision: page.revision,
-          requestId: requestIdOf('consolidate', runId, item.noteId),
+          requestId: requestIdOf('consolidate', runId, item.noteId, page),
           reason: MOVE_REASON,
         });
       } catch (error) {
@@ -320,7 +323,7 @@ export async function undoConsolidation(root: string, runId: string, onStage?: C
         action: 'withdraw',
         page: entry.id,
         expectedRevision: entry.revision,
-        requestId: requestIdOf('consolidate-undo', runId, id),
+        requestId: requestIdOf('consolidate-undo', runId, id, entry),
         reason: UNDO_REASON,
       });
       withdrawn.push(entry.id);

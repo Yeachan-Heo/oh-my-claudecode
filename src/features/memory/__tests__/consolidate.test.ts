@@ -357,6 +357,23 @@ describe('omc memory consolidate', () => {
       expect((await notesOf(dir))[0].moved).toBeUndefined();
     });
 
+    it('apply, undo, apply and undo again on one run: the second undo withdraws the page', async () => {
+      const dir = projectOf('undo-twice');
+      await saveNotes(dir, [manual(NOTE_TEXT, 1)]);
+      const runId = await snapshotRun(dir);
+      await applyConsolidation(dir, runId);
+      await undoConsolidation(dir, runId);
+      await applyConsolidation(dir, runId);
+      const [page] = listEntries(dir);
+
+      const report = await undoConsolidation(dir, runId);
+
+      expect(report).toEqual({ runId, unmarked: 1, withdrawn: [page.id], kept: [] });
+      expect(readEntry(dir, page.id)?.lifecycle).toBe('withdrawn');
+      expect((await notesOf(dir))[0].moved).toBeUndefined();
+      expect((await collectMemoryDocs(dir)).some(doc => doc.kind === 'note' && doc.content === NOTE_TEXT)).toBe(true);
+    });
+
     it('after an undo the next run restates the withdrawn page instead of writing a second one', async () => {
       const dir = projectOf('restate');
       await saveNotes(dir, [manual(NOTE_TEXT, 1)]);

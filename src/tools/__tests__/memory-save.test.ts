@@ -1520,6 +1520,84 @@ describe('memory_save links', () => {
     expect(linked.isError).toBe(false);
     expect(linked.body).toMatchObject({ status: 'saved', links: [{ to: service, rel: 'CAUSES', added: true }] });
   });
+
+  /** A page with one relations line this version cannot read, as a page edited by hand can have. Its id is the file name of its title. */
+  function pageWithUnreadableRelations(title: string): string {
+    const id = createEntry(project, { title, body: 'Invoices are sent monthly.' }).id;
+    const path = join(getWikiDir(project), id);
+    writeFileSync(path, readFileSync(path, 'utf-8').replace('\n---\n', '\nrelations: not json\n---\n'));
+    return id;
+  }
+
+  /** The page as the judgment shows it when the draft resembles it: the same revision and hash a replacement names. */
+  function judgedPage(id: string): SimilarEntry {
+    const entry = readEntry(project, id);
+    if (entry === null) throw new Error(`no page ${id}`);
+    return {
+      id,
+      source: 'wiki',
+      title: entry.title,
+      revision: entry.revision,
+      sha256: entry.sha256,
+      reason: ['same title'],
+      origin: getWikiDir(project),
+      change: `omc memory edit ${id}`,
+      replaceable: true,
+    };
+  }
+
+  it('a save titled billing.md replaces the page billing.md with an unreadable relations line, and its links are made', async () => {
+    const billing = pageWithUnreadableRelations('Billing');
+    const retry = target();
+    doubles.judged = [judgedPage(billing)];
+
+    const outcome = await call({
+      title: 'billing.md',
+      content: 'Invoices are sent on the first day of the month.',
+      replaces: billing,
+      expected_revision: 1,
+      linked_ids: [retry],
+      link_kind: 'causes',
+      evidence: 'Invoices are sent',
+    });
+
+    expect(outcome.isError).toBe(false);
+    expect(outcome.body).toMatchObject({
+      status: 'saved',
+      replaces: { source: 'wiki', id: billing },
+      links: [{ to: retry, rel: 'CAUSES', added: true }],
+    });
+    const id = outcome.body?.id ?? '';
+    expect(readEntry(project, billing)).toMatchObject({ lifecycle: 'superseded', supersededBy: id });
+    expect(readPage(project, id)?.frontmatter.relations).toEqual([
+      { rel: 'CAUSES', to: retry, source: 'memory_entry', evidence: 'Invoices are sent' },
+    ]);
+  });
+
+  it('a replacement under the plain title of a page with an unreadable relations line is refused with linked_ids, and writes nothing', async () => {
+    const billing = pageWithUnreadableRelations('Billing');
+    const retry = target();
+    const path = join(getWikiDir(project), billing);
+    const pageText = readFileSync(path, 'utf-8');
+    doubles.judged = [judgedPage(billing)];
+    const before = wikiFiles();
+
+    const outcome = await call({
+      title: 'Billing',
+      content: 'Invoices are sent monthly.',
+      replaces: billing,
+      expected_revision: 1,
+      linked_ids: [retry],
+      link_kind: 'causes',
+      evidence: 'Invoices are sent',
+    });
+
+    expect(outcome.isError).toBe(true);
+    expect(outcome.text).toContain('not valid JSON');
+    expect(wikiFiles()).toEqual(before);
+    expect(readFileSync(path, 'utf-8')).toBe(pageText);
+    expect(readEntry(project, billing)).toMatchObject({ lifecycle: 'active' });
+  });
 });
 
 describe('memory_save and memory_entry mirror a file of an entry moved from a note', () => {
