@@ -83,7 +83,8 @@ function recordOf<Key, Entry>(
       }, RECORD_LOCK);
     },
     remove: (ended) => {
-      if (!existsSync(path)) return new Map();
+      // Without a record, a lock is that of a process that adds the first entries. It is asked first: that process can end its work in between.
+      if (!existsSync(`${path}.lock`) && !existsSync(path)) return new Map();
       return withFileLockSync(`${path}.lock`, () => {
         const known = read();
         for (const entry of ended) if (isIn(known, entry)) known.delete(keyOf(entry));

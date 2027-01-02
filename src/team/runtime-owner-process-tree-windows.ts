@@ -439,6 +439,14 @@ export function windowsOwnerTreeTerminationScript(
     '$targets = @(',
     targetLines,
     ')',
+    // A process that cannot be read is skipped only if it has ended. Else it, or a child of it, could go on unseen once its parents are gone.
+    'function Test-Ended([int]$id) {',
+    '  for ($try = 0; $try -lt 20; $try++) {',
+    '    try { [void][System.Diagnostics.Process]::GetProcessById($id) } catch [System.ArgumentException] { return $true } catch {}',
+    '    Start-Sleep -Milliseconds 50',
+    '  }',
+    '  return $false',
+    '}',
     '$owned = @{}',
     'try {',
     'foreach ($t in $targets) {',
@@ -453,11 +461,11 @@ export function windowsOwnerTreeTerminationScript(
     '      if ($failed -ne 0) { exit $failed }',
     '      $owned[$procId] = @{ Process = $p; Depth = 0; StartTicks = $actual }',
     '    }',
-    '  } catch {}',
+    '  } catch { if (-not (Test-Ended $procId)) { exit 6 } }',
     '}',
     'for ($pass = 0; $pass -lt 64; $pass++) {',
     '  $added = $false',
-    '  foreach ($row in Get-CimInstance Win32_Process) {',
+    '  foreach ($row in Get-CimInstance Win32_Process -ErrorAction Stop) {',
     '    $parent = [int]$row.ParentProcessId; $id = [int]$row.ProcessId',
     '    if ($owned.ContainsKey($id) -or -not $owned.ContainsKey($parent)) { continue }',
     `    if (${WINDOWS_AGENT_ROW}) { continue }`,
@@ -475,7 +483,7 @@ export function windowsOwnerTreeTerminationScript(
     '      if ($failed -ne 0) { exit $failed }',
     '      $owned[$id] = @{ Process = $p; Depth = ([int]$owned[$parent].Depth + 1); StartTicks = $start }',
     '      $added = $true',
-    '    } catch {}',
+    '    } catch { if (-not (Test-Ended $id)) { exit 6 } }',
     '  }',
     '  if (-not $added) { break }',
     '}',
@@ -557,11 +565,14 @@ export async function terminateWindowsOwnerTree(
     const tree = readWindowsOwnerTree(pid, rootStartTicks, teamPaths, verified);
     if (tree.status === 'unknown') return 'unknown';
     if (tree.status === 'stopped') {
-      let added: Iterable<string> = [];
+      let added: Iterable<string>;
       try {
         added = unfinished.remove(verified).keys();
       } catch {
-        // Its processes have ended, so what is left of the record blocks nothing.
+        // Another process can have added one that still runs, so nobody knows yet whether all have ended.
+        if (Date.now() >= deadline) return 'unknown';
+        await new Promise(resolve => setTimeout(resolve, 50));
+        continue;
       }
       const known = verified.size;
       // Another process found these meanwhile.

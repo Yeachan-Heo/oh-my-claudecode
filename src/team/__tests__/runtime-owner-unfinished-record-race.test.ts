@@ -7,12 +7,18 @@ import { dirname, join } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
+import { acquireFileLockSync, releaseFileLockSync } from '../../lib/file-lock.js';
 import type { OwnerGroupMember } from '../runtime-owner-fenced-hooks.js';
 import { terminateServiceOwnerProcessGroup } from '../runtime-owner-process-tree.js';
+import { terminateWindowsOwnerTree } from '../runtime-owner-process-tree-windows.js';
 import { unfinishedHooksOf } from '../runtime-owner-unfinished-hooks.js';
 import { RESIDENT_RUNTIME_INSTANCE_ENV_KEY, readLinuxProcStat } from '../scale-up-descendants.js';
 import { canonicalTeamStatePath, TeamPaths } from '../state-paths.js';
 import { currentProcessStartIdentity, currentStrictProcessStartIdentity } from '../team-owner-epoch.js';
+
+vi.mock('../../platform/windows-process-table.js', async (original) => ({
+  ...await original<typeof import('../../platform/windows-process-table.js')>(), readWindowsProcessTableSync: () => new Map(),
+}));
 
 const DEAD_OWNER_PID = 2_147_483_647;
 const INSTANCE_ID = 'record-race-instance';
@@ -71,13 +77,55 @@ describe.runIf(process.platform === 'linux')('the record of unfinished hooks wit
     expect(readdirSync(folder())).toEqual([]);
   });
 
+  /** The lock of the record, held by a process that runs. */
+  const holdLock = () => acquireFileLockSync(`${canonicalTeamStatePath(root, TeamPaths.unfinishedHooks(readdirSync(folder())[0]!.replace(/\.json.*$/, '')))}.lock`)!;
+  const startHook = async (): Promise<OwnerGroupMember> => {
+    const hook = spawn(process.execPath, ['-e', 'console.log(1); setInterval(() => {}, 1000)'], { cwd: tmpdir(), env: {}, detached: true, stdio: ['ignore', 'pipe', 'ignore'] });
+    children.push(hook);
+    await once(hook.stdout!, 'data');
+    return { ...entry(hook.pid!), startTicks: readLinuxProcStat(hook.pid!)!.startTicks, startedByGit: true };
+  };
+
+  it('does not take the first entries for missing while another process still adds them', () => {
+    recordOf().add([entry(1_000)]);
+    const lock = holdLock();
+    expect(recordOf().read().size).toBe(1);
+    rmSync(join(folder(), readdirSync(folder()).find((name) => name.endsWith('.json'))!));
+    try {
+      expect(() => recordOf().remove([])).toThrow('Failed to acquire file lock');
+    } finally {
+      releaseFileLockSync(lock);
+    }
+    expect(recordOf().remove([]).size).toBe(0);
+  });
+
+  it('does not report the end while the record cannot be updated, and ends the added hook later', async () => {
+    const known = await startHook();
+    const late = await startHook();
+    recordOf().add([known]);
+    const terminate = () => terminateServiceOwnerProcessGroup(DEAD_OWNER_PID, startedAt, currentStrictProcessStartIdentity()!, 1_000, [root], INSTANCE_ID);
+    const kill = process.kill.bind(process);
+    let lock: ReturnType<typeof holdLock> | undefined;
+    const spied = vi.spyOn(process, 'kill').mockImplementation((pid, signal) => {
+      if (pid === known.pid && signal === 'SIGKILL' && !lock) {
+        recordOf().add([late]);
+        lock = holdLock();
+      }
+      return kill(pid, signal);
+    });
+    try {
+      await expect(terminate()).resolves.toBe('unknown');
+    } finally {
+      spied.mockRestore();
+      releaseFileLockSync(lock!);
+    }
+    expect(readLinuxProcStat(late.pid)?.state).toMatch(/^[^ZX]$/);
+    await expect(terminate()).resolves.toBe('terminated');
+    expect(readLinuxProcStat(late.pid)?.state ?? 'X').toMatch(/^[ZX]$/);
+    expect(readdirSync(folder())).toEqual([]);
+  }, 30_000);
+
   it('ends a hook too that another process adds while the shutdown runs', async () => {
-    const startHook = async (): Promise<OwnerGroupMember> => {
-      const hook = spawn(process.execPath, ['-e', 'console.log(1); setInterval(() => {}, 1000)'], { cwd: tmpdir(), env: {}, detached: true, stdio: ['ignore', 'pipe', 'ignore'] });
-      children.push(hook);
-      await once(hook.stdout!, 'data');
-      return { ...entry(hook.pid!), startTicks: readLinuxProcStat(hook.pid!)!.startTicks, startedByGit: true };
-    };
     const known = await startHook();
     const late = await startHook();
     recordOf().add([known]);
@@ -94,4 +142,14 @@ describe.runIf(process.platform === 'linux')('the record of unfinished hooks wit
     expect([known, late].map(({ pid }) => readLinuxProcStat(pid)?.state ?? 'X').filter((state) => /^[^ZX]$/.test(state))).toEqual([]);
     expect(readdirSync(folder())).toEqual([]);
   }, 30_000);
+
+  it.each([[2, 'already-dead'], [Infinity, 'unknown']])('tries again on Windows when the record cannot be updated %s times, and answers %s', async (failures, answer) => {
+    let calls = 0;
+    const remove = () => {
+      if (++calls <= failures) throw new Error('Failed to acquire file lock');
+      return new Map<string, string>();
+    };
+    await expect(terminateWindowsOwnerTree(DEAD_OWNER_PID, '1000', 400, [], { read: () => new Map(), add: () => {}, remove })).resolves.toBe(answer);
+    expect(calls).toBeGreaterThan(2);
+  });
 });

@@ -710,11 +710,14 @@ export async function terminateServiceOwnerProcessGroup(
         const left = Array.from(ownHooks.values());
         const hooks = process.platform === 'darwin' ? endVerifiedDarwinHooks(left) : endVerifiedHooks(left);
         if (hooks === 'none') {
-          let added: KnownHooks = new Map();
+          let added: KnownHooks;
           try {
             added = record.remove(left);
           } catch {
-            // Its hooks have ended, so what is left of the record blocks nothing.
+            // Another process can have added a hook that still runs, so nobody knows yet whether all have ended.
+            if (Date.now() >= deadline) return 'unknown';
+            await new Promise(resolve => setTimeout(resolve, 50));
+            continue;
           }
           if (added.size === 0) return result;
           // Another process found these meanwhile.
