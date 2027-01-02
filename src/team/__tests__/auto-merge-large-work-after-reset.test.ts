@@ -44,6 +44,8 @@ describe('large work after a reset', () => {
     { old: 0, own: 0, leaderDid: 'removed', then: 'old work again', short: '{"mode":"slow","limit":5}\n', edited: '{"mode":"slow","added":true,"limit":5}\n' },
     { old: 0, own: 0, leaderDid: 'removed', then: 'old work again', short: '{"mode":"slow","limit":5}\n', edited: '[{"mode":"slow","limit":5},1]' },
     { old: 0, own: 0, leaderDid: 'removed', then: 'old work again', short: 'The worker writes a long paragraph about the removed feature, with its modes, its limits and the way to turn it on.\n', edited: 'Note. The worker writes a long paragraph about the removed feature, with its modes, its limits and the way to start it.\n' },
+    { old: 0, own: 0, leaderDid: 'removed', then: 'old work again', short: '{"mode":"slow","limit":5}\n', edited: '{\n  "mode": "slow",\n  "limit": 5,\n  "added": true\n}\n' },
+    { old: 0, own: 0, leaderDid: 'removed', then: 'old work again', short: '{\n  "mode": "slow",\n  "limit": 5\n}\n', edited: '{"added":true,"mode":"slow","other":5}\n' },
     { old: 0, own: 0, leaderDid: 'removed', then: 'new work', short: '{"mode":"slow","limit":5}\n', edited: '{"name":"other","size":5}\n' },
     { old: 0, own: 0, leaderDid: 'removed', then: 'new work', short: 'The worker writes a long paragraph about the removed feature, with its modes, its limits and the way to turn it on.\n', edited: 'The worker writes a paragraph about another feature, with its own modes and the way to use it in a project.\n' },
   ] as Array<{ old: number; own: number; leaderDid: 'removed' | 'never published'; then: 'new work' | 'old work again'; folder?: string; submodule?: boolean; noDiff?: boolean; short?: string; edited?: string }>;

@@ -16,6 +16,9 @@ function isTellingLine(line: string): boolean {
   return names.some((word) => !COMMON_WORDS.has(word.toLowerCase())) || words.some((word) => /^\d{2,}$/.test(word));
 }
 
+/** A line without a comma at its end and spaces next to signs, which differ between formats of the same JSON or code. */
+const withoutFormat = (line: string): string => line.replace(/\s+/g, ' ').replace(/ ?([^\p{L}\p{N}_$ ]) ?/gu, '$1').replace(/,$/, '');
+
 /** So many words in a row, equal inside two different lines, are repeated work. */
 const WORDS_IN_A_ROW = 8;
 
@@ -25,7 +28,7 @@ const WORDS_IN_A_ROW = 8;
  */
 export function* linePartsToCompare(line: string, step: number): Generator<string> {
   if (!isTellingLine(line)) return;
-  yield line;
+  yield withoutFormat(line);
   if (/^[[{].*[\]}],?$/.test(line)) {
     let formatted: string | undefined;
     try {
@@ -35,8 +38,7 @@ export function* linePartsToCompare(line: string, step: number): Generator<strin
     }
     if (formatted !== undefined) {
       for (const part of formatted.split('\n')) {
-        const entry = part.trim().replace(/,$/, '');
-        if (isTellingLine(entry)) yield entry;
+        if (isTellingLine(part.trim())) yield withoutFormat(part.trim());
       }
       return;
     }

@@ -11,6 +11,10 @@ describe('parts of a changed line that show repeated work', () => {
   it.each([
     ['one property of a JSON line', '{"a":"one","b":{"limit":30}}', '{"z":0,"b":{"c":1,"limit":30}}', true],
     ['a JSON line in a list, with a comma', '{"mode":"slow"},', '{"mode":"slow","more":1}', true],
+    ['an entry of JSON over several lines', '{"mode":"slow","limit":5}', '"mode" : "slow",', true],
+    ['a list in JSON over several lines', '{"modes":{"a":[1]}}', '"modes": {', true],
+    ['a line with other spaces', 'retry (limit, 5)', 'retry( limit,5 ),', true],
+    ['words without a space between them', 'retry limit', 'retrylimit', false],
     ['another JSON line', '{"mode":"slow","limit":5}', '{"name":"other","size":5}', false],
     ['only brackets', '{"a":{}}', '{"b":{}}', false],
     ['a line that is not quite JSON', '{mode: "slow"}', '{mode: "slow", more: 1}', false],
