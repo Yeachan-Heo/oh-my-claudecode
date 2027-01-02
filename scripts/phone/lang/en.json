@@ -60,8 +60,8 @@
     "state_blocked": "blocked",
     "state_none": "no state",
     "state_unreadable": "I could not read the state of the session, so I sent nothing.",
-    "state_sendable": " A command can be sent.",
-    "state_not_sendable": " A command cannot be sent: {reason}.",
+    "state_sendable": ". A command can be sent",
+    "state_not_sendable": ". A command cannot be sent: {reason}",
     "state_reason_busy": "the session is working",
     "state_reason_waiting": "the session waits for an answer at the computer",
     "state_reason_not_background": "it is a session open in a terminal, and commands go only to background sessions",
@@ -70,6 +70,7 @@
     "state_with_since": "{state}, for {minutes:minute_gen}",
     "state_message": ", message: {message}",
     "state_pr_head": "Pull requests in the repository {repo}. Open: {open}. Merged since midnight: {merged}. {read}",
+    "state_pr_unread": "Pull requests in the directory {directory}: the repository could not be read.",
     "state_pr_author": "Pull requests by {author}, total: {count}.",
     "state_pr_line": "Pull request number {number}, title: {title}. State: {summary}.",
     "state_pr_summary": "{draft}, {conflict}, {tests}",
@@ -109,7 +110,8 @@
     "send_refused_hooks_not_enabled": "I did not send it, because the session coordinator is not enabled in OMC, so I sent nothing.",
     "send_refused_root_not_allowed": "I do not send to session {name}: its directory is not on the list of directories the coordinator may work in.",
     "send_refused_not_listed": "There is no session {name} in the list of sessions on this computer, so I sent nothing.",
-    "send_refused_check_failed": "I could not check session {name}, so I sent nothing."
+    "send_refused_check_failed": "I could not check session {name}, so I sent nothing.",
+    "send_refused_spoken": "I did not prepare the command: read aloud, its words would change, and the owner must consent to the words he hears, so I sent nothing. Ask the owner for a plain sentence without markup or links."
   },
   "plural": [
     {"form": "one", "equals": [1]},

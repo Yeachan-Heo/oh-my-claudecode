@@ -83,7 +83,8 @@ class FakeCommands:
     `gh repo view`, `gh api graphql`.
 
     `remotes` is the output of `git remote -v`, None for a directory that is no git repository. `repo` None makes
-    `gh repo view` fail.
+    `gh repo view` fail; `repo_by_dir` gives the repository of a directory instead, None for a failing one. `host` is the
+    host gh reports for the repository. `failing_repos` makes `gh api graphql` fail for those `owner/name` repositories.
     """
 
     def __init__(
@@ -94,6 +95,9 @@ class FakeCommands:
         missing: tuple[str, ...] = (),
         repo: str | None = PR_REPO,
         remotes: str | None = GITHUB_REMOTES,
+        host: str = "github.com",
+        repo_by_dir: dict[str, str | None] | None = None,
+        failing_repos: tuple[str, ...] = (),
     ) -> None:
         # By default the host lists one background session that works in PR_DIR, so its repository is read.
         if rows is None:
@@ -103,6 +107,9 @@ class FakeCommands:
         self.pr = pr
         self.repo = repo
         self.remotes = remotes
+        self.host = host
+        self.repo_by_dir = repo_by_dir or {}
+        self.failing_repos = set(failing_repos)
         self.missing = set(missing)
         self.calls: list[tuple[str, ...]] = []
         self.cwds: list[str | None] = []  # the directory each command ran in, in the order of calls
@@ -123,11 +130,13 @@ class FakeCommands:
                 raise CommandExited(128)
             return self.remotes
         if argv[:3] == ("gh", "repo", "view"):
-            if self.repo is None:
+            name = self.repo_by_dir[cwd] if cwd in self.repo_by_dir else self.repo
+            if name is None:
                 raise RuntimeError("gh failed")
-            return self.repo + "\n"
+            return f"{name}\nhttps://{self.host}/{name}\n"
         if argv[:3] == ("gh", "api", "graphql"):
-            if self.pr is None:
+            full_name = "/".join(arg.partition("=")[2] for arg in argv if arg.startswith(("owner=", "name=")))
+            if self.pr is None or full_name in self.failing_repos:
                 raise RuntimeError("gh failed")
             return json.dumps(self.pr)
         raise AssertionError(f"unexpected command: {argv[0]}")
@@ -606,7 +615,8 @@ class PrTest(unittest.IsolatedAsyncioTestCase):
     async def test_pr_blad_bez_danych(self):
         st = State(FakeLang())
         await _read_pr(st, FakeCommands(pr=None))
-        self.assertIn("<state_section_nodata section=<state_pr_section> status=<state_read_error>>", st.text())
+        self.assertEqual([d["repo"] for d in st._pr.data], [None])
+        self.assertIn(f"<state_pr_unread directory={os.path.basename(PR_DIR)}>", st.text())
 
     async def test_pr_brak_gh_daje_zdanie_z_powodem(self):
         st = State(FakeLang())
@@ -927,6 +937,7 @@ STATE_FIELDS = {
     "state_with_since": ("state", "minutes"),
     "state_message": ("message",),
     "state_pr_head": ("repo", "read", "open", "merged"),
+    "state_pr_unread": ("directory",),
     "state_sendable": (),
     "state_not_sendable": ("reason",),
     "state_reason_busy": (),
@@ -1016,14 +1027,19 @@ class RefusalTest(unittest.IsolatedAsyncioTestCase):
                 [
                     _row("t1", name="praca", state="failed"),
                     _row("t2", name="druga", state="stopped"),
-                    _row("t3", name="trzecia", state="idle"),
                 ]
             ),
         )
         self.assertEqual(st.refusal("t1"), "session_not_running")
         self.assertEqual(st.refusal("t2"), "session_not_running")
-        self.assertEqual(st.refusal("t3"), "session_not_running")
         self.assertIn("<state_not_sendable reason=<state_reason_not_running>>", st.text())
+
+    async def test_idle_background_session_is_not_called_not_running(self):
+        # An idle background session is not known to be not running: its reason is unknown.
+        st = State(FakeLang())
+        await _read_sessions(st, FakeCommands([_row("t1", name="praca", state="idle")]))
+        self.assertEqual(st.refusal("t1"), "unknown")
+        self.assertIn("<state_not_sendable reason=<state_reason_unknown>>", st.text())
 
     async def test_interactive_session_is_listed_and_cannot_take_a_command(self):
         st = State(FakeLang())
@@ -1149,6 +1165,7 @@ class RepoTest(unittest.IsolatedAsyncioTestCase):
             [_row("s1", name="n", cwd=dirs[0], state="done")],
             pr=_gh_answer("moj", [], "2000-01-01T00:00:00Z"),
             repo="moj/projekt",
+            host="ghe.firma.pl",
             remotes="origin\thttps://ghe.firma.pl/moj/projekt.git (fetch)\n",
         )
         st = State(FakeLang())
@@ -1157,6 +1174,8 @@ class RepoTest(unittest.IsolatedAsyncioTestCase):
         self.assertEqual([d["repo"] for d in st._pr.data], ["moj/projekt"])
         asked = [cwd for argv, cwd in zip(commands.calls, commands.cwds) if argv[:3] == ("gh", "repo", "view")]
         self.assertEqual(asked, [dirs[0]])
+        argv = next(call for call in commands.calls if call[:3] == ("gh", "api", "graphql"))
+        self.assertEqual(argv[3:5], ("--hostname", "ghe.firma.pl"))
 
     async def test_gitlab_remote_is_asked_and_its_failure_skips_the_directory(self):
         dirs = self._dirs(1)
@@ -1199,11 +1218,62 @@ class RepoTest(unittest.IsolatedAsyncioTestCase):
     async def test_gh_failure_on_a_github_remote_keeps_the_last_data_and_says_so(self):
         st = State(FakeLang())
         await _read_pr(st, FakeCommands(pr=_gh_answer("moj", [], "2000-01-01T00:00:00Z")))
-        self.assertEqual(len(st._pr.data), 1)
+        self.assertEqual([d["failed"] for d in st._pr.data], [False])
         await _read_pr(st, FakeCommands(pr=_gh_answer("moj", [], "2000-01-01T00:00:00Z"), repo=None))
-        self.assertTrue(st._pr.failed)
-        self.assertEqual(len(st._pr.data), 1)
+        self.assertEqual([(d["repo"], d["failed"]) for d in st._pr.data], [(PR_REPO, True)])
         self.assertIn("<state_read_failed seconds=", st.text())
+
+    async def test_a_failing_directory_does_not_stop_the_other_repository(self):
+        bad, good = self._dirs(2)
+        commands = FakeCommands(
+            [_row("s1", name="a", cwd=bad, state="done"), _row("s2", name="b", cwd=good, state="done")],
+            pr=_gh_answer("moj", [], "2000-01-01T00:00:00Z"),
+            repo_by_dir={bad: None, good: "moj/dobry"},
+        )
+        st = State(FakeLang())
+        await _read_pr(st, commands)
+        self.assertEqual([d["repo"] for d in st._pr.data if d["repo"]], ["moj/dobry"])
+        self.assertEqual([d["directory"] for d in st._pr.data if d["repo"] is None], [os.path.basename(bad)])
+        self.assertIn(f"<state_pr_unread directory={os.path.basename(bad)}>", st.text())
+        self.assertIn("repo=moj/dobry", st.text())
+
+    async def test_a_failing_repository_does_not_stop_the_other_one(self):
+        first, second = self._dirs(2)
+        commands = FakeCommands(
+            [_row("s1", name="a", cwd=first, state="done"), _row("s2", name="b", cwd=second, state="done")],
+            pr=_gh_answer("moj", [], "2000-01-01T00:00:00Z"),
+            repo_by_dir={first: "moj/zly", second: "moj/dobry"},
+            failing_repos=("moj/zly",),
+        )
+        st = State(FakeLang())
+        await _read_pr(st, commands)
+        self.assertEqual([d["repo"] for d in st._pr.data if d["repo"]], ["moj/dobry"])
+        self.assertEqual([d["directory"] for d in st._pr.data if d["repo"] is None], [os.path.basename(first)])
+
+    async def test_transient_enterprise_error_keeps_the_last_data_of_the_repository(self):
+        dirs = self._dirs(1)
+        rows = [_row("s1", name="n", cwd=dirs[0], state="done")]
+        remotes = "origin\thttps://ghe.firma.pl/moj/projekt.git (fetch)\n"
+        pr = _gh_answer("moj", [_pr_node(1, "moj")], "2000-01-01T00:00:00Z")
+        st = State(FakeLang())
+        await _read_pr(st, FakeCommands(rows, pr=pr, repo="moj/projekt", host="ghe.firma.pl", remotes=remotes))
+        self.assertEqual([(d["repo"], d["failed"]) for d in st._pr.data], [("moj/projekt", False)])
+        second = FakeCommands(rows, pr=pr, repo=None, host="ghe.firma.pl", remotes=remotes)
+        await _read_pr(st, second)
+        self.assertEqual([(d["repo"], d["failed"], d["open"]) for d in st._pr.data], [("moj/projekt", True, 1)])
+        self.assertFalse(any(c[:3] == ("gh", "api", "graphql") for c in second.calls))
+        self.assertIn("<state_read_failed seconds=", st.text())
+
+    async def test_ssh_alias_of_a_github_repository_is_read_from_github(self):
+        commands = FakeCommands(
+            pr=_gh_answer("moj", [], "2000-01-01T00:00:00Z"),
+            remotes=f"origin\tgithub-praca:{PR_REPO}.git (fetch)\n",
+        )
+        st = State(FakeLang())
+        await _read_pr(st, commands)
+        self.assertEqual([d["repo"] for d in st._pr.data], [PR_REPO])
+        argv = next(call for call in commands.calls if call[:3] == ("gh", "api", "graphql"))
+        self.assertNotIn("--hostname", argv)
 
     async def test_pull_requests_say_so_when_the_sessions_were_not_read(self):
         st = State(FakeLang())
@@ -1212,22 +1282,24 @@ class RepoTest(unittest.IsolatedAsyncioTestCase):
 
 
 class SentenceSpacingTest(unittest.IsolatedAsyncioTestCase):
-    """The sentence on whether a command can be sent follows the state word with one space, in both packs."""
+    """The sentence on whether a command can be sent follows the state word after a full stop and one space, in both packs."""
 
-    async def test_sentence_about_the_state_follows_it_with_a_space(self):
+    async def test_sentence_about_the_state_follows_it_after_a_full_stop(self):
         cases = (
-            ("pl-PL", "done", "pracować Polecenie można wysłać."),
-            ("en-US", "done", "may be working A command can be sent."),
-            ("pl-PL", "blocked", "zablokowana Polecenia nie można wysłać: sesja czeka na odpowiedź przy komputerze."),
-            ("en-US", "blocked", "blocked A command cannot be sent: the session waits for an answer at the computer."),
-            ("pl-PL", "stopped", "stopped Polecenia nie można wysłać: sesja nie działa, więc nie przyjmuje poleceń."),
-            ("en-US", "stopped", "stopped A command cannot be sent: the session is not running, so it takes no commands."),
+            ("pl-PL", "done", "pracować. Polecenie można wysłać."),
+            ("en-US", "done", "may be working. A command can be sent."),
+            ("pl-PL", "blocked", "zablokowana. Polecenia nie można wysłać: sesja czeka na odpowiedź przy komputerze."),
+            ("en-US", "blocked", "blocked. A command cannot be sent: the session waits for an answer at the computer."),
+            ("pl-PL", "stopped", "stopped. Polecenia nie można wysłać: sesja nie działa, więc nie przyjmuje poleceń."),
+            ("en-US", "stopped", "stopped. A command cannot be sent: the session is not running, so it takes no commands."),
         )
         for code, state, expected in cases:
             with self.subTest(language=code, state=state):
                 st = State(lang_mod.load(code))
                 await _read_sessions(st, FakeCommands([_row("t1", name="praca", state=state, since_s=None)]))
-                self.assertIn(expected, st.text())
+                text = st.text()
+                self.assertIn(expected, text)
+                self.assertNotIn("..", text)
 
 
 @unittest.skipUnless(shutil.which("node"), "node runs redact.cjs")

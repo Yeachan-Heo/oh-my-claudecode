@@ -24,6 +24,7 @@ from dataclasses import dataclass, field
 from datetime import datetime
 from functools import partial
 from typing import Any, Awaitable, Callable
+from urllib.parse import urlsplit
 
 from lang import Language
 
@@ -86,7 +87,7 @@ STATE_KEYS = {
 STATUS_STATE = {"busy": "working", "waiting": "blocked", "idle": "idle"}
 # Known background states that are not running: no command goes to them. Any other state that is not working,
 # blocked or done is unknown.
-NOT_RUNNING_STATES = ("idle", "failed", "stopped")
+NOT_RUNNING_STATES = ("failed", "stopped")
 GITHUB_HOST = "github.com"
 # The address of each remote in the output of `git remote -v`: one line for fetch and one for push.
 REMOTE_ADDRESS = re.compile(r"^\S+\s+(\S+)\s+\((?:fetch|push)\)\s*$", re.MULTILINE)
@@ -374,19 +375,23 @@ def _remote_host(address: str) -> str | None:
     return host or None
 
 
-async def _gh_repo(directory: str) -> str | None:
-    """The repository `owner/name` gh finds for the directory, or None when its answer is not one."""
-    text = await _run("gh", "repo", "view", "--json", "nameWithOwner", "--jq", ".nameWithOwner", cwd=directory)
-    name = text.strip()
-    return name if name.count("/") == 1 else None
+async def _gh_repo(directory: str) -> tuple[str, str] | None:
+    """The repository gh finds for the directory, as (`owner/name`, host), or None when its answer is not one.
+
+    The host comes from the repository URL gh reports, not from the remote address: an SSH alias is not a host name.
+    """
+    text = await _run("gh", "repo", "view", "--json", "nameWithOwner,url", "--jq", ".nameWithOwner, .url", cwd=directory)
+    name, _, url = text.strip().partition("\n")
+    host = urlsplit(url.strip()).hostname or ""
+    return (name, host) if name.count("/") == 1 and host else None
 
 
-async def _repo_of(directory: str) -> str | None:
-    """The repository `owner/name` of a directory, or None when it is no git repository or has no remote.
+async def _repo_of(directory: str, known: bool) -> tuple[str, str] | None:
+    """The repository (`owner/name`, host) of a directory, or None when it is no git repository or has no remote.
 
-    gh is asked only for a directory with a remote. When one of its remotes is on github.com, a failed gh call is raised:
-    the caller keeps the last good data. On any other host gh does not know the repository, so its failure skips the
-    directory. Without git or gh, ToolMissing is raised.
+    gh is asked only for a directory with a remote. A failed gh call raises RuntimeError when the directory gave a
+    repository before (`known`) or has a remote on github.com. On any other host gh does not know the repository, so its
+    failure skips the directory. Without git or gh, ToolMissing is raised.
     """
     if not os.path.isdir(directory):
         return None
@@ -397,33 +402,78 @@ async def _repo_of(directory: str) -> str | None:
     addresses = REMOTE_ADDRESS.findall(remotes)
     if not addresses:
         return None
-    if any(_remote_host(address) == GITHUB_HOST for address in addresses):
-        return await _gh_repo(directory)
     try:
         return await _gh_repo(directory)
     except ToolMissing:
         raise
     except RuntimeError:
+        if known or any(_remote_host(address) == GITHUB_HOST for address in addresses):
+            raise
         return None
 
 
-async def _read_prs(sessions: list[dict]) -> list[dict]:
-    """Pull requests of the repositories the listed sessions work in; none when no session is in one."""
-    repos: list[str] = []
+async def _read_prs(sessions: list[dict], previous: list[dict], known: dict[str, tuple[str, str]]) -> list[dict]:
+    """Pull requests of the repositories the listed sessions work in; none when no session is in one.
+
+    A directory or repository that fails to read does not stop the others. Its repository keeps its last data, marked
+    failed; a directory that gave no repository before is listed as unread. `known` maps each directory to the repository
+    its last good read gave, and is updated here.
+    """
+    wanted: dict[str, tuple[str, str]] = {}  # repository -> (host, directory it was found in)
+    failed: dict[str, str] = {}  # repository whose read failed -> directory it belongs to
+    unread: list[str] = []  # directories that failed and never gave a repository
     for directory in _session_directories(sessions):
-        name = await _repo_of(directory)
-        if name is not None and name not in repos:
-            repos.append(name)
-    return [await _read_pr(name) for name in repos]
+        try:
+            found = await _repo_of(directory, directory in known)
+        except ToolMissing:
+            raise
+        except RuntimeError:
+            if directory in known:
+                failed.setdefault(known[directory][0], directory)
+            else:
+                unread.append(directory)
+            continue
+        if found is None:
+            known.pop(directory, None)
+            continue
+        known[directory] = found
+        wanted.setdefault(found[0], (found[1], directory))
+    read: dict[str, dict] = {}
+    for name, (host, directory) in wanted.items():
+        try:
+            read[name] = await _read_pr(name, host)
+        except ToolMissing:
+            raise
+        except (RuntimeError, ValueError, KeyError, TypeError) as exc:
+            logger.warning("pull requests not read: %s", type(exc).__name__)
+            failed.setdefault(name, directory)
+    last = {d["repo"]: d for d in previous if d["repo"] is not None}
+    result: list[dict] = []
+    for name in list(wanted) + [n for n in failed if n not in wanted]:
+        if name in read:
+            result.append(read[name])
+        elif name in last:
+            result.append({**last[name], "failed": True})
+        else:
+            result.append(_unread(failed[name]))
+    result.extend(_unread(directory) for directory in unread)
+    return result
 
 
-async def _read_pr(full_name: str) -> dict:
+def _unread(directory: str) -> dict:
+    """Stand-in for a directory whose repository has never been read. Only its name goes to the model, not its path."""
+    return {"repo": None, "directory": os.path.basename(directory.rstrip("/\\")), "failed": True, "at": 0.0}
+
+
+async def _read_pr(full_name: str, host: str) -> dict:
     """Open pull requests of the repository, and the merged ones since local midnight. The author is the logged-in user."""
     owner, _, name = full_name.partition("/")
+    hostname = [] if host == GITHUB_HOST else ["--hostname", host]
     text = await _run(
         "gh",
         "api",
         "graphql",
+        *hostname,
         "-f",
         f"query={PR_QUERY}",
         "-f",
@@ -445,6 +495,8 @@ async def _read_pr(full_name: str) -> dict:
         "nodes": repo["open"]["nodes"],
         "merged_today": merged_today,
         "login": data["viewer"]["login"],
+        "at": time.monotonic(),
+        "failed": False,
     }
 
 
@@ -495,6 +547,7 @@ class State:
         self._journal_reading = _Reading()
         self._sessions = _Reading()
         self._pr = _Reading()
+        self._known_repos: dict[str, tuple[str, str]] = {}  # directory -> (repository, host) of its last good read
         self._tasks: list[asyncio.Task] = []
 
     async def start(self) -> None:
@@ -512,7 +565,7 @@ class State:
         await self._sessions.first_read.wait()
         if self._sessions.data is None:
             raise RuntimeError("the sessions were not read")
-        return await _read_prs(self._sessions.data)
+        return await _read_prs(self._sessions.data, self._pr.data or [], self._known_repos)
 
     async def stop(self) -> None:
         for task in self._tasks:
@@ -595,8 +648,11 @@ class State:
         return [s for s in sessions if wanted in _directories(s)]
 
     def _read_phrase(self, reading: _Reading) -> str:
-        age = int(time.monotonic() - reading.at)
-        if reading.failed:
+        return self._phrase(reading.failed, reading.at)
+
+    def _phrase(self, failed: bool, at: float) -> str:
+        age = int(time.monotonic() - at)
+        if failed:
             return self._lang.text("state_read_failed", seconds=age)
         if age > STALE_AFTER_S:
             return self._lang.text("state_read_stale", seconds=age)
@@ -690,11 +746,13 @@ class State:
 
     def _repo_text(self, d: dict) -> str:
         lang = self._lang
+        if d["repo"] is None:
+            return lang.text("state_pr_unread", directory=d["directory"])
         lines = [
             lang.text(
                 "state_pr_head",
                 repo=d["repo"],
-                read=self._read_phrase(self._pr),
+                read=self._phrase(self._pr.failed or d["failed"], d["at"]),
                 open=d["open"],
                 merged=d["merged_today"],
             )
