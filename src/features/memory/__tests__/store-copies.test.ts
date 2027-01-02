@@ -511,6 +511,34 @@ describe('copies of an entry in the other stores', () => {
     expect(leftTextIn({ ...copy, path: join(base, 'gone.md') }, { title: '', body: pin })).toEqual([]);
   });
 
+  it('names a short line of the text in a file only as a whole word, so the line ts is not found in tests', () => {
+    const notes = writeAt(registered('notepad'), 'The tests are green.\nts\n');
+    const copy: StoreCopy = { storeId: 'notepad', path: notes, match: 'partial', rows: [] };
+
+    expect(leftTextIn(copy, { title: '', body: 'Use the long rule for the team.\nts' })).toEqual([{ place: 'line 2', text: 'ts' }]);
+  });
+
+  it('names a short line of the text in a database row only as a whole word', () => {
+    seedStore(registered('observations'), 'The tests are green.');
+    const database = firstPathOf(registered('observations'));
+    const copy: StoreCopy = { storeId: 'observations', path: database, match: 'partial', rows: [] };
+    const text = { title: '', body: 'Use the long rule.\nts' };
+
+    expect(leftTextIn(copy, text)).toEqual([]);
+
+    seedStore(registered('observations'), 'Run ts here.');
+    expect(leftTextIn(copy, text)).toEqual([{ place: 'table notes', text: 'ts' }]);
+  });
+
+  it('names a line of the title that a file still holds, and a title inside a longer word is not that line', () => {
+    const notes = writeAt(registered('notepad'), 'Billing rules are kept.\nBilling rule\n');
+    const copy: StoreCopy = { storeId: 'notepad', path: notes, match: 'partial', rows: [] };
+
+    expect(leftTextIn(copy, { title: 'Billing rule', body: 'Use the long rule for the team.' })).toEqual([
+      { place: 'line 2', text: 'Billing rule' },
+    ]);
+  });
+
   it('gives the rows of a possible copy that keeps most of the words of the entry, in a file and in a database', () => {
     const body = `${FIRST_LINE}\n${SECOND_LINE}`;
     const summary = 'The port rule: the first line states it; the second keeps the reservation.';

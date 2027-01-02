@@ -297,7 +297,7 @@ export interface LeftText {
 
 /**
  * The text of the entry that a copy's place still holds, checked after the rows of the copy were removed. A line of any length counts when it has
- * a letter or a digit, so a short line that is left is named, where the rows need MIN_LINE characters. A place that cannot be checked is
+ * a letter or a digit, so a short line that is left is named, where the rows need MIN_LINE characters; a short one counts as a whole word only. A place that cannot be checked is
  * named with the reason, so it is never taken for gone.
  */
 export function leftTextIn(copy: StoreCopy, text: SearchedText): LeftText[] {
@@ -310,33 +310,58 @@ export function leftTextIn(copy: StoreCopy, text: SearchedText): LeftText[] {
   }
 }
 
-/** The lines of the entry's text a copy can hold, each with a letter or a digit, in its own form and in its JSON-escaped form. */
-function fragmentsOf(text: SearchedText): string[] {
-  const source = text.body.trim() !== '' ? text.body : text.title;
-  const fragments = new Set<string>();
-  for (const line of source.split('\n')) {
+/**
+ * A fragment of the entry's text in one form. A fragment shorter than MIN_LINE is held only as a whole word, so `ts` is not found in
+ * `tests`: `word` is that test. A longer one is held wherever it occurs, so `word` is null.
+ */
+interface Fragment {
+  text: string;
+  word: RegExp | null;
+}
+
+/** A fragment in one form. A short one gets a test that no letter or digit stands next to it. */
+function fragmentOf(text: string, short: boolean): Fragment {
+  if (!short) return { text, word: null };
+  const escaped = text.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+  return { text, word: new RegExp(`(?<![\\p{L}\\p{N}])${escaped}(?![\\p{L}\\p{N}])`, 'u') };
+}
+
+/** True when the value holds the fragment. */
+function holdsFragment(value: string, fragment: Fragment): boolean {
+  return fragment.word === null ? value.includes(fragment.text) : fragment.word.test(value);
+}
+
+/**
+ * The lines of the entry's body and its title that a copy can hold, each with a letter or a digit, in its own form and in its JSON-escaped
+ * form. The title is checked with the body, so a short title left as a heading is named too.
+ */
+function fragmentsOf(text: SearchedText): Fragment[] {
+  const fragments = new Map<string, Fragment>();
+  for (const line of [...text.body.split('\n'), text.title]) {
     const trimmed = line.trim();
     if (!LETTER_OR_DIGIT.test(trimmed)) continue;
-    fragments.add(trimmed);
-    fragments.add(JSON.stringify(trimmed).slice(1, -1));
+    const short = trimmed.length < MIN_LINE;
+    for (const form of [trimmed, JSON.stringify(trimmed).slice(1, -1)]) {
+      if (!fragments.has(form)) fragments.set(form, fragmentOf(form, short));
+    }
   }
-  return [...fragments];
+  return [...fragments.values()];
 }
 
 /** The lines of a text file that hold one of the fragments, by number. */
-function fileTextLeft(path: string, fragments: readonly string[]): LeftText[] {
+function fileTextLeft(path: string, fragments: readonly Fragment[]): LeftText[] {
   const left: LeftText[] = [];
   readFileSync(path, 'utf8')
     .split('\n')
     .forEach((line, index) => {
-      const fragment = fragments.find(item => line.includes(item));
-      if (fragment !== undefined) left.push({ place: `line ${index + 1}`, text: fragment });
+      const fragment = fragments.find(item => holdsFragment(line, item));
+      if (fragment !== undefined) left.push({ place: `line ${index + 1}`, text: fragment.text });
     });
   return left;
 }
 
 /** The tables of a database the search reads, that hold one of the fragments, named by table. */
-function databaseTextLeft(path: string, storeId: string, fragments: readonly string[]): LeftText[] {
+function databaseTextLeft(path: string, storeId: string, fragments: readonly Fragment[]): LeftText[] {
   const database = openFtsDatabaseReadOnly(path);
   try {
     const left: LeftText[] = [];
@@ -344,9 +369,9 @@ function databaseTextLeft(path: string, storeId: string, fragments: readonly str
       const perQuery = Math.max(1, Math.floor(MAX_TERMS_PER_QUERY / table.columns.length));
       for (let start = 0; start < fragments.length; start += perQuery) {
         const group = fragments.slice(start, start + perQuery);
-        if (!rowHoldsAny(database.db, table.name, table.columns, group)) continue;
+        if (!rowHoldsAny(database.db, table.name, table.columns, group.map(item => item.text))) continue;
         for (const fragment of group) {
-          if (rowHoldsAny(database.db, table.name, table.columns, [fragment])) left.push({ place: `table ${table.name}`, text: fragment });
+          if (fragmentInTable(database.db, table, fragment)) left.push({ place: `table ${table.name}`, text: fragment.text });
         }
       }
     }
@@ -354,6 +379,12 @@ function databaseTextLeft(path: string, storeId: string, fragments: readonly str
   } finally {
     database.close();
   }
+}
+
+/** True when a row of the table holds the fragment. A short one is checked in each cell that holds its text, as a whole word. */
+function fragmentInTable(db: FtsDatabase['db'], table: TableInfo, fragment: Fragment): boolean {
+  if (fragment.word === null) return rowHoldsAny(db, table.name, table.columns, [fragment.text]);
+  return cellsHolding(db, table, fragment.text).some(value => holdsFragment(value, fragment));
 }
 
 /**
@@ -736,6 +767,16 @@ function rowHoldsAny(db: FtsDatabase['db'], table: string, columns: readonly str
   });
   const where = columns.flatMap(column => texts.map((_, index) => `instr(CAST(${quoteName(column)} AS TEXT), @n${index}) > 0`)).join(' OR ');
   return db.prepare(`SELECT 1 FROM ${quoteName(table)} WHERE ${where} LIMIT 1`).get(params) !== undefined;
+}
+
+/** The text of each cell of the table's rows that holds the text, as the database reads it. */
+function cellsHolding(db: FtsDatabase['db'], table: TableInfo, text: string): string[] {
+  const where = table.columns.map(column => `instr(CAST(${quoteName(column)} AS TEXT), @text) > 0`).join(' OR ');
+  const select = db.prepare(`SELECT ${table.columns.map(quoteName).join(', ')} FROM ${quoteName(table.name)} WHERE ${where}`);
+  return (select.all({ text }) as Array<Record<string, unknown>>)
+    .flatMap(row => Object.values(row))
+    .filter(value => value !== null)
+    .map(value => String(value));
 }
 
 function quoteName(name: string): string {
