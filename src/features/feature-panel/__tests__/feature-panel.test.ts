@@ -828,6 +828,47 @@ describe('keepers and refusals that name the layer', () => {
   });
 });
 
+describe('the switch that keeps a team after a restart: Off is saved as 0, and 0 shuts the team down even with OMC_RECOVER=1', () => {
+  const NAME = 'OMC_KEEP_TEAMS_AFTER_RESTART';
+  let home: string;
+  let project: string;
+  let saved: string | undefined;
+
+  beforeEach(() => {
+    home = realpathSync.native(mkdtempSync(join(tmpdir(), 'omc-keep-teams-panel-')));
+    project = join(home, 'project');
+    mkdirSync(join(home, 'claude'), { recursive: true });
+    mkdirSync(join(project, '.claude'), { recursive: true });
+    saved = process.env.CLAUDE_CONFIG_DIR;
+    process.env.CLAUDE_CONFIG_DIR = join(home, 'claude');
+  });
+
+  afterEach(() => {
+    if (saved === undefined) delete process.env.CLAUDE_CONFIG_DIR;
+    else process.env.CLAUDE_CONFIG_DIR = saved;
+    rmSync(home, { recursive: true, force: true, maxRetries: 20, retryDelay: 25 });
+  });
+
+  const controlWith = (deps: PanelDeps) =>
+    loadPanelWith(deps)
+      .features.flatMap((feature) => feature.settings)
+      .find((setting) => setting.name === NAME)?.control;
+
+  it('is depends when unset, and its note names OMC_RECOVER=1', () => {
+    const control = controlWith({ registry: REGISTRY, env: { OMC_RECOVER: '1' }, cwd: project, home, adapters: ADAPTERS });
+    expect(control).toMatchObject({ state: 'depends', whenUnset: { state: 'depends', note: expect.stringContaining('OMC_RECOVER=1') } });
+  });
+
+  it('saves 0 on Off, and the panel then shows off even with OMC_RECOVER=1 in the shell', async () => {
+    const deps: PanelDeps = { registry: REGISTRY, env: { OMC_RECOVER: '1' }, cwd: project, home, adapters: ADAPTERS };
+    const expected = controlWith(deps)?.revision ?? '';
+    const [result] = await applyChangesWith(deps, [{ target: { option: NAME }, to: 'off', expected }]);
+    expect(result).toMatchObject({ status: 'changed' });
+    expect(JSON.parse(readFileSync(join(home, 'claude', 'settings.json'), 'utf8'))).toMatchObject({ env: { [NAME]: '0' } });
+    expect(controlWith(deps)).toMatchObject({ state: 'off' });
+  });
+});
+
 describe('keepers that a second source gives', () => {
   const registry = buildRegistry(sampleFiles([...FEATURE_REGISTRY]));
   let home: string;
