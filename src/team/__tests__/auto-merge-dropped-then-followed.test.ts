@@ -293,6 +293,14 @@ describe('dropped leader lines that the worker changed in several steps', () => 
     ['const flag = url instanceof /https?:\\/\\//.test(url) && enableSlow();', 'held'],
     ['const flag = 1+/https?:\\/\\//.test(url) && enableSlow();', 'held'],
     ['const flag = 1-/https?:\\/\\//.test(url) && enableSlow();', 'held'],
+    ...['1*', 'count *', '2**', 'width*', 'sizes[0]*', 'size()*', '1<', '1<<', '8>', '8>>>', '4/ ', '~', '1*~'].map((before): [string, 'held'] => (
+      [`const flag = ${before}/https?:\\/\\//.test(url) && enableSlow();`, 'held']
+    )),
+    ['1*/https?:\\/\\//.test(url) && enableSlow();', 'held'],
+    ['1*/https?:\\/\\//g.source.length && enableSlow();', 'held'],
+    ['1*/https?:\\/\\//["test"](url) && enableSlow();', 'held'],
+    ['an older note */ ready = true; // enableSlow();', 'merged'],
+    ['const flag = total*/* rate */ready; // enableSlow();', 'merged'],
     ['for (const part of /https?:\\/\\//[Symbol.split](url)) enableSlow();', 'held'],
     ['const mode = count++ / 2; // see slow()', 'merged'],
     ['const mode = count-- / 2; // see slow()', 'merged'],
