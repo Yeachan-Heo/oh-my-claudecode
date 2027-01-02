@@ -202,7 +202,7 @@ describe.skipIf(process.platform === "win32")("reply listener runs the scheduled
   it("sends nothing on the tick when the daemon is relay-only", async () => {
     config.reply = { ...replyConfig, relayOnly: true, routes: [] };
     await startDaemon();
-    // No tick is registered: the only fake interval of a daemon is the scheduled turns' tick.
+    // No tick is registered: the only fake interval of this test's daemon is the scheduled turns' tick.
     expect(vi.getTimerCount()).toBe(0);
     vi.advanceTimersByTime(60_000);
     // A run started by the tick would send within this window; the test above sends on the same tick.

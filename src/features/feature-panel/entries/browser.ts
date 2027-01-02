@@ -162,7 +162,7 @@ const file: GroupFile = {
       id: 'cookie-export',
       group: 'browser',
       title: 'Save one site\'s login to a file',
-      summary: "Copy the cookies of one site from a separate browser profile to a file that Claude's browser can load.",
+      summary: "Copy one site's login from a separate browser profile to a file. In a terminal, set OMC_COOKIE_EXPORT=1 too.",
       // scripts/cookie-export.mjs refuses to run unless OMC_COOKIE_EXPORT === '1'.
       switch: { kind: 'env', env: 'OMC_COOKIE_EXPORT', on: '1', off: '0' },
       whenUnset: { state: 'off' },

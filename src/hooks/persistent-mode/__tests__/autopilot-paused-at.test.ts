@@ -183,6 +183,23 @@ describe('autopilot paused_at in the Stop hook', () => {
     }
   });
 
+  it('keeps blocking a Ralph loop started after the autopilot paused, so a new /ralph runs under a paused autopilot', async () => {
+    const tempDir = makeProject();
+    const sessionId = 'session-paused-chain-new-ralph';
+    try {
+      // Paused 45 s ago: the autopilot slot (60 s ago) predates the pause, the loop's slot and state (30 s ago) follow it.
+      await writeAutopilotRun(tempDir, sessionId, new Date(Date.now() - 45_000).toISOString());
+      writeChainLedger(tempDir, sessionId);
+      writeActiveRalph(tempDir, sessionId, new Date(Date.now() - 30_000).toISOString());
+
+      const result = await checkPersistentModes(sessionId, tempDir);
+
+      expect(result.shouldBlock).toBe(true);
+    } finally {
+      rmSync(tempDir, { recursive: true, force: true });
+    }
+  });
+
   it('paused_at null still blocks through checkPersistentModes', async () => {
     const tempDir = makeProject();
     const sessionId = 'session-paused-hook-null';

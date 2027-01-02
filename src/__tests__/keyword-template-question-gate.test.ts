@@ -95,6 +95,19 @@ describe('templates/hooks/keyword-detector.mjs question gate', () => {
 
       expect(context).toContain('[MAGIC KEYWORD: RALPH]');
     });
+
+    it('still stops the modes for an emergency stop that opens a question, and starts no mode', () => {
+      const { context } = runTemplate('stopomc it keeps looping, why is it still running?', '1');
+
+      expect(context).toContain('[MAGIC KEYWORD: CANCEL]');
+      expect(context).not.toContain('[MAGIC KEYWORD: RALPH]');
+    });
+
+    it('does not stop the modes for a question that names the emergency stop mid-sentence', () => {
+      const { context } = runTemplate('what does cancelomc do?', '1');
+
+      expect(context).not.toContain('[MAGIC KEYWORD: CANCEL]');
+    });
   });
 
   describe.each([

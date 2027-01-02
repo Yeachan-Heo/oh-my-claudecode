@@ -342,8 +342,14 @@ function unlinkStaleLock(lockPath: string): void {
  * Remove a lock file judged stale only while its content is still the judged payload. The judged file is first renamed aside, so
  * the content that is checked is the content that leaves the lock path. A different payload means a live lock took the path after
  * the judgement: it is written back and the caller treats the lock as held. A file already gone counts as removed.
+ * A null payload (unreadable when judged) is matched only by unreadable content: a readable file at the path is a live lock.
+ * A directory at the path is never removed here: it stays in place and the lock is held.
  */
-function unlinkIfUnchanged(lockPath: string, judgedPayload: string): boolean {
+function unlinkIfUnchanged(lockPath: string, judgedPayload: string | null): boolean {
+  if (judgedPayload === null && isDirectoryPath(lockPath)) {
+    unlinkStaleLock(lockPath);
+    return false;
+  }
   const quarantinePath = `${lockPath}.reclaim.${process.pid}.${randomUUID()}`;
   try {
     renameSync(lockPath, quarantinePath);
@@ -358,7 +364,7 @@ function unlinkIfUnchanged(lockPath: string, judgedPayload: string): boolean {
   try {
     moved = readRegularFile(quarantinePath);
   } catch {
-    // Unreadable content is not the judged payload.
+    // Unreadable content: equal only to an unreadable judged payload.
   }
   if (moved === judgedPayload) {
     try { unlinkSync(quarantinePath); } catch { /* left behind; the lock path is free */ }
@@ -458,12 +464,8 @@ function tryAcquireSync(
       // Lock file exists — check if stale
       const verdict = isLockStale(lockPath, staleLockMs, incompleteGraceMs, relatedPidFiles);
       if (!verdict.stale) return null;
-      if (verdict.judgedPayload !== null) {
-        // Remove only the judged payload: a fresh live lock may have taken the path since the judgement.
-        if (!unlinkIfUnchanged(lockPath, verdict.judgedPayload)) return null;
-      } else {
-        unlinkStaleLock(lockPath);
-      }
+      // Remove only the judged content: a fresh live lock may have taken the path since the judgement.
+      if (!unlinkIfUnchanged(lockPath, verdict.judgedPayload)) return null;
       // Immediately retry a single time after reaping stale lock
       try {
         return createLock();

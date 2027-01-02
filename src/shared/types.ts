@@ -147,7 +147,9 @@ export interface PluginConfig {
     defaultTier?: "LOW" | "MEDIUM" | "HIGH";
     /**
      * omc serve and ACP: agents use the session model where CLAUDE_MODEL, ANTHROPIC_MODEL or a tier model variable is set.
-     * The plugin hook reads it only from OMC_ROUTING_FORCE_INHERIT or .omc-config.json.
+     * The plugin hook reads it from OMC_ROUTING_FORCE_INHERIT ("true" or "false"; the variable wins over the files), then from routing.forceInherit
+     * in the user .omc-config.json (Claude config directory) and in the project .omc/config.json (working directory); true in either file enables it.
+     * With Jev model routing on, Jev still sets a tier alias that the provider resolves, so that call does not inherit the session model.
      * See docs/GETTING-STARTED.md, Model routing configuration.
      */
     forceInherit?: boolean;

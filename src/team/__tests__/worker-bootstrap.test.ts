@@ -1,4 +1,8 @@
 import { afterEach, beforeEach, describe, it, expect } from 'vitest';
+import { realpathSync } from 'node:fs';
+import { mkdtemp, readFile, rm } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 import { formatOmcCliInvocation } from '../../utils/omc-cli-rendering.js';
 import { installCustomProviders } from '../custom-providers.js';
 import type { CustomProviderName } from '../providers.js';
@@ -13,6 +17,7 @@ import {
   renderWorkerExitContract,
   renderWorkerMessageProtocol,
   getWorkerEnv,
+  writeWorkerOverlay,
 } from '../worker-bootstrap.js';
 
 /** The bodies of the fenced bash blocks of a text, each one as a worker copies it. */
@@ -704,6 +709,32 @@ describe('worker-bootstrap', () => {
         expect(count(overlay, '- Check mailbox:')).toBe(1);
         expect(count(overlay, '- Mark delivered:')).toBe(1);
         expect(overlay).toContain('team api mailbox-mark-delivered --input "{\\"team_name\\":\\"test-team\\",\\"worker\\":\\"worker-1\\",\\"message_id\\":\\"<id>\\"}" --json');
+      });
+    });
+
+    describe('overlay file', () => {
+      const INTERACTIVE = 'Then end your turn without exiting and without transitioning the task. The answer arrives as a mailbox message in this session.';
+      const POLL = 'Then run this command every 30 seconds until the answer arrives, and do not exit while you wait:';
+      let cwd: string;
+
+      beforeEach(async () => {
+        cwd = realpathSync.native(await mkdtemp(join(tmpdir(), 'omc-worker-overlay-')));
+      });
+
+      afterEach(async () => {
+        await rm(cwd, { recursive: true, force: true });
+      });
+
+      it('writes the reply wait into the AGENTS.md of an ACP gemini worker, and the poll into a native one', async () => {
+        const acpPath = await writeWorkerOverlay({ ...baseParams, cwd, agentType: 'gemini', transport: 'acp', workerName: 'worker-acp' });
+        const acp = await readFile(acpPath, 'utf-8');
+        expect(acp).toContain(INTERACTIVE);
+        expect(acp).not.toContain(POLL);
+
+        const nativePath = await writeWorkerOverlay({ ...baseParams, cwd, agentType: 'gemini', transport: 'native', workerName: 'worker-native' });
+        const native = await readFile(nativePath, 'utf-8');
+        expect(native).toContain(POLL);
+        expect(native).not.toContain(INTERACTIVE);
       });
     });
   });

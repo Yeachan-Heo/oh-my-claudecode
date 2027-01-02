@@ -31,7 +31,7 @@ const file: GroupFile = {
       id: 'review-suggest-units',
       group: 'git',
       title: 'Suggest splitting a large review',
-      summary: 'Ask whether to split a review when the change is too large to read in one go.',
+      summary: 'Say when a change is too large for one review, and how many extra passes it takes to split it.',
       switch: { kind: 'env', env: 'OMC_REVIEW_SUGGEST_UNITS', on: '1', off: '0' },
       whenUnset: { state: 'off' },
       effects: [],
@@ -172,7 +172,7 @@ const file: GroupFile = {
       id: 'pr-evidence-upload',
       group: 'git',
       title: 'Upload files to a pull request',
-      summary: 'Upload screenshots and logs to GitHub and get links for the pull request. Experimental.',
+      summary: 'Upload screenshots and logs for a pull request. Experimental. In a terminal, set OMC_PR_EVIDENCE_UPLOAD=1 too.',
       switch: { kind: 'env', env: 'OMC_PR_EVIDENCE_UPLOAD', on: '1', off: '0' },
       whenUnset: { state: 'off' },
       effects: [

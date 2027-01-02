@@ -403,8 +403,8 @@ first.
 
 - If `rule-runs.jsonl` cannot be read, the watcher starts no rule session and sends one
   notice, `Rule sessions are paused: <file> cannot be read (<reason>).` The rest of the watcher
-  keeps running. When reading works again, one notice says `Rule sessions are running again:
-  <file> can be read again.` While a write fault also holds, this read sends no notice: one `running again`
+  keeps running. When reading works again, and only when no other fault holds, one notice says
+  `Rule sessions are running again: <file> can be read again.` While a write fault also holds, this read sends no notice: one `running again`
   notice comes only when both faults have ended, and it names the fault that ended last.
 - If it cannot be written, the rows wait in memory, in order. While any row waits, no session
   starts, and one notice says `Rule sessions are paused: <file> cannot be written (<reason>).`
@@ -554,10 +554,11 @@ with exit code 1, and its reason is written to the same log.
 
 With `OMC_DAEMON_HANDOFF=1`, the detached daemon started by `omc event-watch start`
 moves to the installed OMC version after an update. It checks for newer code at most
-every 30 seconds. When the installed code loads, the daemon closes its websocket
-subscriptions, saves the GitHub state and the GitHub Actions status, and starts the
-newer code as a successor with the same arguments. If the successor is still running
-after five seconds, the old daemon exits with code 0 and `status` shows the
+every 30 seconds. While a rule session runs, or while `rule-runs.jsonl` cannot be read, the
+update waits for the next check; an unreadable file is logged with its reason. When the installed
+code loads, the daemon closes its websocket subscriptions, saves the GitHub state and the GitHub
+Actions status, and starts the newer code as a successor with the same arguments. If the successor
+is still running after five seconds, the old daemon exits with code 0 and `status` shows the
 successor's pid. If the successor exits with an error, the old daemon keeps watching
 with its own code and the state of its collectors, reopens its subscriptions, and does
 not try the newer code again for ten minutes.

@@ -146,7 +146,8 @@ function readEnvFile(path) {
 /** Whether the service `name` takes the variable `key` from settings.json; the rest of the settings is not its environment. */
 function takes(name, key) {
   if (key.startsWith('OMC_') || /^XDG_(CONFIG|STATE|DATA)_HOME$/.test(key)) return true;
-  if (name === 'recover') return false;
+  // recover takes the tmux and herdr paths from settings.json, but no proxy or CA value.
+  if (name === 'recover') return PATH_NAMES.includes(key);
   if (PATH_NAMES.includes(key) || PROXY_NAMES.includes(key) || CA_NAMES.includes(key)) return true;
   if (name === 'event-watch') return key.startsWith('GH_') || key === 'GITHUB_TOKEN';
   if (name === 'reply-listener') {

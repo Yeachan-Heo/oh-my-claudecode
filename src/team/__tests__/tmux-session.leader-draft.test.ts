@@ -79,6 +79,8 @@ interface PaneState {
   literals: string[];
   /** The draft has left the field; it is cleared once, not again on every screen read. */
   draftGone: boolean;
+  /** Lines the pane shows above the field. A text that Enter sent stays there, as the agent shows it. */
+  history: string[];
 }
 
 const pane = vi.hoisted(() => ({ state: undefined as PaneState | undefined }));
@@ -141,9 +143,9 @@ function captureScreen(): string {
     state.draftGone = true;
   }
   const style = state.scenario.styled ? '\x1b[0m' : '';
-  if (state.scenario.codex) return `› ${style}${state.text}\n`;
+  if (state.scenario.codex) return [...state.history, `› ${style}${state.text}`, ''].join('\n');
   const shown = state.text === '' && state.scenario.placeholder ? PLACEHOLDER : `${style}${state.text}`;
-  return [RULE, `❯ ${shown}`, RULE, ''].join('\n');
+  return [...state.history, RULE, `❯ ${shown}`, RULE, ''].join('\n');
 }
 
 function shellWords(command: string): string[] {
@@ -160,6 +162,7 @@ function typeLiteral(text: string): void {
 function pressEnter(): void {
   const state = requireState();
   state.enters += 1;
+  if (state.text !== '') state.history.push(state.text);
   state.text = '';
 }
 
@@ -184,6 +187,7 @@ function setupPane(scenario: Scenario = {}): PaneState {
     enters: 0,
     literals: [],
     draftGone: false,
+    history: [],
   };
   return pane.state;
 }

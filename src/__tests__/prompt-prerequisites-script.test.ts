@@ -719,6 +719,10 @@ describe('prompt prerequisites on the plugin hooks', () => {
     runScript('keyword-detector.mjs', input('autopilot fix src/other.md\n\n## CONTEXT\nRead `src/other.md` before editing.\n'), sb, env);
     expect(stateJson(stateOf(sb) as string).required_file_paths).toEqual([join(sb.project, 'src', 'notes.md')]);
 
+    // The same plain prompt without a section starts nothing either, so it does not clear the run's requirements.
+    runScript('keyword-detector.mjs', input('autopilot fix src/other.md\n'), sb, env);
+    expect(stateJson(stateOf(sb) as string).required_file_paths).toEqual([join(sb.project, 'src', 'notes.md')]);
+
     // Starting the same named run again while it is active is refused, so its requirements stay as they are too.
     runScript('keyword-detector.mjs', input('/autopilot --workflow release-flow ship it again\n\n## CONTEXT\nRead `src/other.md` before editing.\n'), sb, env);
     expect(JSON.parse(readFileSync(run as string, 'utf8')).active).toBe(true);

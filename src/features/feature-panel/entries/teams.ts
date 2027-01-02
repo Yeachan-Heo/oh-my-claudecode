@@ -40,7 +40,7 @@ const features: FeatureEntry[] = [
     id: 'worker-lean-start',
     group: 'teams',
     title: 'Lighter start for team workers',
-    summary: 'Claude workers of omc team start without the OMC notices, auto memory and code map meant for you.',
+    summary: 'Claude workers of omc team start without the notices, auto memory and code map meant for you. Plugin only.',
     switch: { kind: 'env', env: 'OMC_WORKER_LEAN_START', on: '1', off: '0' },
     whenUnset: { state: 'off' },
     effects: [
@@ -379,7 +379,7 @@ const features: FeatureEntry[] = [
       {
         kind: 'blocks',
         when: 'on',
-        text: 'Pushes to other branches are refused for every worker: Claude workers by the PreToolUse guard, other CLIs by a git push guard. Claude workers are also refused gh pr merge. A completion without a PR: line is refused.',
+        text: 'A worker can push only its own branch, and Claude workers cannot merge a pull request with gh. A task that changed files is not accepted as done without a PR: line with the link. This guards against mistakes: workers other than Claude can get past the push check with git push --no-verify.',
       },
       {
         kind: 'git-or-github',
@@ -951,7 +951,7 @@ const features: FeatureEntry[] = [
     id: 'host-load-gate',
     group: 'teams',
     title: 'Check for a busy computer first',
-    summary: 'Before a team starts, warn you or refuse when the processor or memory is already under heavy load.',
+    summary: 'Warn you or refuse when omc team starts on a busy computer. Agents /team starts inside Claude go unchecked.',
     switch: {
       kind: 'env',
       env: 'OMC_HOST_LOAD_GATE',

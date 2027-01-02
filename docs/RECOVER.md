@@ -65,6 +65,8 @@ omc recover dismiss --all
   `offers.json` (see below); a reservation held by another live process refuses the resume with exit 2.
 - `dismiss <session-id...>` marks interrupted sessions as dismissed; `dismiss --all` marks every interrupted session. Each
   prints `<session-id>: dismissed`. A dismissed session leaves `list` and `auto`, and `resume <session-id>` still resumes it.
+  The leader session of an interrupted team counts too: dismissing it dismisses the team. A dismissed team leaves `list` and
+  `list --json --teams`, `auto` does not resume its leader, and its files stay on disk, since `dismiss` changes only `offers.json`.
   An id that is not an interrupted session exits 2. A session whose interruption another live process holds for a resume is not
   dismissed: it prints `<session-id>: another process is resuming it; not dismissed`, its reservation stays as it is, and the
   command exits 2 (with `--all` too). A session whose resume already started (see Offers) is not dismissed either: it prints
@@ -141,6 +143,9 @@ activity is more than 24 h before the boot is `too old; not resumed`. Its leader
   failure, or a pane that is gone) leaves the team as it is. A wake report that was begun ends with the error `leader_not_resumed`.
   The output says `team <name>: leader session not resumed; open claude in the project and run omc team takeover <name>`, and the
   exit code is 2.
+- A Claude session that is not the team's leader (`CLAUDE_CODE_SESSION_ID` names another session) resumes nothing of that team.
+  The output says `team <name>: this Claude session is not its leader; run omc recover auto from a plain terminal. Nothing resumed.`,
+  and the exit code is 2.
 - A wake that refuses ends its wake report with the refusal, so the leader does not wait for it. Its exit code (2 refused, 4 some
   workers not back) is the exit code of `auto`.
 
