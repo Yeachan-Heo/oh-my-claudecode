@@ -380,6 +380,18 @@ describe("chat outbox worker", () => {
     expect(report).toMatchObject({ sent: 1, dropped: 1 });
   });
 
+  it("ends a reply after one request when the chat refuses it as a whole", async () => {
+    writeConfig({ "discord-bot": discordBot("chan-1", "tok-1") });
+    queueReply("chan-1", ["part A", "part B"]);
+    respond = () => status(403);
+
+    const report = await run({ once: true });
+
+    expect(calls).toHaveLength(1);
+    expect(queueFiles()).toEqual([]);
+    expect(report).toMatchObject({ sent: 0, dropped: 1, pending: 0 });
+  });
+
   it("holds a whole chat for the retry_after of a 429, so the second alert waits too", async () => {
     writeConfig({ "discord-bot": discordBot("chan-1", "tok-1") });
     queue("chan-1", ["first"]);

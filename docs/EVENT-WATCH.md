@@ -150,7 +150,7 @@ watcher runs it`.
 | `list` | no | lists the saved rules with their state, target and `runs today`; an enabled rule shows its repository's last read error, or that no watcher runs it, and the command that starts a rules-only one |
 | `runs [name]` | no | lists the last 20 runs, or those of one rule, matched by its id (a rule added again under the same name shows only its own runs) |
 | `disable <name>` | no | turns the rule off and clears `enabledAt`; a session already running goes on |
-| `remove <name>` | no | deletes the rule, an unreadable one too |
+| `remove <name>` | no | deletes the rule, an unreadable one too, and the messages of the rule that wait in session inboxes |
 
 A rule name is lowercase letters, digits and dashes, starts with a letter and is at
 most 40 characters long.
@@ -262,8 +262,11 @@ and URL.
 
 A rule with `--session` starts no process. For each matching event the watcher writes a
 message to `event-watch/inbox/<session-id>.json` and then records the event as `delivered`,
-so the event is written once; a repeated write after a failure adds nothing. The message
-starts with `[omc event rule <name>] The user set this rule. Do the following now:`, then the
+so a written message is not written again. A failed write is tried again at the next tick,
+and each failed try writes an `undelivered` row. After the third failed try the event is
+closed, and one notice is sent: `Rule <name> failed for <subject>: the message for session
+<id> was not written: <reason>. Details: omc event-rules runs`. No message is written for a
+rule that is off or was removed. The message starts with `[omc event rule <name>] The user set this rule. Do the following now:`, then the
 rule's prompt (at most 4000 characters), then the event in an untrusted envelope. The hooks
 do not cut the message. Only the user's own session gets messages: a subagent or a team
 worker does not.
@@ -362,7 +365,8 @@ session is not listening when messages wait and no wait runs.
 
 An event is `open` while one of its runs has no end, and `closed` for good when that run
 ends `ok`, `failed`, `stopped` or `unknown`, after its third `not-started` run, when it
-expires, or when its message is written to the inbox of a session (see Rules that resume a session). Otherwise it is free. A `waiting` event is free; it stays in the journal until it
+expires, when its message is written to the inbox of a session, or after its third failed write of
+that message (see Rules that resume a session). Otherwise it is free. A `waiting` event is free; it stays in the journal until it
 starts or expires.
 
 A run goes through these rows: `copying` (the copy is made), `spawning` (claude is about to
@@ -428,7 +432,8 @@ expands %NAME% inside quotes, so a directory with a % can fail in cmd.
 The outcome is `preparing the copy` while the copy is made, `running` while the session runs,
 and then `ok`, `failed`, `stopped` or `unknown`, with the reason, followed by the cost in
 dollars when claude reports one. A run that could not start shows `failed to start` with the
-reason. The `expired` events and the `gap` and `truncated` records of a rule are listed too;
+reason. The `expired` events, the messages `undelivered` after a failed write (shown as `message not
+written to its session`), and the `gap` and `truncated` records of a rule are listed too;
 `cancelled` runs are not. Each runs line has the subject, for example `2026-12-30 13:02  pr-rule  #12  unknown: may not have started; it is not run again`; a row written before the subject field shows its key instead. The replies of the 50 newest runs are kept in `event-watch/rule-runs/<run>.txt`. The `rule-runs.jsonl` file keeps every row younger than 48 hours; of the older rows it keeps the newest 400.
 
 ### What `test` reads

@@ -549,7 +549,7 @@ describe("sendTelegramDocument", () => {
 
     const result = await sendTelegramDocument(config, { filePath, fileName: "a.txt" });
 
-    expect(result).toEqual({ platform: "telegram", success: false, error: "HTTP 400" });
+    expect(result).toEqual({ platform: "telegram", success: false, error: "HTTP 400", refusal: "part" });
   });
 
   it("keeps the transport retry on an aborted 200 upload", async () => {

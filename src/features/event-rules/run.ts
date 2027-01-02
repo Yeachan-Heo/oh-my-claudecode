@@ -503,10 +503,10 @@ export function createRuleRunner(options: RuleRunnerOptions): RuleRunner {
   }
 
   /** Whether the rule is still enabled with the enable time the event was queued for. A rules file that cannot be read counts as on. */
-  function ruleStillOn(active: Active): boolean {
+  function ruleStillOn(watch: Watch): boolean {
     try {
-      const current = listRules(file).rules.find((rule) => rule.id === active.rule.id);
-      return current?.enabled === true && current.enabledAt !== undefined && Date.parse(current.enabledAt) === active.enabledMs;
+      const current = listRules(file).rules.find((rule) => rule.id === watch.rule.id);
+      return current?.enabled === true && current.enabledAt !== undefined && Date.parse(current.enabledAt) === watch.enabledMs;
     } catch {
       return true;
     }
@@ -569,6 +569,11 @@ export function createRuleRunner(options: RuleRunnerOptions): RuleRunner {
     const ref: EventRef = { ruleId: watch.rule.id, rule: watch.rule.name, key: event.key, subject: subjectOf(event) };
     const id = eventId(ref);
     if (eventState(state, ref) !== 'free') {
+      undelivered.delete(id);
+      return;
+    }
+    // Checked right before the write: a rule removed while this tick ran must not leave a message in the inbox.
+    if (!ruleStillOn(watch)) {
       undelivered.delete(id);
       return;
     }
