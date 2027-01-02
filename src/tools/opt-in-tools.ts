@@ -294,7 +294,7 @@ const MEMORY_CLAUSES: readonly MemoryClause[] = [
   },
   {
     tools: ['memory_save'],
-    text: 'Save a decision, or something the user asks you to remember, with memory_save when it is made; do not ask first unless memory_save returns needs_choice. A preference of the user, or a fact about a machine or a tool, is saved with scope "global".',
+    text: 'Save a decision, a conclusion, or something the user asks you to remember, with memory_save when it is made; do not ask first unless memory_save returns needs_choice. A preference of the user, or a fact about a machine or a tool, is saved with scope "global".',
   },
   {
     tools: ['memory_save'],

@@ -21,7 +21,7 @@ const ALL_GROUPS = OPT_IN_GROUPS.join(',');
 // A provider key (FAL_KEY) and a fal model per kind in the config file (written in beforeAll) register the media tools.
 const ALL_GATES = { OMC_ENABLE_TOOLS: ALL_GROUPS, OMC_ACP: '1', OMC_MEETINGS: '1', OMC_VOICE_CALL: '1', FAL_KEY: 'test-key' };
 
-// The server instructions with every group and the memory clauses on: the index (434 bytes), a newline and the five memory clauses (677 bytes), 1112 bytes in all.
+// The server instructions with every group and the memory clauses on: the index (434 bytes), a newline and the five memory clauses (691 bytes), 1126 bytes in all.
 // Raised from the 1000 bytes of the index alone, so the memory instruction fits in one budget.
 const INSTRUCTIONS_WITH_MEMORY_BYTES = 1200;
 
@@ -432,7 +432,7 @@ describe('memory instruction over both SDK paths', () => {
   it('sends the same memory clauses on SDK 1.x and SDK 2.x, and none with the memory switch off', async () => {
     const sdk1 = (await initializeStandaloneServer({ OMC_MEMORY: '1' })).instructions;
     const sdk2 = (await initializeStandaloneServer({ OMC_MEMORY: '1', OMC_MCP_SDK: '2' })).instructions;
-    expect(sdk1).toContain('Save a decision, or something the user asks you to remember, with memory_save when it is made; do not ask first unless memory_save returns needs_choice.');
+    expect(sdk1).toContain('Save a decision, a conclusion, or something the user asks you to remember, with memory_save when it is made; do not ask first unless memory_save returns needs_choice.');
     expect(sdk2).toBe(sdk1);
     expect((await initializeStandaloneServer({ OMC_MCP_SDK: '2' })).instructions).toBeUndefined();
   }, 120_000);
