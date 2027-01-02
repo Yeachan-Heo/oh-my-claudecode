@@ -66,6 +66,7 @@
     "state_reason_waiting": "the session waits for an answer at the computer",
     "state_reason_not_background": "it is a session open in a terminal, and commands go only to background sessions",
     "state_reason_not_running": "the session is not running, so it takes no commands",
+    "state_reason_background_idle": "the session has not finished its turn yet, so it takes no commands",
     "state_reason_unknown": "the state of the session could not be told",
     "state_with_since": "{state}, for {minutes:minute_gen}",
     "state_message": ", message: {message}",

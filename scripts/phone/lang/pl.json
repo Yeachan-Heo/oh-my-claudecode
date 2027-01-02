@@ -66,6 +66,7 @@
     "state_reason_waiting": "sesja czeka na odpowiedź przy komputerze",
     "state_reason_not_background": "to sesja otwarta w terminalu, a polecenia idą tylko do sesji w tle",
     "state_reason_not_running": "sesja nie działa, więc nie przyjmuje poleceń",
+    "state_reason_background_idle": "sesja nie skończyła jeszcze tury, więc nie przyjmuje poleceń",
     "state_reason_unknown": "nie udało się ustalić stanu sesji",
     "state_with_since": "{state}, od {minutes:minute_gen}",
     "state_message": ", komunikat: {message}",

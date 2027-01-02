@@ -720,7 +720,8 @@ class CyklTest(unittest.IsolatedAsyncioTestCase):
             await st.stop()
         self.assertEqual(st._tasks, [])
         self.assertEqual(st.find_address("praca"), "t1")
-        self.assertTrue(st._pr.failed)
+        self.assertEqual([d["repo"] for d in st._pr.data], [None])
+        self.assertIn(f"<state_pr_unread directory={os.path.basename(PR_DIR)}>", st.text())
         self.assertIn("<state_journal_entry entry=wpis z dziennika>", st.text())
 
     async def test_bez_dziennika_dwie_petle(self):
@@ -943,6 +944,7 @@ STATE_FIELDS = {
     "state_reason_busy": (),
     "state_reason_waiting": (),
     "state_reason_not_background": (),
+    "state_reason_background_idle": (),
     "state_reason_unknown": (),
     "state_reason_not_running": (),
     "state_pr_author": ("author", "count"),
@@ -1034,12 +1036,12 @@ class RefusalTest(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(st.refusal("t2"), "session_not_running")
         self.assertIn("<state_not_sendable reason=<state_reason_not_running>>", st.text())
 
-    async def test_idle_background_session_is_not_called_not_running(self):
-        # An idle background session is not known to be not running: its reason is unknown.
+    async def test_idle_background_session_gives_its_own_reason(self):
+        # An idle background session has not finished its turn, so it takes no command yet, and its reason says so.
         st = State(FakeLang())
         await _read_sessions(st, FakeCommands([_row("t1", name="praca", state="idle")]))
-        self.assertEqual(st.refusal("t1"), "unknown")
-        self.assertIn("<state_not_sendable reason=<state_reason_unknown>>", st.text())
+        self.assertEqual(st.refusal("t1"), "background_idle")
+        self.assertIn("<state_not_sendable reason=<state_reason_background_idle>>", st.text())
 
     async def test_interactive_session_is_listed_and_cannot_take_a_command(self):
         st = State(FakeLang())
@@ -1158,6 +1160,23 @@ class RepoTest(unittest.IsolatedAsyncioTestCase):
         self.assertFalse(st._pr.failed)
         self.assertEqual(st._pr.data, [])
         self.assertFalse(any(c[:3] == ("gh", "repo", "view") for c in commands.calls))
+
+    async def test_directory_that_cannot_be_entered_does_not_stop_the_others(self):
+        dirs = self._dirs(2)
+        rows = [_row(f"s{i}", name=f"n{i}", cwd=d, state="done") for i, d in enumerate(dirs)]
+        commands = FakeCommands(rows, pr=_gh_answer("moj", [], "2000-01-01T00:00:00Z"))
+        st = State(FakeLang())
+
+        async def polecenie(*argv: str, **kwargs: object) -> str:
+            if kwargs.get("cwd") == dirs[0]:
+                raise PermissionError(13, "Permission denied")
+            return await commands(*argv, **kwargs)
+
+        with mock.patch.object(state_mod, "_run", side_effect=polecenie):
+            await st._refresh(st._sessions, partial(state_mod._read_sessions, st._lang))
+            await st._refresh(st._pr, st._fetch_prs)
+        self.assertFalse(st._pr.failed)
+        self.assertEqual([d["repo"] for d in st._pr.data], [PR_REPO, None])
 
     async def test_enterprise_remote_is_asked_and_its_repository_is_read(self):
         dirs = self._dirs(1)

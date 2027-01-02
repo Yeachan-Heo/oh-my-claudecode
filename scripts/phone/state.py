@@ -85,8 +85,8 @@ STATE_KEYS = {
 }
 # The state of an interactive session has only a status, which is read as the state of the same meaning.
 STATUS_STATE = {"busy": "working", "waiting": "blocked", "idle": "idle"}
-# Known background states that are not running: no command goes to them. Any other state that is not working,
-# blocked or done is unknown.
+# Known background states that are not running: no command goes to them. An idle background session has not finished
+# its turn, so it has its own reason. Any other state that is not working, blocked, done or idle is unknown.
 NOT_RUNNING_STATES = ("failed", "stopped")
 GITHUB_HOST = "github.com"
 # The address of each remote in the output of `git remote -v`: one line for fetch and one for push.
@@ -97,6 +97,7 @@ REASON_KEYS = {
     "waiting": "state_reason_waiting",
     "not_background": "state_reason_not_background",
     "session_not_running": "state_reason_not_running",
+    "background_idle": "state_reason_background_idle",
     "unknown": "state_reason_unknown",
 }
 
@@ -238,7 +239,8 @@ def _refusal_of(s: dict) -> str | None:
     """Why no command can go to this session, as a code from REASON_KEYS, or None when its state allows one.
 
     A command goes only to a background session that is done: an interactive session has no background turn to take it.
-    A known background state that is not running gives session_not_running; any other state gives unknown.
+    A known background state that is not running gives session_not_running; an idle one gives background_idle; any other
+    state gives unknown.
     """
     if s["failed"]:
         return "unknown"
@@ -250,6 +252,8 @@ def _refusal_of(s: dict) -> str | None:
         return "not_background" if s["state"] == "idle" else "unknown"
     if s["state"] == "done":
         return None
+    if s["state"] == "idle":
+        return "background_idle"
     return "session_not_running" if s["state"] in NOT_RUNNING_STATES else "unknown"
 
 
@@ -412,7 +416,7 @@ async def _repo_of(directory: str, known: bool) -> tuple[str, str] | None:
         return None
 
 
-async def _read_prs(sessions: list[dict], previous: list[dict], known: dict[str, tuple[str, str]]) -> list[dict]:
+async def _read_prs(sessions: list[dict], previous: list[dict], known: dict[str, str]) -> list[dict]:
     """Pull requests of the repositories the listed sessions work in; none when no session is in one.
 
     A directory or repository that fails to read does not stop the others. Its repository keeps its last data, marked
@@ -427,16 +431,16 @@ async def _read_prs(sessions: list[dict], previous: list[dict], known: dict[str,
             found = await _repo_of(directory, directory in known)
         except ToolMissing:
             raise
-        except RuntimeError:
+        except (RuntimeError, OSError):
             if directory in known:
-                failed.setdefault(known[directory][0], directory)
+                failed.setdefault(known[directory], directory)
             else:
                 unread.append(directory)
             continue
         if found is None:
             known.pop(directory, None)
             continue
-        known[directory] = found
+        known[directory] = found[0]
         wanted.setdefault(found[0], (found[1], directory))
     read: dict[str, dict] = {}
     for name, (host, directory) in wanted.items():
@@ -547,7 +551,7 @@ class State:
         self._journal_reading = _Reading()
         self._sessions = _Reading()
         self._pr = _Reading()
-        self._known_repos: dict[str, tuple[str, str]] = {}  # directory -> (repository, host) of its last good read
+        self._known_repos: dict[str, str] = {}  # directory -> repository (owner/name) of its last good read
         self._tasks: list[asyncio.Task] = []
 
     async def start(self) -> None:
