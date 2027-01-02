@@ -279,6 +279,7 @@ function acceptSession(
         pid: process.pid,
         sessions: current.sessions,
         oldest_call_at: current.oldestCallAt,
+        name,
       };
       socket.end(`${JSON.stringify(reply)}\n`);
       return;

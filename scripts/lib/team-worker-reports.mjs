@@ -31,6 +31,7 @@ import { existsSync, readdirSync, readFileSync, rmSync, statSync } from 'node:fs
 import { isAbsolute, join } from 'node:path';
 import { atomicWriteFileSync } from './atomic-write.mjs';
 import { renderTeamApiText } from './team-api-text-command.mjs';
+import { omcPrefix } from './team-mail.mjs';
 
 export const PROVIDER_FAILURE_FILE = 'provider-failure.json';
 /** The last leader message sent for a provider error: its error, launch attempt and time. Only the window reads it. */
@@ -258,8 +259,8 @@ function taskNumber(id) {
 }
 
 /** A team API command whose free text is read from standard input (--text-stdin); the JSON holds the rest. */
-function apiText(operation, input, field, text) {
-  return renderTeamApiText({ prefix: 'omc', operation, input, field, text, jsonOutput: true });
+function apiText(prefix, operation, input, field, text) {
+  return renderTeamApiText({ prefix, operation, input, field, text, jsonOutput: true });
 }
 
 /** A command in a bash block: it starts at the first column, so its here-document closes on its own OMC_TEXT line. */
@@ -268,7 +269,7 @@ function bashBlock(command) {
 }
 
 /** The Stop block text while the claim's lease still runs: finish, fail, ask, or continue. */
-function activeClaimReport(ctx, task, config) {
+function activeClaimReport(ctx, task, config, prefix) {
   const id = String(task.id);
   const token = task.claim.token;
   const pr = config.pr_flow_base_branch ? '\nPR: <url>' : '';
@@ -276,26 +277,24 @@ function activeClaimReport(ctx, task, config) {
   return [
     `[TEAM WORKER REPORT] Task ${id} is still in progress and you have not reported to the leader. Do one of these now:`,
     '- Finished:',
-    bashBlock(apiText('transition-task-status', { team_name: ctx.team, task_id: id, from: 'in_progress', to: 'completed', claim_token: token }, 'result', result)),
+    bashBlock(apiText(prefix, 'transition-task-status', { team_name: ctx.team, task_id: id, from: 'in_progress', to: 'completed', claim_token: token }, 'result', result)),
     '- Failed:',
-    bashBlock(apiText('transition-task-status', { team_name: ctx.team, task_id: id, from: 'in_progress', to: 'failed', claim_token: token }, 'error', '<reason>')),
+    bashBlock(apiText(prefix, 'transition-task-status', { team_name: ctx.team, task_id: id, from: 'in_progress', to: 'failed', claim_token: token }, 'error', '<reason>')),
     '- Blocked or waiting:',
-    bashBlock(apiText('send-message', { team_name: ctx.team, from_worker: ctx.worker, to_worker: LEADER_MAILBOX, kind: 'question' }, 'body', '<what you need>')),
+    bashBlock(apiText(prefix, 'send-message', { team_name: ctx.team, from_worker: ctx.worker, to_worker: LEADER_MAILBOX, kind: 'question' }, 'body', '<what you need>')),
     '- Not finished: continue the task.',
-    'If omc is not on PATH, use the command prefix from your worker instructions.',
   ].join('\n');
 }
 
 /** The Stop block text once the lease has run out or its time is not a date: the task can no longer change status. */
-function expiredClaimReport(ctx, task) {
+function expiredClaimReport(ctx, task, prefix) {
   const id = String(task.id);
   const body = `Task ${id}: <finished, failed or blocked>. Changes: <what changed>. Checks: <checks run>. My claim expired, so the task still shows in_progress.`;
   return [
     `[TEAM WORKER REPORT] Task ${id} is still in progress and its claim has expired, so you can no longer change its status. Do one of these now:`,
     '- Finished, failed or blocked:',
-    bashBlock(apiText('send-message', { team_name: ctx.team, from_worker: ctx.worker, to_worker: LEADER_MAILBOX, kind: 'report' }, 'body', body)),
+    bashBlock(apiText(prefix, 'send-message', { team_name: ctx.team, from_worker: ctx.worker, to_worker: LEADER_MAILBOX, kind: 'report' }, 'body', body)),
     '- Not finished: continue the task, then send that message.',
-    'If omc is not on PATH, use the command prefix from your worker instructions.',
   ].join('\n');
 }
 
@@ -352,8 +351,9 @@ export function workerStopReport(data, env = process.env) {
     return null;
   }
 
+  const prefix = omcPrefix(env);
   const leasedUntilMs = Date.parse(task.claim.leased_until);
   return Number.isFinite(leasedUntilMs) && leasedUntilMs > Date.now()
-    ? activeClaimReport(ctx, task, config)
-    : expiredClaimReport(ctx, task);
+    ? activeClaimReport(ctx, task, config, prefix)
+    : expiredClaimReport(ctx, task, prefix);
 }

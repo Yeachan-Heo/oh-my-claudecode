@@ -525,6 +525,12 @@ async function nameOf(socketPath: string, names: readonly string[]): Promise<str
   return null;
 }
 
+/** The name a shared process reports in its status. Another process's text is used only when it is a valid name, as every name is. */
+function reportedNameOf(status: SharedStatus | null): string | null {
+  const name = status?.name;
+  return name !== undefined && NAME_PATTERN.test(name) ? name : null;
+}
+
 async function statusOf(socketPath: string): Promise<SharedStatus | null> {
   try {
     return await readSharedStatus({ dir: path.dirname(socketPath), parents: [], socketPath, pidPath: pidPathOf(socketPath) });
@@ -619,7 +625,7 @@ export async function runMcpSharedList(options: McpSharedOptions): Promise<numbe
       const live = record !== null && record.startTime !== undefined && (await isProcessAlive(record.pid, record.startTime));
       const status = await statusOf(socketPath);
       if (!live && status === null) continue;
-      const name = await nameOf(socketPath, names);
+      const name = (await nameOf(socketPath, names)) ?? reportedNameOf(status);
       if (name !== null) named.add(name);
       rows.push({
         name,

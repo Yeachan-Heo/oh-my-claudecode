@@ -1,6 +1,6 @@
 import { chmodSync, existsSync, readFileSync, statSync, unlinkSync } from 'node:fs';
 import { dirname, join } from 'node:path';
-import { atomicWriteFileSync, userFileWriteTarget } from '../lib/atomic-write.js';
+import { atomicWriteFileSync, type AtomicWriteHooks, userFileWriteTarget } from '../lib/atomic-write.js';
 import { getGlobalOmcStatePath } from '../utils/paths.js';
 import { resolveRuntimeCliPath } from './runtime-owner-client.js';
 import { shellQuote } from './tmux-session.js';
@@ -72,7 +72,8 @@ export function planHookRemoval(input: { path: string; scriptPath: string }): Ho
 }
 
 /**
- * Write a planned edit. Refuses when the file no longer has the bytes the plan read. The first change keeps a copy
+ * Write a planned edit. Refuses when the file no longer has the bytes the plan read, checked before the backup and again
+ * just before the rename, so a change made while the backup is written is not overwritten. The first change keeps a copy
  * of the original bytes in `<path>.omc-backup`; later changes do not replace that copy. A symlink keeps its link.
  */
 export function writeHookFile(edit: HookFileEdit): void {
@@ -82,7 +83,11 @@ export function writeHookFile(edit: HookFileEdit): void {
     const backup = `${edit.path}${BACKUP_SUFFIX}`;
     if (!existsSync(backup)) atomicWriteFileSync(backup, edit.before);
   }
-  writeUserFile(edit.path, edit.after);
+  writeUserFile(edit.path, edit.after, {
+    beforeRename: () => {
+      if (!sameBytes(readHookFile(edit.path), edit.before)) throw new Error(CHANGED_DURING_INSTALL);
+    },
+  });
 }
 
 /**
@@ -203,9 +208,9 @@ function sameBytes(a: Buffer | null, b: Buffer | null): boolean {
 }
 
 /** Write through a symlink to its target and keep the file's mode when it already exists. */
-function writeUserFile(path: string, content: string | Buffer): void {
+function writeUserFile(path: string, content: string | Buffer, hooks?: AtomicWriteHooks): void {
   const target = userFileWriteTarget(path);
   const mode = existsSync(target) ? statSync(target).mode & 0o777 : null;
-  atomicWriteFileSync(target, content);
+  atomicWriteFileSync(target, content, hooks);
   if (mode !== null) chmodSync(target, mode);
 }
