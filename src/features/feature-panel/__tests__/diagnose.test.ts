@@ -1485,7 +1485,7 @@ describe('diagnosis of settings and config files', () => {
     ]);
   });
 
-  it.skipIf(process.platform === 'win32' || process.listenerCount('SIGINT') > 0)(
+  it.skipIf(process.platform === 'win32')(
     'kills the version probe and its children when omc gets Ctrl+C',
     async () => {
       const shellPid = join(root, 'shell.pid');
@@ -1506,11 +1506,16 @@ describe('diagnosis of settings and config files', () => {
         selfSignals.push(String(signal));
         return true;
       });
+      // The runner's own SIGINT listeners are set aside: the probe's reaction is the only one the default-reaction check sees.
+      const otherListeners = process.listeners('SIGINT') as Array<(signal: NodeJS.Signals) => void>;
+      process.removeAllListeners('SIGINT');
       try {
         const diagnosis = diagnoseFeatureWith(depsWith({ env: { PATH: bin }, registry: registryOf([slow]) }), 'ctrl-c', ctxWith());
         const deadline = Date.now() + 5_000;
         while (!existsSync(sleepPid) && Date.now() < deadline) await new Promise((resolve) => setTimeout(resolve, 20));
-        process.emit('SIGINT', 'SIGINT');
+        // The probe's handler is called directly: emitting SIGINT on the process would also run any other listener of it.
+        const [probeSignal] = process.listeners('SIGINT') as Array<(signal: NodeJS.Signals) => void>;
+        probeSignal!('SIGINT');
         await diagnosis;
 
         expect(selfSignals).toEqual(['SIGINT']);
@@ -1520,6 +1525,8 @@ describe('diagnosis of settings and config files', () => {
         expect(pids.map(isAlive)).toEqual([false, false]);
       } finally {
         killSpy.mockRestore();
+        process.removeAllListeners('SIGINT');
+        for (const listener of otherListeners) process.on('SIGINT', listener);
         for (const file of [shellPid, sleepPid]) {
           if (!existsSync(file)) continue;
           try {

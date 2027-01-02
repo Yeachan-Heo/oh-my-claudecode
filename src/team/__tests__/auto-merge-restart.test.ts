@@ -815,11 +815,14 @@ describe('M6: restart recovery', () => {
     return `${path}.lock`;
   }
 
+  // Makes the merge commit of the worker commit sha onto the leader, as a pending record would point at it.
+  // The leader ends where it started.
   function stalePendingMerge(sha: string, message: string): string {
     const reset = fixture.getBranchSha(config.leaderBranch);
-    const tree = git(config.repoRoot, 'merge-tree', '--write-tree', config.leaderBranch, fixture.workers[0]!.branch)
-      .split('\n')[0]!.trim();
-    return git(config.repoRoot, 'commit-tree', tree, '-p', reset, '-p', sha, '-m', message);
+    git(config.repoRoot, 'merge', '--no-ff', '-m', message, sha);
+    const merge = git(config.repoRoot, 'rev-parse', 'HEAD');
+    git(config.repoRoot, 'reset', '--hard', reset);
+    return merge;
   }
 
   // Git keeps objects reachable from each worktree's HEAD and reflog. The merger stays detached at the leader
@@ -1713,9 +1716,7 @@ describe('M6: restart recovery', () => {
     const worker = fixture.workers[0];
     const reset = fixture.getBranchSha(config.leaderBranch);
     const sha = await fixture.commitFile(worker.name, 'crash.txt', 'unlanded work\n');
-    const tree = git(config.repoRoot, 'merge-tree', '--write-tree', config.leaderBranch, worker.branch)
-      .split('\n')[0]!.trim();
-    const mergeCommit = git(config.repoRoot, 'commit-tree', tree, '-p', reset, '-p', sha, '-m', 'pending merge');
+    const mergeCommit = stalePendingMerge(sha, 'pending merge');
     // Simulate a crash after writing the pending record and before the leader moved.
     git(config.repoRoot, 'update-ref', mergedTipRef(sha), mergeCommit);
 

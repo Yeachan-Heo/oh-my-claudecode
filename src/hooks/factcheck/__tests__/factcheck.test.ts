@@ -321,10 +321,12 @@ describe('Factcheck Guard review findings', () => {
     const claims = baseClaims();
     claims.commands_executed = [`x=$(ls ${worktree})`];
 
-    expect(mutatingCommandFailures(runChecks(claims, 'quick', defaultPolicy(), worktree))).toHaveLength(0);
+    expect(mutatingCommandFailures(runChecks(claims, 'quick', defaultPolicy(), worktree)).map(m => m.detail)).toEqual([]);
 
     claims.commands_executed = [`x=$(rm -rf ${worktree}/.omc/state)`];
-    expect(mutatingCommandFailures(runChecks(claims, 'quick', defaultPolicy(), worktree))).toHaveLength(1);
+    expect(mutatingCommandFailures(runChecks(claims, 'quick', defaultPolicy(), worktree)).map(m => m.detail)).toEqual([
+      `Forbidden mutating command: x=$(rm -rf ${worktree}/.omc/state)`,
+    ]);
   });
 
   it('project under .omc/: a command that climbs out of the project with .. still names its .omc/ and is FAIL', () => {

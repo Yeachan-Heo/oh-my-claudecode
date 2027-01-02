@@ -69,7 +69,7 @@ import { isRuntimeV2Enabled } from './runtime-flags.js';
 import { sanitizeName } from './tmux-session.js';
 import { teamOmcRoot } from './state-paths.js';
 import { untrustedWorktreeGit, listTeamWorktrees, getWorktreePath, getBranchName } from './git-worktree.js';
-import { checkMergeConflicts, mergeWorkerBranch, validateBranchName, configureHarnessMergeAttributes, removeHarnessMergeAttributes } from './merge-coordinator.js';
+import { checkMergeConflicts, mergeWorkerBranch, validateBranchName, configureHarnessMergeAttributes, removeHarnessMergeAttributes, GIT_OUTPUT_BUFFER_SIZE } from './merge-coordinator.js';
 import { appendToInbox } from './worker-bootstrap.js';
 import { INBOX_SECTION_DELIMITER, REBASE_RESOLVED_NOTICE } from './worker-inbox.js';
 import { appendToLeaderInbox, ensureLeaderInbox } from './leader-inbox.js';
@@ -357,7 +357,6 @@ const PATCH_LOG_OPTIONS = [
   '--dst-prefix=b/',
   '--format=commit %H',
 ];
-const PATCH_BUFFER_SIZE = 64 * 1024 * 1024;
 
 interface PatchSet {
   byCommit: Map<string, string>;
@@ -1121,7 +1120,7 @@ export async function startMergeOrchestrator(
       encoding: 'utf-8',
       stdio: 'pipe',
       windowsHide: true,
-      maxBuffer: PATCH_BUFFER_SIZE,
+      maxBuffer: GIT_OUTPUT_BUFFER_SIZE,
     });
     const existing = new Set<string>();
     for (const line of checked.split('\n')) {
@@ -1136,7 +1135,7 @@ export async function startMergeOrchestrator(
       encoding: 'utf-8',
       stdio: 'pipe',
       windowsHide: true,
-      maxBuffer: PATCH_BUFFER_SIZE,
+      maxBuffer: GIT_OUTPUT_BUFFER_SIZE,
     });
     return new Set(out.split('\n').map((line) => line.trim()).filter((line) => OBJECT_SHA.test(line)));
   }
@@ -1153,7 +1152,7 @@ export async function startMergeOrchestrator(
       encoding: 'utf-8',
       stdio: 'pipe',
       windowsHide: true,
-      maxBuffer: PATCH_BUFFER_SIZE,
+      maxBuffer: GIT_OUTPUT_BUFFER_SIZE,
     }).trim();
     const key = `${leaderSha}\n${reflog}`;
     if (droppedLeaderCache?.key === key) return droppedLeaderCache.commits;
@@ -1213,7 +1212,7 @@ export async function startMergeOrchestrator(
       encoding: 'utf-8',
       stdio: 'pipe',
       windowsHide: true,
-      maxBuffer: PATCH_BUFFER_SIZE,
+      maxBuffer: GIT_OUTPUT_BUFFER_SIZE,
     }).split('\n');
     return Array.from(new Set(tips)).some((tip) => OBJECT_SHA.test(tip) && isAncestor(sha, tip));
   }
@@ -1497,7 +1496,11 @@ export async function startMergeOrchestrator(
     if (entry.heldTipSha) baseCandidates.push(entry.heldTipSha);
     // After a held worker is released by a restored (copied) change, its old base can be the
     // common ancestor rather than the tip remembered while it was held.
-    if (entry.withdrawnBaseSha) baseCandidates.push(...mergeBases(workerSha, leaderSha));
+    if (entry.withdrawnBaseSha) {
+      baseCandidates.push(...mergeBases(workerSha, leaderSha));
+      // The leader can also have been rewound below the withdrawn base; their common ancestor is then the base to recover onto.
+      if (!isMissingObject(entry.withdrawnBaseSha)) baseCandidates.push(...mergeBases(entry.withdrawnBaseSha, leaderSha));
+    }
     for (let i = 0; i < baseCandidates.length; i += 1) {
       const baseSha = baseCandidates[i];
       if (!baseSha) continue;

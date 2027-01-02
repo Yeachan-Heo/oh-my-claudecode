@@ -147,6 +147,26 @@ describe('autopilot paused_at in the Stop hook', () => {
     }
   });
 
+  it('releases a paused autopilot that leads a Ralph loop on a re-entered Stop, without changing the run', async () => {
+    const { readAutopilotState } = await import('../../autopilot/state.js');
+    const tempDir = makeProject();
+    const sessionId = 'session-paused-chain-reentry';
+    try {
+      await writeAutopilotRun(tempDir, sessionId, new Date().toISOString());
+      writeChainLedger(tempDir, sessionId);
+      writeActiveRalph(tempDir, sessionId, new Date(Date.now() - 60_000).toISOString());
+      const before = JSON.stringify(readAutopilotState(tempDir, sessionId));
+
+      const stop: StopContext = { stop_reason: 'end_turn', stop_hook_active: true };
+      const result = await checkPersistentModes(sessionId, tempDir, stop);
+
+      expect(result.shouldBlock).toBe(false);
+      expect(JSON.stringify(readAutopilotState(tempDir, sessionId))).toBe(before);
+    } finally {
+      rmSync(tempDir, { recursive: true, force: true });
+    }
+  });
+
   it('keeps blocking a Ralph loop that leads an autopilot run which is not paused', async () => {
     const tempDir = makeProject();
     const sessionId = 'session-running-chain';

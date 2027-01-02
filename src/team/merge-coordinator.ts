@@ -17,6 +17,9 @@ import { listTeamWorktrees } from './git-worktree.js';
 
 const BRANCH_NAME_RE = /^[a-zA-Z0-9][a-zA-Z0-9/_.-]*$/;
 
+/** Largest stdout a git call in the team merge code may print; a merge can touch more paths than Node's 1 MiB default. */
+export const GIT_OUTPUT_BUFFER_SIZE = 64 * 1024 * 1024;
+
 /**
  * Validate branch name to prevent flag injection in git commands.
  * Exported so other modules (e.g. merge-orchestrator) can guard branch names
@@ -282,11 +285,11 @@ export function checkMergeConflicts(
 
   const baseDiff = execFileSync(
     'git', ['diff', '--name-only', mergeBase, baseBranch],
-    { cwd: repoRoot, encoding: 'utf-8', stdio: ['pipe', 'pipe', 'pipe'], windowsHide: true }
+    { cwd: repoRoot, encoding: 'utf-8', stdio: ['pipe', 'pipe', 'pipe'], windowsHide: true, maxBuffer: GIT_OUTPUT_BUFFER_SIZE }
   ).trim();
   const workerDiff = execFileSync(
     'git', ['diff', '--name-only', mergeBase, workerBranch],
-    { cwd: repoRoot, encoding: 'utf-8', stdio: ['pipe', 'pipe', 'pipe'], windowsHide: true }
+    { cwd: repoRoot, encoding: 'utf-8', stdio: ['pipe', 'pipe', 'pipe'], windowsHide: true, maxBuffer: GIT_OUTPUT_BUFFER_SIZE }
   ).trim();
 
   if (!baseDiff || !workerDiff) {

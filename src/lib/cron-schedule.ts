@@ -94,15 +94,26 @@ function matches(spec: CronSpec, at: Date): boolean {
 }
 
 /**
+ * True when the local wall-clock minute of `at` is repeated by a clock turn back, and `at` is its second occurrence.
+ * The Date constructor resolves a repeated wall-clock time to its earlier instant.
+ */
+function isSecondOccurrence(at: Date): boolean {
+  const first = new Date(at.getFullYear(), at.getMonth(), at.getDate(), at.getHours(), at.getMinutes());
+  return first.getTime() !== at.getTime();
+}
+
+/**
  * The first whole minute after `after` that the spec matches and is not after `until` (epoch ms); null when there is none.
  * The search steps in epoch minutes: a wall-clock step through the hour a clock goes back would land before `after`.
+ * A spec that names one minute of one hour runs once when a clock turn back repeats that time; other specs run in both.
  */
 function searchFire(spec: CronSpec, after: Date, until: number): Date | null {
+  const once = spec.minutes.size === 1 && spec.hours.size === 1;
   const at = new Date(Math.floor(after.getTime() / MINUTE_MS) * MINUTE_MS);
   for (let i = 0; i < MAX_SEARCH_MINUTES; i++) {
     at.setTime(at.getTime() + MINUTE_MS);
     if (at.getTime() > until) return null;
-    if (matches(spec, at)) return at;
+    if (matches(spec, at) && !(once && isSecondOccurrence(at))) return at;
   }
   return null;
 }
