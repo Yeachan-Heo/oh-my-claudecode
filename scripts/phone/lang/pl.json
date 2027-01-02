@@ -13,6 +13,8 @@
     "consent_reason_interrupted": "Pytanie zostało przerwane, więc tej czynności nie wykonam.",
     "consent_reason_hangup": "Rozmowa skończyła się przed odpowiedzią, więc tej czynności nie wykonam.",
     "greeting": "Cześć, tu OMC. Jestem na linii.",
+    "greeting_incoming": "Słucham.",
+    "model_language": "Polish",
     "call_time_limit": "Kończę rozmowę, bo minął limit czasu. Do usłyszenia.",
     "bridge_announce": "Sekunda, sprawdzam.",
     "bridge_still_checking": "Jeszcze sprawdzam.",

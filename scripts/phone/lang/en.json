@@ -13,6 +13,8 @@
     "consent_reason_interrupted": "The question was cut off, so I will not do it.",
     "consent_reason_hangup": "The call ended before an answer, so I will not do it.",
     "greeting": "Hi, this is OMC. I'm on the line.",
+    "greeting_incoming": "I'm listening.",
+    "model_language": "English",
     "call_time_limit": "I'm ending the call because the time limit has passed. Goodbye.",
     "bridge_announce": "One moment, checking.",
     "bridge_still_checking": "Still checking.",
