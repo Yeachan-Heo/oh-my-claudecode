@@ -56,7 +56,7 @@ omc recover dismiss --all
   session was last started. Reason `host-exited`: its host process ended in the same boot, for example after a crash or
   a closed terminal. A session whose resume failed is shown at the end of its row as `failed: <reason>`. A dismissed session is not shown.
   Each interrupted team is shown as `team <name>  interrupted  <workers> workers  <cwd>` (see Teams). `list --json` prints the sessions only; `list --json --teams` prints the teams as a JSON array.
-- With `OMC_RECOVER=1`, the SessionStart advisory about a stale run (see `docs/HOOKS.md`, Stale Run Reporter) adds the line `resume it with: omc recover resume <session-id>` under the run of each session that `list` shows as interrupted (not `unknown`), except a dismissed session and a `degraded_history` session (`resume` refuses that one). When the recovery state cannot be read, no such line is added; the rest of the advisory is unchanged. A check that does not answer within 600 ms adds no line; on Windows only a session whose saved pid no longer exists gets one.
+- With `OMC_RECOVER=1`, the SessionStart advisory about a stale run (see `docs/HOOKS.md`, Stale Run Reporter) adds the line `resume it with: omc recover resume <session-id>` under the run of each session that `list` shows as interrupted (not `unknown`), except a dismissed session and a `degraded_history` session (`resume` refuses that one). When the recovery state cannot be read, no such line is added; the rest of the advisory is unchanged. A check that does not answer within 600 ms adds no line; on Windows only a session whose saved pid no longer exists, or one whose host could not be read before a restart, gets one.
 - `resume` starts `claude --resume <id>` in a detached tmux session named `omc-recover-<first 8 letters or digits of the
   id>`, in the saved directory. It needs `tmux` and `claude` on PATH. The tmux session gets `OMC_RECOVER=1`, so the resumed session records its host again. The plugin root is passed with `--plugin-dir` when
   it is outside the plugin folder of the saved config directory. The saved config directory is set for the resumed session as `CLAUDE_CONFIG_DIR`; with none saved, that variable is removed from its environment. It is taken from `CLAUDE_CONFIG_DIR`, then `OMC_CLAUDE_CONFIG_DIR`, then the part of the transcript path before its last `/projects/`. A directory derived this way (from `OMC_CLAUDE_CONFIG_DIR` or the transcript) that is `~/.claude` is not saved, so the resume uses the default. The
@@ -143,7 +143,7 @@ activity is more than 24 h before the boot is `too old; not resumed`. Its leader
   failure, or a pane that is gone) leaves the team as it is. A wake report that was begun ends with the error `leader_not_resumed`.
   The output says `team <name>: leader session not resumed; open claude in the project and run omc team takeover <name>`, and the
   exit code is 2.
-- A Claude session that is not the team's leader (`CLAUDE_CODE_SESSION_ID` names another session) resumes nothing of that team.
+- When the leader would be resumed (the team is not too old, and its phase is neither `asleep` nor `partial`), a Claude session that is not the team's leader (`CLAUDE_CODE_SESSION_ID` names another session) resumes nothing of that team.
   The output says `team <name>: this Claude session is not its leader; run omc recover auto from a plain terminal. Nothing resumed.`,
   and the exit code is 2.
 - A wake that refuses ends its wake report with the refusal, so the leader does not wait for it. Its exit code (2 refused, 4 some

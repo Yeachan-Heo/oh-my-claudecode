@@ -85,15 +85,14 @@ With the settings present, the rules are:
 Reply listening is off by default. It is enabled by `OMC_REPLY_ENABLED=true` or `notifications.reply.enabled: true`.
 `OMC_REPLY_ENABLED=false` overrides the file.
 
-The listener of an adapter starts only when a `notifications` block in `.omc-config.json`, if present, has `enabled: true` (with `enabled: false` there, `OMC_REPLY_ENABLED=true` starts no listener), and a session runs in tmux or Herdr (without either, the listener does not start). A sender must also pass [Who can answer](#who-can-answer). The relay has its own conditions, see [Relay](#relay).
+A session start starts the listener of an adapter only when a `notifications` block in `.omc-config.json`, if present, has `enabled: true` (with `enabled: false` there, `OMC_REPLY_ENABLED=true` starts no listener), and tmux is installed or Herdr is in use (without either, a session start does not start the listener). A reply is injected only into a session that runs in tmux or Herdr. A sender must also pass [Who can answer](#who-can-answer). The relay has its own conditions, see [Relay](#relay).
 
 - A message that replies to a notification OMC sent is matched by its message id to the session that sent that
   notification.
 - Other messages reach a session only through a chat route. Routes need `OMC_REPLY_ROUTES=1` and are configured in
   `notifications.reply.routes`. A route names the platform and chat it covers, the senders in its `allowFrom` (required),
-  and a target: a `session` or a `pane`. A message outside every route, and not a reply to a notification, gets no reply: it is
-  not injected and the bot does not answer it. Its files are the exception (`OMC_CHANNEL_MEDIA=1`): when the message names the
-  bot or replies to it, the sender gets the refusal `File not taken: reply to a message from OMC, or set up a chat route.` once.
+  and a target: a `session` or a `pane`. A message outside every route, and not a reply to a notification, is not injected. It gets no
+  reply, except that the group persona answers it on a chat platform when `OMC_CHANNEL_GROUP_PERSONA=1`. Its files are the exception (`OMC_CHANNEL_MEDIA=1`): when the bot is addressed, the sender gets the refusal `File not taken: reply to a message from OMC, or set up a chat route.` once. On Telegram, Discord and Slack the bot is addressed in a private chat or a direct message, or by a message that names it or replies to it; on Discord, and in a Telegram group, only an authorized sender gets the refusal. Other adapters send no refusal.
 - Activation of a route is `mention` by default: only messages that mention the bot, or reply to its message, are
   injected. `always` injects every message. The first id in `allowFrom` changes the mode with `/activation mention` or
   `/activation always` until the daemon restarts.

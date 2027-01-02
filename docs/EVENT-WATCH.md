@@ -403,7 +403,7 @@ first.
 
 - If `rule-runs.jsonl` cannot be read, the watcher starts no rule session and sends one
   notice, `Rule sessions are paused: <file> cannot be read (<reason>).` The rest of the watcher
-  keeps running. When reading works again, and only when no other fault holds, one notice says
+  keeps running. When reading works again, one notice says
   `Rule sessions are running again: <file> can be read again.` While a write fault also holds, this read sends no notice: one `running again`
   notice comes only when both faults have ended, and it names the fault that ended last.
 - If it cannot be written, the rows wait in memory, in order. While any row waits, no session
