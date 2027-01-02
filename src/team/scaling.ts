@@ -310,14 +310,6 @@ function returnedTaskIdsOf(error: unknown): string[] | undefined {
   return error.returnedTaskIds.map(String);
 }
 
-/** A scale-down attempt as persisted: the fields beyond TeamScaleDownAttempt that a release records. */
-type PersistedScaleDownAttempt = TeamScaleDownAttempt & {
-  /** Set on the attempt of a release. Only a release finishes a failed release. */
-  release?: true;
-  /** The tasks an interrupted release already returned to the queue; its resumption reports them and never returns them again. */
-  returned_task_ids?: string[];
-};
-
 /** The ids in `earlier`, then the ids of `later` that `earlier` does not hold. */
 function unionTaskIds(earlier: readonly string[], later: readonly string[]): string[] {
   return [...earlier, ...later.filter((id) => !earlier.includes(id))];
@@ -2486,7 +2478,7 @@ export async function scaleDownOwned(
               const resumeWorkers = resumeFailed.workers;
               // A release never retargets an unfinished attempt: the attempt's other workers must be released first.
               // A failed release is finished by a release only: a plain scale-down must not drop its worker without returning its tasks.
-              const resumedRelease = (resumeFailed as PersistedScaleDownAttempt).release === true;
+              const resumedRelease = resumeFailed.release === true;
               const unfinished = options.release
                 ? resumeWorkers.find((worker) => !selectedNames.includes(worker.name))
                 : resumedRelease
@@ -2627,7 +2619,7 @@ export async function scaleDownOwned(
         return { ok: false, error: "release_requires_one_worker" };
       }
       // The tasks an earlier run of this release returned before it was interrupted: they stay in the result and the record.
-      let releasedTaskIds: string[] = (activeFence as PersistedScaleDownAttempt).returned_task_ids ?? [];
+      let releasedTaskIds: string[] = activeFence.returned_task_ids ?? [];
 
       const markScaleDownFailed = async (reason: string): Promise<void> => {
         let configMarkError: string | undefined;

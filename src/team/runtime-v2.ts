@@ -15019,7 +15019,7 @@ async function shutdownTeamState(
   }
   // A remote worker's copy is finished here, after its panel was stopped above: its agent stops, its work is fetched, and only then its
   // copy is removed. Every remote worker is tried. A failed finish keeps the team state. A forced shutdown goes on instead and reports that
-  // the agent may still run on its host, except when the leader session ended: then the team state is the only record left, so it stays.
+  // the agent may still run on its host, except when the leader session ended or the runtime exits: then the team state is the only record of the work not fetched, so it stays.
   const remoteFailures: Array<{ worker: WorkerInfo; message: string }> = [];
   for (const worker of config.workers) {
     if (
@@ -15043,7 +15043,7 @@ async function shutdownTeamState(
     }
   }
   if (remoteFailures.length > 0) {
-    if (!force || options.closedBy === "leader-session-ended") {
+    if (!force || options.closedBy === "leader-session-ended" || options.closedBy === "runtime-exit") {
       if (!(await rollbackShutdownForRetry())) await finalizeAutoMerge();
       return {
         outcome: "failed",

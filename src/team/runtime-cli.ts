@@ -13,8 +13,9 @@ import { rename, unlink, writeFile } from 'fs/promises';
 import { basename, join } from 'path';
 import type { TeamConfig as PersistedTeamConfig } from './types.js';
 import { appendTeamEvent } from './events.js';
-import { buildTeamLeaderGuidanceInput, deriveTeamLeaderGuidance } from './leader-nudge-guidance.js';
+import { buildTeamLeaderGuidanceInput, deriveTeamLeaderGuidance, type TeamLeaderGuidance } from './leader-nudge-guidance.js';
 import { deriveWorkerAttention, formatWorkerAttention, type WorkerAttention } from './worker-attention.js';
+import { isTeamWaitRunning } from './team-wait.js';
 import { waitForSentinelReadiness } from './sentinel-gate.js';
 import { sentinelLogPath } from '../hooks/factcheck/sentinel.js';
 import { isRuntimeV2Enabled, startTeamV2, monitorTeamV2, shutdownTeamV2, executeRecoverDeadWorkerV2Owner, prepareRecoveryOwnerBootstrap, reconcileCommittedTeamServices, runAutoMergeServiceLoop, type AutoMergeServiceInput } from './runtime-v2.js';
@@ -70,6 +71,21 @@ export function shutdownNotCleanedError(result: Exclude<ShutdownTeamV2Result, { 
     return new Error(`team_shutdown_preserved:${result.reason}:workers=${result.workers.join(',') || 'none'}`);
   }
   return new Error(`team_shutdown_failed:${result.reason}:${result.detail}`);
+}
+
+/**
+ * The leader's next step for a team. The wait it names is this team's, so the message carries the team name, not a placeholder.
+ */
+export async function leaderGuidanceFor(
+  teamName: string,
+  cwd: string,
+  snapshot: Pick<TeamSnapshotV2, 'tasks' | 'workers' | 'nonReportingWorkers'>,
+  failureLimit: number,
+): Promise<TeamLeaderGuidance> {
+  return deriveTeamLeaderGuidance({
+    ...buildTeamLeaderGuidanceInput(snapshot, failureLimit),
+    wait: { teamName, running: await isTeamWaitRunning(teamName, cwd) },
+  });
 }
 
 /**
@@ -1259,7 +1275,7 @@ export async function main(): Promise<void> {
         `[runtime-cli/v2] phase=${snap.phase} pending=${snap.tasks.pending} blocked=${snap.tasks.blocked} in_progress=${snap.tasks.in_progress} completed=${snap.tasks.completed} failed=${snap.tasks.failed} dead=${snap.deadWorkers.length} totalMs=${snap.performance.total_ms}\n`,
       );
       const failureLimit = resolveTaskFailureLimit((await readTeamConfig(teamName, cwd))?.task_failure_limit);
-      const leaderGuidance = deriveTeamLeaderGuidance(buildTeamLeaderGuidanceInput(snap, failureLimit));
+      const leaderGuidance = await leaderGuidanceFor(teamName, cwd, snap, failureLimit);
       process.stderr.write(
         `[runtime-cli/v2] leader_next_action=${leaderGuidance.nextAction} reason=${leaderGuidance.reason}\n`,
       );

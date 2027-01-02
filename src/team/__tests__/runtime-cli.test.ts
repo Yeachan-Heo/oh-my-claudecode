@@ -23,6 +23,7 @@ import {
   createRuntimeStartupShutdownBarrier,
   createWorkerAttentionReporter,
   shutdownNotCleanedError,
+  leaderGuidanceFor,
   runWorkerLaunchFromEnvironment,
   selectRuntimeCliMode,
 } from '../runtime-cli.js';
@@ -195,6 +196,25 @@ describe('runtime-cli v2 shutdown publication', () => {
   it('names the reason and the detail when a runtime-exit shutdown fails', () => {
     expect(shutdownNotCleanedError({ outcome: 'failed', reason: 'worker_remote_cleanup_failed', detail: 'worker-2: ssh closed' }).message)
       .toBe('team_shutdown_failed:worker_remote_cleanup_failed:worker-2: ssh closed');
+  });
+
+  it('names this team in the wait command of the leader guidance', async () => {
+    const cwd = mkdtempSync(join(tmpdir(), 'runtime-cli-leader-guidance-'));
+    try {
+      const snapshot = {
+        tasks: { pending: 0, blocked: 0, in_progress: 2, completed: 0, failed: 0, items: [] },
+        workers: [{ name: 'worker-1', alive: true, stoppedOnPurpose: false, providerLiveness: 'alive', status: { state: 'working' } }],
+        nonReportingWorkers: [],
+      } as unknown as Parameters<typeof leaderGuidanceFor>[2];
+
+      const guidance = await leaderGuidanceFor('demo-team', cwd, snapshot, 3);
+
+      expect(guidance.nextAction).toBe('wait-for-team');
+      expect(guidance.message).toContain('team wait demo-team');
+      expect(guidance.message).not.toContain('<team-name>');
+    } finally {
+      rmSync(cwd, { recursive: true, force: true });
+    }
   });
 
 });
