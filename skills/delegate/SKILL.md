@@ -15,7 +15,7 @@ Set `hardBlocks` before any account is connected. They are refused at every leve
 
 ## Tool limits
 
-`tools.read`, `tools.draft`, `tools.send` and `tools.admin` hold tool name patterns such as `mcp__gmail__send*`; `*` is the only wildcard, and `init` refuses a pattern without a literal `mcp__<server>__` prefix, and any white space, except in a hard block that is one permission rule (`Bash(git push *)`). Read and draft never send. The guard refuses send on level 1 and gives level 2 send to the native ask rule. Level 3 allows send in the permission rules. Admin is denied at every level. The guard's file rules and refusals are in `guard.md` (in this directory).
+`tools.read`, `tools.draft`, `tools.send` and `tools.admin` hold tool name patterns such as `mcp__gmail__send*`; `*` is the only wildcard, and `init` refuses a pattern without a literal `mcp__<server>__` prefix, and any white space, except in a hard block that is a permission rule (`Bash(git push *)`). Read and draft never send. The guard refuses send on level 1 and gives level 2 send to the native ask rule. Level 3 allows send in the permission rules. Admin is denied at every level. The guard's file rules and refusals are in `guard.md` (in this directory).
 
 1. `omc delegate init --level 1 --read 'mcp__<server>__search*' --send 'mcp__<server>__send*'` writes `.omc/delegate.jsonc` and prints a `permissions` fragment. It refuses when a delegate file already governs the directory.
 2. Paste the fragment into your settings yourself. OMC never edits user settings.
