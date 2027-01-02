@@ -806,4 +806,34 @@ describe('rankMemory weighs the words by the corpus of the query', () => {
     const withCorpus = rankMemory(query('deploy', { corpus }), deploys);
     expect(withCorpus.map(hit => [hit.candidate.id, hit.score])).toEqual(without.map(hit => [hit.candidate.id, hit.score]));
   });
+
+  it('does not admit an entry by a word that matches it only in another inflection', () => {
+    // The index holds "deploys" in no entry, but the three entries hold it through a trigram fragment. Weighed by the entries
+    // that hold it, it is under half of the question's weight (1.68 of 3.68), so it admits none of them alone.
+    const corpus = { entries: 30, words: new Map<string, number>() };
+    expect(rankMemory(query('deploys zqxjvk', { corpus }), deploys)).toEqual([]);
+  });
+
+  it('weighs a word that the index holds only in another inflection as the candidates that hold it', () => {
+    // "deploys" is held by the candidates through a trigram fragment. Its weight is the same as if the index counted the
+    // three entries for it, so the scores match that count exactly.
+    const text = 'runbook deploys zqxjvk';
+    const held = rankMemory(query(text, { corpus: { entries: 30, words: new Map([['runbook', 3]]) } }), deploys);
+    const counted = rankMemory(
+      query(text, { corpus: { entries: 30, words: new Map([['runbook', 3], ['deploys', 3]]) } }),
+      deploys,
+    );
+    expect(held.map(hit => hit.candidate.id)).toEqual(['d1', 'd2', 'd3']);
+    expect(held.map(hit => hit.score)).toEqual(counted.map(hit => hit.score));
+  });
+
+  it('weighs an exact word by its count in the whole index when that count is the larger', () => {
+    // Twelve of thirty entries hold "deploy" and "runbook". The three candidates hold both too, and the index count governs.
+    // Each word weighs w = 1 + ln(31 / 12) / ln(31), and the score is (2w * 8) / (8 * (2w + 2)) = w / (w + 1).
+    const corpus = { entries: 30, words: new Map([['deploy', 12], ['runbook', 12]]) };
+    const hits = rankMemory(query('deploy runbook zqxjvk', { corpus }), deploys);
+    const weight = 1 + Math.log(31 / 12) / Math.log(31);
+    expect(hits.map(hit => hit.candidate.id)).toEqual(['d1', 'd2', 'd3']);
+    for (const hit of hits) expect(hit.score).toBeCloseTo(weight / (weight + 1), 12);
+  });
 });

@@ -140,8 +140,8 @@ export interface MemoryRankQuery {
    */
   meaningMin?: number;
   /**
-   * Counts of the whole index for the search filter (see MemoryRankCorpus). The word weights read these instead of the candidates
-   * given, so a word weighs what it weighs in the whole memory. Without it the candidates are counted, as before.
+   * Counts of the whole index for the search filter (see MemoryRankCorpus). The word weights read these, and each word's count
+   * is the larger of its count here and its count among the candidates (see rankWith). Without it the candidates are counted, as before.
    */
   corpus?: MemoryRankCorpus;
 }
@@ -150,7 +150,10 @@ export interface MemoryRankQuery {
 export interface MemoryRankCorpus {
   /** Entries that the search filter admits in the index. */
   entries: number;
-  /** Entries that hold each query word, by the word's text (see queryWordsOf). A word missing here is held by no entry. */
+  /**
+   * Entries of the index that hold each query word exactly, by the word's text (see queryWordsOf). A word missing here is held by
+   * no entry exactly; the ranking still counts it among the candidates, where a trigram fragment can hold it (see rankWith).
+   */
   words: ReadonlyMap<string, number>;
 }
 
@@ -627,7 +630,8 @@ function meaningAdmits(candidate: MemoryRankCandidate, meaningMin: number | unde
  *
  * Which entries are returned is decided by the word share: the weight of the query terms an entry matches, divided by
  * the weight of all query terms, including those no entry has. A term weighs by wordWeight, counting only the entries of
- * the current project, team and library, or the whole index when the query gives its corpus (see MemoryRankCorpus). An entry
+ * the current project, team and library, or, when the query gives its corpus, the whole index with each word counted at least as
+ * often among those entries (see MemoryRankCorpus). An entry
  * that no query word matches and that only its similarity admits does not count, so neither another project's entries nor such
  * an entry change it. A term none of them has weighs as the rarest. An entry is also returned when an exact title, alias or tag word of it weighs at least
  * HEAD_WORD_MIN_WEIGHT, and its exact words make up enough of that text (see headFieldOf). With the memory switch, so is an entry
@@ -653,7 +657,8 @@ export function rankMemory(query: MemoryRankQuery, candidates: readonly MemoryRa
 
 /**
  * The entries of the rows that set the word weights, and how many of them hold each word: the current project, team and library
- * entries, without those that only their similarity admits (see rankWith). Used when the query gives no corpus.
+ * entries, without those that only their similarity admits (see rankWith). They are the word counts without a corpus, and with one
+ * they are merged into it (see withPooledCounts).
  */
 function candidateCountsOf(rows: readonly Row[], meaningMin: number | undefined): MemoryRankCorpus {
   const words = new Map<string, number>();
@@ -665,6 +670,17 @@ function candidateCountsOf(rows: readonly Row[], meaningMin: number | undefined)
     for (const match of row.matches) words.set(match.term, (words.get(match.term) ?? 0) + 1);
   }
   return { entries, words };
+}
+
+/**
+ * The counts of the whole index, with each word counted at least as often as among the candidates. The entries stay those of the
+ * index. A word that a candidate holds only through a trigram fragment can be held by no entry of the index exactly, so the index
+ * alone would weigh it as an absent word.
+ */
+function withPooledCounts(corpus: MemoryRankCorpus, pooled: MemoryRankCorpus): MemoryRankCorpus {
+  const words = new Map(corpus.words);
+  for (const [word, n] of pooled.words) words.set(word, Math.max(words.get(word) ?? 0, n));
+  return { entries: corpus.entries, words };
 }
 
 /** The ranking of rankMemory, for a memory switch given and the hits of the question as written (see rankMemory). */
@@ -697,7 +713,8 @@ function rankWith(
     rows.push({ candidate, group: groupOf(candidate, query.project), key, matches });
   }
 
-  const counted = query.corpus ?? candidateCountsOf(rows, query.meaningMin);
+  const pooled = candidateCountsOf(rows, query.meaningMin);
+  const counted = query.corpus ? withPooledCounts(query.corpus, pooled) : pooled;
   const weights = new Map<string, number>();
   let total = 0;
   for (const term of terms) {
