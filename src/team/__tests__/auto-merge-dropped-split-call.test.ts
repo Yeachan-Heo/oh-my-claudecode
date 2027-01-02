@@ -11,6 +11,8 @@ describe('dropped leader calls that the worker split over two adjacent lines', (
 
   it.each([
     ['holds a worker that replaced an inherited call with one split over two lines', ['enableSlow', '();'], true],
+    ['holds it with a comment behind the first line', ['enableSlow // now', '(1);'], true],
+    ['holds it with a long comment there', [`enableSlow // ${'now '.repeat(150)}`, '(1);'], true],
     ['holds it with a call through an element', ['handlers["slow"]', '(1);'], true],
     ['merges one that replaced it with a text in brackets on a line of its own', ['- use the other mode', '(slow)'], false],
   ])('%s', async (_name, lines, held) => {
