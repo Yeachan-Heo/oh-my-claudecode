@@ -1,8 +1,11 @@
 /**
  * Ranks memory candidates for one search: which entries are in force, which query words each entry matches (exact
  * words and trigram fragments), which group it belongs to, and which duplicates to drop. The module is pure: it reads
- * no disk or database, calls no network and no model. The caller loads the candidates and renders the hits.
+ * no disk or database, calls no network and no model. The caller loads the candidates and renders the hits. The one
+ * environment read is the memory switch (OMC_MEMORY), which the caller may pass in as `memory`.
  */
+
+import { memorySwitch } from '../../../scripts/lib/memory-switch.cjs';
 
 /** Field weights, as the BM25 weights of memory-index.ts: title, alias, tag, body. They order hits; they never admit one. */
 const TITLE_WEIGHT = 8;
@@ -77,6 +80,10 @@ const HIRAGANA_ONLY = /^[\u3040-\u309F]+$/u;
 const KATAKANA = /[\u30A1-\u30FA\u30FC-\u30FF]/u;
 /** Two katakana are often a part of a longer loanword (see holdsWord). */
 const KATAKANA_PAIR = /^[\u30A1-\u30FA\u30FC-\u30FF]{2}$/u;
+/** The hiragana in front of a Japanese run: a particle, a copula or a question word, not a word of the topic (see queryTextOf). */
+const LEADING_KANA = /(?<![\u3040-\u30FF\u4E00-\u9FFF\uAC00-\uD7AF])[\u3040-\u309F]+(?=[\u30A0-\u30FF\u4E00-\u9FFF])/gu;
+/** A Korean word of two or more syllables that ends in a polite verb ending: its stem is the topic (see queryTextOf). */
+const POLITE_ENDING = /([\uAC00-\uD7AF]{2,})(?:합니까|합니다|습니까|습니다|입니까|입니다|이에요|예요|세요|해요)(?![\uAC00-\uD7AF])/gu;
 
 export type MemoryRankScope = 'project' | 'team' | 'global';
 /** Notes and the notepad are working entries: their order score falls with age. Wiki pages never lose score with age. */
@@ -120,6 +127,11 @@ export interface MemoryRankQuery {
   today: string;
   /** Answer for this date, YYYY-MM-DD: the entries in force on it. Without it, the answer is for `today`. */
   asOf?: string;
+  /**
+   * OMC_MEMORY=1: the ranking reads question words, kana openings, Korean polite endings and title acronyms as rankMemory describes.
+   * Without it the ranking is as before. Default: the switch of the process environment.
+   */
+  memory?: boolean;
   /**
    * Similarity from which an entry is a hit on its own, without a word match. Without it a vector never admits an entry. The
    * caller passes it only for a model with a calibrated threshold.
@@ -172,6 +184,48 @@ function fold(text: string): string {
   return text.toLowerCase().normalize('NFD').replace(DIACRITICS, '$1').replace(/ł/g, 'l');
 }
 
+// Words that say nothing about the topic; they never count as a match. Only question words, pronouns, articles, prepositions and
+// auxiliaries belong here. They are compared folded, so a word typed without its diacritics is found too. Japanese and Chinese have
+// no spaces between words, so they have no words here.
+const STOP_WORDS = new Set(
+  [
+    'jak', 'kiedy', 'czy', 'dla', 'nie', 'tak', 'się', 'ale', 'the', 'and', 'for', 'was', 'what', 'when',
+    'how', 'that', 'this', 'with', 'from', 'why', 'did', 'are', 'have', 'has', 'you', 'our', 'we', 'use', 'used',
+    // The words of a question about the past (PAST_QUESTION in gate.ts): they say nothing about the topic.
+    'last', 'time', 'remember', 'decided', 'ostatnio', 'wcześniej', 'pamiętasz', 'ustaliliśmy', 'wybraliśmy', 'dlaczego',
+    // The words of a question that the ranker would count against an entry, so they are dropped before the search (see topicQueryOf).
+    'jaki', 'jaka', 'jakie', 'jest', 'na', 'robimy', 'which', 'do',
+    // German
+    'wann', 'wie', 'warum', 'welche', 'welcher', 'welches', 'wir', 'ist', 'sind', 'haben', 'für', 'und', 'der', 'die', 'das',
+    // Spanish and Portuguese
+    'qué', 'cuál', 'cuándo', 'cómo', 'dónde', 'es', 'el', 'la', 'los', 'las', 'una', 'por', 'para', 'está', 'quando', 'qual', 'onde',
+    // French
+    'quand', 'quel', 'quelle', 'quels', 'quelles', 'pourquoi', 'est', 'le', 'les', 'des', 'une', 'nous', 'pour',
+    // Turkish
+    'ne', 'zaman', 'nasıl', 'nerede', 'hangi', 'neden', 'için', 'bir',
+    // Russian
+    'как', 'когда', 'что', 'какой', 'какая', 'какие', 'где', 'почему', 'это', 'для', 'мы', 'нас',
+    // Arabic
+    'ما', 'متى', 'كيف', 'هل', 'أين', 'لماذا', 'في', 'من', 'على',
+    // Hindi
+    'क्या', 'कब', 'कैसे', 'कहाँ', 'हम', 'है', 'का', 'की', 'के', 'में',
+    // Korean
+    '언제', '어떻게', '무엇', '왜', '어디',
+  ].map(fold),
+);
+
+/** Stop words of a question that count only under OMC_MEMORY=1: without the switch these words are topic words, as before. */
+const MEMORY_STOP_WORDS = new Set(['can', 'it']);
+
+/**
+ * A stop word of a question: it says nothing about the topic, so it never counts as a word of a title or of an entry. `memory`
+ * is the memory switch; without it only the words of STOP_WORDS are stop words.
+ */
+export function isStopWord(word: string, memory: boolean = memorySwitch('memory')): boolean {
+  const folded = fold(word);
+  return STOP_WORDS.has(folded) || (memory && MEMORY_STOP_WORDS.has(folded));
+}
+
 /**
  * Three-character substrings of a word, each once, in order of appearance: the trigram table of fts-store.mjs. CJK
  * tokens and tokens shorter than three characters have none.
@@ -202,6 +256,16 @@ function isQueryTerm(token: string): boolean {
  */
 function isCjkBigram(token: string): boolean {
   return Array.from(token).length > 1 && CJK_CHAR.test(token);
+}
+
+/**
+ * The query as the ranking reads it: with the memory switch, the hiragana in front of a Japanese run and the polite ending of a Korean
+ * word are not words of the topic, so they are dropped before the terms and the CJK words of the query are taken. The whole title
+ * of an entry is matched on the text as written (see titleHeldWhole), and the hits of the text as written are kept whatever is
+ * dropped here (see rankMemory).
+ */
+function queryTextOf(text: string, memory: boolean): string {
+  return memory ? text.replace(LEADING_KANA, '').replace(POLITE_ENDING, '$1') : text;
 }
 
 /**
@@ -265,6 +329,8 @@ function wordWeight(count: number, weighing: number): number {
 interface QueryWords {
   texts: ReadonlySet<string>;
   count: number;
+  /** The memory switch (see MemoryRankQuery.memory). */
+  memory: boolean;
 }
 
 /**
@@ -378,14 +444,16 @@ function isHeadText(hits: number, countable: number, whole: boolean, cjk: boolea
  * A title, alias or tag field. Each of its texts is judged alone, so the aliases of one entry do not dilute each other.
  * A text of three or more words with no CJK character needs more than half of its words to be query words: in a longer
  * title, half of the words can be common words alone, so a question that shares only those would admit the entry. Other
- * texts are judged by isHeadText. A word that no query term can be (see isQueryTerm) is left out of the count, and so is
- * a CJK bigram: it repeats two characters of its run, so a CJK text is judged by its characters.
+ * texts are judged by isHeadText. A word that no query term can be (see isQueryTerm) is left out of the count, and so is a CJK
+ * bigram: it repeats two characters of its run, so a CJK text is judged by its characters. With the memory switch, a stop word of
+ * a question is left out too unless the query holds it or it is an acronym.
  */
 function headFieldOf(weight: number, texts: readonly string[], query: QueryWords): Field {
   const words = new Set<string>();
   const headWords = new Set<string>();
   for (const text of texts) {
     const own = new Set(searchTokens(text));
+    const acronyms = acronymsOf(text);
     let hits = 0;
     let countable = 0;
     let whole = true;
@@ -393,13 +461,19 @@ function headFieldOf(weight: number, texts: readonly string[], query: QueryWords
       words.add(word);
       if (!isQueryTerm(word)) continue;
       const found = query.texts.has(word);
+      // A question word of the title counts only when the question holds it too, and an acronym always counts (see isStopWord).
+      const questionWord = query.memory && isStopWord(word, true) && !acronyms.has(word);
+      if (questionWord && !found) continue;
       whole = whole && found;
       if (isCjkBigram(word)) continue;
       countable++;
       if (found) hits++;
     }
     if (isHeadText(hits, countable, whole, CJK_CHAR.test(text), query.count)) {
-      for (const word of own) if (query.texts.has(word)) headWords.add(word);
+      for (const word of own) {
+        const questionWord = query.memory && isStopWord(word, true) && !acronyms.has(word);
+        if (query.texts.has(word) && !questionWord) headWords.add(word);
+      }
     }
   }
   return { weight, words, headWords };
@@ -407,6 +481,29 @@ function headFieldOf(weight: number, texts: readonly string[], query: QueryWords
 
 /** The head words of the body: none, a body word never admits an entry on its own. */
 const NO_HEAD_WORDS: ReadonlySet<string> = new Set<string>();
+
+/** A word in capitals of two or more letters as a word of its own in a text: an acronym or a name (NA, CAN). */
+const ACRONYM_IN_TEXT = /(?<![\p{L}\p{N}])\p{Lu}{2,}(?![\p{L}\p{N}])/gu;
+
+/** The folded acronyms of a text (see ACRONYM_IN_TEXT). */
+function acronymsOf(text: string): Set<string> {
+  return new Set((text.match(ACRONYM_IN_TEXT) ?? []).map(fold));
+}
+
+/**
+ * Whether the query as written holds an exact CJK title or alias of the entry whole. It is checked before the query is read (see
+ * queryTextOf), so a title is matched whole whatever the words of the question make of it. A single character is no title. A note's
+ * title is its category, so a note is matched by its aliases only. fold leaves Hangul decomposed into jamo, which CJK_CHAR does not
+ * cover, so both sides are composed (NFC) before they are compared.
+ */
+function titleHeldWhole(candidate: MemoryRankCandidate, text: string): boolean {
+  const held = fold(text).normalize('NFC');
+  const titles = candidate.kind === 'note' ? candidate.aliases : [candidate.title, ...candidate.aliases];
+  return titles.some(title => {
+    const word = fold(title).normalize('NFC');
+    return CJK_CHAR.test(word) && Array.from(word).length > 1 && held.includes(word);
+  });
+}
 
 /**
  * The fields of an entry, its dedupe key, and the trigrams of all its words, collected once for the entry. The key is the
@@ -482,6 +579,10 @@ interface Row {
   matches: TermMatch[];
 }
 
+/** The hits of a question as written, by candidate: whether their words admitted them (see rankMemory). */
+type AsWritten = ReadonlyMap<MemoryRankCandidate, boolean>;
+const NO_AS_WRITTEN: AsWritten = new Map<MemoryRankCandidate, boolean>();
+
 /** Whether the similarity admits an entry on its own: a meaningMin is given and the entry's similarity reaches it. */
 function meaningAdmits(candidate: MemoryRankCandidate, meaningMin: number | undefined): boolean {
   return meaningMin !== undefined && candidate.meaning !== undefined && candidate.meaning >= meaningMin;
@@ -496,16 +597,36 @@ function meaningAdmits(candidate: MemoryRankCandidate, meaningMin: number | unde
  * the current project, team and library. An entry that no query word matches and that only its similarity admits does not
  * count, so neither another project's entries nor such an entry change it. A term none of them has weighs as
  * the rarest. An entry is also returned when an exact title, alias or tag word of it weighs at least
- * HEAD_WORD_MIN_WEIGHT, and its exact words make up enough of that text (see headFieldOf). An entry with no word match is
+ * HEAD_WORD_MIN_WEIGHT, and its exact words make up enough of that text (see headFieldOf). With the memory switch, so is an entry
+ * whose CJK title or alias the query holds whole (see titleHeldWhole). An entry with no word match is
  * returned when its similarity reaches `meaningMin`, and it is then ordered by that similarity. The field weights and the age
  * only order the hits. A replaced entry is returned only for a date before its replacement. The single characters of a CJK query
  * word do not count against an entry that holds the whole word: its bigrams already stand for it.
  *
  * A Claude Code note is not returned when a returned wiki page has the same text. Two wiki pages with the same text, or two
  * notes, are both returned.
+ *
+ * With the memory switch, a question that drops a kana or a polite ending (see queryTextOf) still returns every hit of the question as
+ * written: the limit and the copy rule never cut those. Their score and order come from the stripped question, which only adds other hits.
  */
 export function rankMemory(query: MemoryRankQuery, candidates: readonly MemoryRankCandidate[]): MemoryRankHit[] {
-  const terms = queryTermsOf(query.text);
+  const memory = query.memory ?? memorySwitch('memory');
+  // The question as written is ranked again only when the memory switch changes it.
+  const asWritten: AsWritten = memory && queryTextOf(query.text, true) !== query.text
+    ? new Map(rankWith(query, candidates, false, NO_AS_WRITTEN).map(hit => [hit.candidate, hit.byWords] as [MemoryRankCandidate, boolean]))
+    : NO_AS_WRITTEN;
+  return rankWith(query, candidates, memory, asWritten);
+}
+
+/** The ranking of rankMemory, for a memory switch given and the hits of the question as written (see rankMemory). */
+function rankWith(
+  query: MemoryRankQuery,
+  candidates: readonly MemoryRankCandidate[],
+  memory: boolean,
+  asWritten: AsWritten,
+): MemoryRankHit[] {
+  const text = queryTextOf(query.text, memory);
+  const terms = queryTermsOf(text);
   if (terms.length === 0) return [];
   const at = query.asOf ?? query.today;
   const cache = new Map<string, Set<string>>();
@@ -513,6 +634,7 @@ export function rankMemory(query: MemoryRankQuery, candidates: readonly MemoryRa
   const asked: QueryWords = {
     texts: new Set(terms.map(term => term.text)),
     count: terms.filter(term => !isCjkBigram(term.text)).length,
+    memory,
   };
   const rows: Row[] = [];
   for (const candidate of candidates) {
@@ -542,12 +664,13 @@ export function rankMemory(query: MemoryRankQuery, candidates: readonly MemoryRa
     total += weight;
   }
 
-  const cjkWords = cjkWordsOf(query.text);
+  const cjkWords = cjkWordsOf(text);
   const pairs: Array<{ hit: MemoryRankHit; key: string | null }> = [];
   for (const row of rows) {
     let matched = 0;
     let ordered = 0;
-    let head = false;
+    // With the memory switch, a whole CJK title of the entry as written admits it (see titleHeldWhole).
+    let head = memory && titleHeldWhole(row.candidate, query.text);
     const words: string[] = [];
     const fragments: string[] = [];
     for (const match of row.matches) {
@@ -562,7 +685,8 @@ export function rankMemory(query: MemoryRankQuery, candidates: readonly MemoryRa
     let counted = total;
     for (const char of heldCharsOf(row.candidate, cjkWords)) counted -= weights.get(char) ?? 0;
     const share = matched / counted;
-    const wordAdmitted = row.group === 'other' ? share >= OTHER_PROJECT_WORD_SHARE_MIN : head || share >= WORD_SHARE_MIN;
+    const wordAdmitted = asWritten.get(row.candidate) === true
+      || (row.group === 'other' ? share >= OTHER_PROJECT_WORD_SHARE_MIN : head || share >= WORD_SHARE_MIN);
     const meaningAdmitted = meaningAdmits(row.candidate, query.meaningMin);
     if (!wordAdmitted && !meaningAdmitted) continue;
     const base = wordAdmitted ? ordered / (TITLE_WEIGHT * total) : (row.candidate.meaning ?? 0);
@@ -579,12 +703,13 @@ export function rankMemory(query: MemoryRankQuery, candidates: readonly MemoryRa
   }
 
   pairs.sort((a, b) => compareHits(a.hit, b.hit));
+  // The hits of the question as written come first against the limit and are never taken for a copy (see rankMemory).
   const kept: Array<{ hit: MemoryRankHit; key: string | null }> = [];
-  let otherCount = 0;
+  let otherCount = pairs.filter(({ hit }) => hit.group === 'other' && asWritten.has(hit.candidate)).length;
   for (const pair of pairs) {
-    if (pair.hit.group === 'other') {
+    if (pair.hit.group === 'other' && !asWritten.has(pair.hit.candidate)) {
+      if (otherCount >= OTHER_PROJECT_LIMIT) continue;
       otherCount++;
-      if (otherCount > OTHER_PROJECT_LIMIT) continue;
     }
     kept.push(pair);
   }
@@ -592,6 +717,7 @@ export function rankMemory(query: MemoryRankQuery, candidates: readonly MemoryRa
   const wikiKeys = new Set<string>();
   for (const { hit, key } of kept) if (hit.candidate.kind === 'wiki' && key !== null) wikiKeys.add(key);
   return kept
-    .filter(({ hit, key }) => !(hit.candidate.kind === 'claude' && key !== null && wikiKeys.has(key)))
+    .filter(({ hit, key }) =>
+      asWritten.has(hit.candidate) || !(hit.candidate.kind === 'claude' && key !== null && wikiKeys.has(key)))
     .map(({ hit }) => hit);
 }

@@ -278,6 +278,30 @@ describe('findSimilar', () => {
     expect(findSimilar(dir, { title: TIDE_TITLE, content: TIDE_BODY }).map((entry) => entry.id)).not.toContain(tide.id);
   });
 
+  it('reads the memory switch from the environment it is given, and does not take a note for a page with the same file name', () => {
+    // The process has no memory switch, so the wiki is read as without one. The environment given to findSimilar has it on.
+    delete process.env.OMC_MEMORY;
+    const dir = project('env-switch');
+    const page = createEntry(dir, { title: 'Thanks message', body: 'Thanks message for the payment page.', decidedOn: '2026-12-01' });
+    const env: NodeJS.ProcessEnv = { ...process.env, OMC_MEMORY: '1' };
+    // The note has the file name of the page, so the two share an id.
+    writeNote(join(nativeMemoryDir(dir, env) as string, page.id), '---\nname: Gardening notes\n---\nWatering schedule for the garden.\n');
+
+    const found = findSimilar(dir, { title: 'Thanks message', content: '감사합니다' }, env);
+
+    expect(found.map((item) => [item.source, item.id])).toEqual([['wiki', page.id]]);
+  });
+
+  it('admits by the memory switch of the given environment what the process environment does not', () => {
+    delete process.env.OMC_MEMORY;
+    const dir = project('env-korean');
+    const page = createEntry(dir, { title: 'Notes', body: '결제 변경 안내 문서', decidedOn: '2026-12-01' });
+    const draft = { title: '결제', content: '변경합니다' };
+
+    expect(findSimilar(dir, draft)).toEqual([]);
+    expect(findSimilar(dir, draft, { ...process.env, OMC_MEMORY: '1' }).map((item) => item.id)).toEqual([page.id]);
+  });
+
   it('returns at most three entries', () => {
     const dir = project('limit');
     for (const name of ['one', 'two', 'three', 'four']) {
