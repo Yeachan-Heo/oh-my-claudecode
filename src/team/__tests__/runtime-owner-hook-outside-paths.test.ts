@@ -257,7 +257,7 @@ while True:
     await expect.poll(() => readLinuxProcStat(hook.pid!)?.state ?? 'X').toMatch(/^[ZX]$/);
   });
 
-  it('knows a hook of a failed shutdown in the next one, also after it left the team paths', async () => {
+  it.each(['the same process', 'another process'])('knows a hook of a failed shutdown in the next one by %s, also after it left the team paths', async (by) => {
     const root = tempDir('omc-retried-hook-');
     const env: NodeJS.ProcessEnv = { ...process.env, [RESIDENT_RUNTIME_INSTANCE_ENV_KEY]: INSTANCE_ID };
     delete env.GIT_PREFIX;
@@ -280,11 +280,14 @@ while True:
     }
     process.kill(-child.pid!, 'SIGKILL');
     await expect.poll(hasMoved, { timeout: 10_000 }).toBe(true);
-    await expect.poll(() => inspectServiceOwnerGroup(...identity, [root], INSTANCE_ID), { timeout: 10_000 })
+    // Modules loaded again have nothing in memory, as in another process.
+    if (by === 'another process') vi.resetModules();
+    const next = await import('../runtime-owner-process-tree.js');
+    await expect.poll(() => next.inspectServiceOwnerGroup(...identity, [root], INSTANCE_ID), { timeout: 10_000 })
       .toEqual({ status: 'ours-running', pids: [helper], leaderAlive: false });
-    await expect(terminateServiceOwnerProcessGroup(...identity, 10_000, [root], INSTANCE_ID)).resolves.toBe('terminated');
+    await expect(next.terminateServiceOwnerProcessGroup(...identity, 10_000, [root], INSTANCE_ID)).resolves.toBe('terminated');
     expect(readLinuxProcStat(helper)?.state ?? 'X').toMatch(/^[ZX]$/);
-    expect(inspectServiceOwnerGroup(...identity, [root], INSTANCE_ID).status).toBe('stopped');
+    expect(next.inspectServiceOwnerGroup(...identity, [root], INSTANCE_ID).status).toBe('stopped');
   }, 40_000);
 
   it('knows a child of such a hook that only an inspection found, once the hook has ended', async () => {
@@ -342,6 +345,27 @@ while True:
     expect(endVerifiedHooks(found)).toBe('killed');
     await expect.poll(() => readLinuxProcStat(child)?.state ?? 'X').toMatch(/^[ZX]$/);
   }, 20_000);
+
+  it('takes no child of an ended process that only had the PID of a hook', async () => {
+    // Its parent never reads its exit, so it stays a zombie.
+    const script = "require('node:child_process').spawn(process.execPath, ['-e', 'setInterval(() => {}, 1000)'], { stdio: 'ignore' }); setInterval(() => {}, 1000);";
+    const parent = spawn('sh', ['-c', 'setsid "$0" -e "$1" & exec sleep 60', process.execPath, script], { cwd: tempDir('omc-hook-zombie-'), env: { PATH: process.env.PATH }, stdio: 'ignore' });
+    pids.push(parent.pid!);
+    const childrenOf = (pid: number): number[] => execFileSync('ps', ['-A', '-o', 'pid=,ppid='], { encoding: 'utf8' }).split('\n')
+      .map((row) => row.trim().split(/\s+/).map(Number)).filter(([, ppid]) => ppid === pid).map(([pid]) => pid!);
+    await expect.poll(() => childrenOf(parent.pid!).filter((pid) => readLinuxProcStat(pid)?.session === pid), { timeout: 10_000 }).toHaveLength(1);
+    const [leader] = childrenOf(parent.pid!);
+    pids.push(leader!);
+    await expect.poll(() => childrenOf(leader!), { timeout: 10_000 }).toHaveLength(1);
+    const [child] = childrenOf(leader!);
+    pids.push(child!);
+    const startTicks = readLinuxProcStat(leader!)!.startTicks;
+    process.kill(leader!, 'SIGKILL');
+    await expect.poll(() => readLinuxProcStat(leader!)?.state).toBe('Z');
+    const member = { pid: leader!, session: leader!, startTicks, hookMarker: `${RESIDENT_RUNTIME_INSTANCE_ENV_KEY}=${INSTANCE_ID}`, startedByGit: true };
+    expect(hookDescendants([member]).map(({ pid }) => pid)).toEqual([child]);
+    expect(hookDescendants([{ ...member, startTicks: startTicks - 1 }])).toEqual([]);
+  }, 30_000);
 
   it('does not end a hook found before if it has a terminal below it or is an agent by now', async () => {
     const root = tempDir('omc-verified-hook-');

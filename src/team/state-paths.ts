@@ -312,6 +312,8 @@ export const TeamPaths = {
     `.omc/state/team-recovery/team-instances/${workspaceHash}/${teamName}/${instanceId}/cleanup.json`,
   teamInstanceDetachedRoot: (workspaceHash: string, teamName: string, instanceId: string) =>
     `.omc/state/team-recovery/team-instances/${workspaceHash}/${teamName}/${instanceId}/detached`,
+  /** Git hooks that an unfinished shutdown of an owner knew; `key` names the owner. */
+  unfinishedHooks: (key: string) => `.omc/state/team-recovery/unfinished-hooks/${key}.json`,
   recoveryRequestPending: (requestId: string) =>
     `.omc/state/team-recovery/by-request/${requestId}.pending.json`,
   recoveryRequestResult: (requestId: string) =>

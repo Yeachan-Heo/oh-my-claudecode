@@ -35,6 +35,7 @@ import {
   windowsOwnerStartTicks,
   windowsOwnerTreeTerminationScript,
 } from './runtime-owner-process-tree-windows.js';
+import { type KnownHooks, unfinishedHooksOf } from './runtime-owner-unfinished-hooks.js';
 
 export { ownerTeamTreePaths, windowsOwnerTreeTerminationScript };
 
@@ -510,23 +511,18 @@ function inspectServiceOwnerTree(
   return { status: 'unknown' };
 }
 
-/**
- * The hooks found by a shutdown of this process that did not finish, for each owner. A later scan can miss one of them: it can have left the team
- * paths, or cleared its marker. Another process does not know them.
- */
-const unfinishedHooks = new Map<string, Map<number, OwnerGroupMember>>();
-const ownerKeyOf = (pid: number, processStartedAt: string): string => `${pid}:${processStartedAt}`;
-
-/** What is left of an owner that a scan no longer finds. */
-function inspectUnfinishedHooks(key: string): ServiceOwnerGroupState {
-  const hooks = unfinishedHooks.get(key);
-  if (!hooks) return { status: 'stopped' };
+/** What is left of an owner that a scan no longer finds: hooks that an unfinished shutdown knew. */
+function inspectUnfinishedHooks(pid: number, processStartedAt: string, teamPaths: readonly string[], instanceId?: string): ServiceOwnerGroupState {
+  if (process.platform === 'win32') return { status: 'stopped' };
   let running: RunningHooks | 'unknown';
   try {
+    const record = unfinishedHooksOf(pid, processStartedAt, teamPaths, instanceId);
+    const known = Array.from(record.read().values());
+    if (known.length === 0) return { status: 'stopped' };
     // A child found now is known later only from here: its hook can end before the next shutdown.
-    const known = Array.from(hooks.values());
-    for (const member of process.platform === 'darwin' ? darwinHookDescendants(known) : hookDescendants(known)) hooks.set(member.pid, member);
-    running = process.platform === 'darwin' ? runningDarwinHooks(Array.from(hooks.values())) : runningHooks(Array.from(hooks.values()));
+    record.add(process.platform === 'darwin' ? darwinHookDescendants(known) : hookDescendants(known));
+    const all = Array.from(record.read().values());
+    running = process.platform === 'darwin' ? runningDarwinHooks(all) : runningHooks(all);
   } catch {
     return { status: 'unknown' };
   }
@@ -552,7 +548,7 @@ export function inspectServiceOwnerGroup(
     return { status: 'ours-running', pids: state.pids, leaderAlive: state.leaderAlive };
   }
   if (state.status === 'unknown') return state.pids ? { status: 'unknown', pids: state.pids } : { status: 'unknown' };
-  return inspectUnfinishedHooks(ownerKeyOf(pid, processStartedAt));
+  return inspectUnfinishedHooks(pid, processStartedAt, teamPaths, instanceId);
 }
 
 function inspectDarwinLeader(
@@ -647,9 +643,15 @@ export async function terminateServiceOwnerProcessGroup(
   const ownGroup = captureOwnedProcessGroup(process.pid)?.processGroupId;
   if (ownGroup === undefined) return 'unknown';
   if (ownGroup === pid) return 'identity-mismatch';
-  const key = ownerKeyOf(pid, processStartedAt);
   // The hooks that left the session, also those whose Git has ended. One of them can move to where a scan no longer knows it.
-  const ownHooks = unfinishedHooks.get(key) ?? new Map<number, OwnerGroupMember>();
+  let record: ReturnType<typeof unfinishedHooksOf>;
+  let ownHooks: KnownHooks;
+  try {
+    record = unfinishedHooksOf(pid, processStartedAt, teamPaths, instanceId);
+    ownHooks = record.read();
+  } catch {
+    return 'unknown';
+  }
   const found = inspectServiceOwnerTree(pid, processStartedAt, serviceOwnerStartedAt, teamPaths, instanceId);
   if (found.status === 'stopped' && ownHooks.size === 0) return 'already-dead';
   if (found.status === 'unknown') return 'unknown';
@@ -657,11 +659,18 @@ export async function terminateServiceOwnerProcessGroup(
   const initial = found.status === 'stopped' ? { members: [], leaderAlive: false, pidReused: true } : found;
   const deadline = Date.now() + deadlineMs;
   let result: ServiceOwnerGroupTermination = 'already-dead';
-  const remember = (members: readonly OwnerGroupMember[]): void => {
-    for (const member of members) if (member.hookMarker !== undefined) ownHooks.set(member.pid, member);
-    if (ownHooks.size > 0) unfinishedHooks.set(key, ownHooks);
+  /** Before anything is ended: with its Git gone, a hook that moves is known only from the record. */
+  const remember = (members: readonly OwnerGroupMember[]): boolean => {
+    const hooks = members.filter(member => member.hookMarker !== undefined);
+    for (const member of hooks) ownHooks.set(member.pid, member);
+    try {
+      if (hooks.length > 0) record.add(hooks);
+      return true;
+    } catch {
+      return false;
+    }
   };
-  remember(initial.members);
+  if (!remember(initial.members)) return 'unknown';
   // Without a live process in the owner's group or session, ending the other hooks removes no trace of an unresolved one.
   if (!initial.pidReused && (initial.leaderAlive || initial.members.some(member => member.hookMarker === undefined))) {
     const linuxHooks = process.platform === 'linux'
@@ -671,7 +680,7 @@ export async function terminateServiceOwnerProcessGroup(
     for (;;) {
       const found = linuxHooks ? resolveOwnerHooks(pid, linuxHooks) : darwinHooks ? resolveDarwinOwnerHooks(pid, darwinHooks) : [];
       if (found !== 'unresolved') {
-        remember(found);
+        if (!remember(found)) return 'unknown';
         break;
       }
       if (Date.now() >= deadline) return 'unknown';
@@ -708,7 +717,7 @@ export async function terminateServiceOwnerProcessGroup(
     if (current.status === 'unknown') return 'unknown';
     try {
       const hooks = Array.from(ownHooks.values());
-      remember(process.platform === 'darwin' ? darwinHookDescendants(hooks) : hookDescendants(hooks));
+      if (!remember(process.platform === 'darwin' ? darwinHookDescendants(hooks) : hookDescendants(hooks))) return 'unknown';
     } catch {
       return 'unknown';
     }
@@ -716,12 +725,16 @@ export async function terminateServiceOwnerProcessGroup(
       const left = Array.from(ownHooks.values());
       const hooks = process.platform === 'darwin' ? endVerifiedDarwinHooks(left) : endVerifiedHooks(left);
       if (hooks === 'none') {
-        unfinishedHooks.delete(key);
+        try {
+          record.clear();
+        } catch {
+          // Its hooks have ended, so what is left of the record blocks nothing.
+        }
         return result;
       }
       if (hooks === 'unknown') return 'unknown';
       result = 'terminated';
-    } else remember(current.members);
+    } else if (!remember(current.members)) return 'unknown';
     if (Date.now() >= deadline) return 'deadline-exceeded';
     if (current.status === 'stopped') {
       // The next pass checks that they have ended.

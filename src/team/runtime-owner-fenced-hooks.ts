@@ -414,10 +414,10 @@ export function hookDescendants(members: readonly OwnerGroupMember[]): OwnerGrou
     }
   }
   const isLive = (stat: { state: string }): boolean => stat.state !== 'Z' && stat.state !== 'X';
-  // A live process with the PID and another start time is not the hook, and neither are its children.
+  // A process with the PID and another start time is not the hook, also once it has ended, and neither are its children.
   const known = new Map(members.filter(({ pid, startTicks }) => {
     const stat = stats.get(pid);
-    return !stat || !isLive(stat) || stat.startTicks === startTicks;
+    return !stat || stat.startTicks === startTicks;
   }).map((member) => [member.pid, member]));
   const found: OwnerGroupMember[] = [];
   for (let size = -1; size !== known.size;) {
