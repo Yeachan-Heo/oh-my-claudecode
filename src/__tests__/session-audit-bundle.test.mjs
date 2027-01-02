@@ -138,7 +138,7 @@ describe('session audit bundle', () => {
     const sid = 'sess-key-names';
     const keyWork = join(root, 'work-key-names');
     mkdirSync(keyWork, { recursive: true });
-    const names = { '.env.local': true, 'server.pem': true, 'id_rsa': true, 'id_rsa.bak': true, 'server.key': false, 'credentials.json': false };
+    const names = { '.env.local': true, '.envrc': true, '.env-prod': true, 'id_rsa_work': true, 'server.pem': true, 'id_rsa': true, 'id_rsa.bak': true, 'server.key': false, 'credentials.json': false };
     for (const name of Object.keys(names)) writeFileSync(join(keyWork, name), 'x\n');
     writeSessionTranscript(sid, Object.keys(names).flatMap((name, i) => [
       line({ type: 'assistant', sessionId: sid, timestamp: ts(i + 1), message: { id: `k${i}`, role: 'assistant', content: [{ type: 'tool_use', id: `u${i}`, name: 'Read', input: { file_path: name } }] } }),
