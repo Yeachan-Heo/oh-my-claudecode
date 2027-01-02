@@ -17,7 +17,32 @@ function isTellingLine(line: string): boolean {
 }
 
 /** A line without a comma or semicolon at its end and spaces next to signs, which differ between formats of the same JSON or code. */
-const withoutFormat = (line: string): string => line.replace(/\s+/g, ' ').replace(/ ?([^\p{L}\p{N}_$ ]) ?/gu, '$1').replace(/[,;]$/, '');
+const withoutFormat = (line: string): string => line.replace(/\s+/g, ' ').replace(/ ?([^\p{L}\p{N}_$ ]) ?/gu, '$1').replace(/,(?=[)\]}])/g, '').replace(/[,;]$/, '');
+
+/** A text in quotes, or a sign that other formats can have at the edge of a line. */
+const SIGNS = /"(?:[^"\\]|\\.)*"|'(?:[^'\\]|\\.)*'|`(?:[^`\\]|\\.)*`|[()[\]{};,]/g;
+
+/** The entries and statements between braces inside the brackets of a line, such as the options of a call. */
+function partsInBrackets(line: string): string[] {
+  const parts: string[] = [];
+  const open: Array<{ sign: string; start: number; inBrackets: boolean }> = [];
+  for (const { 0: sign, index } of line.matchAll(SIGNS)) {
+    const last = open[open.length - 1];
+    if (sign === '(' || sign === '[' || sign === '{') {
+      open.push({ sign, start: index + 1, inBrackets: last !== undefined && (last.inBrackets || last.sign !== '{') });
+      continue;
+    }
+    if (sign.length > 1 || !last) continue;
+    if (last.sign === '{' && last.inBrackets) {
+      const part = line.slice(last.start, index).trim();
+      // A name alone is in unrelated work too.
+      if (/^[\p{L}\p{N}_$"'`[(]/u.test(part) && /[^\p{L}\p{N}_$\s]/u.test(part)) parts.push(part);
+      last.start = index + 1;
+    }
+    if (sign === ')' || sign === ']' || sign === '}') open.pop();
+  }
+  return parts;
+}
 
 /** The parts of a line of code that other formats have on lines of their own: statements, heads of blocks and entries of an object. */
 function statementsOf(line: string): string[] {
@@ -30,7 +55,7 @@ function statementsOf(line: string): string[] {
     if (/^[\p{L}\p{N}_$"'`[(]/u.test(part) && (!isEntry || /[^\p{L}\p{N}_$,\s]/u.test(part))) parts.push(part);
     start = end;
   };
-  for (const { 0: sign, index } of line.matchAll(/"(?:[^"\\]|\\.)*"|'(?:[^'\\]|\\.)*'|`(?:[^`\\]|\\.)*`|[()[\]{};,]/g)) {
+  for (const { 0: sign, index } of line.matchAll(SIGNS)) {
     if (sign === '(' || sign === '[') brackets += 1;
     else if (sign === ')' || sign === ']') brackets = Math.max(0, brackets - 1);
     // What is inside brackets, such as the head of a loop or the options of a call, belongs to its statement.
@@ -51,11 +76,44 @@ function statementsOf(line: string): string[] {
 /** So many words in a row, equal inside two different lines, are repeated work. */
 const WORDS_IN_A_ROW = 8;
 
+/** How many more round and square brackets a line opens than it closes. */
+function opens(line: string): number {
+  let count = 0;
+  for (const [sign] of line.matchAll(SIGNS)) count += sign === '(' || sign === '[' ? 1 : sign === ')' || sign === ']' ? -1 : 0;
+  return count;
+}
+
+/** A call over more lines is not read as one: its lines and their parts are compared. */
+const LINES_OF_A_CALL = 30;
+
+/**
+ * What changed lines that follow each other show of repeated work. Equal parts of the `earlier` and the `new` work show it. One side can have
+ * the options of a call on lines of their own and the other one in a single line. Such an option shows repeated work only beside a whole line,
+ * because many calls have an equal one, such as `{ recursive: true }`.
+ */
+export function* changedPartsOf(lines: string[], side: 'earlier' | 'new'): Generator<string> {
+  const step = side === 'earlier' ? 4 : 1;
+  const counts = lines.map(opens);
+  for (const [i, line] of lines.entries()) {
+    yield* linePartsToCompare(line, step);
+    if (isTellingLine(line)) yield `${side} line ${withoutFormat(line)}`;
+    for (const part of partsInBrackets(line)) if (isTellingLine(part)) yield `${side === 'earlier' ? 'new' : 'earlier'} line ${withoutFormat(part)}`;
+    let left = counts[i]!;
+    if (left <= 0) continue;
+    for (let end = i + 1; end < lines.length && end < i + LINES_OF_A_CALL; end += 1) {
+      left += counts[end]!;
+      if (left > 0) continue;
+      yield* linePartsToCompare(lines.slice(i, end + 1).join(' '), step);
+      break;
+    }
+  }
+}
+
 /**
  * The line itself, what its JSON has on separate lines when it is written over several, and runs of words of a long line, so an edit
  * inside one line does not hide the rest of it. A run starts at every `step`th word. Compare parts with step 1 to those of a larger step.
  */
-export function* linePartsToCompare(line: string, step: number): Generator<string> {
+function* linePartsToCompare(line: string, step: number): Generator<string> {
   if (!isTellingLine(line)) return;
   yield withoutFormat(line);
   if (/^[[{].*[\]}],?$/.test(line)) {

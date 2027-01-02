@@ -63,7 +63,7 @@ import { mkdir, appendFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { dirname, isAbsolute, join } from 'node:path';
 
-import { EMPTY_BLOBS, linePartsToCompare } from './repeated-lines.js';
+import { changedPartsOf, EMPTY_BLOBS } from './repeated-lines.js';
 import { atomicWriteJson, ensureDirWithMode, validateResolvedPath } from './fs-utils.js';
 import { safeRealpath } from '../lib/safe-realpath.js';
 import { isRuntimeV2Enabled } from './runtime-flags.js';
@@ -2707,7 +2707,7 @@ export async function startMergeOrchestrator(
    * its changed lines or files elsewhere, such as after a reset that left the work staged and a rename.
    */
   function hasWorkAgain(originalSha: string, landed: string, workerSha: string): boolean {
-    const changesOf = function* (range: string[], step: number): Generator<string> {
+    const changesOf = function* (range: string[], side: 'earlier' | 'new'): Generator<string> {
       const raw = gitOutputOfAnySize(config.repoRoot, 'diff', '--raw', '-z', '--no-abbrev', '--no-renames', '--no-relative', '--ignore-submodules=none', ...range).split('\0');
       for (let i = 0; i + 1 < raw.length; i += 2) {
         const blob = raw[i]!.split(' ')[3]!;
@@ -2716,16 +2716,27 @@ export async function startMergeOrchestrator(
         if (!/^0+$/.test(blob) && !EMPTY_BLOBS.has(blob)) yield `blob ${blob}`;
       }
       let inHunk = false;
+      let sign = '';
+      let lines: string[] = [];
+      const parts = function* (): Generator<string> {
+        for (const part of changedPartsOf(lines, side)) yield sign + part;
+        lines = [];
+      };
       // `--text`: a `-diff` attribute must not hide the lines.
       const patch = gitOutputOfAnySize(config.repoRoot, 'diff', '-U0', '--text', '--no-color', '--no-ext-diff', '--no-textconv', '--no-renames', '--no-relative', '--ignore-submodules=none', ...range);
       for (const line of patch.split('\n')) {
-        if (line.startsWith('diff --git ')) inHunk = false;
+        if (line.startsWith('\\')) continue;
+        const isChange = inHunk && /^[+-]/.test(line);
+        if (!isChange || line[0] !== sign) yield* parts();
+        sign = isChange ? line[0]! : '';
+        if (isChange) lines.push(line.slice(1).trim());
+        else if (line.startsWith('diff --git ')) inHunk = false;
         else if (line.startsWith('@@ ')) inHunk = true;
-        else if (inHunk && /^[+-]/.test(line)) for (const part of linePartsToCompare(line.slice(1).trim(), step)) yield line[0] + part;
       }
+      yield* parts();
     };
-    const work = new Set(changesOf([`${landed}...${originalSha}`], 4));
-    for (const change of changesOf([landed, workerSha], 1)) if (work.has(change)) return true;
+    const work = new Set(changesOf([`${landed}...${originalSha}`], 'earlier'));
+    for (const change of changesOf([landed, workerSha], 'new')) if (work.has(change)) return true;
     return false;
   }
 

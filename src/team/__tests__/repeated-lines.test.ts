@@ -1,10 +1,11 @@
 import { describe, expect, it } from 'vitest';
-import { linePartsToCompare } from '../repeated-lines.js';
+import { changedPartsOf } from '../repeated-lines.js';
 
 describe('parts of a changed line that show repeated work', () => {
+  const linesOf = (text: string): string[] => text.split('\n').map((line) => line.trim());
   const shared = (left: string, right: string): boolean => {
-    const work = new Set(linePartsToCompare(left, 4));
-    return Array.from(linePartsToCompare(right, 1)).some((part) => work.has(part));
+    const work = new Set(changedPartsOf(linesOf(left), 'earlier'));
+    return Array.from(changedPartsOf(linesOf(right), 'new')).some((part) => work.has(part));
   };
   const words = (name: string, count: number): string => Array.from({ length: count }, (_, i) => `${name}${i}`).join(' ');
 
@@ -28,6 +29,13 @@ describe('parts of a changed line that show repeated work', () => {
     ['one name of another import', "import { join, resolve } from 'node:path';", "import { join } from 'node:path';", false],
     ['the name of another destructuring', 'const { first, second } = options;', 'const { third } = options;', false],
     ['an import over several lines', 'import {', 'import {', false],
+    ['options of a call over several lines, with one more', 'const client = configure({\n  mode: "slow",\n  limit: 5,\n});', 'const client = configure({ mode: "slow", retry: true, limit: 5 });', true],
+    ['options of a call on one line, with one more', 'const client = configure({ mode: "slow", limit: 5 });', 'const client = configure({\n  mode: "slow",\n  retry: true,\n  limit: 5,\n});', true],
+    ['options below another object', 'configure({\n  retry: { first: 1, last: 9 },\n});', 'start({ name, retry: { first: 1, last: 9 }, more });', true],
+    ['arguments over several lines', 'configure(\n  first,\n  second,\n);', 'configure(first, second);', true],
+    ['a call over several lines in another call', 'run(() => {\n  configure(\n    first,\n    second,\n  );\n  stop();\n});', 'configure(first, second);', true],
+    ['the names in another call over several lines', 'configure(\n  first,\n  second,\n);', 'start(second, first);', false],
+    ['the same option of two calls on one line', 'remove(first, { force: true });', 'move(second, { force: true, more });', false],
     ['signs in a text', 'log("first; stop now; last");', 'stop now;', false],
     ['common statements joined', 'try { return null; } catch { return; }', 'if (!true) { return null; } else { return; }', false],
     ['eleven words in a row', `x ${words('w', 11)} y`, `${words('v', 3)} ${words('w', 11)} z`, true],
@@ -42,6 +50,7 @@ describe('parts of a changed line that show repeated work', () => {
     const start = performance.now();
     expect(shared(list, `{"more":${list}}`)).toBe(true);
     expect(shared(words('a', 150_000), words('b', 150_000))).toBe(false);
+    expect(shared('call(\n'.repeat(50_000), 'other(\n'.repeat(50_000))).toBe(false);
     expect(shared('a = (1; '.repeat(100_000), 'b = [2; "'.repeat(100_000))).toBe(false);
     expect(performance.now() - start).toBeLessThan(10_000);
   });
