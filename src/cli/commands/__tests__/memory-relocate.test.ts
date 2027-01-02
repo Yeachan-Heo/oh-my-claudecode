@@ -1080,7 +1080,10 @@ describe('omc memory relocate: mirror sources of the wiki', () => {
     write(join(oldWiki, 'spec.md'), pageText([`mirror:${join(oldPath, 'docs', 'spec.md')}`]));
 
     expect(await run({ project, from: oldPath })).toBe(0);
+    expect(stdoutText()).toContain('Rewrote 1 mirror link.');
     const once = read(join(newWiki, 'spec.md'));
+
+    stdout.length = 0;
     expect(await run({ project, from: oldPath })).toBe(0);
     expect(read(join(newWiki, 'spec.md'))).toBe(once);
     expect(stdoutText()).not.toContain('mirror link');

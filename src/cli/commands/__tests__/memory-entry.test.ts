@@ -766,7 +766,7 @@ describe('list filters and pages', () => {
     for (const { args, tool } of cases) {
       clearOutput();
       expect(await cli(['list', '--project', dir, ...args])).toBe(0);
-      const response = await memoryEntryTool.handler({ action: 'list', workingDirectory: dir, ...tool } as never);
+      const response = await memoryEntryTool.handler({ action: 'list', scope: 'project', workingDirectory: dir, ...tool } as never);
       expect(logs.join('\n'), JSON.stringify(args)).toBe(response.content[0]?.text);
     }
   });

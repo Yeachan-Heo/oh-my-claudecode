@@ -29,7 +29,7 @@ import { RECEIPTS_DIR, readReceipt, runWikiLifecycle, type WikiLifecycleInput } 
 import { linkPage } from '../../../hooks/wiki/relations.js';
 import { globalIndexPath, searchGlobalLibrary } from '../../../hooks/wiki/memory-index.js';
 import { WIKI_SCHEMA_VERSION, type WikiPage } from '../../../hooks/wiki/types.js';
-import { approvedHashesUnder, GLOBAL_STORAGE_KEY } from '../../memory/approvals.js';
+import { approvedHashesUnder, GLOBAL_STORAGE_KEY, isGlobalApproved } from '../../memory/approvals.js';
 import { globalWikiOf } from '../../memory/global.js';
 import {
   type ReverieEntity,
@@ -1547,5 +1547,76 @@ describe('links of the database', () => {
     expect(actionOf(report, 'a1')).toBe('update');
     expect(relationsOf('a1')).toHaveLength(1);
     expect(report.verifyDiffs).toEqual([]);
+  });
+
+  /** Fact a1 with an edge to a2, which the database does not hold yet: the edge is in a1's source from the start. */
+  function sourceWithoutTarget(): ReverieSnapshot {
+    return { ...snapshot([a1()]), edges: [edge('a1', 'a2', 'supports')] };
+  }
+
+  /** Imports the source and approves its pages, as the preview of the source shows them. */
+  async function approveAll(source: ReverieSnapshot): Promise<void> {
+    const preview = await run(source);
+    await run(source, { apply: true, approve: true, shown: preview.sums });
+  }
+
+  it('a link added by a repeat import keeps the approval of an approved page, given to the bytes the link leaves', async () => {
+    await approveAll(sourceWithoutTarget());
+    const file = pageById('a1').filename;
+    const approvedBefore = shaOfLibraryFile(file);
+    expect(approvedHashesUnder(GLOBAL_STORAGE_KEY).get(file)).toBe(approvedBefore);
+
+    const report = await run(linked([edge('a1', 'a2', 'supports')]), { apply: true });
+
+    expect(relationsOf('a1')).toEqual([expect.objectContaining({ rel: 'SUPPORTS', to: pageById('a2').filename })]);
+    expect(shaOfLibraryFile(file)).not.toBe(approvedBefore);
+    expect(isGlobalApproved(file, shaOfLibraryFile(file))).toBe(true);
+    expect(report.approved).toBe(1);
+    expect(report.failures).toEqual([]);
+  });
+
+  it('a link removed by a repeat import keeps the approval of an approved page, given to the bytes the removal leaves', async () => {
+    await approveAll(linked([edge('a1', 'a2', 'supports')]));
+    const file = pageById('a1').filename;
+    const approvedBefore = shaOfLibraryFile(file);
+    expect(relationsOf('a1')).toHaveLength(1);
+
+    // The target leaves the database, and the edge stays in it, so a1 does not change in reverie.
+    const report = await run(sourceWithoutTarget(), { apply: true });
+
+    expect(relationsOf('a1')).toEqual([]);
+    expect(report.links).toMatchObject({ removed: 1 });
+    expect(shaOfLibraryFile(file)).not.toBe(approvedBefore);
+    expect(isGlobalApproved(file, shaOfLibraryFile(file))).toBe(true);
+    expect(report.approved).toBe(1);
+    expect(report.failures).toEqual([]);
+  });
+
+  it('a link added by a repeat import gives no approval to a page that was not approved', async () => {
+    await run(sourceWithoutTarget(), { apply: true });
+
+    const report = await run(linked([edge('a1', 'a2', 'supports')]), { apply: true });
+
+    expect(relationsOf('a1')).toHaveLength(1);
+    expect(approvedHashesUnder(GLOBAL_STORAGE_KEY).size).toBe(0);
+    expect(report.approved).toBe(0);
+  });
+
+  it('a page whose text was changed by hand after its approval gets no approval from a link', async () => {
+    await approveAll(sourceWithoutTarget());
+    const file = pageById('a1').filename;
+    const approvedBefore = shaOfLibraryFile(file);
+    const path = join(getWikiDir(libraryRoot()), file);
+    writeFileSync(path, readFileSync(path, 'utf8').replace('Alpha fact text', 'Hand edited text'));
+    const edited = shaOfLibraryFile(file);
+    expect(edited).not.toBe(approvedBefore);
+
+    const report = await run(linked([edge('a1', 'a2', 'supports')]), { apply: true });
+
+    expect(actionOf(report, 'a1')).toBe('changed-by-hand');
+    expect(relationsOf('a1')).toEqual([]);
+    expect(shaOfLibraryFile(file)).toBe(edited);
+    expect(isGlobalApproved(file, shaOfLibraryFile(file))).toBe(false);
+    expect(report.approved).toBe(0);
   });
 });

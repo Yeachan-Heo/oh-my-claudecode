@@ -1,12 +1,13 @@
 import { execFileSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
-import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, renameSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { getMemoryPath, loadProjectMemory, saveProjectMemory } from '../../../hooks/project-memory/storage.js';
-import { writePage } from '../../../hooks/wiki/storage.js';
-import { WIKI_SCHEMA_VERSION } from '../../../hooks/wiki/types.js';
+import { isServedByPage, type CustomNote } from '../../../hooks/project-memory/types.js';
+import { getWikiDir, writePage } from '../../../hooks/wiki/storage.js';
+import { WIKI_SCHEMA_VERSION, type WikiPage } from '../../../hooks/wiki/types.js';
 import { atomicWriteJsonSync } from '../../../lib/atomic-write.js';
 import { acquireFileLockSync, lockPathFor, releaseFileLockSync } from '../../../lib/file-lock.js';
 import { approvableOf } from '../approvable.js';
@@ -39,6 +40,8 @@ const THURSDAYS = 'Deploy only on Thursdays';
 const FRIDAYS = 'Deploy never on Fridays';
 const MONDAYS = 'Deploy on Mondays only';
 const MOVED_NOTE = 'Deploy notes moved to a page';
+const MOVED_PAGE = 'deploy.md';
+const MOVED_HASH = createHash('sha256').update(MOVED_NOTE).digest('hex');
 
 let base = '';
 let root = '';
@@ -216,10 +219,10 @@ describe('notReviewedItemsOf', () => {
     expect(await notReviewed()).toEqual([]);
   });
 
-  it('a note a wiki page serves is not shown, and is shown again when the page is withdrawn', async () => {
-    process.env.OMC_MEMORY = '1';
-    const page = (lifecycle?: 'withdrawn') => ({
-      filename: 'deploy.md',
+  /** The page a move made: the note's text, in the lifecycle given. */
+  function movedPage(lifecycle?: 'superseded' | 'withdrawn', supersededBy?: string): WikiPage {
+    return {
+      filename: MOVED_PAGE,
       frontmatter: {
         title: 'Deploy',
         tags: [],
@@ -231,17 +234,58 @@ describe('notReviewedItemsOf', () => {
         confidence: 'medium',
         schemaVersion: WIKI_SCHEMA_VERSION,
         ...(lifecycle === undefined ? {} : { lifecycle }),
+        ...(supersededBy === undefined ? {} : { superseded_by: supersededBy }),
       },
       content: `\n${MOVED_NOTE}\n`,
-    });
-    const moved = { ...manualNote(MOVED_NOTE), moved: { page: 'deploy.md', sha256: createHash('sha256').update(MOVED_NOTE).digest('hex') } };
-    writePage(root, page());
-    await saveProjectMemory(root, projectMemory({ customNotes: [moved] }));
+    };
+  }
+
+  /** The note as omc memory consolidate leaves it: it names the page and the sha256 of the text that was moved. */
+  function movedNote(): CustomNote {
+    return { timestamp: 2, source: 'manual', category: 'deploy', content: MOVED_NOTE, moved: { page: MOVED_PAGE, sha256: MOVED_HASH } };
+  }
+
+  /** How the page of the move ends: replaced by another page, merged into one (archived), withdrawn, or deleted. */
+  const PAGE_ENDINGS: Array<[string, () => void]> = [
+    ['replaced by another page', () => {
+      writePage(root, movedPage('superseded', 'deploy-fridays.md'));
+      writePage(root, { ...movedPage(), filename: 'deploy-fridays.md', content: `\n${FRIDAYS}\n` });
+    }],
+    ['merged into another page', () => {
+      const wikiDir = getWikiDir(root);
+      mkdirSync(join(wikiDir, 'archive'), { recursive: true });
+      renameSync(join(wikiDir, MOVED_PAGE), join(wikiDir, 'archive', MOVED_PAGE));
+    }],
+    ['withdrawn', () => {
+      writePage(root, movedPage('withdrawn'));
+    }],
+    ['deleted', () => {
+      rmSync(join(getWikiDir(root), MOVED_PAGE));
+    }],
+  ];
+
+  it.each(PAGE_ENDINGS)('a moved note stays out when its page is %s, and the start does not show it', async (_label, end) => {
+    process.env.OMC_MEMORY = '1';
+    writePage(root, movedPage());
+    await saveProjectMemory(root, projectMemory({ customNotes: [movedNote()] }));
 
     // The first take happens while the page serves the note: the list keeps it, the start does not show it.
     expect(await notReviewed()).toEqual([]);
 
-    writePage(root, page('withdrawn'));
+    end();
+
+    expect(isServedByPage(root, movedNote())).toBe(true);
+    expect(await notReviewed()).toEqual([]);
+  });
+
+  it('the move undone gives the note back, and a withdrawn page alone does not', async () => {
+    process.env.OMC_MEMORY = '1';
+    writePage(root, movedPage('withdrawn'));
+    await saveProjectMemory(root, projectMemory({ customNotes: [movedNote()] }));
+    expect(await notReviewed()).toEqual([]);
+
+    // What consolidate --undo leaves on the note: the mark is gone, and the text is the one it was.
+    await saveProjectMemory(root, projectMemory({ customNotes: [manualNote(MOVED_NOTE)] }));
     expect(await notReviewed()).toEqual([MOVED_NOTE]);
   });
 

@@ -2,17 +2,19 @@
  * Restore of a snapshot taken in another project: refused with both project identifiers, taken over with the other-project option.
  */
 import { execFileSync } from 'node:child_process';
-import { copyFileSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, renameSync, rmSync, writeFileSync } from 'node:fs';
+import { copyFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, renameSync, rmSync, unlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import { memoryRestoreCommand } from '../../../cli/commands/memory-backup.js';
+import { memoryBackupRunCommand, memoryRestoreCommand } from '../../../cli/commands/memory-backup.js';
 import { loadProjectMemory } from '../../../hooks/project-memory/storage.js';
+import { globalWikiDir } from '../../../hooks/wiki/memory-index.js';
 import { checkoutIdentity } from '../../../lib/memory-location.js';
 import { getOmcRoot, getProjectIdentifier } from '../../../lib/worktree-paths.js';
 import { encodeBackup, parseBackup } from '../../backup/index.js';
 import { closeEvents, eventsDbPath, insertObservation, observationRows, openEventsFile } from '../../../../scripts/lib/observation-store.mjs';
 import { listSnapshotFiles, restoreMemoryBackup, runMemoryBackup, runMemoryBackupIfDue, snapshotDir, snapshotName } from '../backup.js';
+import { libraryBackupDir, listLibraryBackups } from '../library-backup.js';
 import { note, tempDir, writeProjectMemory, writeText } from './test-helpers.js';
 
 describe('omc memory restore of a snapshot taken in another project', () => {
@@ -280,3 +282,40 @@ function snapshotObservationTitles(snapshot: string, scratch: string): string[] 
   writeFileSync(scratch, events.data);
   return observationTitlesIn(scratch);
 }
+
+describe('omc memory backup run takes the global library, and restore --library brings it back', () => {
+  let base: string;
+
+  beforeEach(() => {
+    base = realpathSync.native(mkdtempSync(join(tmpdir(), 'omc-backup-library-')));
+    mkdirSync(join(base, 'home'));
+    vi.stubEnv('HOME', join(base, 'home'));
+    vi.stubEnv('USERPROFILE', join(base, 'home'));
+    vi.stubEnv('OMC_HOME', join(base, 'omc-home'));
+    vi.spyOn(console, 'log').mockImplementation(() => {});
+  });
+
+  afterEach(() => {
+    vi.restoreAllMocks();
+    vi.unstubAllEnvs();
+    rmSync(base, { recursive: true, force: true });
+  });
+
+  it('writes a library snapshot with backup run, and restore --library brings back a page deleted after it', async () => {
+    const page = join(globalWikiDir(), 'alpha.md');
+    writeText(page, 'ALPHA-LIBRARY\n');
+    const project = join(base, 'project');
+    mkdirSync(project);
+    execFileSync('git', ['init', '-q', project], { stdio: 'ignore' });
+
+    expect(await memoryBackupRunCommand({ project })).toBe(0);
+
+    const [snapshot] = listLibraryBackups();
+    expect(snapshot).toMatchObject({ bad: false });
+    expect(existsSync(join(libraryBackupDir(), `${snapshot.name}.ndjson`))).toBe(true);
+    unlinkSync(page);
+
+    expect(await memoryRestoreCommand(snapshot.name, { library: true })).toBe(0);
+    expect(readFileSync(page, 'utf8')).toBe('ALPHA-LIBRARY\n');
+  });
+});

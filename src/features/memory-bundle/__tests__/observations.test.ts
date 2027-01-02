@@ -385,7 +385,7 @@ describe('observations of a linked worktree under OMC_MEMORY=1', () => {
     const bundle = join(base, 'bundle');
     expect(await memoryExportCommand({ project: source, out: bundle })).toBe(0);
 
-    const env = { OMC_MEMORY_BACKUP: '1' } as NodeJS.ProcessEnv;
+    const env = { OMC_MEMORY: '1', OMC_MEMORY_BACKUP: '1' } as NodeJS.ProcessEnv;
     expect(await memoryBackupRunCommand({ project: linked, env, now: new Date(Date.UTC(2026, 11, 18)) })).toBe(0);
     const snapshot = readdirSync(join(getOmcRoot(main), 'backups', 'memory')).find((name) => !name.startsWith('pre-restore'))!;
 
@@ -398,7 +398,7 @@ describe('observations of a linked worktree under OMC_MEMORY=1', () => {
     }
     expect(existsSync(eventsDbPath(getOmcRoot(linked)))).toBe(false);
 
-    expect(await memoryRestoreCommand(snapshot.replace(/\.ndjson$/, ''), { project: linked, env, now: new Date(Date.UTC(2026, 11, 19)) })).toBe(0);
+    expect(await memoryRestoreCommand(snapshot.replace(/\.ndjson$/, ''), { project: linked, env, wholeSet: true, now: new Date(Date.UTC(2026, 11, 19)) })).toBe(0);
     const restored = openTestEvents(main);
     try {
       expect(observationRows(restored, 10).map((row) => row.title)).toEqual(['Seen in main']);

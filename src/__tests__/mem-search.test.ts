@@ -23,7 +23,7 @@ import {
   timelineMem,
 } from '../features/mem-search/index.js';
 import { archiveTranscripts, listTranscripts } from '../features/session-archive/store.js';
-import { AUTO_EXTRACT_LABEL } from '../features/session-history-search/index.js';
+import { AUTO_EXTRACT_LABEL, eventsDbShared } from '../features/session-history-search/index.js';
 import { createMemTools } from '../tools/mem-tools.js';
 import { resolveMemoryLocation } from '../lib/memory-location.js';
 import { getOmcRoot, resolveToWorktreeRoot } from '../lib/worktree-paths.js';
@@ -404,28 +404,35 @@ describe('mem-search: summaries under OMC_MEMORY=1', () => {
   it('indexes the summary of a project session only under OMC_MEMORY=1', () => {
     const store = openMemStore(projectRoot)!;
     withMemorySwitch(undefined, () => indexMemSources(store, projectRoot));
-    expect(searchMem(store, projectRoot, { query: 'SUMMARYWORD', kind: 'summary' })).toEqual([]);
+    withMemorySwitch('1', () => {
+      expect(searchMem(store, projectRoot, { query: 'SUMMARYWORD', kind: 'summary' })).toEqual([]);
+    });
 
-    withMemorySwitch('1', () => indexMemSources(store, projectRoot));
-    const [hit] = searchMem(store, projectRoot, { query: 'SUMMARYWORD', kind: 'summary' });
-    expect(hit?.kind).toBe('summary');
-    expect(getMem(store, projectRoot, hit.id)?.text).toContain('the pool was resized');
+    withMemorySwitch('1', () => {
+      indexMemSources(store, projectRoot);
+      const [hit] = searchMem(store, projectRoot, { query: 'SUMMARYWORD', kind: 'summary' });
+      expect(hit?.kind).toBe('summary');
+      expect(getMem(store, projectRoot, hit.id)?.text).toContain('the pool was resized');
+    });
     closeStore(store);
   });
 
   it('drops the summary of a session switched off-record after it was indexed', () => {
     const store = openMemStore(projectRoot)!;
-    withMemorySwitch('1', () => indexMemSources(store, projectRoot));
-    const [hit] = searchMem(store, projectRoot, { query: 'SUMMARYWORD', kind: 'summary' });
-    expect(hit).toBeDefined();
+    withMemorySwitch('1', () => {
+      indexMemSources(store, projectRoot);
+      const [hit] = searchMem(store, projectRoot, { query: 'SUMMARYWORD', kind: 'summary' });
+      expect(hit).toBeDefined();
 
-    const jevDir = mkdtempSync(join(realpathSync.native(tmpdir()), 'omc-mem-jev-'));
-    createdDirs.push(jevDir);
-    withOffRecordSwitch(jevDir, () => {
-      expect(setOffRecord({ sessionId: 'sess-a', offRecord: true })).toBe(true);
-      expect(getMem(store, projectRoot, hit.id)).toBeNull();
+      const jevDir = mkdtempSync(join(realpathSync.native(tmpdir()), 'omc-mem-jev-'));
+      createdDirs.push(jevDir);
+      withOffRecordSwitch(jevDir, () => {
+        expect(setOffRecord({ sessionId: 'sess-a', offRecord: true })).toBe(true);
+        expect(getMem(store, projectRoot, hit.id)).toBeNull();
+        // The off-record marker is read from the Jev directory of the switch, so the search runs inside it as well.
+        expect(searchMem(store, projectRoot, { query: 'SUMMARYWORD', kind: 'summary' })).toEqual([]);
+      });
     });
-    expect(searchMem(store, projectRoot, { query: 'SUMMARYWORD', kind: 'summary' })).toEqual([]);
     closeStore(store);
   });
 
@@ -439,9 +446,16 @@ describe('mem-search: summaries under OMC_MEMORY=1', () => {
     closeStore(store);
   });
 
-  it('leaves out a summary of a session written in another folder, and one with no checkout in a shared database', () => {
-    const db = openEvents(memoryEventsRootOf(projectRoot), { create: true });
+  it('leaves out the summaries of sessions without a transcript of the project in a shared database', () => {
+    // Outside git, without OMC_MEMORY=1, the events database is $OMC_STATE_DIR/non-git, which every folder outside git shares.
+    const db = openEvents(getOmcRoot(projectRoot), { create: true });
     try {
+      insertSummary(db!, 'sess-a', Date.parse('2026-12-04T08:00:00.000Z'), {
+        investigated: '',
+        learned: '',
+        completed: '',
+        notes: 'SUMMARYWORD in the shared database',
+      }, projectRoot);
       insertSummary(db!, 'sess-other', Date.parse('2026-12-04T09:00:00.000Z'), {
         investigated: '',
         learned: '',
@@ -457,10 +471,43 @@ describe('mem-search: summaries under OMC_MEMORY=1', () => {
     } finally {
       closeEvents(db);
     }
+    expect(eventsDbShared(getOmcRoot(projectRoot))).toBe(true);
+
+    const store = openMemStore(projectRoot)!;
+    const savedObservations = process.env.OMC_OBSERVATIONS;
+    process.env.OMC_OBSERVATIONS = '1';
+    try {
+      withMemorySwitch(undefined, () => {
+        indexMemSources(store, projectRoot);
+        expect(searchMem(store, projectRoot, { query: 'SUMMARYWORD', kind: 'summary', limit: 20 }).map((hit) => hit.session)).toEqual(['sess-a']);
+      });
+    } finally {
+      if (savedObservations === undefined) delete process.env.OMC_OBSERVATIONS;
+      else process.env.OMC_OBSERVATIONS = savedObservations;
+    }
+    closeStore(store);
+  });
+
+  it('finds a summary under OMC_MEMORY=1 when more transcript rows than the candidate limit match the query', () => {
+    // The transcript rows are short, so each ranks above the long summary: 60 of them exceed the 50 candidates of one search.
+    writeFileSync(join(transcriptDir, 'rollout-session.jsonl'), Array.from({ length: 60 }, (_, index) => line(
+      'sess-r', new Date(Date.UTC(2026, 11, 10, 8, index)).toISOString(), 'user', `ROLLOUTWORD step ${index}`,
+    )).join('\n') + '\n');
+    const db = openEvents(memoryEventsRootOf(projectRoot), { create: true });
+    try {
+      insertSummary(db!, 'sess-roll', Date.parse('2026-12-10T12:00:00.000Z'), {
+        investigated: '',
+        learned: '',
+        completed: '',
+        notes: `ROLLOUTWORD ${'the filler of a long summary '.repeat(200)}`,
+      }, projectRoot);
+    } finally {
+      closeEvents(db);
+    }
     const store = openMemStore(projectRoot)!;
     withMemorySwitch('1', () => {
       indexMemSources(store, projectRoot);
-      expect(searchMem(store, projectRoot, { query: 'SUMMARYWORD', kind: 'summary' }).map((hit) => hit.session)).toEqual(['sess-a']);
+      expect(searchMem(store, projectRoot, { query: 'ROLLOUTWORD', kind: 'summary' }).map((hit) => hit.session)).toEqual(['sess-roll']);
     });
     closeStore(store);
   });

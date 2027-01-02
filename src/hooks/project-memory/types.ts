@@ -5,7 +5,6 @@
 
 import { createHash } from 'crypto';
 import { memorySwitch } from '../../../scripts/lib/memory-switch.cjs';
-import { isActivePage, readPage } from '../wiki/storage.js';
 
 export interface ProjectMemory {
   version: string;
@@ -94,14 +93,13 @@ export function isMovedText(note: CustomNote): boolean {
 }
 
 /**
- * Whether a moved note is shown through its wiki page, so the recall and the index leave it out: under OMC_MEMORY=1 only, when its text is
- * the one moved and its page file exists and is active. A page that is withdrawn or deleted gives the note back.
+ * Whether a moved note is left out of the recall, the index and the session start, because it was moved to a wiki page: under
+ * OMC_MEMORY=1 only, while its text is the one moved. The state of that page does not matter: a page that is replaced, merged,
+ * withdrawn or deleted keeps the note out. Only undoing the move (which clears `moved`) or changing the note's text brings it back.
+ * Every reader calls this one check; `root` is kept in the signature for those callers.
  */
 export function isServedByPage(root: string, note: CustomNote, env: NodeJS.ProcessEnv = process.env): boolean {
-  const moved = note.moved;
-  if (moved === undefined || typeof moved.page !== 'string' || !memorySwitch('memory', env) || !isMovedText(note)) return false;
-  const page = readPage(root, moved.page);
-  return page !== null && isActivePage(page);
+  return note.moved !== undefined && typeof note.moved.page === 'string' && memorySwitch('memory', env) && isMovedText(note);
 }
 
 export interface ConfigPattern {

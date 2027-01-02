@@ -78,7 +78,7 @@ interface Snapshot {
   readonly live: ReadonlyMap<string, string>;
   /** The sha256 each entry of the project was approved with, by identifier. */
   readonly approved: ReadonlyMap<string, string>;
-  /** The identifiers of the notes a wiki page serves (isServedByPage). They stay on the list, but are not shown: the page shows them. */
+  /** The identifiers of the moved notes that isServedByPage leaves out. They stay on the list, but are not shown. */
   readonly served: ReadonlySet<string>;
   /** The storage key of the project; null when the project is not registered, so it has no list. */
   readonly key: string | null;
@@ -164,8 +164,8 @@ function storageKeyOf(root: string): string {
 
 /**
  * The project's directives and manual notes that the session start shows before consent: an active directive and a note with text,
- * conflicted or not. Automatic notes are left out, because they are shown without approval. A note that a wiki page serves is listed too,
- * so the list keeps it while the page serves it and shows it again once the page is withdrawn; its identifier goes into `served`.
+ * conflicted or not. Automatic notes are left out, because they are shown without approval. A moved note is listed too, so the list keeps
+ * it while it stays out of the start (isServedByPage); its identifier goes into `served`, and nothing shows it.
  */
 function recordItemsOf(root: string, memory: ProjectMemory | null, now: number, served: Set<string>): EligibleItem[] {
   const out: EligibleItem[] = [];
@@ -231,7 +231,7 @@ function nextPending(existing: readonly PendingEntry[] | undefined, snap: Snapsh
   });
 }
 
-/** The items of the call that the list holds, in the order of the project memory. A note a wiki page serves is not shown. */
+/** The items of the call that the list holds, in the order of the project memory. A moved note that isServedByPage leaves out is not shown. */
 function shownOf(snap: Snapshot, pending: readonly PendingEntry[]): EligibleItem[] {
   const listed = new Set(pending.map((entry) => `${entry.entryId}\n${entry.sha256}`));
   return snap.records.filter((item) => !snap.served.has(item.approvable.entryId) && listed.has(`${item.approvable.entryId}\n${item.approvable.sha256}`));

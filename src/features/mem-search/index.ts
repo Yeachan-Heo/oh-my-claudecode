@@ -353,32 +353,36 @@ export interface MemSearchOptions {
 }
 
 /**
- * The rows of the project that match the query, best first, one per row id (see projectRowFilter). The filter runs on the pool
- * that search returns: at most SEARCH_CANDIDATES (50) best sources across both tables. Rows of other projects in that pool
- * take no slot of the result, but they can push this project's own rows out of the pool, so the result may hold fewer than
- * `limit` rows.
+ * The rows of the project that match the query, best first, one per row id (see projectRowFilter). Each kind is searched on its own, so
+ * its filter runs in SQL before the candidate limit: at most SEARCH_CANDIDATES (50) best sources per kind. The kinds are merged by rank,
+ * the best hit of each kind first. Rows of other projects of a kind that all projects share (the summaries of a shared database) still
+ * take candidate slots, and the ownership filter runs after them, so the result may hold fewer than `limit` rows.
  */
 export function searchMem(store: FtsStore | null, projectRoot: string, options: MemSearchOptions): MemHit[] {
   const limit = options.limit ?? 10;
   if (!Number.isInteger(limit) || limit < 1 || limit > 20) throw new TypeError('limit must be 1..20');
   if (!store) return [];
   const kinds = kindsOf(projectRoot, options.kind);
-  const hits = search(store, options.query, {
+  const ranked = kinds.map((kind) => search(store, options.query, {
     limit: SEARCH_CANDIDATES,
-    kind: kinds.length === 1 ? kinds[0] : null,
+    kind,
     since: options.since ?? null,
     perSource: true,
-  });
+  }));
   const ownRow = projectRowFilter(store, projectRoot);
   const out: MemHit[] = [];
   const seen = new Set<string>();
-  for (const hit of hits) {
-    if (hit.key === null || seen.has(hit.key)) continue;
-    seen.add(hit.key);
-    const row = getRow(store, hit.key);
-    if (!row || !kinds.includes(row.kind) || !ownRow(row)) continue;
-    out.push({ id: row.key, kind: row.kind, created: row.created, session: row.session, title: titleOf(shownText(row.text)) });
-    if (out.length === limit) break;
+  const depth = Math.max(0, ...ranked.map((hits) => hits.length));
+  for (let rank = 0; rank < depth && out.length < limit; rank += 1) {
+    for (const hits of ranked) {
+      const hit = hits[rank];
+      if (!hit || hit.key === null || seen.has(hit.key)) continue;
+      seen.add(hit.key);
+      const row = getRow(store, hit.key);
+      if (!row || !kinds.includes(row.kind) || !ownRow(row)) continue;
+      out.push({ id: row.key, kind: row.kind, created: row.created, session: row.session, title: titleOf(shownText(row.text)) });
+      if (out.length === limit) break;
+    }
   }
   return out;
 }

@@ -436,7 +436,7 @@ function disputedClaimIdsOf(live: Claim[]): Set<string> {
 /**
  * The claims, directives and notes of the project as they are now, before consent. A claim is left out while it has no summary, is
  * expired, or is disputed (see disputedClaimIdsOf); a directive while it is conflicted or expired; a note while it is conflicted, empty,
- * or shown by the wiki page it was moved to (isServedByPage). An automatic note stays in the list, marked, because it is shown without approval.
+ * or left out because it was moved to a wiki page (isServedByPage). An automatic note stays in the list, marked, because it is shown without approval.
  */
 function eligibleRecordsOf(root: string, now: number, memory: ProjectMemory | null, env: NodeJS.ProcessEnv = process.env): Eligible[] {
   const out: Eligible[] = [];

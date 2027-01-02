@@ -2271,8 +2271,8 @@ memoryInboxCmd
 memoryInboxCmd
   .command('accept <id>')
   .description('Move a candidate into project memory as a note or directive, or into the wiki')
-  .addOption(new Option('--as <kind>', 'Where the candidate goes').choices(['note', 'directive', 'wiki']).default('note'))
-  .action(async (id: string, options: { as: InboxKind }) => {
+  .addOption(new Option('--as <kind>', 'Where the candidate goes (default: a wiki page with OMC_MEMORY=1, else a note)').choices(['note', 'directive', 'wiki']))
+  .action(async (id: string, options: { as?: InboxKind }) => {
     const exitCode = await memoryInboxAcceptCommand(id, { as: options.as, workingDirectory: process.cwd() });
     if (exitCode !== 0) process.exit(exitCode);
   });

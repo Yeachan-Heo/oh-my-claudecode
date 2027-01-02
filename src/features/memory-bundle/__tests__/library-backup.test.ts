@@ -1,4 +1,5 @@
-import { existsSync, readdirSync, readFileSync, realpathSync, rmSync, symlinkSync, unlinkSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, symlinkSync, unlinkSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import { encodeBackup } from '../../backup/format.js';
@@ -77,10 +78,11 @@ describe('omc memory backup of the global library', () => {
   });
 
   it('refuses to restore a page under a link inside the library, and writes nothing through it', () => {
-    const escape = realpathSync.native(tempDir('omc-library-escape-'));
+    const escape = realpathSync.native(mkdtempSync(join(tmpdir(), 'omc-library-escape-')));
     rmSync(join(globalWikiDir(), '.history'), { recursive: true, force: true });
     symlinkSync(escape, join(globalWikiDir(), '.history'));
     const name = snapshotName(at(2));
+    mkdirSync(libraryBackupDir(), { recursive: true });
     writeFileSync(join(libraryBackupDir(), `${name}.ndjson`), encodeBackup({ createdAt: at(2).toISOString(), omcVersion: '0.0.0', projectId: 'global-library' }, [
       { path: 'wiki/.history/alpha/escape.md', mode: 0o600, data: Buffer.from('escaped\n') },
     ]).text);

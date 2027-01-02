@@ -567,8 +567,8 @@ async function projectMemoryDocs(root: string): Promise<MemoryDoc[]> {
       warnOnce(`project-memory-note:${index}`, `[omc] project memory note ${index} has no text and is skipped`);
       return;
     }
-    // A note moved to a wiki page by omc memory consolidate is indexed through the page while that page serves it (isServedByPage).
-    // Without OMC_MEMORY=1 it is left out while its text is the one moved, as before.
+    // A note moved to a wiki page by omc memory consolidate is left out while its text is the one moved, whatever state the page is in.
+    // Without OMC_MEMORY=1 that is the text check alone, as before.
     if (memorySwitch('memory', process.env) ? isServedByPage(root, note) : isMovedText(note)) return;
     const timestamp = typeof note.timestamp === 'number' ? note.timestamp : mtime;
     const category = typeof note.category === 'string' && note.category !== '' ? note.category : 'uncategorized';

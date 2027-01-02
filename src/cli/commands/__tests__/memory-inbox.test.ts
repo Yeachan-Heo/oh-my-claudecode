@@ -389,3 +389,83 @@ describe('omc memory inbox with OMC_MEMORY=1', () => {
     expect((await loadProjectMemory(project))?.customNotes).toEqual([]);
   });
 });
+
+describe('omc memory inbox accept through the command', () => {
+  const ENV_KEYS = ['CLAUDE_CONFIG_DIR', 'CLAUDE_CODE_SESSION_ID', 'HOME', 'OMC_CLI_SKIP_PARSE', 'OMC_HOME', 'OMC_MEMORY', 'OMC_STATE_DIR', 'USERPROFILE'] as const;
+  const saved: Record<string, string | undefined> = {};
+  let originalCwd = '';
+  let tempDir = '';
+  let project = '';
+
+  beforeEach(() => {
+    originalCwd = process.cwd();
+    for (const key of ENV_KEYS) {
+      saved[key] = process.env[key];
+      delete process.env[key];
+    }
+    tempDir = realpathSync.native(mkdtempSync(join(tmpdir(), 'memory-inbox-command-')));
+    process.env.HOME = join(tempDir, 'home');
+    process.env.USERPROFILE = process.env.HOME;
+    process.env.CLAUDE_CONFIG_DIR = join(tempDir, 'claude');
+    process.env.OMC_HOME = join(tempDir, 'omc-home');
+    process.env.OMC_CLI_SKIP_PARSE = '1';
+    mkdirSync(process.env.HOME, { recursive: true });
+    project = join(tempDir, 'project');
+    mkdirSync(project, { recursive: true });
+    execFileSync('git', ['init', '-q'], { cwd: project, stdio: 'ignore' });
+    process.chdir(project);
+    clearWorktreeCache();
+  });
+
+  afterEach(() => {
+    process.chdir(originalCwd);
+    for (const key of ENV_KEYS) {
+      if (saved[key] === undefined) delete process.env[key];
+      else process.env[key] = saved[key];
+    }
+    clearWorktreeCache();
+    rmSync(tempDir, { recursive: true, force: true });
+  });
+
+  /** Stores the candidate in the inbox of the project, under the memory switch that is set now. */
+  async function seed(): Promise<void> {
+    await saveProjectMemory(project, createMemory(project));
+    mkdirSync(dirname(inboxPathOf(project)), { recursive: true });
+    writeFileSync(inboxPathOf(project), `${JSON.stringify(CANDIDATE)}\n`);
+  }
+
+  /** Runs `omc memory inbox accept <id>` through the real command program, and returns the lines it printed. */
+  async function acceptThroughCommand(): Promise<string[]> {
+    const { buildProgram } = await import('../../index.js');
+    const log = vi.spyOn(console, 'log').mockImplementation(() => {});
+    try {
+      await buildProgram().parseAsync(['node', 'omc', 'memory', 'inbox', 'accept', CANDIDATE.id], { from: 'node' });
+      return log.mock.calls.map(call => String(call[0]));
+    } finally {
+      log.mockRestore();
+    }
+  }
+
+  it('without --as makes an approved wiki page when OMC_MEMORY=1', async () => {
+    process.env.OMC_MEMORY = '1';
+    await seed();
+
+    const printed = await acceptThroughCommand();
+
+    const filename = resolvePageFilename(project, CANDIDATE.text);
+    const file = join(getWikiDir(project), filename);
+    expect(isApproved(project, filename, sha256Hex(readFileSync(file)))).toBe(true);
+    expect(printed.join('\n')).toContain(`Accepted ${CANDIDATE.id} as wiki in ${file}. Approved: yes.`);
+    expect(readInbox(project)).toEqual([]);
+  });
+
+  it('without --as stores a note when OMC_MEMORY is off', async () => {
+    await seed();
+
+    const printed = await acceptThroughCommand();
+
+    expect((await loadProjectMemory(project))?.customNotes.map(note => note.content)).toEqual([CANDIDATE.text]);
+    expect(printed.join('\n')).toContain(`Accepted ${CANDIDATE.id} as note.`);
+    expect(readInbox(project)).toEqual([]);
+  });
+});

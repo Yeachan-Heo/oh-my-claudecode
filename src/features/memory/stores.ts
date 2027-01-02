@@ -139,7 +139,7 @@ export const MEMORY_STORES: readonly MemoryStore[] = [
     expiry: rule('valid_until and expires_at of each claim'),
     recall: { kind: 'yes', condition: 'under OMC_MEMORY=1 only the claims the approval of this computer names by sha256 (approvable.ts); without it the claims with a recall_summary' },
     purge: YES,
-    backup: no('the daily backup takes the top-level .md pages of the wiki, not the claims folder'),
+    backup: { kind: 'yes', condition: 'the top-level .md files of the claims folder (backup.ts, area wiki-claims)' },
     sync: { kind: 'ask' },
   },
   {
@@ -154,7 +154,7 @@ export const MEMORY_STORES: readonly MemoryStore[] = [
     expiry: rule('valid_until and withdrawal, as for the wiki'),
     recall: YES,
     purge: YES,
-    backup: no('the daily backup does not read the library; it has no snapshot of its own yet'),
+    backup: { kind: 'yes', condition: 'its own snapshot in global-memory/backups/library, written by omc memory backup run (library-backup.ts)' },
     sync: { kind: 'ask' },
   },
   {
@@ -435,7 +435,7 @@ export const MEMORY_STORES: readonly MemoryStore[] = [
     expiry: none('no expiry'),
     recall: no('recall_search does not read skills'),
     purge: no('removed by deleting the file'),
-    backup: { kind: 'yes', condition: 'only the top-level .md files of .omc/skills (collectMemorySet); the skill folders and .agents/skills are not in it' },
+    backup: { kind: 'yes', condition: 'the skill folders of .omc/skills and .agents/skills, recursively (backup.ts, areas skills and agents-skills)' },
     sync: YES,
   },
   {
@@ -751,7 +751,7 @@ export const MEMORY_STORES: readonly MemoryStore[] = [
     expiry: none('no expiry found in the code'),
     recall: { kind: 'yes', condition: 'only the records in .omc/sessions (session-history-search); the cached summaries in .omc/state are not searched' },
     purge: no('omc memory delete does not read the summaries (purge.ts)'),
-    backup: no('the daily backup does not take them (backup.ts)'),
+    backup: { kind: 'yes', condition: 'the .json records in .omc/sessions and the cached summaries in .omc/state (backup.ts, areas session-summaries and session-summary-cache)' },
     sync: no('the sync bundle does not take them'),
   },
   {

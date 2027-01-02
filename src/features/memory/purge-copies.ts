@@ -1,7 +1,8 @@
 /**
- * Copies of one entry in the snapshots of the project: what is listed, what is changed, and what is left alone.
+ * Copies of one entry in the snapshots of the project and of the global library: what is listed, what is changed, and what is left alone.
  *
- * listCopies only reads. It lists the snapshots that hold the entry (page, stored versions, index and log lines) as removable.
+ * listCopies only reads. It lists the snapshots that hold the entry (page, stored versions, index and log lines) as removable: the snapshots
+ * of the project for a project entry, the library snapshots for a global entry.
  * It lists as out of reach the places OMC does not reach (Claude Code notes, conversations, remote copies and commits), and
  * the snapshots that cannot be read: their content cannot be checked, so they may hold other data. Everything out of reach is
  * named, never read and never changed. purgeCopies changes only the removable snapshots, under the snapshot lock, each one
@@ -11,20 +12,23 @@
  */
 
 import { existsSync, lstatSync, readFileSync } from 'fs';
-import { basename } from 'path';
+import { basename, dirname, join } from 'path';
 import { atomicWriteFileSync } from '../../lib/atomic-write.js';
 import { type BackupFile, encodeBackup, type ParsedBackup, parseBackup } from '../backup/index.js';
 import { HISTORY_DIR, historySlug } from '../../hooks/wiki/history.js';
 import { noProjectOf, resolveMemoryLocation } from '../../lib/memory-location.js';
-import { listSnapshotFiles, snapshotDir, snapshotRootOf, withSnapshotLock } from '../memory-bundle/backup.js';
+import { listSnapshotFilesIn, snapshotDir, snapshotRootOf, withSnapshotLock } from '../memory-bundle/backup.js';
+import { libraryBackupDir } from '../memory-bundle/library-backup.js';
+// @ts-expect-error Hook runtime source is intentionally JavaScript-only.
+import { withStateFileLockAtPathSync } from '../../../scripts/lib/state-lock.mjs';
 import { entryIdOf, PurgeError, type PurgeScope, scrubLog } from './purge.js';
 
 /** A snapshot that holds copies of the entry. purgeCopies removes only those copies and keeps the snapshot. */
 export interface SnapshotCopy {
   /** The snapshot file. */
   path: string;
-  /** The .omc folder that holds the snapshot folder; its snapshot lock is taken when the copy changes. */
-  omcRoot: string;
+  /** The .omc folder that holds the project's snapshot folder; its snapshot lock is taken when the copy changes. Absent for a library snapshot, which has the library lock. */
+  omcRoot?: string;
   /** The entry id (the page file name) whose copies are removed. */
   id: string;
   label: string;
@@ -69,36 +73,19 @@ const OUT_OF_REACH: readonly OutOfReachCopy[] = [
 ];
 
 /**
- * Lists the copies of an entry. Reads only: nothing is changed, and no link is followed. The snapshots hold the wiki of the project
- * only, so a global entry has no removable copies: its copies outside OMC are listed, and a library has no commit.
+ * Lists the copies of an entry. Reads only: nothing is changed, and no link is followed. A project entry has the snapshots of its project as
+ * removable copies; a global entry has the library snapshots. A library has no commit.
  */
 export function listCopies(project: string, id: string, scope: PurgeScope = 'project'): CopyList {
   const entry = entryIdOf(id);
-  // The home directory is in no project and would be refused below; a library entry there still has no snapshot to read.
-  if (scope === 'global' && noProjectOf(project)?.kind === 'home') return libraryCopies();
+  // The home directory is in no project and would be refused below; a library entry there still has its snapshots to read.
+  if (scope === 'global' && noProjectOf(project)?.kind === 'home') return libraryCopies(entry);
   const location = resolveMemoryLocation(project, process.env);
   if (!location.ok) throw new PurgeError(location.reason);
-  if (scope === 'global') return libraryCopies();
+  if (scope === 'global') return libraryCopies(entry);
   const omcRoot = snapshotRootOf(location.projectRoot);
-  const dir = snapshotDir(omcRoot);
-  const removable: SnapshotCopy[] = [];
   const outOfReach: OutOfReachCopy[] = OUT_OF_REACH.map((copy) => ({ ...copy }));
-  if (existsSync(dir)) {
-    refuseLink(dir);
-    for (const snapshot of listSnapshotFiles(omcRoot)) {
-      refuseLink(snapshot.path);
-      let parsed: ParsedBackup;
-      try {
-        parsed = parseBackup(readFileSync(snapshot.path, 'utf8'));
-      } catch (error) {
-        outOfReach.push(damagedCopyOf(snapshot.path, error));
-        continue;
-      }
-      if (withoutEntry(parsed.files, entry) !== null) {
-        removable.push({ path: snapshot.path, omcRoot, id: entry, label: basename(snapshot.path) });
-      }
-    }
-  }
+  const removable = snapshotsHolding(snapshotDir(omcRoot), entry, outOfReach).map((path) => ({ path, omcRoot, id: entry, label: basename(path) }));
   return { removable, outOfReach };
 }
 
@@ -107,7 +94,7 @@ export function purgeCopies(list: CopyList): PurgeCopiesResult {
   const done: SnapshotCopy[] = [];
   for (const [index, copy] of list.removable.entries()) {
     try {
-      if (withSnapshotLock(copy.omcRoot, () => purgeCopy(copy))) done.push(copy);
+      if (underSnapshotLock(copy, () => purgeCopy(copy))) done.push(copy);
     } catch (error) {
       return { done, remaining: list.removable.slice(index), error: error instanceof Error ? error.message : String(error) };
     }
@@ -115,9 +102,44 @@ export function purgeCopies(list: CopyList): PurgeCopiesResult {
   return { done, remaining: [] };
 }
 
-/** The copies of a library entry: none can be removed, and the places outside OMC that may hold it are listed. */
-function libraryCopies(): CopyList {
-  return { removable: [], outOfReach: OUT_OF_REACH.filter((copy) => copy.kind !== 'commit').map((copy) => ({ ...copy })) };
+/** The copies of a library entry: the library snapshots that hold it are removable, and the places outside OMC that may hold it are listed. */
+function libraryCopies(id: string): CopyList {
+  const outOfReach: OutOfReachCopy[] = OUT_OF_REACH.filter((copy) => copy.kind !== 'commit').map((copy) => ({ ...copy }));
+  const removable = snapshotsHolding(libraryBackupDir(), id, outOfReach).map((path) => ({ path, id, label: basename(path) }));
+  return { removable, outOfReach };
+}
+
+/**
+ * The snapshots of a snapshot folder that hold the entry, newest first. An unreadable snapshot is listed out of reach, and a link
+ * in the folder or on a snapshot refuses the listing.
+ */
+function snapshotsHolding(dir: string, id: string, outOfReach: OutOfReachCopy[]): string[] {
+  if (!existsSync(dir)) return [];
+  refuseLink(dir);
+  const holding: string[] = [];
+  for (const snapshot of listSnapshotFilesIn(dir)) {
+    refuseLink(snapshot.path);
+    let parsed: ParsedBackup;
+    try {
+      parsed = parseBackup(readFileSync(snapshot.path, 'utf8'));
+    } catch (error) {
+      outOfReach.push(damagedCopyOf(snapshot.path, error));
+      continue;
+    }
+    if (withoutEntry(parsed.files, id) !== null) holding.push(snapshot.path);
+  }
+  return holding;
+}
+
+/**
+ * Runs a change under the lock of the snapshot folder that holds the copy. The library lock is the one library-backup.ts takes for its
+ * snapshots and restores, so a purge and a library snapshot never run together.
+ */
+function underSnapshotLock<T>(copy: SnapshotCopy, change: () => T): T {
+  if (copy.omcRoot !== undefined) return withSnapshotLock(copy.omcRoot, change);
+  const lock = withStateFileLockAtPathSync(join(dirname(libraryBackupDir()), 'library.lock'), change);
+  if (!lock.acquired) throw new PurgeError('the library lock could not be taken; another library backup is running');
+  return lock.value as T;
 }
 
 function refuseLink(path: string): void {
