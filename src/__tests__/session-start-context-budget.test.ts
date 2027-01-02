@@ -5,6 +5,7 @@ import { homedir, tmpdir } from "os";
 import { dirname, join } from "path";
 import { fileURLToPath } from "url";
 import { copyHookLibDir } from "./helpers/hook-lib.js";
+import { removeTree } from "./helpers/remove-tree.js";
 import { repoMapTool } from "../tools/repo-map-tools.js";
 import { resolveMemoryLocation } from "../lib/memory-location.js";
 import { resolveSessionMemoryRoot } from "../hooks/project-memory/root.js";
@@ -139,7 +140,7 @@ describe.each(HOOK_SCRIPTS)(
     });
 
     afterEach(() => {
-      rmSync(root, { recursive: true, force: true });
+      removeTree(root);
     });
 
     it("truncates to the 6000-char default when the variable is unset", () => {
@@ -194,7 +195,7 @@ describe("plugin session-start.mjs with OMC_REPO_MAP_START=1", () => {
   });
 
   afterEach(() => {
-    rmSync(root, { recursive: true, force: true });
+    removeTree(root);
   });
 
   // The map block is added only while its cache exists, and the budget grows only with the block (session-start.mjs, withRepoMap).
@@ -256,7 +257,7 @@ describe("plugin session-start.mjs without OMC_MEMORY", () => {
   });
 
   afterEach(() => {
-    rmSync(root, { recursive: true, force: true });
+    removeTree(root);
   });
 
   it("keeps the plan reminder whole or short beside a large notepad", () => {
@@ -447,7 +448,7 @@ describe("plugin session-start.mjs with OMC_MEMORY=1", () => {
       if (value === undefined) delete process.env[name];
       else process.env[name] = value;
     }
-    rmSync(base, { recursive: true, force: true });
+    removeTree(base);
   });
 
   it("restores the notepad label on the Priority Context of the memory context", () => {
