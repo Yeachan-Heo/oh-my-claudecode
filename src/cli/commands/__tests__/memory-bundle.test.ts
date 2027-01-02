@@ -80,10 +80,10 @@ describe('omc memory import --from reverie: approval lines', () => {
     return lines.join('\n');
   }
 
-  it('says how many approvals were kept for the pages whose links changed, and does not call them approved as shown', async () => {
+  it('says how many approvals were kept for the pages whose links or state changed, and does not call them approved as shown', async () => {
     const out = await printed(reportOf({ applied: true, written: 0, approvalsKept: 2 }));
 
-    expect(out).toContain('kept the approval of 2 pages whose links changed');
+    expect(out).toContain('kept the approval of 2 pages whose links or state changed');
     expect(out).not.toContain('as shown');
   });
 
@@ -91,7 +91,7 @@ describe('omc memory import --from reverie: approval lines', () => {
     const out = await printed(reportOf({ applied: true, written: 1, approved: 1, approvalsKept: 3 }));
 
     expect(out).toContain('approved 1 pages, as shown');
-    expect(out).toContain('kept the approval of 3 pages whose links changed');
+    expect(out).toContain('kept the approval of 3 pages whose links or state changed');
   });
 
   it('prints neither approval line when the run approved and kept nothing', async () => {

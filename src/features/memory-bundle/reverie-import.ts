@@ -33,7 +33,8 @@
  * is counted in `links.notLinked.unknownKind`. An entry that left the database loses the links of the database; its other links stay.
  * Relations are library fields, so they do not change the digest of the imported text. A page approved before the run keeps its approval
  * when the run changes its states or links and nothing else: the approval names the bytes, so it is given to the bytes the run leaves.
- * That needs the imported text to be the one it had, and the approval to still name the bytes it had before the run, checked under the lock
+ * That needs the text the approval names to be the one it had, without the links and replacement in imported_from, and the approval to still
+ * name the bytes it had before the run, checked under the lock
  * of the approvals file, so an approval revoked during the run does not come back. A superseded page keeps its approval the same way.
  * A page changed by hand is not linked, and gets no approval from a link.
  */
@@ -71,6 +72,7 @@ import {
 } from '../../hooks/wiki/storage.js';
 import type { WikiImportedFrom, WikiPage, WikiPageFrontmatter, WikiRelation } from '../../hooks/wiki/types.js';
 import {
+  ApprovalError,
   approveGlobalEntries,
   approvedHashesUnder,
   type EntryApproval,
@@ -383,8 +385,27 @@ export function identityOf(page: WikiPage): string | null {
   return stableKey(layer, from.id, from.created_at);
 }
 
-/** The digest of a stored page as the import wrote it: the library's own fields are left out, so the digest is the imported text only. */
+/** The fields of imported_from that links and replacements write. An approval does not name them. */
+type LinkField = 'edges' | 'superseded_by' | 'source_digest';
+
+/**
+ * The digest of a stored page as the import wrote it: the library's own fields are left out, so the digest is the imported text only. The
+ * page digest is left out too: it is the digest this one is written as.
+ */
 function ownDigest(page: WikiPage): string {
+  return textDigest(page, []);
+}
+
+/**
+ * The digest an approval names: the imported text without the links and the replacement in imported_from. A state or link change writes
+ * those and nothing else, so the approval of a page is given to the bytes such a change leaves (see keepApprovals).
+ */
+function approvalDigest(page: WikiPage): string {
+  return textDigest(page, ['edges', 'superseded_by', 'source_digest']);
+}
+
+/** The digest of a page without the library's own fields, the page digest and the given fields of imported_from. */
+function textDigest(page: WikiPage, ignored: readonly LinkField[]): string {
   const frontmatter: WikiPageFrontmatter = { ...page.frontmatter };
   for (const field of LIBRARY_FIELDS) delete frontmatter[field];
   // The origin is the one the import wrote. `--as-owner` and a later import change it, and that is not an edit of the text.
@@ -392,6 +413,7 @@ function ownDigest(page: WikiPage): string {
   if (frontmatter.imported_from !== undefined) {
     const imported: WikiImportedFrom = { ...frontmatter.imported_from };
     delete imported.page_digest;
+    for (const field of ignored) delete imported[field];
     frontmatter.imported_from = imported;
   }
   return normalizedDigest(serializePage({ filename: page.filename, frontmatter, content: page.content }));
@@ -1211,7 +1233,7 @@ function approveWritten(
   return approvals.length;
 }
 
-/** A page of the plan that is approved before the run: the sha256 its approval names, and the digest of its imported text. */
+/** A page of the plan that is approved before the run: the sha256 its approval names, and its approval digest. */
 interface ApprovedBefore {
   filename: string;
   sha256: string;
@@ -1225,47 +1247,67 @@ function fileSha256(root: GlobalWiki, filename: string): string | null {
 }
 
 /**
- * The pages of the plan that are approved as they stand now. The run reads them before it writes anything: a state or a link write changes
- * the bytes of a page, and the approval names the bytes. Read only.
+ * The pages of the plan that are approved as they stand now: the page of each item, the page an item is replaced by, the page that replaces
+ * it, and the user's pages that a replacement names. The run reads them before it writes anything: a state or a link write changes the bytes
+ * of a page, and the approval names the bytes. Read only. An approval store that is damaged is listed as a failure, and no page is kept.
  */
-function approvedBeforeOf(root: GlobalWiki, plan: Plan): ApprovedBefore[] {
-  const approved = approvedHashesUnder(GLOBAL_STORAGE_KEY);
-  const files = new Set(plan.items.flatMap((item) => (item.file === null ? [] : [item.file])));
+function approvedBeforeOf(
+  root: GlobalWiki,
+  plan: Plan,
+  failures: Array<{ id: string; action: string; reason: string }>,
+): ApprovedBefore[] {
+  let approved: ReadonlyMap<string, string>;
+  try {
+    approved = approvedHashesUnder(GLOBAL_STORAGE_KEY);
+  } catch (error) {
+    if (!(error instanceof ApprovalError)) throw error;
+    failures.push({ id: '-', action: 'approve', reason: errorMessage(error) });
+    return [];
+  }
+  const files = new Set<string>();
+  for (const item of plan.items) {
+    if (item.file !== null) files.add(item.file);
+    // A replacement writes the back link into the page that replaces the entry, and into the user's page it names: their bytes change too.
+    if (item.source.kind === 'replaced' && item.source.by !== null) files.add(item.source.by);
+    const replacement = item.current?.frontmatter.superseded_by;
+    if (replacement !== undefined) files.add(replacement);
+  }
   const pages: ApprovedBefore[] = [];
   for (const filename of files) {
     if (!approved.has(filename)) continue;
     const sha256 = fileSha256(root, filename);
     const page = sha256 === null ? null : readPage(root, filename);
     if (sha256 !== null && page !== null && approved.get(filename) === sha256) {
-      pages.push({ filename, sha256, digest: ownDigest(page) });
+      pages.push({ filename, sha256, digest: approvalDigest(page) });
     }
   }
   return pages;
 }
 
 /**
- * Gives each page approved before the run the approval of the bytes it has now, when the run changed only its states or links. The imported
- * text must be the one it had. The move names the sha256 the approval had before the run, and the approvals file checks it under its lock: an
- * approval revoked during the run does not come back. Returns how many approvals were given to new bytes. A refused write is listed as a failure.
+ * Gives each page approved before the run the approval of the bytes it has now, when the run changed only its states or links. The text the
+ * approval names must be the one it had. The move names the sha256 the approval had before the run, and the approvals file checks it under its
+ * lock: an approval revoked during the run does not come back. Returns the names of the pages whose approval was given to new bytes. A refused
+ * write is listed as a failure.
  */
 function keepApprovals(
   root: GlobalWiki,
   before: ApprovedBefore[],
   failures: Array<{ id: string; action: string; reason: string }>,
-): number {
+): string[] {
   const moves: GlobalApprovalMove[] = [];
   for (const page of before) {
     const fresh = readPage(root, page.filename);
-    if (fresh === null || ownDigest(fresh) !== page.digest) continue;
+    if (fresh === null || approvalDigest(fresh) !== page.digest) continue;
     const sha256 = fileSha256(root, page.filename);
     if (sha256 !== null && sha256 !== page.sha256) moves.push({ entryId: page.filename, fromSha256: page.sha256, sha256 });
   }
-  if (moves.length === 0) return 0;
+  if (moves.length === 0) return [];
   try {
-    return moveGlobalApprovals(moves).length;
+    return moveGlobalApprovals(moves).map((approval) => approval.entryId);
   } catch (error) {
     failures.push({ id: '-', action: 'approve', reason: errorMessage(error) });
-    return 0;
+    return [];
   }
 }
 
@@ -1524,20 +1566,21 @@ export async function importReverieDb(options: ReverieImportOptions): Promise<Re
     if (refusal !== null) throw new Error(refusal);
     if (report.historyRequired && !historyEnabled()) throw new Error(HISTORY_REASON);
     const failures = report.failures;
-    const pending = store.data.pending;
-    if (pending !== null) {
-      const error = finishPending(root, store);
-      if (error !== null) failures.push({ id: pending.key.slice(0, 12), action: 'restate', reason: error });
-      executed = planNow();
-    }
-    report.sums = sumsOf(executed, presence);
+    // Read before the pending change and the first write: the approval of a page names its bytes, and the states and links change them.
+    const approvedBefore = approvedBeforeOf(root, preview, failures);
     const counts: WriteCounts = { written: 0, journalOnly: 0, files: [] };
     const blocked: Array<{ from: string; reason: string }> = [];
     let applied = 0;
     let completed = false;
-    // Read before the first write: the approval of a page names its bytes, and the states and links below change them.
-    const approvedBefore = approvedBeforeOf(root, executed);
     try {
+      // Inside the try: a rethrown interrupted change still gives the approvals of the run to the bytes it leaves.
+      const pending = store.data.pending;
+      if (pending !== null) {
+        const error = finishPending(root, store);
+        if (error !== null) failures.push({ id: pending.key.slice(0, 12), action: 'restate', reason: error });
+        executed = planNow();
+      }
+      report.sums = sumsOf(executed, presence);
       writePages(root, executed, store, counts, options.batchItems ?? REVERIE_IMPORT_BATCH_ITEMS, options.afterBatch, failures);
       applied = applyStates(root, executed, store, blocked, failures);
       // The links come after every page and state of the run.
@@ -1550,12 +1593,13 @@ export async function importReverieDb(options: ReverieImportOptions): Promise<Re
       // the bytes the states and links leave. Only a page whose state the plan after the run holds as the database gives is approved.
       // An error here must not hide the error that stops the run. A plan that cannot be read approves nothing.
       try {
-        report.approvalsKept = keepApprovals(root, approvedBefore, failures);
+        // A page whose approval was kept is not approved again: the approval it had is the one the run keeps.
+        const kept = new Set(keepApprovals(root, approvedBefore, failures));
+        report.approvalsKept = kept.size;
         final = planNow();
         const approvable = approvableFilesOf(final, presence);
-        report.approved += options.approve === true
-          ? approveWritten(root, counts.files.filter((page) => approvable.has(page.filename)), options.shown ?? [], failures)
-          : 0;
+        const toApprove = counts.files.filter((page) => approvable.has(page.filename) && !kept.has(page.filename));
+        report.approved += options.approve === true ? approveWritten(root, toApprove, options.shown ?? [], failures) : 0;
       } catch (error) {
         if (completed) throw error;
       }
