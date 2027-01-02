@@ -1319,6 +1319,23 @@ This article argues that fake popularity signals damage trust in open source.`;
         expect(result.find((r) => r.type === 'autopilot')).toBeDefined();
       });
 
+      it('should NOT detect autopilot inside a Polish „…“ quote that holds a nested “…” pair', () => {
+        const result = detectKeywordsWithType(
+          'The old ticket said „please use “autopilot” on this task“ and closed.',
+        );
+        expect(result.find((r) => r.type === 'autopilot')).toBeUndefined();
+      });
+
+      it('should still detect autopilot after an unclosed „…“ quote that is followed by a nested “…” pair', () => {
+        const result = detectKeywordsWithType('The old ticket said „please use “autopilot” and closed without action.');
+        expect(result.find((r) => r.type === 'autopilot')).toBeDefined();
+      });
+
+      it('should still detect autopilot as a plain word next to a Polish „…“ quote', () => {
+        const result = detectKeywordsWithType('Check „the FAQ” first, then use autopilot on this task.');
+        expect(result.find((r) => r.type === 'autopilot')).toBeDefined();
+      });
+
       it('should NOT detect autopilot when the execution directive is INSIDE the quoted text itself', () => {
         const result = detectKeywordsWithType(
           'The old ticket said "please fix autopilot" and closed without action.',

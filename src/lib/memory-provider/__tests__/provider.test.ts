@@ -115,7 +115,7 @@ describe('administrator configuration', () => {
 
   it('refuses a configuration that lies inside the project, also when a symlink outside names it', () => {
     const project = join(dir, 'project');
-    const env = writeProviderFiles(project, 'https://memory.example.com');
+    const env = writeProviderFiles(project, 'http://127.0.0.1:1');
     expect(loadProviderConfig(env, project)).toBeNull();
     symlinkSync(join(project, 'external-memory.json'), join(dir, 'link.json'));
     expect(loadProviderConfig({ ...env, OMC_MEMORY_EXTERNAL_CONFIG: join(dir, 'link.json') }, project)).toBeNull();

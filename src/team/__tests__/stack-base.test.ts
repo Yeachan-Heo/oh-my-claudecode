@@ -832,7 +832,8 @@ describe('stack base (OMC_TEAM_STACK_BASE)', () => {
       expect(git(dependent.path, ['rev-parse', 'HEAD'])).toBe(headBefore);
     });
 
-    it('withdraws the claim when the worker replaced the managed root AGENTS.md with a link to the same text', async () => {
+    // symlinkSync needs Developer Mode or administrator rights on Windows, so only this test is skipped there.
+    it.skipIf(process.platform === 'win32')('withdraws the claim when the worker replaced the managed root AGENTS.md with a link to the same text', async () => {
       const { dependent } = await completedBaseWithDependent();
       installWorktreeRootAgents(teamName, 'worker-2', repo, dependent.path, '# managed overlay\n');
       const copy = join(dependent.path, '..', 'overlay-copy.md');

@@ -231,6 +231,8 @@ const SCENARIOS: Scenario[] = [
   { id: 'cq-pre-off', script: 'check-queue-hook.mjs', env: { OMC_CHECK_QUEUE: '0' }, payload: pre('Bash', { command: 'npm test' }), check: noEffect },
   // A finished batch without any tool ticket: the release hook returns at once, with no output and no file.
   { id: 'cq-batch-off', script: 'check-queue-release.mjs', payload: { hook_event_name: 'PostToolBatch', tool_calls: [{ tool_name: 'Bash', tool_use_id: 'toolu_x1', tool_input: { command: 'npm test' } }] }, check: noEffect },
+  // A refused background call without the background limit: no tool ticket and no reservation file, so the release hook returns at once.
+  { id: 'cq-denied-off', script: 'check-queue-release.mjs', args: ['PermissionDenied'], payload: { hook_event_name: 'PermissionDenied', tool_name: 'Bash', tool_input: { command: 'npm test', run_in_background: true }, tool_use_id: 'toolu_x1' }, check: noEffect },
   { id: 'pending-ask-interrupt', script: 'pending-ask.mjs', payload: { hook_event_name: 'Interrupt', session_id: 's1', source: 'user', reason: 'stop' } },
   { id: 'sa-start', script: 'subagent-tracker.mjs', args: ['start'], payload: { hook_event_name: 'SubagentStart', agent_id: 'agent-abc123', agent_type: 'oh-my-claudecode:executor' } },
   { id: 'sa-stop', script: 'subagent-tracker.mjs', args: ['stop'], payload: { hook_event_name: 'SubagentStop', agent_id: 'agent-abc123', agent_type: 'oh-my-claudecode:executor', last_assistant_message: 'Done.', stop_hook_active: false } },

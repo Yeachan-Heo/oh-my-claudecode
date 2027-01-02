@@ -258,7 +258,7 @@ Read src/hooks/bridge.ts before editing.`,
         };
         expect(prereqState.active).toBe(true);
         expect(prereqState.required_tool_calls).toEqual(['notepad_read', 'project_memory_read']);
-        expect(prereqState.required_file_paths).toEqual(['src/hooks/bridge.ts']);
+        expect(prereqState.required_file_paths).toEqual([join(process.cwd(), 'src', 'hooks', 'bridge.ts')]);
       } finally {
         rmSync(join(process.cwd(), '.omc', 'state', 'sessions', 'keyword-prereq-session'), { recursive: true, force: true });
       }

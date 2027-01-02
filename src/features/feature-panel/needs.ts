@@ -92,6 +92,35 @@ const CHECK_VARIABLES = [
   SECRETS_OP_SWITCH,
 ] as const;
 
+/**
+ * The variables whose reader does not take the value 0 as set: a switch that reads only '1' as on, a flag that must be 'true', a price,
+ * a budget or a count that must be above 0, or a port. For these the need is not met by 0, as the program does not use the feature then.
+ * A variable read as a path, key, name or list is left out: 0 is a value of its own there.
+ */
+const ZERO_IS_UNSET: ReadonlySet<string> = new Set([
+  'CLAUDE_CODE_REMOTE',
+  'HERDR_ENV',
+  'OMC_BATCH_INPUT_PRICE_PER_1M_USD',
+  'OMC_BATCH_OUTPUT_PRICE_PER_1M_USD',
+  'OMC_COORDINATOR_MCP_MUTATIONS',
+  'OMC_DISCORD',
+  'OMC_FEISHU',
+  'OMC_MSGRAPH_PORT',
+  'OMC_PRESSURE_WINDOW_TOKENS',
+  'OMC_RUN_BUDGET_TOKENS',
+  'OMC_RUN_BUDGET_USD',
+  'OMC_SLACK',
+  'OMC_SUBAGENT_STOP_GATE',
+  'OMC_TELEGRAM',
+  'OMC_WEBHOOK',
+]);
+
+/** True for a value that reads as the number 0, such as 0 or 0.0, with spaces around it allowed. */
+function isZeroValue(value: string): boolean {
+  const trimmed = value.trim();
+  return trimmed !== '' && Number(trimmed) === 0;
+}
+
 /** The environment a check reads: the process environment, with the first layer's value for each variable a check reads. */
 function checkEnv(context: NeedContext): NodeJS.ProcessEnv {
   const env: NodeJS.ProcessEnv = { ...context.processEnv };
@@ -378,7 +407,9 @@ function missingOf(need: Need, context: NeedContext, registry: Registry): string
       const holds = (name: string): boolean => {
         const value = context.envValue(name) ?? '';
         const wanted: string | undefined = values[name];
-        return wanted === undefined ? value !== '' && (need.pattern?.test(value) ?? true) : value === wanted;
+        return wanted === undefined
+          ? value !== '' && !(ZERO_IS_UNSET.has(name) && isZeroValue(value)) && (need.pattern?.test(value) ?? true)
+          : value === wanted;
       };
       return need.anyOf.some(holds) ? [] : [`Set ${envNeedNames(need).join(' or ')}.`];
     }
@@ -400,7 +431,10 @@ function missingOf(need: Need, context: NeedContext, registry: Registry): string
       const read = configReadOf(context, need.file, need.path);
       if (!read.ok) return [`The config key ${need.path} cannot be read.`];
       if (need.path === 'notifications.enabled') return notificationsNeedOf(context, need.file, need.blockRequired === true);
-      return read.present && !holdsNothing(read.value) ? [] : [`Set ${need.path} in the config file.`];
+      if (read.present && !holdsNothing(read.value)) return [];
+      // omc finalize reads finalize.* only from the project file, so the sentence names that file.
+      const place = need.path.startsWith('finalize.') ? 'the project file .claude/omc.jsonc' : 'the config file';
+      return [`Set ${need.path} in ${place}.`];
     }
     case 'command': {
       // The panel cannot see whether a started program runs, so a command is always reported.
@@ -450,15 +484,16 @@ export function featureChoices(need: Need): string[][] {
 /**
  * The features that the active needs of a feature depend on, as alternative lists, for `requires`. A need of features alone gives one
  * list. A need that mixes features with other needs gives its list only while those other needs are unmet: then turning the features
- * off stops the feature; while one of them holds, it does not.
+ * off stops the feature; while one of them holds, it does not. An env need that names variables of both kinds is handled the same way.
  */
 export function requiredChoices(needs: readonly Need[], context: NeedContext, registry: Registry = REGISTRY): string[][] {
   return needs.flatMap((need) => {
     if (!needActive(need, context)) return [];
     if (need.kind === 'feature') return [need.anyOf];
+    if (need.kind === 'env') return envChoices(need, context, registry);
     if (need.kind !== 'any') {
       // A variable, list item or check that the switch of another feature sets: that feature carries the need.
-      const ids = switchesOf(need, registry).filter((id) => !id.startsWith('option:'));
+      const ids = featureIdsOf(need, registry);
       return ids.length > 0 ? [ids] : [];
     }
     const leaves = activeLeafNeeds([need], context);
@@ -467,6 +502,29 @@ export function requiredChoices(needs: readonly Need[], context: NeedContext, re
     const others = leaves.filter((leaf) => leaf.kind !== 'feature');
     return others.every((leaf) => missingOf(leaf, context, registry).length > 0) ? [features] : [];
   });
+}
+
+/** The ids of the features whose switch meets a need. An option is not a feature, so its id is left out. */
+function featureIdsOf(need: Need, registry: Registry): string[] {
+  return switchesOf(need, registry).filter((id) => !id.startsWith('option:'));
+}
+
+/**
+ * The alternatives of an env need: the features whose switches set its variables, as one list. A variable that no feature switches (a
+ * value the user types, or only an option sets it) is checked on its own: the list is given only while every such variable is unmet,
+ * since while one of them holds, turning the features off does not stop the need.
+ */
+function envChoices(need: Extract<Need, { kind: 'env' }>, context: NeedContext, registry: Registry): string[][] {
+  const features = new Set<string>();
+  const unswitched: Need[] = [];
+  for (const name of need.anyOf) {
+    const leaf: Need = { kind: 'env', anyOf: [name], ...(need.values === undefined ? {} : { values: need.values }) };
+    const ids = featureIdsOf(leaf, registry);
+    if (ids.length === 0) unswitched.push(leaf);
+    for (const id of ids) features.add(id);
+  }
+  if (features.size === 0) return [];
+  return unswitched.every((leaf) => missingOf(leaf, context, registry).length > 0) ? [[...features]] : [];
 }
 
 /** The variable a switch reads through `env`, `list` or `command`. */

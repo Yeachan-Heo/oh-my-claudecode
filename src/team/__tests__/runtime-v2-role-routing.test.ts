@@ -1245,7 +1245,33 @@ describe('runtime-v2 role routing — processCliWorkerVerdicts (AC-7)', () => {
     const results = await processCliWorkerVerdicts('role-routing-team', cwd, instanceId);
 
     expect(results[0]).toMatchObject({ status: 'failed', verdict: 'revise' });
-    expect(JSON.parse(await readFile(taskPath, 'utf-8')).metadata?.verdict).toBe('revise');
+    const task = JSON.parse(await readFile(taskPath, 'utf-8'));
+    expect(task.metadata?.verdict).toBe('revise');
+    expect(task.failure_record.failures).toEqual([expect.objectContaining({ source: 'verdict' })]);
+  });
+
+  it('reads the task failure limit from the manifest when config.json is gone', async () => {
+    cwd = await mkdtempFixture('omc-runtime-routing-manifest-limit-');
+    const teamRoot = absPath(cwd, TeamPaths.root('role-routing-team'));
+    await mkdir(teamRoot, { recursive: true });
+    await writeFile(absPath(cwd, TeamPaths.manifest('role-routing-team')), JSON.stringify({
+      name: 'role-routing-team',
+      task: 'demo',
+      created_at: new Date().toISOString(),
+      worker_count: 0,
+      workers: [],
+      tmux_session: 'rr-session:0',
+      next_task_id: 2,
+      leader_cwd: cwd,
+      team_state_root: teamRoot,
+      workspace_mode: 'single',
+      leader_pane_id: '%1',
+      hud_pane_id: null,
+      task_failure_limit: 2,
+    }), 'utf-8');
+
+    const { teamReadConfig } = await import('../team-ops.js');
+    expect((await teamReadConfig('role-routing-team', cwd))?.task_failure_limit).toBe(2);
   });
 
   function claimedCursorVerdict(overrides: Record<string, unknown> = {}): string {

@@ -207,4 +207,9 @@ describe.skipIf(process.platform === 'win32')('provider proxy: Kiro as a mixture
     expect(aggregator).toHaveLength(1);
     expect(aggregator[0].body).toContain(KIRO_TEXT);
   }, 30000);
+
+  it('a Kiro reference writes the Kiro notice once to the server.out of the gateway', () => {
+    const text = readFileSync(join(stateDir, 'server.out'), 'utf8');
+    expect(text.split('Kiro requests carry the Kiro CLI identity').length - 1).toBe(1);
+  });
 });

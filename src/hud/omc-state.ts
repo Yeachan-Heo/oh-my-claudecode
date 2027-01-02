@@ -392,15 +392,17 @@ export function getActiveSkills(directory: string, sessionId?: string): string[]
  * The Jev state for the HUD, read the way `omc jev status` reads it: the environment (settings env block included),
  * the points and, only while a point runs, the breaker file. Null while no judgment point runs. Never throws: a failed
  * read shows nothing. `settings` is the settings.json object the HUD has already read; without it the file is read here.
+ * `projectRoot` is the project root the HUD already resolved: its project file decides the external LLM ban, as it does for the hooks.
  */
 export function readJevStateForHud(
   processEnv: NodeJS.ProcessEnv = process.env,
   now: number = Date.now(),
   settings?: unknown,
+  projectRoot?: string,
 ): JevLiveState | null {
   try {
     const env = settings === undefined ? jevEnvironment(processEnv).env : jevEnvironmentFromSettings(processEnv, settings);
-    const config = parseJevCore(env);
+    const config = parseJevCore(env, projectRoot);
     if (readPointStates(config, JEV_POINT_NAMES).every((point) => point.state === 'off')) return null;
     return readJevLiveState(env, config, JEV_POINT_NAMES, now);
   } catch {

@@ -1,5 +1,5 @@
 import { execFileSync } from 'child_process';
-import { chmodSync, existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'fs';
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, realpathSync, rmSync, writeFileSync } from 'fs';
 import { tmpdir } from 'os';
 import { isAbsolute, join, relative } from 'path';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
@@ -68,7 +68,7 @@ function errorOf(fn: () => unknown): WorkspaceCopyError {
 let workspace: string;
 
 beforeEach(() => {
-  workspace = mkdtempSync(join(tmpdir(), 'omc-workspace-copies-'));
+  workspace = realpathSync.native(mkdtempSync(join(tmpdir(), 'omc-workspace-copies-')));
   makeRepo(join(workspace, 'backend'));
   makeRepo(join(workspace, 'frontend'));
 });
@@ -182,6 +182,29 @@ describe('workspace copies', () => {
     for (const copy of copies) {
       expect(git(copy.path, ['branch', '--show-current'])).toBe('feat/other');
     }
+  });
+
+  it('reports a failed worktree listing with git\'s own error and keeps the registration', () => {
+    const folder = join(workspace, 'tasks', 'login');
+    createWorkspaceCopies(folder, plansFor(workspace, ['backend', 'frontend'], 'feat/login'));
+    rmSync(folder, { recursive: true, force: true });
+    const plans = plansFor(workspace, ['backend', 'frontend'], 'feat/other');
+    // An unreadable global config makes every git command fail, including git worktree list.
+    const home = join(workspace, 'home');
+    mkdirSync(home);
+    writeFileSync(join(home, '.gitconfig'), '[unterminated\n');
+    vi.stubEnv('HOME', home);
+    vi.stubEnv('USERPROFILE', home);
+
+    const error = errorOf(() => createWorkspaceCopies(folder, plans));
+    vi.unstubAllEnvs();
+
+    expect(error.code).toBe('workspace_worktree_list_failed');
+    expect(error.message).toContain('bad config');
+    expect(error.message).not.toContain('workspace_copy_registered');
+    expect(existsSync(folder)).toBe(false);
+    expect(worktreeCount(join(workspace, 'backend'))).toBe(2);
+    expect(hasBranch(join(workspace, 'backend'), 'feat/other')).toBe(false);
   });
 
   it('ignores GIT_DIR from the environment: plain folders stay rejected and copies go to the named repositories', () => {

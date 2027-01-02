@@ -1949,7 +1949,7 @@ export function rollbackToCheckpoint(
   const preTree = snapshotTree(repo, [], "skip", false, true);
   const { checkpoint, snapshot, undecodable } = restoreListings(repo, full, preTree);
   // An automatic point leaves the untracked secrets out, so a secret file it lacks may have existed before it. Whether it is untracked,
-  // tracked or changed now, the rollback keeps it: it is listed as kept and the restore leaves it alone. A manual point holds its secrets.
+  // tracked or changed now, the rollback keeps it: it is listed as kept and as a kept secret, and the restore leaves it alone. A manual point holds its secrets.
   const secretsKept = point.secretsLeftOut ? [...snapshot].filter((file) => snapshotSecretPath(file) && !checkpoint.has(file)) : [];
   const leftOut = new Set([...leftOutOf(repo, point), ...secretsKept]);
   const inScope = (file: string): boolean =>
@@ -1984,12 +1984,17 @@ export function rollbackToCheckpoint(
       });
     }
   });
-  return { kept: plan.kept };
+  const secretNames = new Set(secretsKept);
+  return { kept: plan.kept, keptSecrets: plan.kept.filter((file) => secretNames.has(file)) };
 }
 
-/** What a rollback did: `kept` names the untracked files it left in place because the checkpoint leaves them out. */
+/**
+ * What a rollback did: `kept` names the untracked files it left in place because the checkpoint leaves them out. `keptSecrets` is the part
+ * of `kept` that looks like credentials, which an automatic point leaves out as possible secrets.
+ */
 export interface RollbackResult {
   readonly kept: readonly string[];
+  readonly keptSecrets: readonly string[];
 }
 
 /**

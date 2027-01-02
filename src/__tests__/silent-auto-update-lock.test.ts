@@ -225,3 +225,31 @@ describe('manual omc update and the shared update lock', () => {
     }
   });
 });
+
+describe('omc update --background', () => {
+  it('prints nothing and runs the silent update once', async () => {
+    setup();
+    await loadModules();
+    // Importing the CLI parses process.argv unless this is set; the test parses its own argument list instead.
+    vi.stubEnv('OMC_CLI_SKIP_PARSE', '1');
+    const { buildProgram } = await import('../cli/index.js');
+    const logSpies = [
+      vi.spyOn(console, 'log').mockImplementation(() => undefined),
+      vi.spyOn(console, 'info').mockImplementation(() => undefined),
+      vi.spyOn(console, 'warn').mockImplementation(() => undefined),
+      vi.spyOn(console, 'error').mockImplementation(() => undefined),
+    ];
+    const stdoutSpy = vi.spyOn(process.stdout, 'write').mockImplementation(() => true);
+
+    try {
+      await buildProgram().parseAsync(['node', 'omc', 'update', '--background'], { from: 'node' });
+
+      for (const spy of logSpies) expect(spy).not.toHaveBeenCalled();
+      expect(stdoutSpy).not.toHaveBeenCalled();
+      expect(installs()).toHaveLength(1);
+    } finally {
+      for (const spy of logSpies) spy.mockRestore();
+      stdoutSpy.mockRestore();
+    }
+  }, 30_000);
+});

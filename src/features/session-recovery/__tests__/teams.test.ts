@@ -89,35 +89,39 @@ describe('scanInterruptedTeams', () => {
     expect(teams.find((team) => team.name === 'web')).toMatchObject({ tooOld: false, lastActivityMs: (BOOT_TIME - DAY + 60) * 1000 });
   });
 
-  it('counts the newest of the leader transcript, a worker transcript, its status and its heartbeat as activity', () => {
-    const f = fixture();
-    const teamRoot = writeTeam(f, 'api', { leader_session_id: 'leader-session-1', workers: [{ name: 'worker-1' }] }, BOOT_TIME - 2 * DAY);
-    const leaderTranscript = join(f.project, 'leader.jsonl');
-    const workerTranscript = join(f.project, 'worker.jsonl');
-    writeAt(leaderTranscript, '{}\n', BOOT_TIME - 100);
-    writeAt(workerTranscript, '{}\n', BOOT_TIME - 40);
-    writeAt(
-      join(f.omcRoot, 'state', 'sessions', 'leader-session-1', 'recover.json'),
-      JSON.stringify({ transcript_path: leaderTranscript }),
-      BOOT_TIME - 2 * DAY,
-    );
-    writeAt(
-      join(teamRoot, 'workers', 'worker-1', 'provider-session.json'),
-      JSON.stringify({
-        schema_version: 1,
-        provider: 'claude',
-        session_id: 'worker-session-1',
-        transcript_path: workerTranscript,
-      }),
-      BOOT_TIME - 2 * DAY,
-    );
-    writeAt(join(teamRoot, 'workers', 'worker-1', 'status.json'), '{}', BOOT_TIME - 600);
-    writeAt(join(teamRoot, 'workers', 'worker-1', 'heartbeat.json'), '{}', BOOT_TIME - 900);
+  it.each(['config', 'leader transcript', 'worker transcript', 'status', 'heartbeat'])(
+    'counts the %s as activity when it is the newest file of the team',
+    (newest) => {
+      const f = fixture();
+      const when = (source: string) => (source === newest ? BOOT_TIME - 40 : BOOT_TIME - 2 * DAY);
+      const teamRoot = writeTeam(f, 'api', { leader_session_id: 'leader-session-1', workers: [{ name: 'worker-1' }] }, when('config'));
+      const leaderTranscript = join(f.project, 'leader.jsonl');
+      const workerTranscript = join(f.project, 'worker.jsonl');
+      writeAt(leaderTranscript, '{}\n', when('leader transcript'));
+      writeAt(workerTranscript, '{}\n', when('worker transcript'));
+      writeAt(
+        join(f.omcRoot, 'state', 'sessions', 'leader-session-1', 'recover.json'),
+        JSON.stringify({ transcript_path: leaderTranscript }),
+        BOOT_TIME - 2 * DAY,
+      );
+      writeAt(
+        join(teamRoot, 'workers', 'worker-1', 'provider-session.json'),
+        JSON.stringify({
+          schema_version: 1,
+          provider: 'claude',
+          session_id: 'worker-session-1',
+          transcript_path: workerTranscript,
+        }),
+        BOOT_TIME - 2 * DAY,
+      );
+      writeAt(join(teamRoot, 'workers', 'worker-1', 'status.json'), '{}', when('status'));
+      writeAt(join(teamRoot, 'workers', 'worker-1', 'heartbeat.json'), '{}', when('heartbeat'));
 
-    const [team] = scan(f).teams;
+      const [team] = scan(f).teams;
 
-    expect(team).toMatchObject({ name: 'api', tooOld: false, lastActivityMs: (BOOT_TIME - 40) * 1000 });
-  });
+      expect(team).toMatchObject({ name: 'api', tooOld: false, lastActivityMs: (BOOT_TIME - 40) * 1000 });
+    },
+  );
 
   it('notes a broken config.json and still lists the other teams', () => {
     const f = fixture();

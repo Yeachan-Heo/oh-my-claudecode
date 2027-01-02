@@ -572,6 +572,13 @@ describe('features screen: the default that a reset leads to', () => {
     expect(changeText({ control: controlsOf(kept)[0] as Control, to: 'reset' })).toBe('default (on)');
     expect(changeText({ control: controlsOf(plain)[0] as Control, to: 'reset' })).toBe('default (off)');
   });
+
+  it('offers the reset with the default it leads to, on when another place keeps the switch on', () => {
+    const kept = feature('kept', 'Kept switch', { state: 'off', source: 'settings', whenUnset: { state: 'off' }, secondSource: { offWorks: true } });
+    const driver = new Driver(sample({ features: [kept] })).find('kept').press('enter', 'enter');
+    expect(driver.text()).toContain('Back to the default: on');
+    expect(driver.text()).not.toContain('Back to the default: off');
+  });
 });
 
 describe('features screen: collecting changes', () => {

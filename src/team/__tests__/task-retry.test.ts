@@ -4,6 +4,7 @@ import { existsSync, readFileSync } from 'fs';
 import { dirname, join } from 'path';
 import { tmpdir } from 'os';
 import { getOmcRoot } from '../../lib/worktree-paths.js';
+import { recordContainerLaunch } from '../container-launch-record.js';
 import { registerCustomProviders } from '../custom-providers.js';
 import { withProcessIdentityFileLock } from '../process-identity-lock.js';
 import type { CustomProviderName } from '../providers.js';
@@ -37,6 +38,13 @@ const DESCRIPTOR: WorkerLaunchDescriptor = {
   model: 'sonnet',
   binary: 'claude',
   args: ['--model', 'sonnet'],
+};
+const CONTAINER_DESCRIPTOR: WorkerLaunchDescriptor = {
+  schema_version: 1,
+  provider: 'claude',
+  model: 'sonnet',
+  binary: '/usr/bin/docker',
+  args: ['run', '--name', 'omc-task-retry'],
 };
 const ACP_DESCRIPTOR: WorkerLaunchDescriptor = {
   schema_version: 1,
@@ -249,6 +257,33 @@ describe('retryTeamTask', () => {
     });
     expect(steps).toEqual([]);
     expect(await readRaw('2')).toBe(before);
+  });
+
+  it('refuses a launch the host registry does not record, before the reopen or the stop, and leaves the task failed', async () => {
+    await writeFailedTask();
+    await setConfig({
+      workers: [{ name: WORKER, index: 1, role: 'executor', assigned_tasks: ['5'], launch_descriptor: CONTAINER_DESCRIPTOR }],
+    });
+    const before = await readRaw('2');
+
+    expect(await retry()).toEqual({
+      ok: false,
+      error: 'launch_descriptor_unresolvable',
+      context: { team: TEAM, task: '2', command: 'retry', worker: WORKER },
+    });
+    expect(steps).toEqual([]);
+    expect(await readRaw('2')).toBe(before);
+  });
+
+  it('retries a container launch the host registry records', async () => {
+    await writeFailedTask();
+    await setConfig({
+      workers: [{ name: WORKER, index: 1, role: 'executor', assigned_tasks: ['5'], launch_descriptor: CONTAINER_DESCRIPTOR }],
+    });
+    recordContainerLaunch(cwd, TEAM, WORKER, CONTAINER_DESCRIPTOR);
+
+    expect(await retry()).toMatchObject({ ok: true, taskId: '2', worker: WORKER });
+    expect(steps).toEqual(['stop', 'config', 'recover']);
   });
 
   it('refuses a worker that works on another task, and stops nothing', async () => {

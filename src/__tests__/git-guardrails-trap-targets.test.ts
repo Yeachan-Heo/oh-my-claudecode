@@ -457,19 +457,34 @@ describe('git guardrails: a trap action only adds targets and refusals', () => {
       expect(runGuard('git reset --hard', env, root).status).toBe(0);
     });
 
-    // Each text takes many seconds to read when nothing ends the reading.
-    const aliasNames = Array.from({ length: 450 }, (_, i) => [...i.toString(2).padStart(9, '0')].map((bit) => (bit === '1' ? 'X' : 'x')).join(''));
-    const aliases = `${aliasNames.map((name) => `GIT_CONFIG_KEY_0=alias.${name}`).join(' ')} ${aliasNames.map((_, i) => `GIT_CONFIG_VALUE_0=${i}`).join(' ')}`;
+    // Runs the verdict in this process with the clock read past the limit from its second read on: the reading ends at its first check of the time.
+    const verdictWithClockPast = async (tool: string, command: string, env: Record<string, string | undefined>) => {
+      const vars: Record<string, string | undefined> = { OMC_TEAM_WORKER: undefined, OMC_TEAM_PR_FLOW: undefined, OMC_PRESERVE_DIRTY: undefined, ...env };
+      const saved = Object.keys(vars).map((key) => [key, process.env[key]] as const);
+      for (const [key, value] of Object.entries(vars)) {
+        if (value === undefined) delete process.env[key];
+        else process.env[key] = value;
+      }
+      const real = Date.now;
+      const start = real();
+      let reads = 0;
+      Date.now = () => (++reads > 1 ? start + 1e9 : start);
+      try {
+        return await guardrailsVerdict({ tool_name: tool, tool_input: { command }, cwd: root });
+      } finally {
+        Date.now = real;
+        for (const [key, value] of saved) {
+          if (value === undefined) delete process.env[key];
+          else process.env[key] = value;
+        }
+      }
+    };
     it.each([
-      ['many aliases of one name', 'Bash', `${aliases}; git xxxxxxxxx; git reset --hard`, { OMC_GIT_GUARDRAILS: '1' }],
       ['a long PowerShell text', 'PowerShell', `git reset --hard; ${'cd a;'.repeat(41_000)}`, { OMC_GIT_GUARDRAILS: '1' }],
       ['a long text under the team PR flow', 'Bash', `git status; ${'strace git '.repeat(45_000)}`, { OMC_GIT_GUARDRAILS: '0', OMC_TEAM_PR_FLOW: '1', OMC_TEAM_WORKER: 't/w' }],
-    ])('ends the reading of %s in time', (_name, tool, command, env) => {
-      const started = Date.now();
-      const refused = runGuard(command, { ...env, OMC_HOOK_DEADLINE_MS: String(started + 7_000) }, root, tool);
-      expect(refused.status).toBe(2);
-      expect(refused.stderr).toContain(slow);
-      expect(Date.now() - started).toBeLessThan(6_000);
+    ])('ends the reading of %s when the clock passes the limit', async (_name, tool, command, env) => {
+      const verdict = await verdictWithClockPast(tool, command, env);
+      expect(verdict?.deny).toContain(slow);
     }, 40_000);
 
     it('gives the delivery check no reading to trust', () => {

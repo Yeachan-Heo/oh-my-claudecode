@@ -3,7 +3,8 @@
  * PATH, the media provider is a fake command, the embedding endpoint is a local HTTP server. No test reaches an
  * external service.
  */
-import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from 'node:fs';
+import { execFileSync } from 'node:child_process';
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
 import { createServer, type Server } from 'node:http';
 import type { AddressInfo } from 'node:net';
 import { tmpdir } from 'node:os';
@@ -248,6 +249,58 @@ describe('omc infer', () => {
     expect(process.exitCode).toBe(1);
     expect(envelope()).toMatchObject({ ok: false, error: { code: 'external_llm_disabled' } });
     expect(existsSync(process.env.ARGV_FILE as string)).toBe(false);
+  });
+
+  it('model run refuses an external provider when the checkout root sets disableExternalLLM, run from a subdirectory', async () => {
+    const checkout = join(realpathSync.native(root), 'checkout');
+    const subdir = join(checkout, 'packages', 'app');
+    mkdirSync(join(checkout, '.claude'), { recursive: true });
+    mkdirSync(subdir, { recursive: true });
+    writeFileSync(join(checkout, '.claude', 'omc.jsonc'), '{"security":{"disableExternalLLM":true}}');
+    execFileSync('git', ['init', '-q'], { cwd: checkout });
+    const previousCwd = process.cwd();
+    vi.stubEnv('XDG_CONFIG_HOME', root);
+    process.chdir(subdir);
+    clearSecurityConfigCache();
+    try {
+      await runInfer(['model', 'run', '--provider', 'codex', '--prompt', 'hi', '--json']);
+    } finally {
+      process.chdir(previousCwd);
+      vi.unstubAllEnvs();
+      clearSecurityConfigCache();
+    }
+
+    expect(process.exitCode).toBe(1);
+    expect(envelope()).toMatchObject({ ok: false, error: { code: 'external_llm_disabled' } });
+    expect(existsSync(process.env.ARGV_FILE as string)).toBe(false);
+  });
+
+  it('video generate refuses to start when the checkout root sets disableExternalLLM, run from a subdirectory', async () => {
+    const checkout = join(realpathSync.native(root), 'checkout');
+    const subdir = join(checkout, 'packages', 'app');
+    mkdirSync(join(checkout, '.claude'), { recursive: true });
+    mkdirSync(subdir, { recursive: true });
+    writeFileSync(join(checkout, '.claude', 'omc.jsonc'), '{"security":{"disableExternalLLM":true}}');
+    execFileSync('git', ['init', '-q'], { cwd: checkout });
+    const script = join(root, 'media.sh');
+    writeFileSync(script, FAKE_MEDIA);
+    chmodSync(script, 0o755);
+    writeConfig({ media: { models: { video: { command: [script] } } } });
+    const previousCwd = process.cwd();
+    vi.stubEnv('XDG_CONFIG_HOME', root);
+    process.chdir(subdir);
+    clearSecurityConfigCache();
+    try {
+      await runInfer(['video', 'generate', '--prompt', 'clip', '--json']);
+    } finally {
+      process.chdir(previousCwd);
+      vi.unstubAllEnvs();
+      clearSecurityConfigCache();
+    }
+
+    expect(process.exitCode).toBe(1);
+    expect(envelope()).toMatchObject({ ok: false, error: { code: 'external_llm_disabled' } });
+    expect(existsSync(join(root, 'request.json'))).toBe(false);
   });
 
   it('model providers reports which provider CLIs are on PATH; model list keeps only those', async () => {

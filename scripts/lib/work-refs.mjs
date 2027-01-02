@@ -10,7 +10,7 @@
 import { execFileSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import { existsSync, readdirSync, realpathSync, statSync, unlinkSync } from 'node:fs';
-import { basename, dirname, join, resolve } from 'node:path';
+import { dirname, join, resolve } from 'node:path';
 import { atomicWriteFileSync } from './atomic-write.mjs';
 import { getGlobalOmcStatePath } from './global-state-root.mjs';
 import { readRegularFile } from './regular-file.mjs';
@@ -50,13 +50,17 @@ const URL_REF = /https?:\/\/\S*?\/([^\s/]+)(?:\/-)?\/(?:issues|pull|merge_reques
 const SLUG_REF = /(?<![\w.\-/])([\w.-]+)\/([\w.-]+)#(\d{1,6})(?![\p{L}\p{N}])/gu;
 // issue, PR, pull request, MR or zgłoszenie followed by the number, with or without #.
 const KEYWORD_REF = /(?<!\p{L})(?:issue|PR|pull\s+request|MR|zgłoszenie)(?!\p{L})(?:\s+#?|#)(\d{1,6})(?![\p{L}\p{N}])/giu;
-// #N with 2 to 5 digits, not followed by a letter or digit, and not glued to a word, a path or an entity (page.html#12, &#333;).
-const BARE_REF = /(?<![\p{L}\p{N}&/])#(\d{2,5})(?![\p{L}\p{N}])/gu;
+// #N with 2 to 5 digits, not followed by a letter or digit, and not glued to a word, a path, a dot or an entity (page.html#12, index.#12, &#333;).
+const BARE_REF = /(?<![\p{L}\p{N}&/.])#(\d{2,5})(?![\p{L}\p{N}])/gu;
+// A colour word right before the # ("color #333", "color: #333", "kolor na #333") or right after it ("#333 jako kolor") makes the # a colour, not a number.
+const COLOUR_BEFORE = /(?<!\p{L})(?:colou?r|kolor\p{L}*|barw\p{L}*|background|tło)(?:\s+(?:na|to|is|=)|\s*[:=])?\s*$/iu;
+const COLOUR_AFTER = /^\s*(?:jako|as)\s+(?:a\s+)?(?:colou?r|kolor\p{L}*)(?!\p{L})/iu;
+const isColour = (text, start, end) => COLOUR_BEFORE.test(text.slice(0, start)) || COLOUR_AFTER.test(text.slice(end));
 const NUMBER_FORMS = [
   { re: URL_REF, number: 2, repo: 1 },
   { re: SLUG_REF, number: 3, repo: 2 },
   { re: KEYWORD_REF, number: 1, repo: null },
-  { re: BARE_REF, number: 1, repo: null },
+  { re: BARE_REF, number: 1, repo: null, skip: isColour },
 ];
 const BRANCH_REF = /^(?:fix|issue|issues|pr|gh|bug|feat|feature|hotfix)[/-](\d{1,6})(?:[-_/]|$)/;
 
@@ -75,9 +79,11 @@ function numberRefs(text) {
   const all = [];
   for (const form of NUMBER_FORMS) {
     for (const match of text.matchAll(form.re)) {
+      const end = match.index + match[0].length;
+      if (form.skip?.(text, match.index, end)) continue;
       all.push({
         start: match.index,
-        end: match.index + match[0].length,
+        end,
         number: Number(match[form.number]),
         repo: form.repo === null ? null : match[form.repo].toLowerCase(),
       });
@@ -123,12 +129,13 @@ export function refFromBranch(name) {
 
 /**
  * The repository name of a directory: the last part of its origin URL without `.git`, in lower case, so a fork and the main
- * repository match. Without an origin, the lower-case name of the shared project directory.
+ * repository match. Without an origin, the full path of the shared project directory: two directories with the same name and no
+ * origin are two projects, so they do not match. A path always holds a separator and an origin name never does, so the two never collide.
  */
 export function repoName(directory) {
   const fromOrigin = originRepoName(directory);
   if (fromOrigin !== null) return fromOrigin;
-  return basename(sharedProjectDir(directory)).toLowerCase();
+  return sharedProjectDir(directory);
 }
 
 function originRepoName(directory) {

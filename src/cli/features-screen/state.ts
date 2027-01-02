@@ -913,7 +913,7 @@ function chooser(state: ScreenState, control: Control): ScreenState {
   ];
   // Nothing is saved for a default, and a registration has no default to go back to.
   if (view.canReset && view.source !== 'default' && view.source !== 'registration') {
-    choices.push({ label: `Back to the default: ${view.whenUnset.state}`, to: 'reset' });
+    choices.push({ label: `Back to the default: ${resetViewOf(view).whenUnset.state}`, to: 'reset' });
   }
   // Compared by the mode each entry leaves on: a plain `On`, or a default that is on, is the entry of its on mode.
   const modeNow = modeOfChange(view, view.state, view.mode);

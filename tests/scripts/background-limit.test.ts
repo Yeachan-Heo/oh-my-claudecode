@@ -5,12 +5,13 @@
  *  - PostToolUse (post-tool-verifier.mjs) records the running task the host's response names, drops the reservation otherwise, and ends the
  *    record of a task that TaskStop names or a TaskOutput reports finished;
  *  - PostToolUseFailure (post-tool-use-failure.mjs) drops the reservation of a failed call;
+ *  - PermissionDenied (check-queue-release.mjs) drops the reservation of a denied background call;
  *  - SubagentStop (subagent-tracker.mjs stop) drops the record of its own agent and settles the list the host sends;
  *  - Stop (persistent-mode.mjs) settles the running records against the host's task list.
  */
 import { describe, it, expect, beforeEach, afterEach } from 'vitest';
 import { spawn, spawnSync } from 'node:child_process';
-import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -26,7 +27,7 @@ let dir: string;
 let ws: string;
 
 beforeEach(() => {
-  dir = mkdtempSync(join(tmpdir(), 'background-limit-'));
+  dir = mkdtempSync(join(realpathSync.native(tmpdir()), 'background-limit-'));
   ws = join(dir, 'ws');
   mkdirSync(ws, { recursive: true });
 });
@@ -45,12 +46,12 @@ type Entry =
   | { state: 'reserved'; toolUseId: string; at: number }
   | { state: 'running'; id: string; kind: 'bash' | 'agent'; toolUseId?: string; at: number; confirmed?: boolean };
 
-function hookArgs(script: string, payload: Record<string, unknown>, env: Record<string, string>, action?: 'stop') {
+function hookArgs(script: string, payload: Record<string, unknown>, env: Record<string, string>, action?: string) {
   return {
     cwd: REPO,
     encoding: 'utf8' as const,
     input: JSON.stringify({ cwd: ws, ...payload }),
-    env: { PATH: process.env.PATH ?? '', HOME: dir, OMC_JEV_LOG_DIR: dir, OMC_JEV_QUIET: '1', ...env },
+    env: { PATH: process.env.PATH ?? '', HOME: dir, USERPROFILE: dir, OMC_JEV_LOG_DIR: dir, OMC_JEV_QUIET: '1', ...env },
     timeout: CHILD_TIMEOUT_MS,
     args: [RUN_CJS, join('scripts', script), ...(action ? [action] : [])],
   };
@@ -65,7 +66,7 @@ function parseOutput(stdout: string): HookRun['output'] {
 }
 
 /** One hook on stdin, run to its end. */
-function runHook(script: string, payload: Record<string, unknown>, env: Record<string, string> = {}, action?: 'stop'): HookRun {
+function runHook(script: string, payload: Record<string, unknown>, env: Record<string, string> = {}, action?: string): HookRun {
   const { args, ...options } = hookArgs(script, payload, env, action);
   const run = spawnSync(process.execPath, args, options);
   return { status: run.status, stdout: run.stdout, output: parseOutput(run.stdout) };
@@ -168,6 +169,22 @@ function writeProjectConfig(json: string): void {
 
 /** A TaskStop of a background task: the call names the task by its id. */
 const taskStop = (toolUseId: string, taskId: string, env: Record<string, string> = {}) => post(toolUseId, 'TaskStop', { task_id: taskId }, 'Stopped', env);
+
+/**
+ * A PermissionDenied of a Bash call the host refused, run on check-queue-release.mjs itself, without the runner: the release does not depend
+ * on how the runner gates it. Returns the exit status.
+ */
+const denied = (toolUseId: string, toolInput: Record<string, unknown>, env: Record<string, string> = {}): number | null => spawnSync(
+  process.execPath,
+  [join(REPO, 'scripts', 'check-queue-release.mjs')],
+  {
+    cwd: REPO,
+    encoding: 'utf8' as const,
+    input: JSON.stringify({ cwd: ws, session_id: SID, hook_event_name: 'PermissionDenied', tool_name: 'Bash', tool_input: toolInput, tool_use_id: toolUseId, reason: 'denied' }),
+    env: { PATH: process.env.PATH ?? '', HOME: dir, OMC_JEV_LOG_DIR: dir, OMC_JEV_QUIET: '1', ...env },
+    timeout: CHILD_TIMEOUT_MS,
+  },
+).status;
 
 describe('background limit without the key', () => {
   it('writes no state file and denies nothing across the five hooks', () => {
@@ -417,6 +434,75 @@ describe('N2: the refusal tells the truth about the slots', () => {
     expect(denialReason(refused)).toContain('TaskStop');
     expect(denialReason(refused)).toContain('foreground');
     expect(denialReason(refused)).not.toContain('Wait for a running task');
+  });
+});
+
+describe('a denied background call gives its slot back', () => {
+  it('the refusal frees the reservation, and the next background call passes', () => {
+    const env = LIMIT(1);
+    expect(isDenied(pre('tu-d1', 'Bash', bashInput('echo d1'), env))).toBe(false);
+    expect(isDenied(pre('tu-d2', 'Bash', bashInput('echo d2'), env))).toBe(true);
+
+    expect(denied('tu-d1', bashInput('echo d1'), env)).toBe(0);
+    expect(entries()).toEqual([]);
+    expect(isDenied(pre('tu-d3', 'Bash', bashInput('echo d3'), env))).toBe(false);
+  });
+
+  it('a denied call that holds no reservation changes no record', () => {
+    const env = LIMIT(1);
+    pre('tu-k1', 'Bash', bashInput('echo k1'), env);
+    post('tu-k1', 'Bash', bashInput('echo k1'), launchText('bg-k1'), env);
+    const before = entries();
+    expect(before).toEqual([expect.objectContaining({ id: 'bg-k1' })]);
+
+    expect(denied('tu-fg', { command: 'echo fg' }, env)).toBe(0);
+    expect(entries()).toEqual(before);
+  });
+});
+
+describe('a denied background call gives its slot back through the runner', () => {
+  // A PermissionDenied on check-queue-release.mjs through scripts/run.cjs, with the event argument hooks/hooks.json passes.
+  const releaseDenied = (toolUseId: string, toolName: string, toolInput: Record<string, unknown>, env: Record<string, string>): HookRun => runHook(
+    'check-queue-release.mjs',
+    { session_id: SID, hook_event_name: 'PermissionDenied', tool_name: toolName, tool_input: toolInput, tool_use_id: toolUseId, reason: 'denied' },
+    env,
+    'PermissionDenied',
+  );
+
+  it('with the limit set in the environment, the runner starts the release and the next background call passes', () => {
+    const env = LIMIT(1);
+    expect(isDenied(pre('tu-rd1', 'Bash', bashInput('echo rd1'), env))).toBe(false);
+    expect(isDenied(pre('tu-rd2', 'Bash', bashInput('echo rd2'), env))).toBe(true);
+
+    expect(releaseDenied('tu-rd1', 'Bash', bashInput('echo rd1'), env).status).toBe(0);
+    expect(entries()).toEqual([]);
+    expect(isDenied(pre('tu-rd3', 'Bash', bashInput('echo rd3'), env))).toBe(false);
+  });
+
+  it('with the limit set in the project config, the runner starts the release', () => {
+    writeProjectConfig('{ "permissions": { "maxBackgroundTasks": 1 } }');
+    const env = { CLAUDE_PROJECT_DIR: ws };
+    expect(isDenied(pre('tu-pc1', 'Bash', bashInput('echo pc1'), env))).toBe(false);
+    expect(isDenied(pre('tu-pc2', 'Bash', bashInput('echo pc2'), env))).toBe(true);
+
+    expect(releaseDenied('tu-pc1', 'Bash', bashInput('echo pc1'), env).status).toBe(0);
+    expect(entries()).toEqual([]);
+  });
+
+  it('a refused background Agent call gives its slot back too', () => {
+    const env = LIMIT(1);
+    const input = { ...agentInput('ag1'), run_in_background: true };
+    expect(isDenied(pre('tu-ag1', 'Agent', input, env))).toBe(false);
+    expect(isDenied(pre('tu-ag2', 'Agent', { ...agentInput('ag2'), run_in_background: true }, env))).toBe(true);
+
+    expect(releaseDenied('tu-ag1', 'Agent', input, env).status).toBe(0);
+    expect(entries()).toEqual([]);
+  });
+
+  it('without the limit the runner starts no release, so the reservation stays', () => {
+    writeEntries([{ state: 'reserved', toolUseId: 'tu-nl1', at: Date.now() }]);
+    expect(releaseDenied('tu-nl1', 'Bash', bashInput('echo nl1'), {}).status).toBe(0);
+    expect(entries()).toEqual([expect.objectContaining({ toolUseId: 'tu-nl1' })]);
   });
 });
 

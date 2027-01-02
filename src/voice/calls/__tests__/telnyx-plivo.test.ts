@@ -364,4 +364,24 @@ describe('Plivo answer webhook', () => {
     await provider.hangup({ callId: 'call-1', providerCallId: 'u1' });
     expect(requests[1]).toEqual({ url: 'https://api.test/v1/Account/MA1/Call/u1/', method: 'DELETE' });
   });
+
+  it('sends a time limit with every call: the limit the call gives, else the keep-alive length', async () => {
+    const bodies: Array<Record<string, unknown>> = [];
+    const provider = new PlivoProvider({
+      authId: 'MA1',
+      authToken: 'plivo-token',
+      from: '+48500000001',
+      publicBaseUrl: 'https://voice.example.com',
+      language: 'pl-PL',
+      apiBase: 'https://api.test',
+      fetchFn: (async (_url: string | URL | Request, init?: RequestInit) => {
+        bodies.push(JSON.parse(String(init?.body)));
+        return new Response(JSON.stringify({ request_uuid: 'req-1' }), { status: 202 });
+      }) as typeof fetch,
+    });
+    await provider.initiate({ callId: 'call-1', to: '+48500000000' });
+    await provider.initiate({ callId: 'call-2', to: '+48500000000', timeLimitSeconds: 660 });
+    expect(bodies[0]).toMatchObject({ time_limit: 14400 });
+    expect(bodies[1]).toMatchObject({ time_limit: 660 });
+  });
 });

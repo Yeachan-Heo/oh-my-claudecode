@@ -443,13 +443,17 @@ describe('default hook context budget', () => {
     const transcript = join(project, 'session.jsonl');
     writeFileSync(transcript, '');
     const sessionId = 'hook-budget-dynamic';
-    const post = (toolName: string, toolInput: Record<string, unknown>, toolResponse: unknown) =>
-      runPostToolVerifier(home, project, transcript, sessionId, toolName, toolInput, toolResponse);
+    const otherSessionId = 'hook-budget-dynamic-other';
+    const post = (toolName: string, toolInput: Record<string, unknown>, toolResponse: unknown, session = sessionId) =>
+      runPostToolVerifier(home, project, transcript, session, toolName, toolInput, toolResponse);
 
+    // The failure advisory carries no advisory key, so it repeats on every failure in every session.
     const bashInput = { command: 'npm test' };
     const bashFailure = 'Error: Exit code 1';
-    const failures = [post('Bash', bashInput, bashFailure), post('Bash', bashInput, bashFailure)];
-    expect(failures.filter(text => text.includes('Command failed. Please investigate')).length).toBe(2);
+    for (const session of [sessionId, otherSessionId]) {
+      const failures = [post('Bash', bashInput, bashFailure, session), post('Bash', bashInput, bashFailure, session)];
+      expect(failures.filter(text => text.includes('Command failed. Please investigate')).length).toBe(2);
+    }
 
     const agentInput = { description: 'Large result', prompt: 'Summarize the log.', subagent_type: 'explore', run_in_background: true };
     const truncatedResponse = 'x'.repeat(20_001);

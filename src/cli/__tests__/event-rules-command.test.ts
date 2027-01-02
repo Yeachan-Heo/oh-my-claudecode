@@ -672,20 +672,25 @@ describe('omc event-rules runs', () => {
     ]);
   });
 
-  it('shows a rule only its own expiries, and the reads of its own repository', async () => {
+  it('shows a rule only its own expiries and unwritten messages, and the reads of its own repository', async () => {
     expect(await add('pr-rule', addOptions({ new: true, maxUsd: '1', cwd: makeRepo() }))).toBe(0);
+    const [rule] = listRules(file).rules;
     const at = new Date().toISOString();
     writeRows([
       { type: 'expired', at, ruleId: 'other-id', rule: 'pr-rule', key: 'k1', subject: '#12' },
+      { type: 'undelivered', at, ruleId: 'other-id', rule: 'pr-rule', key: 'k2', subject: '#13', reason: 'other inbox is not valid JSON' },
       { type: 'gap', at, repo: 'acme/other', from: at, to: at },
       { type: 'truncated', at, repo: 'acme/other', kind: 'pr-merged' },
       { type: 'gap', at, repo: 'acme/shop', from: at, to: at },
+      { type: 'undelivered', at, ruleId: rule.id, rule: 'pr-rule', key: 'k3', subject: '#14', reason: 'inbox is not valid JSON' },
     ]);
     logs.length = 0;
     expect(await runEventRules({ action: 'runs', name: 'pr-rule' }, deps())).toBe(0);
     expect(logs).toEqual([
       `${localStamp(at)}  acme/shop  events not read`,
       `  Events between ${localStamp(at)} and ${localStamp(at)} were not read. Matching events of that time start no rule session.`,
+      `${localStamp(at)}  pr-rule  #14  message not written to its session`,
+      '  inbox is not valid JSON',
     ]);
   });
 

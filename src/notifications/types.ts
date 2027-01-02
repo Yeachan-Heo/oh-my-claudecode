@@ -6,7 +6,7 @@
  * session lifecycle events (start, stop, end, ask-user-question).
  */
 
-import type { RetryHint } from "./send-failure.js";
+import type { RefusalScope, RetryHint } from "./send-failure.js";
 
 /** Verbosity levels for notification filtering (ordered most to least verbose) */
 export type VerbosityLevel = "verbose" | "agent" | "session" | "minimal";
@@ -348,9 +348,11 @@ export interface NotificationResult {
   messageId?: string; // NEW: platform message ID for reply correlation
   /** Chat thread the message started, where the platform has one: a reply in that thread replies to the message. */
   threadId?: string;
-  /** Set on a failed send that may be repeated: whether the message went out, and the unsent parts of a split message. */
+  /** Set on a failed send that may be repeated: whether the message went out, and the unsent parts of a split message. A part refusal that leaves parts after it unsent carries this too, next to `refusal`. */
   retry?: RetryHint;
-  /** Set when the chat queue took the message for a later try: it is accepted for delivery, not yet delivered. */
+  /** Set on a failed send the chat refused for good: whether the refusal covers this part only or the whole chat. A part refusal of a split message may come with `retry` for the parts after it. */
+  refusal?: RefusalScope;
+  /** Set when the chat queue took the message, or the parts of it after a refused part, for a later try: accepted for delivery, not yet delivered. */
   queued?: boolean;
   /** Text the last sent part went out with, without the parse-mode escapes of the task label: the whole text, or the last part of a split message. Set on success only. */
   lastText?: string;

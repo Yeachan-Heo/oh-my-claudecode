@@ -6,14 +6,14 @@
  * (OMC_SERVICE=1): serviceUpdate also reports this process's own code when the OMC_* block of settings.json changed.
  *
  * Imports: atomicWriteJsonSync from the same layer; compareVersions, getGlobalOmcStatePath, getPackageDir and
- * userSettingsEnv from src/utils (allowed from src/lib); isProcessAlive from src/platform (allowed). None of them loads a
+ * userSettingsEnv from src/utils (allowed from src/lib); isProcessAlive and getProcessStartIdentitySync from src/platform (allowed). None of them loads a
  * higher layer.
  */
 import { execFile, type ChildProcess } from 'child_process';
 import { existsSync, readFileSync, realpathSync } from 'fs';
 import { basename, dirname, isAbsolute, join, resolve } from 'path';
 import { pathToFileURL } from 'url';
-import { isProcessAlive } from '../platform/process-utils.js';
+import { getProcessStartIdentitySync, isProcessAlive } from '../platform/process-utils.js';
 import { getPackageDir } from '../utils/package-dir.js';
 import { getGlobalOmcStatePath } from '../utils/paths.js';
 import { compareVersions } from '../utils/semver-compare.js';
@@ -355,11 +355,35 @@ function jsonRecord(file: string): Record<string, unknown> | null {
   }
 }
 
-/** Whether the record names a process that is alive now. */
-function isLiveRecord(record: Record<string, unknown> | null): boolean {
+/**
+ * The start identity the record, or its PID file, gives for `pid`: the record's own processStartIdentity (event-watch),
+ * else the second line of the PID file (omc wait) when that file names the same PID. Null when neither has one.
+ */
+function recordedStartIdentity(record: Record<string, unknown>, pid: number, pidFile: string | null): string | null {
+  const own = record.processStartIdentity;
+  if (typeof own === 'string') return own;
+  if (pidFile === null) return null;
+  try {
+    const [pidLine = '', identityLine = ''] = readFileSync(pidFile, 'utf8').split('\n');
+    return parseInt(pidLine.trim(), 10) === pid && identityLine.trim() !== '' ? identityLine.trim() : null;
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * Whether the record names a process that is alive now. A PID alone can be reused by another process, so when the record
+ * or its PID file names a start identity, the process holding the PID must have it. If either identity is unknown, the
+ * PID alone decides.
+ */
+function isLiveRecord(record: Record<string, unknown> | null, pidFile: string | null = null): boolean {
   if (record === null) return false;
   const pid = record.pid;
-  return typeof pid === 'number' && Number.isInteger(pid) && pid > 0 && isProcessAlive(pid);
+  if (typeof pid !== 'number' || !Number.isInteger(pid) || pid <= 0 || !isProcessAlive(pid)) return false;
+  const recorded = recordedStartIdentity(record, pid, pidFile);
+  if (recorded === null) return true;
+  const current = getProcessStartIdentitySync(pid);
+  return current === null || current === recorded;
 }
 
 /**
@@ -367,8 +391,13 @@ function isLiveRecord(record: Record<string, unknown> | null): boolean {
  * be determined; it never moves, so it is always named. A record that names a version is never named: with the switch
  * on, that daemon moves itself to the installed code.
  */
-function restartNote(record: Record<string, unknown> | null, daemon: string, restart: string): string | null {
-  if (record === null || record.version !== undefined || !isLiveRecord(record)) return null;
+function restartNote(
+  record: Record<string, unknown> | null,
+  daemon: string,
+  restart: string,
+  pidFile: string | null = null,
+): string | null {
+  if (record === null || record.version !== undefined || !isLiveRecord(record, pidFile)) return null;
   return `${daemon} runs code whose version cannot be determined. Check that omc on PATH is the updated one and that OMC_DAEMON_HANDOFF=1 is set in this shell, then restart it once: ${restart}`;
 }
 
@@ -393,7 +422,12 @@ export function unversionedDaemons(): string[] {
   if (!handoffOn(process.env)) return [];
   const eventWatchRecord = jsonRecord(getGlobalOmcStatePath('event-watch', 'daemon.json'));
   return [
-    restartNote(jsonRecord(getGlobalOmcStatePath('rate-limit-daemon.json')), 'omc wait', 'omc wait --stop, then omc wait --start'),
+    restartNote(
+      jsonRecord(getGlobalOmcStatePath('rate-limit-daemon.json')),
+      'omc wait',
+      'omc wait --stop, then omc wait --start',
+      getGlobalOmcStatePath('rate-limit-daemon.pid'),
+    ),
     restartNote(eventWatchRecord, 'omc event-watch', eventWatchRestart(eventWatchRecord?.rules, process.platform)),
     restartNote(
       jsonRecord(getGlobalOmcStatePath('pr-watch', 'daemon.pid')),

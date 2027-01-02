@@ -4,6 +4,8 @@
  * 200, Supermemory `POST /ns/{namespace}/list/{memories|documents}` with `limit` 100. Records are stored as wiki pages through the
  * shared import store. The account and the key are the caller's; nothing here is sent to any other host.
  */
+import { isExternalLLMDisabled } from '../../lib/security-config.js';
+import { getGitTopLevel } from '../../lib/worktree-paths.js';
 import { importText, importedVersions, isImported, normalizedDigest, storeImported, type ImportItem } from './imported.js';
 
 export type ImportProvider = 'mem0' | 'supermemory';
@@ -160,9 +162,14 @@ function keptText(provider: ImportProvider, row: Row, documents: boolean, now: n
 
 /**
  * Imports the memories of the account and scope into the project as wiki pages. A record whose ID, account and text were imported
- * before is counted as unchanged. A dry run fetches and reports, and writes nothing.
+ * before is counted as unchanged. A dry run fetches and reports, and writes nothing. Under security.disableExternalLLM it is refused
+ * before any request is sent, dry run included.
  */
 export async function importProviderMemories(options: ProviderImportOptions): Promise<ProviderImportReport> {
+  // The switch is read from the project file of the git checkout of the process directory, and from the project file of the --project directory.
+  if (isExternalLLMDisabled(getGitTopLevel() ?? process.cwd()) || isExternalLLMDisabled(options.projectRoot)) {
+    throw new Error(`import from ${options.provider} is refused: security.disableExternalLLM is set, so no request is sent to the ${options.provider} service`);
+  }
   validateProviderImport(options);
   const now = Date.now();
   const rows = await fetchRows(options, options.maxRecords);

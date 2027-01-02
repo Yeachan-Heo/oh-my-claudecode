@@ -143,11 +143,41 @@ describe('git guardrails: branch changes of a checkout another session may share
     expect(changesOf(command)).toEqual(changes);
   });
 
+  // git rebase --empty and --whitespace take their value as the next word, so that word is no operand of the rebase.
+  it.each<[string, Array<[string, string | null]>]>([
+    ['git rebase --empty drop origin/main feature', [['switch', 'feature']]],
+    ['git rebase --empty drop main', []],
+    ['git rebase --whitespace fix origin/main feature', [['switch', 'feature']]],
+    ['git rebase --whitespace fix main', []],
+  ])('reads the operands of %s past the value option', (command, changes) => {
+    expect(changesOf(command)).toEqual(changes);
+  });
+
   it('names the work tree that git worktree remove names by the end of its path', () => {
     const linked = join(root, 'linked-feature');
     spawnSync('git', ['-C', repo, 'worktree', 'add', '-q', linked, 'renamed'], { stdio: 'pipe' });
     const paths = checkoutChanges('git worktree remove linked-feature', repo).map((change: { path: string }) => change.path);
     expect(paths).toEqual([realpathSync.native(linked)]);
+  });
+});
+
+describe('git guardrails: value options before the hook-bypass flag of a rebase', () => {
+  it.each(['--empty drop', '--whitespace fix'])('blocks a rebase whose --no-verify follows the value of %s', (option) => {
+    const r = runGuard(`git rebase ${option} --no-verify main`);
+    expect(r.status, r.stderr).toBe(2);
+    expect(r.stderr).toContain('blocked "git rebase --no-verify"');
+  });
+
+  // git refuses --no-verify as the value of --empty ("unrecognized empty type"), so the word is no bypass flag.
+  it('does not read --no-verify as the value of --empty as a bypass flag', () => {
+    const r = runGuard('git rebase --empty --no-verify main');
+    expect(r.stderr).not.toContain('blocked "git rebase --no-verify"');
+  });
+
+  // git refuses --no-verify as the value of --whitespace ("Invalid whitespace option"), so the word is no bypass flag.
+  it('does not read --no-verify as the value of --whitespace as a bypass flag', () => {
+    const r = runGuard('git rebase --whitespace --no-verify main');
+    expect(r.stderr).not.toContain('blocked "git rebase --no-verify"');
   });
 });
 

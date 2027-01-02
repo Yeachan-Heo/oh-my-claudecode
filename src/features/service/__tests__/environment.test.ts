@@ -116,6 +116,17 @@ describe('recordedEnv', () => {
     }
   });
 
+  it('copies ALL_PROXY in both letter cases, and names one with a password without copying it', () => {
+    const copied = record('wait', { ALL_PROXY: 'socks5h://proxy:1080', all_proxy: 'socks5h://proxy:1080' });
+    expect(copied.values).toMatchObject({ ALL_PROXY: 'socks5h://proxy:1080', all_proxy: 'socks5h://proxy:1080' });
+
+    const secret = `socks5h://user:pass-${'1'.repeat(40)}@proxy:1080`;
+    const result = record('wait', { ALL_PROXY: secret });
+    expect(result.values).not.toHaveProperty('ALL_PROXY');
+    expect(result.notSaved).toEqual(['ALL_PROXY']);
+    expect(JSON.stringify(result.values)).not.toContain(secret);
+  });
+
   it('lets a proxy that settings.json sets win over the same proxy in another letter case', () => {
     const lower = record('wait', { https_proxy: 'http://shell:3128' }, { HTTPS_PROXY: 'http://settings:3128' });
     expect(lower.values).not.toHaveProperty('https_proxy');
@@ -128,6 +139,26 @@ describe('recordedEnv', () => {
     const same = record('wait', { https_proxy: 'http://proxy:3128' }, { HTTPS_PROXY: 'http://proxy:3128' });
     expect(same.values).not.toHaveProperty('https_proxy');
     expect(same.overridden).toEqual([]);
+  });
+
+  it('lets settings.json win over an ALL_PROXY in the shell in any letter case', () => {
+    const result = record('wait', { ALL_PROXY: 'socks5h://shell:1080' }, { all_proxy: 'socks5h://settings:1080' });
+    expect(result.values).not.toHaveProperty('ALL_PROXY');
+    expect(result.overridden).toEqual(['ALL_PROXY']);
+  });
+
+  it('records the shell proxy and CA for recover when settings.json sets them, and still lets settings.json win for wait', () => {
+    const shell = { HTTPS_PROXY: 'http://shell:3128', NODE_EXTRA_CA_CERTS: '/shell/ca.pem' };
+    const settings = { HTTPS_PROXY: 'http://settings:3128', NODE_EXTRA_CA_CERTS: '/settings/ca.pem' };
+
+    const recover = record('recover', shell, settings);
+    expect(recover.values).toMatchObject({ HTTPS_PROXY: 'http://shell:3128', NODE_EXTRA_CA_CERTS: '/shell/ca.pem' });
+    expect(recover.overridden).toEqual([]);
+
+    const wait = record('wait', shell, settings);
+    expect(wait.values).not.toHaveProperty('HTTPS_PROXY');
+    expect(wait.values).not.toHaveProperty('NODE_EXTRA_CA_CERTS');
+    expect([...wait.overridden].sort()).toEqual(['HTTPS_PROXY', 'NODE_EXTRA_CA_CERTS']);
   });
 
   it('names a quota read URL that carries a key in its query and does not copy it', () => {

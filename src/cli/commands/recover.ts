@@ -447,19 +447,24 @@ export async function recoverListCommand(options: ScanSettings & { json?: boolea
     const target = unknownTargetOf(globalRoot, session);
     return target === undefined || !isDismissed(offers, target);
   });
+  // A team whose leader was dismissed is hidden the same way.
+  const teams = teamScan.teams.filter((team) => {
+    const target = teamLeaderTarget(team, bootTime);
+    return target === undefined || !isDismissed(offers, target);
+  });
   if (options.json) {
-    out(JSON.stringify(options.teams ? teamScan.teams.map(teamListing) : shown.map(({ candidate }) => listedFields(candidate))));
+    out(JSON.stringify(options.teams ? teams.map(teamListing) : shown.map(({ candidate }) => listedFields(candidate))));
     return 0;
   }
   if (!offers.ok) out(`${offersUnreadableMessage(globalRoot)}: dismissed and failed offers are not applied`);
-  if (shown.length === 0 && unknown.length === 0 && teamScan.teams.length === 0) out('no interrupted sessions');
+  if (shown.length === 0 && unknown.length === 0 && teams.length === 0) out('no interrupted sessions');
   for (const { candidate, offer } of shown) {
     const failed = offer?.state === 'failed' ? `  failed: ${offer.reason ?? 'unknown reason'}` : '';
     out(`${candidate.sessionId}  ${candidate.kind}  ${candidate.reason}  ${candidate.cwd}${failed}`);
   }
   // The host of these could not be read this time, so their state is unknown. Neither resume nor auto touches them.
   for (const session of unknown) out(`${session.sessionId}  unknown  host-unreadable  ${session.cwd}`);
-  for (const team of teamScan.teams) out(`team ${team.name}  interrupted  ${team.config.workers.length} workers  ${team.cwd}`);
+  for (const team of teams) out(`team ${team.name}  interrupted  ${team.config.workers.length} workers  ${team.cwd}`);
   for (const file of teamScan.unreadable) out(`could not be read: ${file}`);
   return 0;
 }
@@ -793,6 +798,12 @@ function leaderCandidate(team: InterruptedTeam, bootTime: number): RecoverCandid
   return candidateForSession({ omcRoot: team.omcRoot, projectRoot: team.projectRoot, sessionId, bootTime, sameMachine });
 }
 
+/** The dismissal target of a team's leader, as auto and resume read it. Undefined when the leader has no record to key it by. */
+function teamLeaderTarget(team: InterruptedTeam, bootTime: number): DismissTarget | undefined {
+  const leader = leaderCandidate(team, bootTime);
+  return leader === null ? undefined : { ...targetOf(leader), omcRoot: leader.omcRoot };
+}
+
 /**
  * Resumes a team's leader in a tmux pane and wakes the team with that pane. Exit 2 when the leader is not resumed, and nothing of the team
  * is woken then. The wake report is begun before the leader starts, so the leader does not read the report of an earlier wake.
@@ -804,6 +815,14 @@ async function resumeLeaderAndWake(team: InterruptedTeam, run: TeamRun): Promise
     out(`team ${name}: leader session not resumed; open claude in the project and run omc team takeover ${name}`);
     return 2;
   };
+  // A Claude session that is not the leader would be refused the wake after the leader had started, so it is refused here, before
+  // anything starts. The leader is then not resumed as a session either.
+  const { isForeignLeaderSession } = await import('../../team/team-wake.js');
+  if (isForeignLeaderSession(team.config)) {
+    if (team.config.leader_session_id !== undefined) run.takenLeaders.add(team.config.leader_session_id);
+    out(`team ${name}: this Claude session is not its leader; run omc recover auto from a plain terminal. Nothing resumed.`);
+    return 2;
+  }
   const leader = leaderCandidate(team, run.bootTime);
   if (leader === null) {
     const recordedSid = team.config.leader_session_id;
@@ -1007,16 +1026,17 @@ export async function recoverAutoCommand(
 }
 
 /**
- * Dismisses the sessions `list` shows: interrupted ones, and ones whose host could not be read. They leave `list` (and `auto`, for an
- * interrupted one) until their record changes. `resume <id>` still resumes an interrupted one. A session whose resume another live
- * process holds is not dismissed (exit 2), so the dismissal cannot hand it to a second resume.
+ * Dismisses the sessions `list` shows: interrupted ones, the leaders of interrupted teams, and ones whose host could not be read. They
+ * leave `list` (and `auto`, for an interrupted one) until their record changes. A dismissed team keeps its files. `resume <id>` still
+ * resumes an interrupted one. A session whose resume another live process holds is not dismissed (exit 2), so the dismissal cannot hand
+ * it to a second resume.
  */
 export async function recoverDismissCommand(
   sids: string[],
   options: ScanSettings & { all?: boolean } = {},
   out: Out = console.log,
 ): Promise<number> {
-  const { globalRoot } = settings(options);
+  const { globalRoot, bootTime } = settings(options);
   if (!readOffers(globalRoot).ok) {
     out(offersUnreadableMessage(globalRoot));
     return 1;
@@ -1031,6 +1051,11 @@ export async function recoverDismissCommand(
     ...candidates.map((candidate) => ({ ...targetOf(candidate), omcRoot: candidate.omcRoot })),
     ...unknown.flatMap((session) => unknownTargetOf(globalRoot, session) ?? []),
   ];
+  // A team's leader is listed too, though its session is no candidate when its turn ended.
+  for (const team of scanInterruptedTeams({ globalRoot, bootTime }).teams) {
+    const target = teamLeaderTarget(team, bootTime);
+    if (target !== undefined && !listed.some((item) => item.sessionId === target.sessionId)) listed.push(target);
+  }
   const wanted = options.all ? listed.map((target) => target.sessionId) : sids;
   if (wanted.length === 0) {
     out('no interrupted sessions');

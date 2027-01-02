@@ -307,7 +307,7 @@ describe('diagnoseFeatureWith', () => {
     expect(findings).toContainEqual(
       expect.objectContaining({
         status: 'unknown',
-        message: 'The version of omc-test-batch could not be started.',
+        message: 'omc-test-batch could not be started, so its version is unknown.',
         nextStep: 'Run `omc-test-batch --version` in a terminal.',
       }),
     );
@@ -1269,15 +1269,31 @@ describe('diagnoseFeatureWith', () => {
     expect(off?.message).toContain('the hooks code-pointers do not run. Its part in git-guardrails is not affected.');
   });
 
-  it('tells a session that holds an old settings value to start a new session, when CLAUDECODE is set', async () => {
+  it('tells a session that holds an old settings value to start a new session, when the host names the session', async () => {
     userSettings({ env: { OMC_TEST_SWITCH: '0' } });
     const findings = await diagnoseFeatureWith(
-      depsWith({ env: { PATH: '', OMC_TEST_SWITCH: '1', CLAUDECODE: '1' }, registry: registryOf([feature({ id: 'session-old' })]) }),
+      depsWith({
+        env: { PATH: '', OMC_TEST_SWITCH: '1', CLAUDECODE: '1', CLAUDE_CODE_SESSION_ID: 'session-1' },
+        registry: registryOf([feature({ id: 'session-old' })]),
+      }),
       'session-old',
       ctxWith(),
     );
     const override = problems(findings).find((finding) => finding.message.includes('overrides'));
     expect(override?.nextStep).toBe('This session still holds the old value; start a new session. If the old value is still there after a restart, remove it from the shell that starts Claude Code.');
+  });
+
+  it('keeps the note neutral for an inherited CLAUDECODE, which does not name a session', async () => {
+    userSettings({ env: { OMC_TEST_SWITCH: '0' } });
+    const findings = await diagnoseFeatureWith(
+      depsWith({ env: { PATH: '', OMC_TEST_SWITCH: '1', CLAUDECODE: '1' }, registry: registryOf([feature({ id: 'session-inherited' })]) }),
+      'session-inherited',
+      ctxWith(),
+    );
+    const override = problems(findings).find((finding) => finding.message.includes('overrides'));
+    expect(override?.nextStep).toBe(
+      'Remove OMC_TEST_SWITCH from the shell, then start a new terminal and Claude Code session. A session that is already running keeps the value it started with.',
+    );
   });
 
   it('says the panel does not know the hooks of a feature without hooks, when OMC_SKIP_HOOKS is set', async () => {
@@ -1485,7 +1501,7 @@ describe('diagnosis of settings and config files', () => {
     ]);
   });
 
-  it.skipIf(process.platform === 'win32' || process.listenerCount('SIGINT') > 0)(
+  it.skipIf(process.platform === 'win32')(
     'kills the version probe and its children when omc gets Ctrl+C',
     async () => {
       const shellPid = join(root, 'shell.pid');
@@ -1506,11 +1522,16 @@ describe('diagnosis of settings and config files', () => {
         selfSignals.push(String(signal));
         return true;
       });
+      // The runner's own SIGINT listeners are set aside: the probe's reaction is the only one the default-reaction check sees.
+      const otherListeners = process.listeners('SIGINT') as Array<(signal: NodeJS.Signals) => void>;
+      process.removeAllListeners('SIGINT');
       try {
         const diagnosis = diagnoseFeatureWith(depsWith({ env: { PATH: bin }, registry: registryOf([slow]) }), 'ctrl-c', ctxWith());
         const deadline = Date.now() + 5_000;
         while (!existsSync(sleepPid) && Date.now() < deadline) await new Promise((resolve) => setTimeout(resolve, 20));
-        process.emit('SIGINT', 'SIGINT');
+        // The probe's handler is called directly: emitting SIGINT on the process would also run any other listener of it.
+        const [probeSignal] = process.listeners('SIGINT') as Array<(signal: NodeJS.Signals) => void>;
+        probeSignal!('SIGINT');
         await diagnosis;
 
         expect(selfSignals).toEqual(['SIGINT']);
@@ -1520,6 +1541,8 @@ describe('diagnosis of settings and config files', () => {
         expect(pids.map(isAlive)).toEqual([false, false]);
       } finally {
         killSpy.mockRestore();
+        process.removeAllListeners('SIGINT');
+        for (const listener of otherListeners) process.on('SIGINT', listener);
         for (const file of [shellPid, sleepPid]) {
           if (!existsSync(file)) continue;
           try {

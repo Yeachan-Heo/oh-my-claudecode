@@ -9,7 +9,7 @@ import type { ClaudeOnce, ClaudeOnceResult } from '../../../lib/claude-once.js';
 import { getProcessStartIdentitySync } from '../../../platform/process-utils.js';
 import type { GhResult, GhRunner } from '../../pr-watch/gh.js';
 import { prWatchRoot } from '../../pr-watch/store.js';
-import { addMessage, claimMessage, markNoticed, peekMessages } from '../inbox.js';
+import { addMessage, claimMessage, inboxFile, markNoticed, peekMessages } from '../inbox.js';
 import { type RuleRow, ruleRunsFile } from '../journal.js';
 import { groupAlive } from '../processes.js';
 import { createRuleRunner, type RuleRunner, type RuleRunnerOptions } from '../run.js';
@@ -1756,6 +1756,74 @@ describe('event rule inbox', () => {
     await restarted.close();
     expect(peekMessages(SESSION, stateDir)).toHaveLength(1);
     expect(rowsOf('delivered')).toHaveLength(1);
+  });
+
+  it('a message whose write fails is tried again on the next tick, and written once', async () => {
+    now = Date.now();
+    enable(sessionRule('ask'), now - 60 * MIN);
+    // A session inbox that is not JSON makes the write fail.
+    mkdirSync(join(stateDir, 'inbox'), { recursive: true });
+    writeFileSync(inboxFile(SESSION, stateDir), 'not json');
+    const runner = runnerWith({ gh: fakeGh({ pulls: [pull(12, now - 5 * MIN)] }) });
+    await runner.tick();
+    expect(rowsOf('undelivered')).toEqual([
+      expect.objectContaining({ rule: 'ask', subject: '#12', reason: expect.stringContaining('is not valid JSON') }),
+    ]);
+    expect(rowsOf('delivered')).toEqual([]);
+
+    writeFileSync(inboxFile(SESSION, stateDir), JSON.stringify({ messages: [] }));
+    now += MIN;
+    await runner.tick();
+    now += MIN;
+    await runner.tick();
+    await runner.close();
+
+    expect(peekMessages(SESSION, stateDir)).toHaveLength(1);
+    expect(rowsOf('delivered')).toHaveLength(1);
+    expect(rowsOf('undelivered')).toHaveLength(1);
+    expect(notices).toEqual([]);
+  });
+
+  it('a message whose write keeps failing gets three tries, a row after each, and one notice after the last', async () => {
+    now = Date.now();
+    enable(sessionRule('ask'), now - 60 * MIN);
+    mkdirSync(join(stateDir, 'inbox'), { recursive: true });
+    writeFileSync(inboxFile(SESSION, stateDir), 'not json');
+    const runner = runnerWith({ gh: fakeGh({ pulls: [pull(12, now - 5 * MIN)] }) });
+    for (let tick = 0; tick < 5; tick++) {
+      await runner.tick();
+      now += MIN;
+    }
+
+    expect(rowsOf('undelivered')).toHaveLength(3);
+    expect(notices).toEqual([
+      expect.stringContaining('Rule ask failed for #12: the message for session sess-inbox was not written: '),
+    ]);
+
+    // Once the tries are used up, the event is closed: the inbox that works now gets no message for it.
+    writeFileSync(inboxFile(SESSION, stateDir), JSON.stringify({ messages: [] }));
+    await runner.tick();
+    await runner.close();
+    expect(peekMessages(SESSION, stateDir)).toEqual([]);
+    expect(rowsOf('delivered')).toEqual([]);
+    expect(rowsOf('undelivered')).toHaveLength(3);
+  });
+
+  it('writes nothing for a rule disabled while its events were being read', async () => {
+    now = Date.now();
+    enable(sessionRule('ask'), now - 60 * MIN);
+    const base = fakeGh({ pulls: [pull(12, now - 5 * MIN)] });
+    const runner = runnerWith({
+      gh: async (args) => {
+        if ((args[1] ?? '').includes('/pulls?')) disableRule('ask', file);
+        return base(args);
+      },
+    });
+    await runner.tick();
+    await runner.close();
+
+    expect(peekMessages(SESSION, stateDir)).toEqual([]);
+    expect(rowsOf('delivered')).toEqual([]);
   });
 
   it('a delivered row written after a refused copy ends the write fault: one notice that the runs file runs again', async () => {

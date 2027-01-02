@@ -820,7 +820,7 @@ wiki_list()
 
 #### `wiki_read`
 
-Reads one wiki page by filename, with or without the `.md` extension. With `OMC_WIKI_HISTORY=1`, a superseded page says so and names its successor, and a withdrawn page gives its state without its text.
+Reads one wiki page by filename, with or without the `.md` extension. With wiki history on (`OMC_WIKI_HISTORY=1`, or `OMC_MEMORY=1` while `OMC_WIKI_HISTORY` is unset), a superseded page says so and names its successor, and a withdrawn page gives its state without its text.
 
 ```
 wiki_read(page="auth-architecture")
@@ -858,7 +858,7 @@ Without `verdicts`, returns a deterministic sample of up to 50 relations with th
 
 #### `wiki_merge`
 
-`op="propose"` lists duplicate candidates with their evidence and a confidence; it changes nothing. `op="apply"` refuses unless the pairs are listed in `approved` and `OMC_WIKI_HISTORY=1` is set. With `OMC_WIKI_HISTORY=1` each approved pair is merged with the same merge as `wiki_lifecycle`: the first page of the pair stays and the second is archived.
+`op="propose"` lists duplicate candidates with their evidence and a confidence; it changes nothing. `op="apply"` refuses unless the pairs are listed in `approved` and wiki history is on (`OMC_WIKI_HISTORY=1`, or `OMC_MEMORY=1` while `OMC_WIKI_HISTORY` is unset). With wiki history on each approved pair is merged with the same merge as `wiki_lifecycle`: the first page of the pair stays and the second is archived.
 
 ### Memory index (`OMC_MEMORY_INDEX=1`)
 
@@ -911,7 +911,7 @@ With the switch on, `wiki_query` (with `OMC_MEMORY_INDEX=1`) multiplies each pag
 
 ### History (`OMC_WIKI_HISTORY=1`)
 
-Set `OMC_WIKI_HISTORY=1` when the MCP server starts. A write that replaces a page keeps the replaced bytes in `.omc/wiki/.history/<slug>/<revision>.md`, with a row in `index.jsonl`, and the page carries a `revision` number. At most 50 stored versions are kept per page; older ones fold into one range that reads report as `retention_window`. Without the switch, pages are written as before and no history is kept.
+Wiki history is on when the MCP server starts with `OMC_WIKI_HISTORY=1`, or with `OMC_MEMORY=1` while `OMC_WIKI_HISTORY` is unset. A write that replaces a page keeps the replaced bytes in `.omc/wiki/.history/<slug>/<revision>.md`, with a row in `index.jsonl`, and the page carries a `revision` number. At most 50 stored versions are kept per page; older ones fold into one range that reads report as `retention_window`. Without wiki history on, pages are written as before and no history is kept.
 
 With the switch on:
 
@@ -2270,7 +2270,7 @@ Before the team state is created, the leader:
 2. sends the leader's commits after the base as a bundle, unless the host already has `HEAD`, and prepares the worker's copy there on branch `omc-remote/<worker_id>`;
 3. writes `remote.json` (mode 0600) in the worker folder and starts the worker's panel, `omc team remote-attach --spec <remote.json>`.
 
-The panel starts the agent on the host once the sync link is up. The link must connect within 60 seconds, then the host has 180 seconds to report the agent started. Otherwise the start fails with `startup_ack_timeout`, or with `worker_startup_not_ready:remote_agent_ended` when the agent has already ended.
+The panel starts the agent on the host once the sync link is up. The leader waits up to 60 seconds for the link to show this launch attempt connected, then up to 180 seconds from that first connection for the host to report the agent started. A reconnect does not restart the 180 seconds, and a link that reconnects does not end the start. The panel gives up 10 seconds sooner (50 and 170 seconds) and records its end on the link with the reason `the host did not get the worker ready in time`, so the leader usually reads that reason. When the leader's own limit runs out first, the start fails with `startup_ack_timeout`. A link that ends before the agent started fails with `worker_startup_not_ready:<the link's reason>`, or with `worker_startup_not_ready:remote_agent_ended` when the link gives no reason.
 
 The host reads the agent's readiness wait from `OMC_TEAM_READY_TIMEOUT_MS` in the environment of its `remote-exec` process. The value is clamped to 30 to 120 seconds, and 30 seconds applies when it is unset or not a whole number. The start request carries only the launch attempt and the session to resume, so the leader's value does not reach that wait. The start passes no `-e` to `tmux new-session`, so the agent's session gets the variable only from the environment of the `omc-remote` tmux server (`tmux -L omc-remote`). Set the variable where that server starts, then restart that server; restarting it also stops the agents it runs on the host.
 
@@ -2300,17 +2300,17 @@ A file under `files/in` that the host refuses is written to the leader's `remote
 
 #### Connection loss
 
-A lost link does not stop the agent. While the link is down, the panel drops the keys typed into it, and it opens a new connection after a pause that grows. A file that the leader has not confirmed is sent again on the next connection. A verdict is stored only after its commits are in the leader's repository. Ctrl+C while the link is down stops the panel's sync, with exit code 130.
+A lost link does not stop the agent. While the link is down, the panel drops the keys typed into it, and it opens a new connection after a pause of 1, 2, 4, 8 and 16 seconds, then 30 seconds between attempts. The count starts again once a connection has stayed up for 60 seconds. A file that the leader has not confirmed is sent again on the next connection. A verdict is stored only after its commits are in the leader's repository. Ctrl+C while the link is down stops the panel's sync, with exit code 130.
 
 #### A verdict the leader cannot take
 
 A verdict is stored only after its commits are on the leader's worker branch. When the leader's copy of the worker has another branch checked out, or a file in it blocks `git merge --ff-only` (`remote_merge_failed`), the verdict is held and the panel keeps the connection:
 
-- The verdict is not answered, so the host keeps it. The sync tries it again every 5 minutes while the worker runs, and after a restart once the host has sent the verdict's bytes again. There is no time limit.
+- The verdict is not answered, so the host keeps it. While the link is open, the sync judges it again at each lease renewal, every 5 minutes. This timer is separate from the pauses between connection attempts. The verdict is also judged at once when the host sends its bytes again, and after a restart of the panel once the host has sent them. There is no time limit.
 - The link stays `connected`, and the reason is in its `held` field in `workers/<worker>/remote-link.json`; `last_error` repeats it, unless the host reports an error of its own. The panel prints the reason once for each change of its text. The leader shows the held work as `remote_work_held` while the worker has open tasks: `omc team status` prints `kind=remote_work_held`, and `omc team wait` ends with `worker_remote_work_held`.
 - Other files and messages go on. Another verdict is held too while the branch cannot move. A second verdict for the same path, such as a new verdict the agent writes, replaces the held one.
-- A head that does not continue the head the verdict was held at keeps it held while the agent runs, if the leader's branch can move to it. It is stored only when a later head continues both that head and the commit the leader's branch is on, or when the agent writes a new verdict; a later head that does not contain that commit is refused with `remote_history_rewritten`. A verdict stored at a later head that continues the held one covers every commit the host added after the hold, including a commit that reverses the work the agent judged: the leader checks only that the held head and the commit the leader's branch is on are ancestors of the later head.
-- The sync does not end while a verdict is held and the agent runs. Once the agent has ended, or the run only drains, a held verdict is judged again at the next retry, at most 5 minutes later: it is stored if its branch can now move, and refused with its reason otherwise. The sync ends once the host has drained the run and no verdict is held; the verdicts still held are refused then. A verdict restored from the link without its bytes is dropped when the run has drained, since the host sends nothing more.
+- A later head that does not continue the head the verdict was held at keeps it held while the agent runs, and is refused with its reason once the agent has ended or the run only drains. A verdict is stored at a later head only when that head continues both the head it was held at and the commit the leader's branch is on. A head that does not contain the leader's commit is refused at once with `remote_history_rewritten`, whatever the state of the agent. When the leader's branch cannot move to a later head for another reason (`remote_merge_failed`), the verdict is held in the same way as a head that does not continue. A new verdict the agent writes (other bytes) replaces the held one and is judged at the head the host has now, without the check against the held head, but it still needs the leader's commit in that head. A verdict stored at a later head that continues the held one covers every commit the host added after the hold, including a commit that reverses the work the agent judged: the leader checks only that the held head and the commit the leader's branch is on are ancestors of the later head.
+- The sync does not end while a verdict is held and the agent runs. When the host reports the agent ended, a held verdict whose bytes arrived on this connection is judged at once. Any other held verdict is judged at the next lease renewal, at most 5 minutes later, and each held verdict is judged once more when the run has drained. A verdict is stored if its branch can now move and its head continues the one it was held at; otherwise it is refused with its reason, since no further retry follows. The sync ends once the host has drained the run and no verdict is held; the verdicts still held are refused then. A verdict restored from the link without its bytes is dropped when the run has drained, since the host sends nothing more.
 
 A verdict can also end refused or dropped. Each kind is kept in `workers/<worker>/remote-link.json` for the attempt that made it, up to 16 of each, and the oldest is forgotten first:
 
@@ -2322,7 +2322,7 @@ A refusal or a drop shows in these places:
 - `remote.log`: `<path> was not stored: <reason>` for a refusal, and `<path> was dropped: the host drained without sending its bytes` for a held verdict that a drained run left without its bytes. A drop from a host error is not logged here.
 - `remote-link.json`: `last_error` shows the reason while it stands, and the verdict is in `rejected_verdicts` or `dropped_verdicts`. After a reconnect, `last_error` no longer shows a dropped reason, so `dropped_verdicts` is the lasting record of a host refusal.
 - The panel, once when its sync ends normally: `[omc] the verdict of <worker> was not stored: <reason>`.
-- `omc team shutdown`, on stderr: `[team/runtime-v2] The verdict of <worker> was not stored: <reason>`, once for each reason, for a worker that has run.
+- `omc team shutdown`, on stderr: `[team/runtime-v2] The verdict of <worker> was not stored: <path>: <reason>`, once for each pair of path and reason. The path is left out when the reason already starts with it. A worker that never ran reports the verdicts in its link record too. When the cleanup of a remote worker fails without `--force`, the shutdown stops with `worker_remote_cleanup_failed`, and the same verdict lines follow that error, one per line, without the `[team/runtime-v2]` prefix.
 - The worker, when the leader refuses the content of a verdict the worker sent: a message from the leader that reads `The leader did not store your verdict <path>: <reason>. The verdict must be sent again with changed content.`
 
 For a held verdict, a person fixes the cause in the leader's copy of the worker: check out the branch the reason names, and remove what blocks the fast-forward. Do not commit on that branch while fixing it: a commit the host does not have makes the next try refuse the held verdict with `remote_history_rewritten`. The next try moves the branch by itself, so no command is needed. To move it at once, run `git merge --ff-only refs/omc/remote/<worker_id>` on that branch in the copy. A rewritten history on the host is fixed there. A verdict that is already refused is judged again only when the host sends it again, which happens when its head or the verdict file changes; a fix in the leader's copy does not store it.

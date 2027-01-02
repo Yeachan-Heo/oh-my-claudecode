@@ -43,6 +43,24 @@ describe("cron expressions", () => {
       else process.env.TZ = saved;
     }
   });
+
+  it("runs a fixed time once in the hour a clock goes back, and a repeating schedule in both", () => {
+    const saved = process.env.TZ;
+    process.env.TZ = "Europe/Berlin";
+    try {
+      // On 2026-10-25 03:00 CEST becomes 02:00 CET, so 02:30 happens at 00:30 UTC and again at 01:30 UTC.
+      const daily = parseCron("30 2 * * *");
+      const first = nextFire(daily, new Date(Date.UTC(2026, 9, 25, 0, 0)));
+      expect(first.getTime()).toBe(Date.UTC(2026, 9, 25, 0, 30));
+      expect(nextFire(daily, first).getTime()).toBe(Date.UTC(2026, 9, 26, 1, 30));
+
+      const repeating = parseCron("*/30 2 * * *");
+      expect(nextFire(repeating, first).getTime()).toBe(Date.UTC(2026, 9, 25, 1, 0));
+    } finally {
+      if (saved === undefined) delete process.env.TZ;
+      else process.env.TZ = saved;
+    }
+  });
 });
 
 describe("nextFireUntil", () => {

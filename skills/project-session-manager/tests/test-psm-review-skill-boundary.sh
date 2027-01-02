@@ -951,6 +951,8 @@ remove_review_worktree() {
     REMOVE_RC=0
     REMOVE_OUT="$(
         export HOME="${case_dir}/home"
+        # The git messages asserted below are matched in English, so git writes them in the C locale.
+        export LC_ALL=C
         source "${SCRIPT_DIR}/../lib/config.sh"
         source "${SCRIPT_DIR}/../lib/worktree.sh"
         psm_init >/dev/null

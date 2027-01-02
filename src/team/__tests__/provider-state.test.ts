@@ -518,6 +518,18 @@ describe('reconcileWithPane', () => {
     expect(reconcileWithPane(waiting, idlePane, NOW)).toBe(waiting);
   });
 
+  it('gives a choice dialog the screen no longer shows back to the screen', () => {
+    const dialog = record({ state: 'waiting', reason: 'choice_dialog' });
+
+    expect(reconcileWithPane(dialog, idlePane, NOW)).toBeNull();
+  });
+
+  it('keeps a choice dialog record while the dialog stays open', () => {
+    const dialog = record({ state: 'waiting', reason: 'choice_dialog' });
+
+    expect(reconcileWithPane(dialog, dialogPane, NOW)).toBe(dialog);
+  });
+
   it('keeps a fresh working record on an idle screen', () => {
     const working = record();
 

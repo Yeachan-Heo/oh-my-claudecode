@@ -9,8 +9,10 @@ import {
   detectCriticModeFlag,
   stripCriticModeFlag,
   createRalphLoopHook,
+  detectStalePrd,
   readRalphState,
   findPrdPath,
+  formatPrd,
   getSessionPrdPath,
   initPrd,
   readPrd,
@@ -26,6 +28,7 @@ import {
   detectArchitectRejection,
   type VerificationState,
 } from '../hooks/ralph/verifier.js';
+import { createPrdScaffold } from '../../scripts/lib/ralph-startup.mjs';
 
 describe('Ralph PRD-Mandatory', () => {
   let testDir: string;
@@ -344,6 +347,51 @@ describe('Ralph PRD-Mandatory', () => {
       expect(readPrd(testDir, 'session-a')?.description).toBe('implement feature A');
       expect(readPrd(testDir, 'session-b')?.description).toBe('implement feature B');
       expect(readPrd(testDir, 'session-a')?.description).not.toBe(readPrd(testDir, 'session-b')?.description);
+    });
+
+    describe('branch name of the startup PRD', () => {
+      const commitEmpty = (): void => {
+        execSync('git commit --allow-empty -q -m base', {
+          cwd: testDir,
+          stdio: 'pipe',
+          env: {
+            ...process.env,
+            GIT_AUTHOR_NAME: 'Test',
+            GIT_AUTHOR_EMAIL: 'test@example.com',
+            GIT_COMMITTER_NAME: 'Test',
+            GIT_COMMITTER_EMAIL: 'test@example.com',
+          },
+        });
+      };
+
+      it('records an empty branch name on a detached HEAD, never the word HEAD', () => {
+        commitEmpty();
+        execSync('git checkout -q --detach', { cwd: testDir, stdio: 'pipe' });
+
+        expect(createRalphLoopHook(testDir).startLoop(undefined, 'detached work')).toBe(true);
+        expect(readPrd(testDir)?.branchName).toBe('');
+        expect(formatPrd(readPrd(testDir)!)).not.toContain('Branch:');
+      });
+
+      it('records the current branch name on an attached HEAD', () => {
+        commitEmpty();
+        execSync('git checkout -q -b feature/startup', { cwd: testDir, stdio: 'pipe' });
+
+        expect(createRalphLoopHook(testDir).startLoop(undefined, 'attached work')).toBe(true);
+        expect(readPrd(testDir)?.branchName).toBe('feature/startup');
+        expect(formatPrd(readPrd(testDir)!)).toContain('Branch: feature/startup');
+      });
+    });
+
+    describe('branch name of the scaffold written at startup', () => {
+      it('records an empty branch name that no PRD reader takes as a branch', () => {
+        createPrdScaffold(join(testDir, '.omc'), 'session-scaffold');
+
+        const prd = readPrd(testDir);
+        expect(prd?.branchName).toBe('');
+        expect(formatPrd(prd!)).not.toContain('Branch:');
+        expect(detectStalePrd(testDir)?.stalePointers ?? []).toEqual([]);
+      });
     });
 
     it('should refuse to start when an existing prd.json is invalid', () => {

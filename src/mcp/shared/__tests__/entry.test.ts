@@ -312,7 +312,7 @@ describe('omc-mcp-shared command line', () => {
       const server = await startStatusServer();
       const client = await connectClient(server.socketPath);
       client.write(`${JSON.stringify({ omc_shared: 1, op: 'status' })}\n`);
-      expect(JSON.parse(await readLine(client))).toEqual({ ok: true, pid: process.pid, sessions: 2, oldest_call_at: 1234 });
+      expect(JSON.parse(await readLine(client))).toEqual({ ok: true, pid: process.pid, sessions: 2, oldest_call_at: 1234, name: 'linear' });
       client.destroy();
       await new Promise((resolve) => setTimeout(resolve, 20));
       expect(server.seen).toHaveLength(0);
@@ -328,6 +328,7 @@ describe('omc-mcp-shared command line', () => {
         pid: process.pid,
         sessions: 2,
         oldest_call_at: 1234,
+        name: 'linear',
       });
       await new Promise((resolve) => setTimeout(resolve, 20));
       expect(server.seen).toHaveLength(0);

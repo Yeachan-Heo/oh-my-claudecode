@@ -15,18 +15,6 @@ import { memoryEgress } from '../../lib/external-policy.js';
 import { getClaudeConfigDir } from '../../utils/config-dir.js';
 import type { PublishEntry, PublishSinkName } from './queue.js';
 
-// Whether the off-record marker of a session is there to be read. offRecordMarkedSync also counts a marker that cannot be read as present.
-function markerStands(sessionId: string, env: NodeJS.ProcessEnv): boolean {
-  const path = offRecordMarkerPath(sessionId, env);
-  if (path === undefined) return false;
-  try {
-    lstatSync(path);
-    return true;
-  } catch {
-    return false;
-  }
-}
-
 /** Whether this session, or a session an item names as its source, is off-record (`OMC_OFF_RECORD=1` and its marker). */
 export function publishOffRecord(sources: readonly string[] = [], env: NodeJS.ProcessEnv = process.env): boolean {
   return [env.CLAUDE_CODE_SESSION_ID, ...sources].some(id => offRecordMarkedSync(id, env));
@@ -55,6 +43,18 @@ export interface OutwardRefusal {
 /** The item as it may leave, or the refusal that holds it. */
 export type OutwardCheck<T> = { readonly entry: T } | { readonly refusal: OutwardRefusal };
 
+/** Whether a session's marker is on disk. offRecordMarkedSync also counts a marker that cannot be read as present; here it is not, so the item waits for the next attempt. */
+function markerOnDisk(sessionId: string, env: NodeJS.ProcessEnv): boolean {
+  const path = offRecordMarkerPath(sessionId, env);
+  if (path === undefined) return false;
+  try {
+    lstatSync(path);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
 /**
  * The item as it may leave: stored secrets, private blocks and secret shapes masked, or the refusal with its kind. Checked in this order:
  * an off-record session (transient), a source that is off-record (permanent, or transient when its marker cannot be read), a secret store
@@ -63,10 +63,10 @@ export type OutwardCheck<T> = { readonly entry: T } | { readonly refusal: Outwar
  */
 export function checkOutwardEntry<T extends OutwardText>(project: string, entry: T, env: NodeJS.ProcessEnv = process.env): OutwardCheck<T> {
   if (offRecordMarkedSync(env.CLAUDE_CODE_SESSION_ID, env)) return { refusal: { kind: 'transient', reason: 'this session is off-record' } };
-  const marked = entry.sources.filter(id => offRecordMarkedSync(id, env));
-  // A marker that stands is final. One that cannot be read may be readable at the next attempt, so the item waits for it.
-  if (marked.some(id => markerStands(id, env))) return { refusal: { kind: 'permanent', reason: 'a source of the item is off-record' } };
-  if (marked.length > 0) return { refusal: { kind: 'transient', reason: 'the off-record marker of a source cannot be read' } };
+  const sourcesOff = entry.sources.filter(id => offRecordMarkedSync(id, env));
+  // A marker on disk is final. One that cannot be read may be readable at the next attempt, so the item waits for it.
+  if (sourcesOff.some(id => markerOnDisk(id, env))) return { refusal: { kind: 'permanent', reason: 'a source of the item is off-record' } };
+  if (sourcesOff.length > 0) return { refusal: { kind: 'transient', reason: 'the off-record marker of a source cannot be read' } };
   // The stored values are read from the store whatever the tool switches say: a value the store keeps is masked on this path even
   // when OMC_ENABLE_TOOLS is unset. A store that cannot be read holds the item, as the session does for its own output.
   let literals: string[];

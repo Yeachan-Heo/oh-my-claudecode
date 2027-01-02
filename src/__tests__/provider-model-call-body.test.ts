@@ -37,6 +37,17 @@ describe('callModel request body', () => {
     expect(sent[0].body.model).toBe('glm-5.3-flash');
   });
 
+  it('keeps the local/ prefix in the model of the anthropic wire, and drops only the context-window suffix', async () => {
+    const sent: Sent[] = [];
+    const profile = profileWith({ sonnet: { id: 'local/qwen-coder[1m]' } });
+    await callModel(profile, 'sonnet', REQUEST, {
+      env: {},
+      apiKey: null,
+      fetchImpl: fakeFetch({ id: 'm', type: 'message', content: [{ type: 'text', text: 'ok' }] }, sent),
+    });
+    expect(sent[0].body.model).toBe('local/qwen-coder');
+  });
+
   it.each([
     ['anthropic', { id: 'm', type: 'message', content: [{ type: 'text', text: 'ok' }] }, '/v1/messages'],
     ['chat-completions', { choices: [{ message: { role: 'assistant', content: 'ok' }, finish_reason: 'stop' }] }, '/chat/completions'],

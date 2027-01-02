@@ -6,6 +6,7 @@ import { fileURLToPath } from 'node:url';
 import { createRequire } from 'node:module';
 import { afterAll, afterEach, beforeEach, describe, expect, it } from 'vitest';
 import { stateClearTool, stateWriteTool } from '../tools/state-tools.js';
+import { activatePromptPrerequisiteState, buildPromptPrerequisiteDenyReason, readPromptPrerequisiteState } from '../hooks/prompt-prerequisites/index.js';
 import { clearWorktreeCache } from '../lib/worktree-paths.js';
 import { readModeState, withStateFileMutationLock, writeModeState } from '../lib/mode-state-io.js';
 import { encodePng } from '../../scripts/lib/png-resize.mjs';
@@ -256,6 +257,20 @@ describe('prompt prerequisites on the plugin hooks', () => {
     expect(denied(fourth)).toBe(false);
     expect(advised(fourth)).toContain('Advice only');
     expect(stateOf(sb)).toBeDefined();
+  });
+
+  // The hook cannot tell whether the session has the required tool, so a refusal names the way out. A call of the tool releases the gate.
+  it('names the way out of a refusal for a required tool, and a call of that tool releases the gate', () => {
+    const sb = sandbox(ENABLED);
+    submit(sb, 'ralph fix src/notes.md, ok?\n\n## MEMORY\nCall notepad_read before editing.\n');
+    expect(stateOf(sb)).toBeDefined();
+    const out = preTool(sb, 'Edit', EDIT, OFF);
+    expect(denied(out)).toBe(true);
+    expect(out.hookSpecificOutput?.permissionDecisionReason).toContain('notepad_read');
+    expect(out.hookSpecificOutput?.permissionDecisionReason).toContain('state_clear');
+    expect(out.hookSpecificOutput?.permissionDecisionReason).toContain('cancel');
+    postTool(sb, 'mcp__omx_notepad__notepad_read', {});
+    expect(denied(preTool(sb, 'Edit', EDIT, OFF))).toBe(false);
   });
 
   it('lets the edit through after the required file is read, and removes the state once all is read', () => {
@@ -586,6 +601,27 @@ describe('prompt prerequisites on the plugin hooks', () => {
     expect(stateJson(path).refusals ?? 0).toBe(0);
   });
 
+  // Two reads that finish while another process holds the state lock record nothing, and the saved state stays as it was. Once the lock is
+  // free, the next read is recorded.
+  it('records no read while another process holds the state lock, and records the next read once it is free', () => {
+    const sb = sandbox(ENABLED);
+    writeFileSync(join(sb.project, 'src', 'a.md'), 'a\n');
+    writeFileSync(join(sb.project, 'src', 'b.md'), 'b\n');
+    submit(sb, 'ralph fix src/notes.md, ok?\n\n## CONTEXT\nRead `src/a.md`, `src/b.md` and `src/notes.md` before editing.\n');
+    const path = stateOf(sb) as string;
+    expect(path).toBeDefined();
+    const before = readFileSync(path, 'utf8');
+    const held = withStateFileMutationLock(path, () => {
+      postTool(sb, 'Read', { file_path: 'src/a.md' });
+      postTool(sb, 'Read', { file_path: 'src/b.md' });
+    });
+    expect(held.acquired).toBe(true);
+    expect(readFileSync(path, 'utf8')).toBe(before);
+    expect(stateJson(path).completed_file_paths).toEqual([]);
+    postTool(sb, 'Read', { file_path: 'src/a.md' });
+    expect(stateJson(path).completed_file_paths).toEqual([join(sb.project, 'src', 'a.md')]);
+  });
+
   it('starts no prerequisites when the gate that does not implement removes ralph', () => {
     const control = sandbox(ENABLED);
     submit(control);
@@ -681,6 +717,15 @@ describe('prompt prerequisites on the plugin hooks', () => {
     expect(stateJson(stateOf(sb) as string).required_file_paths).toEqual([join(sb.project, 'src', 'notes.md')]);
 
     runScript('keyword-detector.mjs', input('autopilot fix src/other.md\n\n## CONTEXT\nRead `src/other.md` before editing.\n'), sb, env);
+    expect(stateJson(stateOf(sb) as string).required_file_paths).toEqual([join(sb.project, 'src', 'notes.md')]);
+
+    // The same plain prompt without a section starts nothing either, so it does not clear the run's requirements.
+    runScript('keyword-detector.mjs', input('autopilot fix src/other.md\n'), sb, env);
+    expect(stateJson(stateOf(sb) as string).required_file_paths).toEqual([join(sb.project, 'src', 'notes.md')]);
+
+    // Starting the same named run again while it is active is refused, so its requirements stay as they are too.
+    runScript('keyword-detector.mjs', input('/autopilot --workflow release-flow ship it again\n\n## CONTEXT\nRead `src/other.md` before editing.\n'), sb, env);
+    expect(JSON.parse(readFileSync(run as string, 'utf8')).active).toBe(true);
     expect(stateJson(stateOf(sb) as string).required_file_paths).toEqual([join(sb.project, 'src', 'notes.md')]);
   });
 
@@ -949,17 +994,15 @@ describe('run requirements end with their run, through the real tools', () => {
     expect(stateOf(sb)).toBeUndefined();
   });
 
-  // The hook starts no run for /oh-my-claudecode:ultragoal (a bare /ultragoal and the "use ultragoal" form do), so there is no run to save
-  // requirements for; the control is the form that starts one.
-  it('starts no requirements for /oh-my-claudecode:ultragoal, which the hook starts no run for', () => {
-    const control = sandbox(ULTRAGOAL_SETTINGS);
-    submit(control, ULTRAGOAL_PROMPT);
-    expect(stateOf(control)).toBeDefined();
-
+  // The namespaced slash starts the run the same way the bare slash does: the hook writes the run's state once and saves its requirements.
+  it.each([
+    ['the /ultragoal slash command', '/ultragoal fix src/notes.md\n\n## CONTEXT\nRead `src/notes.md` before editing.\n'],
+    ['the /oh-my-claudecode:ultragoal slash command', '/oh-my-claudecode:ultragoal fix src/notes.md\n\n## CONTEXT\nRead `src/notes.md` before editing.\n'],
+  ])('saves the requirements of an ultragoal run started by %s', (_label, text) => {
     const sb = sandbox(ULTRAGOAL_SETTINGS);
-    submit(sb, '/oh-my-claudecode:ultragoal fix src/notes.md\n\n## CONTEXT\nRead `src/notes.md` before editing.\n');
-    expect(stateFileNamed(sb, 'ultragoal-state.json')).toBeUndefined();
-    expect(stateOf(sb)).toBeUndefined();
+    submit(sb, text);
+    expect(stateFileNamed(sb, 'ultragoal-state.json')).toBeDefined();
+    expect(stateOf(sb)).toBeDefined();
   });
 
   it('ends the requirements of a ralph run once state_write marks it inactive, without a cancel', async () => {
@@ -1059,5 +1102,66 @@ describe('run requirements end with their run, through the real tools', () => {
     expect(cleared.isError).toBeFalsy();
     expect(stateOf(sb, 'session-a')).toBeUndefined();
     expect(stateOf(sb, 'session-b')).toBeUndefined();
+  });
+});
+
+describe('prompt prerequisites as the module saves and words them', () => {
+  let previousCwd: string;
+  let previousHome: string | undefined;
+  let previousUserProfile: string | undefined;
+  let previousStateDir: string | undefined;
+
+  beforeEach(() => {
+    previousCwd = process.cwd();
+    previousHome = process.env.HOME;
+    previousUserProfile = process.env.USERPROFILE;
+    previousStateDir = process.env.OMC_STATE_DIR;
+    delete process.env.OMC_STATE_DIR;
+  });
+
+  afterEach(() => {
+    process.chdir(previousCwd);
+    if (previousHome === undefined) delete process.env.HOME;
+    else process.env.HOME = previousHome;
+    if (previousUserProfile === undefined) delete process.env.USERPROFILE;
+    else process.env.USERPROFILE = previousUserProfile;
+    if (previousStateDir === undefined) delete process.env.OMC_STATE_DIR;
+    else process.env.OMC_STATE_DIR = previousStateDir;
+    clearWorktreeCache();
+  });
+
+  // A relative required path is saved against the session directory it was written in, even when the process runs from the project root.
+  it('saves a relative required path against the session directory, not the working directory', () => {
+    const sb = sandbox(ENABLED);
+    const sub = join(sb.project, 'src', 'deep');
+    mkdirSync(join(sub, 'src'), { recursive: true });
+    writeFileSync(join(sub, 'src', 'notes.md'), 'deep\n');
+    process.env.HOME = sb.home;
+    process.env.USERPROFILE = sb.home;
+    process.chdir(sb.project);
+    clearWorktreeCache();
+    activatePromptPrerequisiteState(sub, SESSION, ['ralph'], {
+      sections: [],
+      requiredToolCalls: [],
+      requiredFilePaths: ['src/notes.md'],
+    });
+    expect(readPromptPrerequisiteState(sub, SESSION)?.required_file_paths).toEqual([join(sub, 'src', 'notes.md')]);
+  });
+
+  it('names the way out in the deny reason of a required tool the session may lack', () => {
+    const reason = buildPromptPrerequisiteDenyReason({
+      active: true,
+      session_id: SESSION,
+      execution_keywords: ['ralph'],
+      required_tool_calls: ['supermemory.search'],
+      required_file_paths: [],
+      completed_tool_calls: [],
+      completed_file_paths: [],
+      created_at: '2027-01-02T00:00:00.000Z',
+      updated_at: '2027-01-02T00:00:00.000Z',
+    }, 'Edit');
+    expect(reason).toContain('supermemory.search');
+    expect(reason).toContain('state_clear');
+    expect(reason).toContain('cancel');
   });
 });

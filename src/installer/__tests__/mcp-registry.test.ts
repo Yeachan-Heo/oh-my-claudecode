@@ -219,6 +219,27 @@ describe('unified MCP registry sync', () => {
     expect(readdirSync(targetDir)).toEqual(['claude.json']);
   });
 
+  it.skipIf(process.platform === 'win32')('writes a sync of the Claude config by replacing the file, keeping the link and the mode', () => {
+    const targetDir = join(testRoot, 'dotfiles');
+    const targetPath = join(targetDir, 'claude.json');
+    const linkPath = getClaudeMcpConfigPath();
+    mkdirSync(targetDir, { recursive: true });
+    writeFileSync(targetPath, JSON.stringify({ theme: 'dark' }, null, 2));
+    chmodSync(targetPath, 0o640);
+    symlinkSync(targetPath, linkPath);
+    writeRegistry({ srv: { command: 'node', args: ['srv.js'] } });
+    const inodeBefore = statSync(targetPath).ino;
+
+    syncUnifiedMcpRegistryTargets({ theme: 'dark' });
+
+    expect(lstatSync(linkPath).isSymbolicLink()).toBe(true);
+    expect(readlinkSync(linkPath)).toBe(targetPath);
+    expect(readJsonObject(targetPath)).toEqual({ theme: 'dark', mcpServers: { srv: { command: 'node', args: ['srv.js'] } } });
+    expect(statSync(targetPath).mode & 0o777).toBe(0o640);
+    expect(statSync(targetPath).ino).not.toBe(inodeBefore);
+    expect(readdirSync(targetDir)).toEqual(['claude.json']);
+  });
+
   it.skipIf(process.platform === 'win32')('leaves an existing Codex config.toml mode alone', () => {
     process.env.OMC_MCP_REGISTRY_PATH = join(testRoot, 'omc-config', 'mcp-registry.json');
     writeFileSync(getCodexConfigPath(), '');

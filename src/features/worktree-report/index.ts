@@ -95,9 +95,13 @@ const BASE_CANDIDATES = ['refs/remotes/origin/HEAD', 'origin/main', 'origin/mast
 const ORIGIN_HEAD = 'refs/remotes/origin/HEAD';
 /** Newest base commits, after the fork point, that a copy's patches are compared with. */
 const BASE_COMMIT_LIMIT = 300;
-/** `git log -p` arguments for patch ids: no ext diff, no textconv, no rename pairing, so each file is one diff. */
+/**
+ * `git log -p` arguments for patch ids: no ext diff, no textconv, no rename pairing, so each file is one diff.
+ * The medium format with full commit ids keeps the `commit` lines that patch ids are matched by, whatever `log.*` config says.
+ */
 const LOG_PATCH_ARGS: readonly string[] = [
-  'log', '-p', '--no-merges', '--no-color', '--no-ext-diff', '--no-textconv', '--no-renames',
+  'log', '-p', '--no-merges', '--no-color', '--no-ext-diff', '--no-textconv', '--no-renames', '--pretty=medium',
+  '--no-abbrev-commit',
 ];
 
 interface GitRun<Stdout extends string | Buffer> {
@@ -217,13 +221,20 @@ function listDirs(dir: string, { dotDirs = false }: { dotDirs?: boolean } = {}):
   }
 }
 
-/** Repositories (directories holding `.git`) at most `maxDepth` levels below `root`. Symlinks are not followed. */
+/**
+ * Repositories (directories holding `.git`) at most `maxDepth` levels below `root`. Symlinks are not followed. A dot directory is
+ * checked for `.git` but not searched, so hidden folders such as `.omc` or `.cache` are not walked.
+ */
 function findRepos(root: string, maxDepth: number): string[] {
   const found: string[] = [];
   const visit = (dir: string, depth: number): void => {
     if (existsSync(join(dir, '.git'))) found.push(dir);
     if (depth >= maxDepth) return;
-    for (const name of listDirs(dir)) visit(join(dir, name), depth + 1);
+    for (const name of listDirs(dir, { dotDirs: true })) {
+      const child = join(dir, name);
+      if (!name.startsWith('.')) visit(child, depth + 1);
+      else if (existsSync(join(child, '.git'))) found.push(child);
+    }
   };
   visit(root, 0);
   return found;
@@ -242,10 +253,14 @@ function startingPoints(options: WorktreeReportOptions, cwd: string): string[] {
   if (top.ok && top.stdout.trim() !== '') {
     points.push(top.stdout.trim());
   } else {
-    for (const name of listDirs(cwd)) {
+    for (const name of listDirs(cwd, { dotDirs: true })) {
       if (existsSync(join(cwd, name, '.git'))) points.push(join(cwd, name));
     }
   }
+  // The workspace marker above cwd names the repositories whose task folders and team copies the report must see, even when cwd
+  // is only one of them.
+  const workspace = findWorkspaceRoot(cwd);
+  if (workspace !== null) points.push(...findRepos(workspace, SCAN_DEPTH));
   points.push(...findRepos(join(homedir(), ...COPIES_ROOT_PATH), COPIES_ROOT_DEPTH));
   if (options.scan !== undefined) {
     const dir = resolve(cwd, options.scan);
@@ -690,7 +705,10 @@ function hasGitEntry(dir: string, depth: number): boolean {
 
 /** Rules 7 to 15 for a copy whose directory exists. */
 function decideCheckout(copy: ListedWorktree, repo: RepoInfo, shared: Shared, state: CopyState): Decision {
-  const status = git(copy.path, ['status', '--porcelain=v1', '-z', '--ignored=traditional', '--untracked-files=normal']);
+  // Submodule changes count too, whatever diff.ignoreSubmodules or submodule.<name>.ignore say.
+  const status = git(copy.path, [
+    'status', '--porcelain=v1', '-z', '--ignored=traditional', '--untracked-files=normal', '--ignore-submodules=none',
+  ]);
   if (!status.ok) {
     return keep('unreadable', status.timedOut ? 'git status did not finish within 15 s' : 'git status failed; check this copy by hand');
   }
@@ -940,13 +958,15 @@ export function runWorktreeReport(options: WorktreeReportOptions = {}): Worktree
   const selectedKeys = new Set(selected.map((repo) => realOrResolve(repo.main)));
   const tasks = new Map<string, TaskState>();
 
-  // The other copies of a selected copy's task folder decide its group, so their repositories are read as well. They are
+  // The other copies of a chosen copy's task folder decide its group, so their repositories are read as well. They are
   // judged but not printed. A repository that cannot be read is remembered: its copies cannot be shown as checked.
+  const neededFolders = new Set<string>();
   const siblingRoots = new Set<string>();
   for (const repo of selected) {
     for (const copy of repo.copies) {
       const task = taskOfCopy(copy.path, omcRootOf(repo, copy.path), tasks);
       if (task === null || task === 'unreadable') continue;
+      neededFolders.add(task.folder);
       for (const ref of task.copies) {
         if (!selectedKeys.has(realOrResolve(ref.repoRoot))) siblingRoots.add(ref.repoRoot);
       }
@@ -966,13 +986,18 @@ export function runWorktreeReport(options: WorktreeReportOptions = {}): Worktree
     copyPaths: repos.flatMap((repo) => repo.copies.map((copy) => copy.path)),
   };
 
-  const records: CopyRecord[] = repos.flatMap((repo) =>
-    repo.copies.map((copy) => {
+  // Verdicts are needed only for the chosen repositories' copies and the copies of the folders above. Others are not judged.
+  const records: CopyRecord[] = [];
+  for (const repo of repos) {
+    const chosen = selectedKeys.has(realOrResolve(repo.main));
+    for (const copy of repo.copies) {
       const state: CopyState = { lastUsed: null };
       const task = taskOfCopy(copy.path, omcRootOf(repo, copy.path), tasks);
-      return { repo, copy, state, task, decision: decideCopy(copy, repo, shared, state, task) };
-    }),
-  );
+      const inNeededFolder = task !== null && task !== 'unreadable' && neededFolders.has(task.folder);
+      if (!chosen && !inNeededFolder) continue;
+      records.push({ repo, copy, state, task, decision: decideCopy(copy, repo, shared, state, task) });
+    }
+  }
   groupTaskFolders(records, unreadableRoots);
   const entries = records
     .filter((record) => selectedKeys.has(realOrResolve(record.repo.main)))

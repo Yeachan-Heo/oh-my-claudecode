@@ -28,6 +28,7 @@ import {
   teamExtendClaimForQuestion,
   teamRenewTaskClaim,
   teamTransitionTaskStatus,
+  withTaskClaimLock,
 } from '../team-ops.js';
 import type { TeamTask } from '../types.js';
 
@@ -182,6 +183,78 @@ describe('question lease', () => {
     await teamExtendClaimForQuestion(teamName, 'worker-1', cwd);
 
     expect(await readFile(taskPath(cwd, '1'), 'utf8')).toBe(before);
+  });
+
+  /** Holds the task claim lock until the returned function is called. */
+  async function holdTaskLock(): Promise<() => Promise<void>> {
+    let acquired!: () => void;
+    const heldSignal = new Promise<void>((resolve) => {
+      acquired = resolve;
+    });
+    let release!: () => void;
+    const gate = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    const holder = withTaskClaimLock(teamName, '1', cwd, async () => {
+      acquired();
+      await gate;
+    });
+    await heldSignal;
+    return async () => {
+      release();
+      await holder;
+    };
+  }
+
+  it('retries a busy task lock briefly and still gives the claim the question lease', async () => {
+    // Real timers: the retry waits on the clock, which the fake Date above would freeze.
+    vi.useRealTimers();
+    await writeTeamConfig(cwd);
+    await teamCreateTask(teamName, { subject: 'Long task', description: 'waits for the leader', status: 'pending' }, cwd);
+    const claimed = await teamClaimTask(teamName, 'task-1', 'worker-1', null, cwd);
+    if (!claimed.ok) throw new Error(`claim failed: ${claimed.error}`);
+    const releaseLock = await holdTaskLock();
+
+    const before = Date.now();
+    const extending = teamExtendClaimForQuestion(teamName, 'worker-1', cwd);
+    await new Promise((resolve) => setTimeout(resolve, 250));
+    await releaseLock();
+    await extending;
+
+    const onDisk = await readTaskOnDisk(cwd, '1');
+    expect(Date.parse(onDisk.claim!.leased_until)).toBeGreaterThanOrEqual(before + 24 * HOUR_MS);
+  });
+
+  it('logs the task and the code when a busy task lock stays busy, and does not throw', async () => {
+    vi.useRealTimers();
+    await writeTeamConfig(cwd);
+    await teamCreateTask(teamName, { subject: 'Long task', description: 'waits for the leader', status: 'pending' }, cwd);
+    const claimed = await teamClaimTask(teamName, 'task-1', 'worker-1', null, cwd);
+    if (!claimed.ok) throw new Error(`claim failed: ${claimed.error}`);
+    const warn = vi.spyOn(console, 'warn').mockImplementation(() => {});
+    const releaseLock = await holdTaskLock();
+
+    try {
+      await expect(teamExtendClaimForQuestion(teamName, 'worker-1', cwd)).resolves.toBeUndefined();
+    } finally {
+      await releaseLock();
+      warn.mockRestore();
+    }
+    expect(warn).toHaveBeenCalledWith('[omc] team.team-ops extendClaimForQuestion task 1 refused: claim_conflict');
+  });
+
+  it('logs the task and the code when the claim lease has already expired', async () => {
+    await writeTeamConfig(cwd);
+    await writeTask(cwd, task('1', 'in_progress', {
+      owner: 'worker-1',
+      claim: { owner: 'worker-1', token: 'token-1', leased_until: new Date(start - MINUTE_MS).toISOString() },
+    }));
+    const warn = vi.spyOn(console, 'warn').mockImplementation(() => {});
+
+    await teamExtendClaimForQuestion(teamName, 'worker-1', cwd);
+
+    expect(warn).toHaveBeenCalledWith('[omc] team.team-ops extendClaimForQuestion task 1 refused: lease_expired');
+    warn.mockRestore();
   });
 
   it('does not extend a claim while its worker is under active recovery', async () => {

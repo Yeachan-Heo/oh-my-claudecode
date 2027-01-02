@@ -4,7 +4,13 @@ import { dirname, join, normalize, resolve } from 'path';
 import { createHash } from 'crypto';
 import { isDeepStrictEqual } from 'util';
 
-import { atomicReplaceUserFileSync, atomicWriteJsonSync } from '../lib/atomic-write.js';
+import {
+  atomicReplaceUserFileSync,
+  atomicWriteFileSync,
+  atomicWriteJsonSync,
+  userFileWriteTarget,
+  type UserFileSnapshot,
+} from '../lib/atomic-write.js';
 import { getClaudeConfigDir } from '../utils/config-dir.js';
 import {
   CODEX_MCP_SERVER_NAME_PATTERN,
@@ -301,7 +307,7 @@ function ensureParentDir(path: string): void {
 /**
  * Writes a file that holds MCP entries, which can carry credentials in their args. A new file is created 0600.
  * With `tightenExisting` (the OMC registry, which OMC owns), an existing file is set to 0600 before the content goes in.
- * Other files, such as the user's Claude and Codex configs, keep the mode they have: their owner decided it. A chmod
+ * Other files, such as the user's Codex config, keep the mode they have: their owner decided it. A chmod
  * that the file system refuses is not fatal; the write goes through with the mode the file already has.
  */
 function writeMcpFileSync(path: string, content: string, tightenExisting: boolean): void {
@@ -313,6 +319,28 @@ function writeMcpFileSync(path: string, content: string, tightenExisting: boolea
     }
   }
   writeFileSync(path, content, { mode: 0o600 });
+}
+
+/** The identity of a user file as it is now, or undefined when it cannot be read (a missing or dangling path). */
+function statUserFile(path: string): UserFileSnapshot | undefined {
+  try {
+    return statSync(path, { bigint: true });
+  } catch {
+    return undefined;
+  }
+}
+
+/**
+ * Writes the Claude config the way replaceClaudeMcpEntry writes it: an existing file is replaced by a rename, so an interrupted
+ * write leaves the previous file whole, and a symlink, the mode and the owner stay. `snapshot` is the file as it was read; a
+ * change since then refuses the write. A missing file is created by the same atomic write, with mode 0600.
+ */
+function writeClaudeConfigSync(path: string, content: string, snapshot: UserFileSnapshot | undefined): void {
+  if (snapshot === undefined) {
+    atomicWriteFileSync(userFileWriteTarget(path), content);
+    return;
+  }
+  atomicReplaceUserFileSync(path, content, snapshot, undefined, { allowInPlace: true });
 }
 
 /** SHA-256 digests of a server as the last sync left it: the registry entry, and the Claude entry the sync wrote. No secret value is stored. */
@@ -1306,6 +1334,8 @@ export function syncUnifiedMcpRegistryTargets(
     ...(!registryReadable && existingRegistryPath ? [existingRegistryPath] : []),
     ...(claudeConfigReadable ? [] : [claudeConfigPath]),
   ];
+  // Taken before the read, so a change made after it is refused by the write below.
+  const claudeSnapshot = statUserFile(claudeConfigPath);
   const currentClaudeConfig = readJsonObject(claudeConfigPath);
   const currentClaudeServerNames = Object.keys(extractClaudeMcpRegistry(currentClaudeConfig));
   const managedServerState = readManagedServerState(claudeConfigPath, currentClaudeServerNames);
@@ -1339,7 +1369,7 @@ export function syncUnifiedMcpRegistryTargets(
   const claudeNeedsWrite = claudeWritable && claude.changed;
   if (claudeNeedsWrite) {
     ensureParentDir(claudeConfigPath);
-    writeMcpFileSync(claudeConfigPath, JSON.stringify(claude.claudeConfig, null, 2), false);
+    writeClaudeConfigSync(claudeConfigPath, JSON.stringify(claude.claudeConfig, null, 2), claudeSnapshot);
   }
 
   let codexChanged = false;

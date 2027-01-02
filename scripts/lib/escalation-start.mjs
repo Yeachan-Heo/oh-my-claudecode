@@ -11,6 +11,7 @@ import { execFileSync, spawn } from 'node:child_process';
 import { join } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { getClaudeConfigDir } from './config-dir.mjs';
+import { processEnded } from './owned-processes.mjs';
 
 export const ESCALATION_BLOCK_LIMIT_BYTES = 600;
 
@@ -98,19 +99,6 @@ function wholeNumberOr(value, min, fallback) {
   return Number.isSafeInteger(value) && value >= min ? value : fallback;
 }
 
-function processIsZombie(pid) {
-  if (process.platform !== 'linux') return false;
-  try {
-    const statText = readFileSync(`/proc/${pid}/stat`, 'utf8');
-    const end = statText.lastIndexOf(')');
-    if (end < 0) return false;
-    const state = statText.slice(end + 2).split(' ')[0];
-    return state === 'Z' || state === 'X';
-  } catch {
-    return false;
-  }
-}
-
 function processStartMs(pid) {
   if (process.platform === 'linux') {
     try {
@@ -149,7 +137,7 @@ function pendingRaiseIsLive(marker) {
   const started = Date.parse(marker.started_at);
   if (!Number.isFinite(started) || Date.now() - started > PENDING_RAISE_LEASE_MS) return false;
   if (typeof marker.pid !== 'number' || !Number.isSafeInteger(marker.pid) || marker.pid <= 0) return false;
-  if (processIsZombie(marker.pid)) return false;
+  if (processEnded(marker.pid)) return false;
   const processStarted = processStartMs(marker.pid);
   if (processStarted !== null && started + 2_000 < processStarted) return false;
   try {

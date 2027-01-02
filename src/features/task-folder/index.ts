@@ -644,7 +644,8 @@ function sharesRepository(copyPath: string, repoRoot: string): boolean {
 }
 
 function dirtyRows(label: string, copyPath: string): string[] {
-  const status = runGit(copyPath, ['status', '--porcelain=v1', '-z', '--untracked-files=normal']);
+  // Submodule changes count too, whatever diff.ignoreSubmodules or submodule.<name>.ignore say.
+  const status = runGit(copyPath, ['status', '--porcelain=v1', '-z', '--untracked-files=normal', '--ignore-submodules=none']);
   if (!status.ok) return [`${label}: git status failed; check this copy by hand`];
   const rows: string[] = [];
   const count = countStatusEntries(status.stdout);

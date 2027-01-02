@@ -34,7 +34,7 @@
 // OMC_PROVIDER_DENIAL_NOTICE=1 and at least one refusal): the names of the tools refused in the transcript, unique, in order;
 // names only, never arguments. A refusal is a user row with toolDenialKind (undocumented by Claude Code); its is_error
 // tool_results name the refused tools. Interrupted and cancelled kinds and toolDenialByPerson: true do not count.
-// With require the module exports { taskRow, writeRow, resultHeader } and does nothing else (main runs only with require.main === module).
+// With require the module exports { taskRow, writeRow, resultHeader, projectIdentifier } and does nothing else (main runs only with require.main === module).
 'use strict';
 const { appendFileSync, closeSync, constants, existsSync, fstatSync, mkdirSync, openSync, readFileSync, readdirSync, realpathSync, renameSync, statSync } = require('node:fs');
 const { spawnSync } = require('node:child_process');
@@ -232,7 +232,7 @@ const ancestry = (ancestor, descendant, cwd, env, opts) => {
   return r.code === 0 ? true : (r.code === 1 ? false : null);
 };
 const isAncestor = (ancestor, descendant, cwd, env, opts) => ancestry(ancestor, descendant, cwd, env, opts) === true;
-// The home directory as OMC reads it: USERPROFILE on win32, HOME elsewhere; os.homedir() when the variable is unset.
+// The home directory as OMC reads it: USERPROFILE on win32 (Git Bash sets HOME to a POSIX path there), HOME elsewhere; os.homedir() when the variable is unset.
 const userHome = (env) => (process.platform === 'win32' ? env.USERPROFILE || homedir() : env.HOME || homedir());
 // Mirrors findWorkspaceRoot of src/lib/worktree-paths.ts: the home directory is tested before the marker, by real path (on Windows without case or slash kind).
 const realDirectory = (path) => { try { return realpathSync.native(resolve(path)); } catch { return resolve(path); } };
@@ -290,7 +290,8 @@ const commonGitDir = (checkout, env, opts) => {
   if (plain.code !== 0 || !plain.out || plain.out.includes('\n')) return null;
   return resolve(checkout, plain.out);
 };
-// Mirrors getProjectIdentifier of src/lib/worktree-paths.ts for the centralized OMC_STATE_DIR root.
+// Mirrors getProjectIdentifier of src/lib/worktree-paths.ts for the centralized OMC_STATE_DIR root. `root` is the git top level
+// (getGitTopLevel), as the caller gives it; the workspace branch does not use it.
 const projectIdentifier = (root, workspaceRoot, env, opts) => {
   if (workspaceRoot) {
     const id = workspaceId(workspaceRoot);
@@ -304,11 +305,15 @@ const projectIdentifier = (root, workspaceRoot, env, opts) => {
   let remoteUrl = '';
   const remote = git(['remote', 'get-url', 'origin'], root, env, opts);
   if (remote.code === 0) remoteUrl = remote.out;
+  // The physical common dir with forward slashes: the form the identifier hashes.
   let primaryRoot = root;
-  const commonDir = commonGitDir(root, env, opts);
+  const commonDir = (() => {
+    const dir = commonGitDir(root, env, opts);
+    if (!dir) return null;
+    try { return realpathSync(dir).replace(/\\/g, '/'); } catch { return null; }
+  })();
   if (commonDir) {
-    const normalized = commonDir.replace(/\\/g, '/');
-    const isSubmodule = normalized.includes('/.git/modules/');
+    const isSubmodule = commonDir.includes('/.git/modules/');
     if (basename(commonDir) === '.git' && !isSubmodule) {
       const resolved = dirname(commonDir);
       if (resolved && resolved !== root) primaryRoot = resolved;
@@ -380,7 +385,7 @@ const omcRootFor = (cwd, env, opts) => {
       const top = git(['rev-parse', '--show-toplevel'], root, env, opts);
       if (top.code === 0 && top.out) gitTop = top.out;
     }
-    const id = !gitTop && !workspaceRoot ? 'non-git' : projectIdentifier(root, workspaceRoot, env, opts);
+    const id = !gitTop && !workspaceRoot ? 'non-git' : projectIdentifier(gitTop ?? root, workspaceRoot, env, opts);
     const customDir = isAbsolute(env.OMC_STATE_DIR) ? env.OMC_STATE_DIR : join(root, env.OMC_STATE_DIR);
     return join(customDir, id);
   }
@@ -913,4 +918,4 @@ if (require.main === module) {
   loadUserSwitches(process.env);
   main();
 }
-module.exports = { taskRow, writeRow, resultHeader };
+module.exports = { taskRow, writeRow, resultHeader, projectIdentifier };

@@ -199,8 +199,10 @@ function parseLedgerRow(line: string): WakeLedgerRow | null {
 }
 
 /**
- * USD spent by the runs of one wake job. A run counts the cost claude reported; a run without one, or one with no `done` row
- * (its process was killed), counts the maxUsd it reserved. An unreadable row is an error: the caller must not call the model.
+/**
+ * USD spent by the runs of one wake job. A run counts the cost claude reported, and 0 when claude never started; a run without a
+ * cost, or one with no `done` row (its process was killed), counts the maxUsd it reserved. An unreadable row is an error: the
+ * caller must not call the model.
  */
 export function wakeSpentUsd(ledger: string, jobId: string): { ok: true; spent: number } | { ok: false; reason: string } {
   if (!existsSync(ledger)) return { ok: true, spent: 0 };
@@ -260,6 +262,8 @@ interface WakeReplyFailed {
   ok: false;
   reason: string;
   totalCostUsd?: number;
+  /** claude never started, so the call cost nothing. */
+  notStarted?: true;
 }
 
 export type WakeReply = WakeReplyOk | WakeReplyFailed;
@@ -294,13 +298,13 @@ export async function callWake(wake: CronWake, input: string, cwd: string): Prom
   try {
     invocation = wakeInvocation(wake, process.platform, env);
   } catch (error) {
-    return { ok: false, reason: `cannot start claude (${errorCode(error)})` };
+    return { ok: false, reason: `cannot start claude (${errorCode(error)})`, notStarted: true };
   }
   let run: ClaudeOnceResult;
   try {
     run = await runClaudeOnce({ file: invocation.file, args: invocation.args, env, cwd, input, timeoutMs: WAKE_TIMEOUT_MS });
   } catch (error) {
-    return { ok: false, reason: `cannot start claude (${errorCode(error)})` };
+    return { ok: false, reason: `cannot start claude (${errorCode(error)})`, notStarted: true };
   }
   return readReply(run.stdout, run.code, run.signal, run.timedOut);
 }

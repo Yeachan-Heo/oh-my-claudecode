@@ -13,7 +13,8 @@ export type WorkerAttentionKind =
   | 'remote_disconnected'
   | 'remote_work_held'
   | 'not_reporting'
-  | 'silent';
+  | 'silent'
+  | 'unreadable_screen';
 
 export interface WorkerAttention {
   worker: string;
@@ -65,6 +66,14 @@ function textOrNull(value: unknown): string | null {
 }
 
 /**
+ * A worker whose pane capture failed carries no paneState and no unchangedSince. The wait keeps the time of the first such
+ * read, so the screen alarm can count from it; a worker whose pane is dead is not in this state and is judged as dead.
+ */
+export function isScreenUnreadable(worker: SnapshotWorker): boolean {
+  return worker.liveness === 'alive' && worker.paneState === undefined;
+}
+
+/**
  * When the worker last wrote its status; null without a valid time. The heartbeat is left out: workers send one every few
  * minutes, and it stamps last_turn_at even when nothing was done. A time after now is kept as written, and
  * formatWorkerAttention shows it as unknown.
@@ -93,7 +102,8 @@ function reasonSuffix(state: ProviderStateRecord): string {
 
 /**
  * A waiting record older than the silence threshold no longer holds the worker's attention: the screen checks decide again.
- * A choice dialog never ages, and a threshold of 0 or less turns the aging off.
+ * A choice dialog never ages here: the provider state was reconciled with the screen, which drops the record once the dialog is gone.
+ * A threshold of 0 or less turns the aging off.
  */
 function waitingIsStale(state: ProviderStateRecord, now: number, silenceMs: number): boolean {
   if (state.reason === 'choice_dialog' || silenceMs <= 0) return false;
@@ -104,7 +114,12 @@ function waitingIsStale(state: ProviderStateRecord, now: number, silenceMs: numb
 function attentionFor(
   worker: SnapshotWorker,
   tasks: SnapshotTasks,
-  timing: { now: number; silenceMs: number; stallGraceMs: number },
+  timing: {
+    now: number;
+    silenceMs: number;
+    stallGraceMs: number;
+    unreadableSince: ReadonlyMap<string, number>;
+  },
 ): WorkerAttention | null {
   // A stopped worker is neither dead, blocked, silent nor not reporting: it is stopped on purpose.
   if (worker.stoppedOnPurpose) return null;
@@ -123,7 +138,8 @@ function attentionFor(
       reason: 'the worker process has exited',
       since: unchangedSince,
       task_ids: open,
-      key: `dead:${worker.name}:${open.join(',')}`,
+      // The launch attempt tells a new launch of the same worker apart from the one that exited.
+      key: `dead:${worker.name}:${textOrNull(worker.status.launch_attempt_id) ?? ''}:${open.join(',')}`,
     };
   }
 
@@ -162,8 +178,13 @@ function attentionFor(
   }
 
   // Without a recorded error, a failed turn is reported with the same provider_error kind. A worker stopped by its input or a signal
-  // did not fail a turn.
-  if (providerState?.state === 'failed' && providerState.reason !== 'worker_stopped' && open.length > 0) {
+  // did not fail a turn, and a busy pane means the worker has started working again after the failed turn.
+  if (
+    providerState?.state === 'failed' &&
+    providerState.reason !== 'worker_stopped' &&
+    worker.paneState !== 'busy' &&
+    open.length > 0
+  ) {
     return {
       worker: worker.name,
       kind: 'provider_error',
@@ -177,13 +198,15 @@ function attentionFor(
   const { state, reason, updated_at } = worker.status;
   if ((state === 'blocked' || state === 'failed') && open.length > 0) {
     const blockedReason = textOrNull(reason) ?? `the worker reported ${state} without a reason`;
+    const reportedAt = textOrNull(updated_at) ?? '';
     return {
       worker: worker.name,
       kind: 'blocked',
       reason: blockedReason,
       since: textOrNull(updated_at),
       task_ids: open,
-      key: `blocked:${worker.name}:${blockedReason}`,
+      // The report time is part of the key: a new launch reports again, so its blockage is a new entry.
+      key: `blocked:${worker.name}:${blockedReason}:${reportedAt}`,
     };
   }
 
@@ -215,23 +238,26 @@ function attentionFor(
   }
 
   if (worker.stallReason && unchangedSince !== null && link?.state !== 'reconnecting') {
-    const taskIds = worker.stallReason === 'missing_dependency' ? open : workable;
+    // Worker-written JSON may hold any type: a stall reason that is not text is named as unknown.
+    const stallReason = textOrNull(worker.stallReason) ?? 'unknown';
+    const taskIds = stallReason === 'missing_dependency' ? open : workable;
     if (idleMs >= stallGraceMs && taskIds.length > 0) {
       // Stale reports use the screen clock: a heartbeat-only refresh does not move
       // unchangedSince (the runtime-v2 digest leaves out last_turn_at), so report times
       // are not used here. Other reasons keep the time of the last status write, unless
       // the screen change was observed between two reads and is newer than that write.
-      const lastReport = worker.stallReason === 'stale_or_missing_worker_reports' ? null : lastStatusMs(worker);
+      const lastReport = stallReason === 'stale_or_missing_worker_reports' ? null : lastStatusMs(worker);
       return {
         worker: worker.name,
         kind: 'not_reporting',
-        reason: textOrNull(worker.stallDetail) ?? worker.stallReason,
+        reason:
+          textOrNull(worker.stallDetail) ?? textOrNull(worker.stallReason) ?? 'the worker stopped reporting without a reason',
         since:
           lastReport === null || (worker.unchangedObserved === true && Date.parse(unchangedSince) > lastReport)
             ? unchangedSince
             : new Date(lastReport).toISOString(),
         task_ids: taskIds,
-        key: `not_reporting:${worker.name}:${worker.stallReason}`,
+        key: `not_reporting:${worker.name}:${stallReason}`,
       };
     }
   }
@@ -255,18 +281,47 @@ function attentionFor(
     };
   }
 
+  // A screen that cannot be read has no change time, so the silence check above never sees it. It is reported once the
+  // wait has seen it unreadable for the silence threshold, as a silent worker is.
+  const unreadableAt = timing.unreadableSince.get(worker.name);
+  if (
+    worker.liveness === 'alive' &&
+    unreadableAt !== undefined &&
+    silenceMs > 0 &&
+    now - unreadableAt >= silenceMs &&
+    open.length > 0
+  ) {
+    return {
+      worker: worker.name,
+      kind: 'unreadable_screen',
+      reason: `the screen has not been readable for ${Math.floor((now - unreadableAt) / MINUTE_MS)}m`,
+      since: new Date(unreadableAt).toISOString(),
+      task_ids: open,
+      key: `unreadable_screen:${worker.name}`,
+    };
+  }
+
   return null;
 }
 
-/** At most one entry per worker, chosen in the order dead, waiting, provider_error, blocked, remote_disconnected, remote_work_held, not_reporting, silent. */
+/**
+ * At most one entry per worker, chosen in the order dead, waiting, provider_error, blocked, remote_disconnected, remote_work_held,
+ * not_reporting, silent, unreadable_screen. `unreadableSince` maps a worker to the time its screen was first seen unreadable.
+ */
 export function deriveWorkerAttention(
   snapshot: Pick<TeamSnapshotV2, 'workers' | 'tasks'>,
-  options: { now?: number; silenceMs?: number; stallGraceMs?: number } = {},
+  options: {
+    now?: number;
+    silenceMs?: number;
+    stallGraceMs?: number;
+    unreadableSince?: ReadonlyMap<string, number>;
+  } = {},
 ): WorkerAttention[] {
   const timing = {
     now: options.now ?? Date.now(),
     silenceMs: options.silenceMs ?? DEFAULT_SILENCE_MS,
     stallGraceMs: options.stallGraceMs ?? STALL_GRACE_MS,
+    unreadableSince: options.unreadableSince ?? new Map<string, number>(),
   };
   const entries: WorkerAttention[] = [];
   for (const worker of snapshot.workers) {
@@ -338,7 +393,8 @@ export function formatWorkerAttention(entry: WorkerAttention, now: number = Date
     `since=${since}`,
   ];
   if (known) parts.push(`for=${Math.floor((now - sinceMs) / MINUTE_MS)}m`);
-  const reason = stripTerminalControls(entry.reason)
+  // The reason may come from worker-written JSON of any type; a reason that is not text is named as unknown.
+  const reason = stripTerminalControls(textOrNull(entry.reason) ?? 'unknown')
     .replace(/\s/g, ' ')
     .replace(/"/g, "'")
     .slice(0, REASON_MAX_LENGTH);

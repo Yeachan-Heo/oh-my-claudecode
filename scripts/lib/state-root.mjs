@@ -93,6 +93,25 @@ function primaryGitRoot(root) {
   return root;
 }
 
+// The primary root the identifier hashes, as getProjectIdentifier picks it in src/lib/worktree-paths.ts: the parent of the realpath of the
+// common git directory, with forward slashes as git prints them, else `root`. The realpath keeps a linked worktree on the identity of its
+// primary checkout when git names the common directory through a symlink; provider-task-log.cjs takes the same realpath.
+function identityPrimaryRoot(root) {
+  const commonDir = gitCommonDirOf(root);
+  let physical = null;
+  if (commonDir) {
+    try { physical = realpathSync(commonDir).replace(/\\/g, '/'); } catch { physical = null; }
+  }
+  if (physical && basename(physical) === '.git' && !physical.includes('/.git/modules/')) return dirname(physical);
+  return root;
+}
+
+// The git top level as git prints it, uncanonicalized, which getGitTopLevel gives getProjectIdentifier; null outside a repository.
+function identityTopOf(directory) {
+  if (findGitRootFs(directory) === null) return null;
+  return gitTopLevelBySpawn(directory, 5000).top;
+}
+
 // The git common directory of a checkout as an absolute path, or null when git cannot say. The first call asks for
 // --path-format=absolute. Git before 2.31 does not know that flag: it echoes it and prints the path relative to the checkout.
 // A reply that echoes the flag or has more than one line, and a failed call, are asked again without the flag and resolved
@@ -149,6 +168,7 @@ function probeGitRoot(directory) {
   // consumer (guardrails, watchdog, session restore) at ~/.omc.
   const fsRoot = findGitRootFs(directory);
   if (!fsRoot) return null;
+  // 2000 ms on purpose, unlike the memory probes' 5000 ms: the inline state root is resolved in hooks with a 5 s budget (budget-gate.mjs).
   const { top, absent } = gitTopLevelBySpawn(directory, 2000);
   return { root: top || fsRoot, gitAbsent: absent };
 }
@@ -158,7 +178,7 @@ function probeGitRoot(directory) {
 // src/lib/worktree-paths.ts: the name of the primary root, and the hash of the origin URL or, without one, of the primary root.
 // `root` is the git top level the state paths are built from (getGitTopLevel), as the caller gives it; outside git, the directory itself.
 export function repositoryIdentifierOfRoot(root) {
-  const primaryRoot = primaryGitRoot(root);
+  const primaryRoot = identityPrimaryRoot(root);
   const origin = gitOutputOf(root, ['remote', 'get-url', 'origin'])?.trim();
   const hash = createHash('sha256').update(origin || primaryRoot).digest('hex').slice(0, 16);
   return `${basename(primaryRoot).replace(/[^a-zA-Z0-9_-]/g, '_')}-${hash}`;
@@ -231,7 +251,7 @@ export function anchoredOmcRootSync(directory) {
   if (customDir) {
     if (workspaceRoot) return join(customDir, workspaceIdentifier(workspaceRoot));
     // git's top level, or the walk's root when git cannot answer: the root the inline resolver names without OMC_STATE_DIR.
-    const root = gitTopOf(directory) ?? findGitRootFs(directory);
+    const root = identityTopOf(directory) ?? findGitRootFs(directory);
     if (root === null) return null;
     return join(customDir, repositoryIdentifierOfRoot(root));
   }
@@ -428,7 +448,7 @@ export async function projectIdentifierOf(directory, env = process.env) {
   }
   const workspaceRoot = findWorkspaceRoot(directory, env);
   if (workspaceRoot) return workspaceIdentifier(workspaceRoot);
-  return repositoryIdentifierOfRoot(resolve(directory));
+  return repositoryIdentifierOfRoot(identityTopOf(directory) ?? resolve(directory));
 }
 
 /**

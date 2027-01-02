@@ -77,8 +77,8 @@ describe('recordWorkerConversation', () => {
   it('keeps the worker session against another host of the same launch', () => {
     const fx = fixture();
     const env = workerEnv(fx.stateRoot);
-    record(env, 's-1', 100);
-    record(env, 's-2', 100);
+    record(env, 's-1', process.pid);
+    record(env, 's-2', process.pid);
     expect(record(env, 's-3', 200)).toBe(false);
     expect(readRecord(fx.file).session_id).toBe('s-2');
   });

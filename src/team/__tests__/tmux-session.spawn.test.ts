@@ -1,4 +1,8 @@
-import { beforeEach, describe, expect, it, vi } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { mkdtemp, rm } from 'node:fs/promises';
+import { realpathSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 import { currentStrictProcessStartIdentity } from '../team-owner-epoch.js';
 import type { TmuxServerIdentity } from '../types.js';
 
@@ -21,6 +25,12 @@ function strictTmuxIdentity(): TmuxServerIdentity {
 function guardedShellWords(command: string): string[] {
   return [...command.matchAll(/'((?:[^']|'"'"')*)'/g)].map(match =>
     match[1]!.replace(/'"'"'/g, "'"));
+}
+
+/** The visible screen of a Claude input field that holds `field`, with `history` above it. */
+function promptScreen(field: string, history: string): string {
+  const rule = '─'.repeat(40);
+  return `${history === '' ? '' : `${history}\n`}${rule}\n❯ ${field}\n${rule}\n`;
 }
 
 function isTmuxCommand(args: readonly string[], command: string): boolean {
@@ -46,6 +56,11 @@ const mockedCalls = vi.hoisted(() => ({
   cmuxCaptures: [] as Array<string | Error>,
   cmuxFailOnce: [] as string[],
   cmuxFailures: [] as Array<{ command: string; message: string }>,
+  /** Shows the pane as a Claude input field that holds `paneCapture`, with `fieldHistory` above it. */
+  promptFrame: false,
+  fieldHistory: '',
+  /** Enter moves the field text into `fieldHistory`, as the agent shows a sent message above its field. */
+  keepsSubmittedLine: false,
 }));
 
 vi.mock('child_process', async (importOriginal) => {
@@ -121,9 +136,12 @@ vi.mock('../../cli/tmux-utils.js', async (importOriginal) => {
             mockedCalls.delayedSubmitCapturesRemaining -= 1;
           }
         }
-        const stdout = args.includes('-J')
-          ? mockedCalls.paneCapture.replace(/\n/g, mockedCalls.insertWrapSpaces ? ' ' : '')
+        const screen = mockedCalls.promptFrame
+          ? promptScreen(mockedCalls.paneCapture, mockedCalls.fieldHistory)
           : mockedCalls.paneCapture;
+        const stdout = args.includes('-J')
+          ? screen.replace(/\n/g, mockedCalls.insertWrapSpaces ? ' ' : '')
+          : screen;
         return { stdout, stderr: '' };
       }
       if (command === 'send-keys' && args.includes('-l') && mockedCalls.echoOnLiteralSend) {
@@ -133,6 +151,7 @@ vi.mock('../../cli/tmux-utils.js', async (importOriginal) => {
           : literal;
       }
       if (command === 'send-keys' && args.at(-1) === 'Enter' && mockedCalls.enterSubmitsCommand) {
+        if (mockedCalls.keepsSubmittedLine) mockedCalls.fieldHistory = mockedCalls.paneCapture;
         const replacement = mockedCalls.paneCapture.includes('cursor-agent')
           ? 'cursor-agent ready\n'
           : '';
@@ -166,12 +185,16 @@ vi.mock('../../cli/tmux-utils.js', async (importOriginal) => {
         if (nativeCommand === 'send-keys') {
           mockedCalls.tmuxArgs.push(syntheticArgs);
           if (syntheticArgs.includes('-l') && mockedCalls.echoOnLiteralSend) {
-            const literal = syntheticArgs[syntheticArgs.indexOf('-l') + 1] ?? '';
+            // The guarded literal send is `send-keys -l -- text`: in the prompt frame the text is the last argument.
+            const literal = mockedCalls.promptFrame
+              ? (syntheticArgs.at(-1) ?? '')
+              : (syntheticArgs[syntheticArgs.indexOf('-l') + 1] ?? '');
             mockedCalls.paneCapture = mockedCalls.wrapLiteralCapture
               ? `${literal.slice(0, 80)}\n${literal.slice(80)}`
               : literal;
           }
           if (syntheticArgs.at(-1) === 'Enter' && mockedCalls.enterSubmitsCommand) {
+            if (mockedCalls.keepsSubmittedLine) mockedCalls.fieldHistory = mockedCalls.paneCapture;
             const replacement = mockedCalls.paneCapture.includes('cursor-agent')
               ? 'cursor-agent ready\n'
               : '';
@@ -188,6 +211,9 @@ vi.mock('../../cli/tmux-utils.js', async (importOriginal) => {
         }
         const marker = success.match(/OMC_TMUX_GUARD_OK_[A-Za-z0-9_]+/)?.[0];
         return { stdout: marker ? `${marker}\n` : '', stderr: '' };
+      }
+      if (command === 'capture-pane' && mockedCalls.promptFrame) {
+        return { stdout: promptScreen(mockedCalls.paneCapture, mockedCalls.fieldHistory), stderr: '' };
       }
       return { stdout: '', stderr: '' };
     }),
@@ -828,5 +854,58 @@ describe('sendToWorker cmux trust guards', () => {
     expect(submitKeys.filter(key => key === 'enter')).toHaveLength(11);
     expect(submitKeys.filter(key => key === 'tab')).toHaveLength(1);
     expect(submitKeys).not.toContain('C-u');
+  });
+});
+
+describe('sendToWorker on a tmux pane submits typed text once and reports it', () => {
+  const PANE = '%2';
+  const MESSAGE = 'Read inbox.md, execute now.';
+  let omcHome = '';
+  let previousOmcHome: string | undefined;
+
+  beforeEach(async () => {
+    mockedCalls.tmuxArgs = [];
+    mockedCalls.paneCapture = '';
+    mockedCalls.echoOnLiteralSend = true;
+    mockedCalls.enterSubmitsCommand = true;
+    mockedCalls.submitClearsAfterCaptures = 0;
+    mockedCalls.delayedSubmitCapturesRemaining = null;
+    mockedCalls.delayedSubmitReplacement = '';
+    mockedCalls.paneStatusAfterEnter = null;
+    mockedCalls.wrapLiteralCapture = false;
+    mockedCalls.insertWrapSpaces = false;
+    mockedCalls.promptFrame = true;
+    mockedCalls.fieldHistory = '';
+    mockedCalls.keepsSubmittedLine = false;
+    previousOmcHome = process.env.OMC_HOME;
+    omcHome = realpathSync.native(await mkdtemp(join(tmpdir(), 'omc-spawn-submit-')));
+    process.env.OMC_HOME = omcHome;
+  });
+
+  afterEach(async () => {
+    mockedCalls.promptFrame = false;
+    mockedCalls.keepsSubmittedLine = false;
+    if (previousOmcHome === undefined) delete process.env.OMC_HOME;
+    else process.env.OMC_HOME = previousOmcHome;
+    await rm(omcHome, { recursive: true, force: true });
+  });
+
+  const sentKeys = (): Array<string | undefined> => mockedCalls.tmuxArgs
+    .filter(args => args[0] === 'send-keys')
+    .map(args => args.at(-1));
+
+  strictTmuxIt('reports true for a text that leaves the field with no sign Enter sent it, and presses Enter once', async () => {
+    // Enter clears the field and the pane keeps no line of the text. The result stays true, so the text is not typed again.
+    await expect(sendToWorker('', PANE, MESSAGE, strictTmuxIdentity())).resolves.toBe(true);
+
+    expect(sentKeys()).toEqual([MESSAGE, 'Enter']);
+  });
+
+  strictTmuxIt('reports a text as submitted when it leaves the field and the pane shows it above the field', async () => {
+    mockedCalls.keepsSubmittedLine = true;
+
+    await expect(sendToWorker('', PANE, MESSAGE, strictTmuxIdentity())).resolves.toBe(true);
+
+    expect(sentKeys()).toEqual([MESSAGE, 'Enter']);
   });
 });

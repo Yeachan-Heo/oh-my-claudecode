@@ -7,7 +7,7 @@ import { absPath } from './state-paths.js';
 import { teamListTasks, teamReadConfig, teamReadTask, teamReopenFailedTask } from './team-ops.js';
 import { isReplayedReopen } from './state/tasks.js';
 import { isTaskBlockedAfterFailures, readTaskFailureRecord, resolveTaskFailureLimit } from './state/task-failures.js';
-import { stopWorkerProvider, teamMutationBlocker, updateWorkerLaunch } from './worker-restart.js';
+import { checkCurrentLaunchRestartable, stopWorkerProvider, teamMutationBlocker, updateWorkerLaunch } from './worker-restart.js';
 import type { TeamCommandErrorContext } from './team-command-errors.js';
 import type { RecoverDeadWorkerV2Error, RecoverDeadWorkerV2Result, TeamTaskFailureRecord, WorkerLaunchDescriptor } from './types.js';
 
@@ -67,6 +67,7 @@ function refused(
  * keeps its model and reasoning effort, so a retry of one refuses them.
  * The worker is stopped, the task is reopened, the launch is rewritten and the worker is started again.
  * The whole retry runs under one lock of the team, so a second retry is refused before anything is stopped.
+ * A launch the host registry refuses is refused before the stop too, so the task stays failed and the worker keeps running.
  * A refusal before the stop leaves the worker running. From the stop on, the worker is started again on its current
  * launch when the retry is refused or fails, and a thrown error is handled the same way. A refusal after the reopen
  * reports retry_refused_after_reopen. A failed start reports worker_stopped_with_task, or retry_worker_not_started
@@ -152,6 +153,9 @@ async function retryUnderLock(input: RetryTeamTaskInput): Promise<RetryTeamTaskR
     }
     throw error;
   }
+
+  const restartable = checkCurrentLaunchRestartable(teamName, cwd, config, worker);
+  if (!restartable.ok) return fail(restartable.error, { worker: workerName });
 
   const stopped = await stopWorkerProvider(teamName, cwd, config, worker);
   if (!stopped.ok) return fail(stopped.error, { worker: workerName });

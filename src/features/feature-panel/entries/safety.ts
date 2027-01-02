@@ -140,7 +140,7 @@ const group: GroupFile = {
       id: 'preserve-dirty',
       group: 'safety',
       title: 'Copy uncommitted work before programs',
-      summary: 'Before Claude runs a program, save your uncommitted changes so that you can restore them.',
+      summary: 'Before Claude runs a program, save your uncommitted changes so that you can restore them. Plugin only.',
       switch: {
         kind: 'env',
         env: 'OMC_PRESERVE_DIRTY',
@@ -161,13 +161,13 @@ const group: GroupFile = {
         {
           kind: 'writes-files',
           when: 'on',
-          text: 'Copies of untracked files, and of ignored files the command would remove, stay in omc-preserve in the git directory for 14 days; with OMC_PRESERVE_DIRTY=1 or require, pre-tool-enforcer also saves the dirty tree, untracked files included, as a checkpoint before each program runs, unless automatic checkpoints are off.',
+          text: 'Copies of untracked files, and of ignored files the command would remove, stay in omc-preserve in the git directory for 14 days; with OMC_PRESERVE_DIRTY=1 or require, pre-tool-enforcer also saves the dirty tree, untracked files included, as a checkpoint before each program runs, unless automatic checkpoints are off. This checkpoint leaves out untracked files larger than OMC_PRESERVE_MAX_BYTES (100 MB by default); a notice names the first ten and counts the rest.',
         },
         {
           kind: 'blocks',
           when: 'on',
           mode: 'require',
-          text: 'A destructive command is refused when its snapshot of the dirty worktree is incomplete.',
+          text: 'A git command that would throw away work, such as git reset --hard, is refused when the copy of that work is incomplete.',
         },
         {
           kind: 'removes-protection',
@@ -910,14 +910,14 @@ const group: GroupFile = {
       name: 'OMC_REDACT_KEY_SHAPES',
       feature: 'redact-tool-output',
       title: 'Mask more keys in notifications',
-      summary: 'Mask key-like text in Discord, Telegram, Slack, Lark and webhook messages, Claude\'s reply and some logs.',
+      summary: 'Mask more key-like text, such as API_KEY=value, in notifications on every channel and in some logs.',
       switch: { kind: 'env', env: 'OMC_REDACT_KEY_SHAPES', on: '1', off: '0' },
       whenUnset: { state: 'off' },
       effects: [
         {
           kind: 'removes-protection',
           when: 'off',
-          text: 'Without it only the built-in token formats are masked in those five channels; other keys and NAME=value secrets are sent as written. Other channels, such as ntfy, get no masking from this switch.',
+          text: 'Without it, notifications mask only the token formats that OMC knows. Other keys, and lines such as API_KEY=value, are sent as written.',
         },
       ],
     },

@@ -141,6 +141,22 @@ describe('Sentinel readiness gate', () => {
     expect(result.blockers.some(blocker => blocker.includes('pass_rate'))).toBe(true);
   });
 
+  it('a current FAIL blocks readiness even after a run of older PASS rows', () => {
+    const logPath = join(tempDir, 'sentinel_stop.jsonl');
+    const passRows = Array.from({ length: 8 }, (_, i) => ({
+      verdict: 'PASS',
+      reason: `ok-${i}`,
+      runtime: { timed_out: false },
+    }));
+    writeJsonl(logPath, [...passRows, { verdict: 'FAIL', reason: 'A FAIL' }]);
+
+    const result = checkSentinelReadiness({ logPath });
+
+    // The rates alone pass here (8 of 9 runs pass), so the latest FAIL is the blocker that holds.
+    expect(result.ready).toBe(false);
+    expect(result.blockers).toEqual(['latest run is FAIL']);
+  });
+
   it('does not throw on malformed claims and returns blockers instead', () => {
     // files_modified as object instead of array — previously would throw
     const result = checkSentinelReadiness({

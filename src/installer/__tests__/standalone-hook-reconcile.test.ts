@@ -98,6 +98,7 @@ const STANDALONE_HOOK_LIB_FILES = [
   'non-interactive-env.mjs',
   'off-record-gate.mjs',
   'onepassword.mjs',
+  'owned-processes.mjs',
   'patch-targets.mjs',
   'precompact-publisher.mjs',
   'precompact-restore.mjs',
@@ -963,7 +964,7 @@ describe('install() standalone hook reconciliation', () => {
       mkdirSync(join(packageRoot, 'scripts', 'lib'), { recursive: true });
       const repoManifest = JSON.parse(readFileSync(join(process.cwd(), 'package.json'), 'utf-8')) as { name: string; version: string };
       writeFileSync(join(packageRoot, 'package.json'), JSON.stringify({ name: repoManifest.name, version: repoManifest.version, type: 'module' }));
-      for (const filename of ['state-lock.mjs', 'escalation-start.mjs', 'config-dir.mjs']) {
+      for (const filename of ['state-lock.mjs', 'escalation-start.mjs', 'config-dir.mjs', 'owned-processes.mjs', 'global-state-root.mjs', 'regular-file.mjs']) {
         writeFileSync(
           join(packageRoot, 'scripts', 'lib', filename),
           readFileSync(join(process.cwd(), 'scripts', 'lib', filename), 'utf-8'),

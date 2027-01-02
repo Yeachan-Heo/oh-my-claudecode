@@ -68,9 +68,13 @@ function alive(pid: number): boolean {
   try {
     const stat = readFileSync(`/proc/${pid}/stat`, 'utf8');
     return stat[stat.lastIndexOf(')') + 2] !== 'Z';
-  } catch {
-    // No /proc outside Linux. On Linux the process was reaped after the check above.
-    return process.platform !== 'linux';
+  } catch (error) {
+    // No /proc outside Linux: the kill probe above already showed that the process exists.
+    if (process.platform !== 'linux') return true;
+    // On Linux a missing entry means the process was reaped after the kill probe. Any other read error proves nothing about the process.
+    const code = (error as NodeJS.ErrnoException).code;
+    if (code === 'ENOENT' || code === 'ESRCH') return false;
+    throw error;
   }
 }
 

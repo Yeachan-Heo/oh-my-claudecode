@@ -1,4 +1,4 @@
-import { isAbsolute, normalize, relative } from "node:path";
+import { isAbsolute, normalize, relative, resolve } from "node:path";
 import { clearModeStateFile, readModeState, writeModeState } from "../../lib/mode-state-io.js";
 import type { PluginConfig } from "../../shared/types.js";
 
@@ -48,6 +48,7 @@ export interface PromptPrerequisiteProgress {
 }
 
 const STATE_MODE = "prompt-prerequisites";
+const EXIT_HINT = "To leave this gate, run the cancel skill (Skill tool, skill \"cancel\") or call state_clear.";
 
 const DEFAULT_SECTION_NAMES: Record<PromptPrerequisiteSectionKind, string[]> = {
   memory: ["MÉMOIRE", "MEMOIRE", "MEMORY"],
@@ -295,7 +296,7 @@ export function activatePromptPrerequisiteState(
     session_id: sessionId,
     execution_keywords: executionKeywords,
     required_tool_calls: parseResult.requiredToolCalls,
-    required_file_paths: parseResult.requiredFilePaths,
+    required_file_paths: dedupe(parseResult.requiredFilePaths.map((path) => resolve(directory, path))),
     completed_tool_calls: [],
     completed_file_paths: [],
     created_at: now,
@@ -453,5 +454,5 @@ export function buildPromptPrerequisiteDenyReason(
     ? `Missing file reads: ${remaining.remainingFilePaths.join(", ")}.`
     : "";
 
-  return `[PROMPT PREREQUISITES] Blocking ${toolName || "tool"} until prompt prerequisites are completed. ${toolBits} ${fileBits}`.trim();
+  return `[PROMPT PREREQUISITES] Blocking ${toolName || "tool"} until prompt prerequisites are completed. ${toolBits} ${fileBits} ${EXIT_HINT}`.trim();
 }

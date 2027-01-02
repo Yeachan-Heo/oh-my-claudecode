@@ -138,6 +138,13 @@ describe('autopilot descriptions match what the skill and the hooks do', () => {
   });
 });
 
+describe('session readers of a feature: a script that Claude runs reads its variable from settings.json too', () => {
+  it('declares OMC_GH_WEB_COOKIE_FILE as read by the session, since the upload script Claude runs reads it', () => {
+    const entry = FEATURE_REGISTRY.find((feature) => feature.id === 'pr-evidence-upload');
+    expect(entry?.needs).toEqual([{ kind: 'env', anyOf: ['OMC_GH_WEB_COOKIE_FILE'], readBy: 'session' }]);
+  });
+});
+
 describe('surface of a switch: an omc command reads settings.json and the shell, not the project files', () => {
   const surfaceFeature = (id: string, env: string, surface: FeatureEntry['surface']): FeatureEntry => ({
     ...sampleFeature(id, env),
@@ -213,6 +220,33 @@ describe('surface of a switch: an omc command reads settings.json and the shell,
     );
     expect(view?.note).toBe('Commands in a plain shell do not see OMC_ANY_NEED; set it in the shell too.');
     expect(JSON.stringify(view)).not.toContain('secret-value-any-4c1e');
+  });
+
+  /** The note of a `both` feature under the given feature, read with the user settings.json only. */
+  const noteOf = (feature: FeatureEntry): string | undefined =>
+    loadPanelWith({ registry: buildRegistry(sampleFiles([feature])), env: {}, cwd: home, home, adapters: ADAPTERS }).features.find(
+      (candidate) => candidate.id === feature.id,
+    )?.note;
+
+  it('names every variable that a needs of a both feature meets only in settings.json', () => {
+    writeUser({ OMC_TWO_NEEDS: '1', OMC_NEED_A: 'a-value', OMC_NEED_B: 'b-value' });
+    const feature: FeatureEntry = {
+      ...surfaceFeature('both-two-needs', 'OMC_TWO_NEEDS', 'both'),
+      needs: [
+        { kind: 'env', anyOf: ['OMC_NEED_A'] },
+        { kind: 'env', anyOf: ['OMC_NEED_B'] },
+      ],
+    };
+    expect(noteOf(feature)).toBe('Commands in a plain shell do not see OMC_NEED_A and OMC_NEED_B; set them in the shell too.');
+  });
+
+  it('names every variable of one anyOf that only settings.json sets', () => {
+    writeUser({ OMC_ONE_OF: '1', OMC_NEED_A: 'a-value', OMC_NEED_B: 'b-value' });
+    const feature: FeatureEntry = {
+      ...surfaceFeature('both-one-of', 'OMC_ONE_OF', 'both'),
+      needs: [{ kind: 'env', anyOf: ['OMC_NEED_A', 'OMC_NEED_B'] }],
+    };
+    expect(noteOf(feature)).toBe('Commands in a plain shell do not see OMC_NEED_A and OMC_NEED_B; set them in the shell too.');
   });
 });
 
@@ -756,16 +790,19 @@ describe('keepers and refusals that name the layer', () => {
     const deps: PanelDeps = { registry, env: { OMC_MULTI: '1' }, cwd: project, home, adapters: ADAPTERS };
     expect(keepersOf(deps, { feature: 'multi' }, 'off')).toEqual([
       { name: 'OMC_MULTI=1', source: 'shell' },
-      { name: 'OMC_MULTI=1', source: 'project' },
+      { name: 'OMC_MULTI=1 (.claude/settings.json)', source: 'project' },
       { name: 'OMC_MULTI=1', source: 'settings', command: 'omc features disable multi' },
     ]);
   });
 
-  it('names a value that settings.local.json and settings.json of the project both hold once, as one project row', () => {
+  it('names the project file of each project row, so settings.local.json and settings.json of the project are two rows', () => {
     writeFileSync(join(project, '.claude', 'settings.json'), JSON.stringify({ env: { OMC_MULTI: '1' } }));
     writeFileSync(join(project, '.claude', 'settings.local.json'), JSON.stringify({ env: { OMC_MULTI: '1' } }));
     const deps: PanelDeps = { registry, env: {}, cwd: project, home, adapters: ADAPTERS };
-    expect(keepersOf(deps, { feature: 'multi' }, 'off')).toEqual([{ name: 'OMC_MULTI=1', source: 'project' }]);
+    expect(keepersOf(deps, { feature: 'multi' }, 'off')).toEqual([
+      { name: 'OMC_MULTI=1 (.claude/settings.local.json)', source: 'project' },
+      { name: 'OMC_MULTI=1 (.claude/settings.json)', source: 'project' },
+    ]);
   });
 
   it('replaces a value in settings.json when only the shell value is custom', async () => {
@@ -788,6 +825,47 @@ describe('keepers and refusals that name the layer', () => {
     expect(refused).toMatchObject({ status: 'refused' });
     const [forced] = await applyChangesWith(deps, [{ target: { feature: 'stored' }, to: 'off', expected, force: true }]);
     expect(forced).toMatchObject({ status: 'changed' });
+  });
+});
+
+describe('the switch that keeps a team after a restart: Off is saved as 0, and 0 shuts the team down even with OMC_RECOVER=1', () => {
+  const NAME = 'OMC_KEEP_TEAMS_AFTER_RESTART';
+  let home: string;
+  let project: string;
+  let saved: string | undefined;
+
+  beforeEach(() => {
+    home = realpathSync.native(mkdtempSync(join(tmpdir(), 'omc-keep-teams-panel-')));
+    project = join(home, 'project');
+    mkdirSync(join(home, 'claude'), { recursive: true });
+    mkdirSync(join(project, '.claude'), { recursive: true });
+    saved = process.env.CLAUDE_CONFIG_DIR;
+    process.env.CLAUDE_CONFIG_DIR = join(home, 'claude');
+  });
+
+  afterEach(() => {
+    if (saved === undefined) delete process.env.CLAUDE_CONFIG_DIR;
+    else process.env.CLAUDE_CONFIG_DIR = saved;
+    rmSync(home, { recursive: true, force: true, maxRetries: 20, retryDelay: 25 });
+  });
+
+  const controlWith = (deps: PanelDeps) =>
+    loadPanelWith(deps)
+      .features.flatMap((feature) => feature.settings)
+      .find((setting) => setting.name === NAME)?.control;
+
+  it('is depends when unset, and its note names OMC_RECOVER=1', () => {
+    const control = controlWith({ registry: REGISTRY, env: { OMC_RECOVER: '1' }, cwd: project, home, adapters: ADAPTERS });
+    expect(control).toMatchObject({ state: 'depends', whenUnset: { state: 'depends', note: expect.stringContaining('OMC_RECOVER=1') } });
+  });
+
+  it('saves 0 on Off, and the panel then shows off even with OMC_RECOVER=1 in the shell', async () => {
+    const deps: PanelDeps = { registry: REGISTRY, env: { OMC_RECOVER: '1' }, cwd: project, home, adapters: ADAPTERS };
+    const expected = controlWith(deps)?.revision ?? '';
+    const [result] = await applyChangesWith(deps, [{ target: { option: NAME }, to: 'off', expected }]);
+    expect(result).toMatchObject({ status: 'changed' });
+    expect(JSON.parse(readFileSync(join(home, 'claude', 'settings.json'), 'utf8'))).toMatchObject({ env: { [NAME]: '0' } });
+    expect(controlWith(deps)).toMatchObject({ state: 'off' });
   });
 });
 

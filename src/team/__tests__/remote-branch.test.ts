@@ -100,7 +100,7 @@ const BRANCH_SWITCHED_MESSAGE = `The host's worker branch does not hold the work
 const NOT_ON_BRANCH_MESSAGE = `The leader's copy of the worker does not have omc-team/team-a/worker-1 checked out, so the branch was not moved. Check out omc-team/team-a/worker-1 in that copy. Or, on omc-team/team-a/worker-1, run git merge --ff-only refs/omc/remote/team-a-worker-1-0123456789abcdef to move it by hand.`;
 
 function rewrittenMessage(commit: string): string {
-  return `Commit ${commit} is on ${BRANCH} but not in the history of the host's worker branch, so the branch was not moved. If the host checked out another branch, run git switch omc-remote/${WORKER_ID} on the host. If the host holds ${commit} and its history was rewritten, run git reset --soft ${commit} on the host, then commit the result. If ${commit} was committed in the leader's copy of the worker, keep it with git branch ${BRANCH}-leader-${commit.slice(0, 12)} ${commit}, then run git reset --keep ${LEADER_REF} on ${BRANCH} in that copy, because that ref holds the host's commits.`;
+  return `The leader committed ${commit} on ${BRANCH} in its copy of the worker, but it is not in the history of the host's worker branch, so the branch was not moved. If the host checked out another branch, run git switch omc-remote/${WORKER_ID} on the host. If the host holds ${commit} and its history was rewritten, run git reset --soft ${commit} on the host, then commit the result. To keep the leader's commit, run git branch ${BRANCH}-leader-${commit.slice(0, 12)} ${commit}, then run git reset --keep ${LEADER_REF} on ${BRANCH} in that copy, because that ref holds the host's commits.`;
 }
 
 beforeEach(() => {

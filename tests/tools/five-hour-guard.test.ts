@@ -2083,6 +2083,7 @@ describe.skipIf(!HAS_PYTHON3).concurrent('five-hour guard', { timeout: 90000 }, 
       await waitFor(() => /nothing is appended to it/.test(g.out), 20000, 'a look that finds the log file named as a program');
       const before = readText(logPath);
       // the file cannot be read now (a rewrite in progress, a broken edit): what the last look found is still in force
+      const atUnreadable = g.out.length;
       writeFileSync(f.settings, '{"hooks": {"PreToolUse": [', 'utf8');
       writeCache(f, { pct: 98, resetMs: Date.now() + HOUR_MS });
       await waitFor(() => /ERROR: tick failed/.test(g.out) || existsSync(f.pause), 20000, 'the refusal of the pause');
@@ -2090,6 +2091,8 @@ describe.skipIf(!HAS_PYTHON3).concurrent('five-hour guard', { timeout: 90000 }, 
       await sleep(800);
       expect(existsSync(f.pause), 'no pause was published').toBe(false);
       expect(readText(logPath), 'nothing was appended to the program').toBe(before);
+      expect(g.out.slice(atUnreadable), 'the notice names the program, the log holds the lines of this guard').toMatch(/the log file .*audit-log\.py is a program that a command in .* runs: nothing is appended to it/);
+      expect(g.out.slice(atUnreadable), 'the notice does not say that the log holds something else').not.toMatch(/the log holds something else/);
       // a readable file that does not name the program any more does not lift it: a session that loaded the entry keeps running the program until it restarts
       const mark = g.out.length;
       writeFileSync(f.settings, JSON.stringify({ hooks: { PreToolUse: [ours] } }), 'utf8');
@@ -2494,7 +2497,7 @@ describe.skipIf(!HAS_PYTHON3).concurrent('five-hour guard', { timeout: 90000 }, 
     }
   });
 
-  it('a settings.json that becomes empty after the start: a log of another tool that no read of it named is intact, and the warning of the pause goes to stdout', async () => {
+  it('a settings.json that becomes empty after the start: a log of another tool that no read of it named is intact, the warning of the pause goes to stdout, and the pause is stored with its state', async () => {
     const f = fixture('foreign-log-unreadable-mid-run', { cache: { pct: 50, resetMs: Date.now() + HOUR_MS } });
     const ours = { matcher: '*', hooks: [{ type: 'command', command: generatedCommand(f.pause, HOOK, PYBIN), timeout: 21600 }] };
     const program = '# a hook of another tool\nprint("audit")\n';
@@ -2507,12 +2510,14 @@ describe.skipIf(!HAS_PYTHON3).concurrent('five-hour guard', { timeout: 90000 }, 
       writeFileSync(f.settings, '', 'utf8');
       writeCache(f, { pct: 98, resetMs: Date.now() + HOUR_MS });
       await waitFor(() => /WARNING \(pause start\): cannot read the hook entries of/.test(g.out), 20000, 'the warning of the pause');
+      await waitFor(() => readJsonIfPresent<{ paused?: boolean }>(f.pause)?.paused === true, 20000, 'the pause beside an unreadable settings.json');
+      expect(readJson(f.state).paused, 'and the state is stored').toBe(true);
       await sleep(800);
     } finally { await stopGuard(g); }
     expect(readText(f.log), 'the log of another tool is intact').toBe(program);
   });
 
-  it('a settings.json that becomes empty after the start: a log of this guard still gets the warning of the pause', async () => {
+  it('a settings.json that becomes empty after the start: a log of this guard still gets the warning of the pause, and the pause is stored with its state', async () => {
     const f = fixture('own-log-unreadable-mid-run', { cache: { pct: 50, resetMs: Date.now() + HOUR_MS } });
     const ours = { matcher: '*', hooks: [{ type: 'command', command: generatedCommand(f.pause, HOOK, PYBIN), timeout: 21600 }] };
     writeFileSync(f.settings, JSON.stringify({ hooks: { PreToolUse: [ours] } }), 'utf8');
@@ -2523,6 +2528,8 @@ describe.skipIf(!HAS_PYTHON3).concurrent('five-hour guard', { timeout: 90000 }, 
       writeFileSync(f.settings, '', 'utf8');
       writeCache(f, { pct: 98, resetMs: Date.now() + HOUR_MS });
       await waitFor(() => /WARNING \(pause start\): cannot read the hook entries of/.test(readText(f.log)), 20000, 'the warning of the pause in the log');
+      await waitFor(() => readJsonIfPresent<{ paused?: boolean }>(f.pause)?.paused === true, 20000, 'the pause beside an unreadable settings.json');
+      expect(readJson(f.state).paused, 'and the state is stored').toBe(true);
     } finally { await stopGuard(g); }
   });
 
@@ -2716,6 +2723,8 @@ describe.skipIf(!HAS_PYTHON3).concurrent('five-hour guard', { timeout: 90000 }, 
     try {
       await waitFor(() => /ERROR: tick failed.*cannot be read and no earlier read of it succeeded/.test(g.out), 20000, 'the refusal of the pause');
       await sleep(800);
+      expect(g.out, 'the notice gives the reason that no earlier read succeeded').toMatch(/nothing is appended to the log file .* cannot be read and no earlier read of it succeeded/);
+      expect(g.out, 'the notice does not say that the log holds something else').not.toMatch(/the log holds something else/);
       expect(g.out, 'the unreadable file is reported as before').toMatch(/WARNING \(start\): cannot read the hook entries/);
       expect(readText(script), 'the program of the hook is intact').toBe(program);
       expect(existsSync(f.pause), 'no pause was published').toBe(false);

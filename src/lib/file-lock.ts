@@ -312,8 +312,18 @@ function isLockStale(
   }
 }
 
+/** True when the path is a directory. False when it is missing or cannot be statted. */
+function isDirectoryPath(filePath: string): boolean {
+  try {
+    return statSync(filePath).isDirectory();
+  } catch {
+    return false;
+  }
+}
+
 /**
  * Remove a stale lock file. EACCES, EPERM and EROFS reach the caller: a stale lock that cannot be removed must not look held.
+ * A directory at the lock path stays in place: macOS refuses to unlink it with EPERM and Linux with EISDIR, and both read as held.
  * On win32 EACCES and EPERM mean another process has the file open, so they are swallowed there. Any other error (ENOENT: another
  * process already reaped it) is swallowed.
  */
@@ -322,6 +332,7 @@ function unlinkStaleLock(lockPath: string): void {
     unlinkSync(lockPath);
   } catch (err: unknown) {
     const code = err && typeof err === "object" && "code" in err ? (err as { code: string }).code : undefined;
+    if (code === "EPERM" && isDirectoryPath(lockPath)) return;
     const readOnly = code === "EROFS" || ((code === "EACCES" || code === "EPERM") && process.platform !== "win32");
     if (readOnly) throw err;
   }
@@ -331,8 +342,14 @@ function unlinkStaleLock(lockPath: string): void {
  * Remove a lock file judged stale only while its content is still the judged payload. The judged file is first renamed aside, so
  * the content that is checked is the content that leaves the lock path. A different payload means a live lock took the path after
  * the judgement: it is written back and the caller treats the lock as held. A file already gone counts as removed.
+ * A null payload (unreadable when judged) is matched only by unreadable content: a readable file at the path is a live lock.
+ * A directory at the path is never removed here: it stays in place and the lock is held.
  */
-function unlinkIfUnchanged(lockPath: string, judgedPayload: string): boolean {
+function unlinkIfUnchanged(lockPath: string, judgedPayload: string | null): boolean {
+  if (judgedPayload === null && isDirectoryPath(lockPath)) {
+    unlinkStaleLock(lockPath);
+    return false;
+  }
   const quarantinePath = `${lockPath}.reclaim.${process.pid}.${randomUUID()}`;
   try {
     renameSync(lockPath, quarantinePath);
@@ -347,7 +364,7 @@ function unlinkIfUnchanged(lockPath: string, judgedPayload: string): boolean {
   try {
     moved = readRegularFile(quarantinePath);
   } catch {
-    // Unreadable content is not the judged payload.
+    // Unreadable content: equal only to an unreadable judged payload.
   }
   if (moved === judgedPayload) {
     try { unlinkSync(quarantinePath); } catch { /* left behind; the lock path is free */ }
@@ -447,12 +464,8 @@ function tryAcquireSync(
       // Lock file exists — check if stale
       const verdict = isLockStale(lockPath, staleLockMs, incompleteGraceMs, relatedPidFiles);
       if (!verdict.stale) return null;
-      if (verdict.judgedPayload !== null) {
-        // Remove only the judged payload: a fresh live lock may have taken the path since the judgement.
-        if (!unlinkIfUnchanged(lockPath, verdict.judgedPayload)) return null;
-      } else {
-        unlinkStaleLock(lockPath);
-      }
+      // Remove only the judged content: a fresh live lock may have taken the path since the judgement.
+      if (!unlinkIfUnchanged(lockPath, verdict.judgedPayload)) return null;
       // Immediately retry a single time after reaping stale lock
       try {
         return createLock();

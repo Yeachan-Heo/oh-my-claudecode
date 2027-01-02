@@ -58,8 +58,8 @@ const caseless = (re) => (re.flags.includes('i') ? re : new RegExp(re.source, `$
 // resolves symlinks but keeps the short spelling, so sensitive-name checks would miss the long name.
 const realpathFor = (platform) => (platform === 'win32' && typeof realpathSync.native === 'function' ? realpathSync.native : realpathSync);
 // Components refused under the worktree (like the file guard), compared without case on every platform: macOS and Windows
-// file systems treat .GIT and .git as one directory. Key files: .env and variants (.env, .env.name), certificates and PEM
-// keys (*.pem), OpenSSH keys (id_rsa and id_rsa.name), also without case. This widens the refusal of the advisor input on
+// file systems treat .GIT and .git as one directory. Key files (SHARED_INPUT): .env*, certificates and PEM
+// keys (*.pem), OpenSSH keys (id_rsa*), also without case. This widens the refusal of the advisor input on
 // Linux too (a `Root.PEM` or a `.Claude` directory is refused there as well).
 const FORBIDDEN_COMPONENTS = new Set(['.git', '.claude', '.omc']);
 // Windows drops trailing dots and spaces from a name (`.git.` and `.env ` are `.git` and `.env`), so they are dropped

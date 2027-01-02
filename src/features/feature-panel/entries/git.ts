@@ -23,18 +23,20 @@ const file: GroupFile = {
         },
       ],
       surface: 'session',
-      needs: [],
+      // psm.sh checks git and jq on every run (check_dependencies) and gh in review and approve (cmd_review, cmd_approve).
+      needs: [{ kind: 'program', anyOf: ['git'] }, { kind: 'program', anyOf: ['jq'] }, { kind: 'program', anyOf: ['gh'] }],
       docs: 'docs/REFERENCE.md',
     },
     {
       id: 'review-suggest-units',
       group: 'git',
       title: 'Suggest splitting a large review',
-      summary: 'Ask whether to split a review when the change is too large to read in one go.',
+      summary: 'Say when a change is too large for one review, and how many extra passes it takes to split it.',
       switch: { kind: 'env', env: 'OMC_REVIEW_SUGGEST_UNITS', on: '1', off: '0' },
       whenUnset: { state: 'off' },
       effects: [],
-      surface: 'cli',
+      // skills/review/SKILL.md makes Claude check it in the session and run the plan command; src/cli/commands/review.ts reads it as well.
+      surface: 'both',
       needs: [],
       docs: 'docs/REFERENCE.md',
     },
@@ -170,7 +172,7 @@ const file: GroupFile = {
       id: 'pr-evidence-upload',
       group: 'git',
       title: 'Upload files to a pull request',
-      summary: 'Upload screenshots and logs to GitHub and get links for the pull request. Experimental.',
+      summary: 'Upload screenshots and logs for a pull request. Experimental. In a terminal, set OMC_PR_EVIDENCE_UPLOAD=1 too.',
       switch: { kind: 'env', env: 'OMC_PR_EVIDENCE_UPLOAD', on: '1', off: '0' },
       whenUnset: { state: 'off' },
       effects: [
@@ -181,7 +183,8 @@ const file: GroupFile = {
         },
       ],
       surface: 'session',
-      needs: [{ kind: 'env', anyOf: ['OMC_GH_WEB_COOKIE_FILE'] }],
+      // scripts/pr-evidence-upload.mjs reads it in the session, where Claude runs it (skills/pr/attachments.md).
+      needs: [{ kind: 'env', anyOf: ['OMC_GH_WEB_COOKIE_FILE'], readBy: 'session' }],
       docs: 'skills/pr/attachments.md',
     },
     {

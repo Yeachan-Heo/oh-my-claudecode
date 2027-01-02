@@ -26,7 +26,7 @@ export interface SecurityConfig {
   restrictToolPaths: boolean;
   /** Sandbox python_repl with blocked modules/builtins */
   pythonSandbox: boolean;
-  /** Disable project-level .omc/skills/ loading */
+  /** Disable project skills in .omc/skills, .agents/skills and .claude/skills (learned skills, slash commands, skill MCP servers) */
   disableProjectSkills: boolean;
   /** Disable silent auto-update */
   disableAutoUpdate: boolean;
@@ -181,9 +181,11 @@ export function isPythonSandboxEnabled(): boolean {
   return getSecurityConfig().pythonSandbox;
 }
 
-/** Convenience: are project-level skills disabled? */
-export function isProjectSkillsDisabled(): boolean {
-  return getSecurityConfig().disableProjectSkills;
+/**
+ * Convenience: are project-level skills disabled? With `projectDir`, the project file of that directory is read.
+ */
+export function isProjectSkillsDisabled(projectDir?: string): boolean {
+  return getSecurityConfig(projectDir).disableProjectSkills;
 }
 
 /** Convenience: is auto-update disabled? */

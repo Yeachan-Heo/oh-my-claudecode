@@ -194,6 +194,24 @@ describe('runAbandonedCycle', () => {
     expect(items).toEqual([expect.objectContaining({ key: KEY, state: 'stopped', evidence: 'asleep' })]);
   });
 
+  it('drops the waiting entry and puts nothing to sleep when the leader is alive again before the 30th minute', async () => {
+    const w = worldOf(root);
+    const { deps, sleep } = depsOf(w, root);
+    await runAbandonedCycle(STOP, deps);
+
+    w.now = START + 29 * MINUTE;
+    await runAbandonedCycle(STOP, deps);
+
+    w.leader = { state: 'alive', reason: 'same_process' };
+    w.now = START + 29 * MINUTE + 30_000;
+    expect(await runAbandonedCycle(STOP, deps)).toEqual([]);
+    expect(readAbandonedState(join(root, 'abandoned', 'state.json')).items).toEqual([]);
+
+    w.now = START + 30 * MINUTE;
+    await runAbandonedCycle(STOP, deps);
+    expect(sleep).not.toHaveBeenCalled();
+  });
+
   it('a team busy at its 30th minute is judged again at 40 and put to sleep once', async () => {
     const w = worldOf(root);
     w.verdict = 'busy';

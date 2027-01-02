@@ -137,7 +137,7 @@ const group: GroupFile = {
       switch: { kind: 'env', env: 'OMC_OPENCLAW', on: '1', off: '0' },
       whenUnset: { state: 'off' },
       effects: [
-        { kind: 'sends-data', when: 'on', text: 'With omc_config.openclaw.json enabled, prompts, tool names, Bash commands, questions, session events and terminal lines of the mapped events are sent unmasked; OMC_PRIVATE_TAGS=1 strips private tags from prompts.' },
+        { kind: 'sends-data', when: 'on', text: 'Once you set up an OpenClaw gateway, it gets your prompts, tool names, Bash commands, questions, session events and, in tmux, the last terminal lines, for the events you chose. Values saved with the OMC secrets tools are masked while those tools are on, except in terminal lines. Nothing else is masked. OMC_PRIVATE_TAGS=1 strips private tags from prompts.' },
         { kind: 'runs-program', when: 'on', text: 'A command gateway runs its command through sh for each event.' },
       ],
       surface: 'session',

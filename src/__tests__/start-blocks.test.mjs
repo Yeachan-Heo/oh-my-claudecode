@@ -90,4 +90,21 @@ describe("commitDeliveredStartBlocks", () => {
     commitDeliveredStartBlocks([block], ['<a path="/x">\nfull'], '<a path="/x">\nfu');
     expect(commit).not.toHaveBeenCalled();
   });
+
+  it("does not commit a block whose headline survives but whose tail was cut from the final context", () => {
+    const commit = vi.fn();
+    const full = '<a path="/x">\nfirst line\nlast line\n</a>';
+    const block = { id: "a", full, short: '<a path="/x">s', commit };
+    const cutContext = '<a path="/x">\nfirst line\n...[truncated to preserve SessionStart context budget]';
+    commitDeliveredStartBlocks([block], [full], `intro\n${cutContext}`);
+    expect(commit).not.toHaveBeenCalled();
+  });
+
+  it("commits the short form when the short form is wholly in the final context", () => {
+    const commit = vi.fn();
+    const short = '<a path="/x">s';
+    const block = { id: "a", full: '<a path="/x">\nfull', short, commit };
+    commitDeliveredStartBlocks([block], [short], `intro\n${short}`);
+    expect(commit).toHaveBeenCalledWith(short);
+  });
 });

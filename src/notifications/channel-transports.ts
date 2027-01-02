@@ -8,7 +8,16 @@
 import { request as httpsRequest } from 'https';
 import { telegramApiRequestOptions } from './dispatcher.js';
 import { redactTokens } from './redact.js';
-import { httpRetry, networkRetry, SendNetworkError, slackRetry, type RetryHint } from './send-failure.js';
+import {
+  httpRefusalScope,
+  httpRetry,
+  networkRetry,
+  type RefusalScope,
+  type RetryHint,
+  SendNetworkError,
+  slackRefusalScope,
+  slackRetry,
+} from './send-failure.js';
 
 export interface HttpRequest {
   method: 'GET' | 'POST' | 'PATCH' | 'DELETE' | 'PUT';
@@ -45,9 +54,12 @@ export interface ChannelDestination {
   typing?(): Promise<void>;
 }
 
-/** A chat API call that did not succeed. The message holds the platform's description, never a token. `retry` says whether a repeat may be sent. */
+/**
+ * A chat API call that did not succeed. The message holds the platform's description, never a token. `retry` says whether a repeat may be sent;
+ * without it, `refusal` says whether the refusal for good covers this part only or the whole chat.
+ */
 export class ChannelApiError extends Error {
-  constructor(message: string, readonly retry?: RetryHint) {
+  constructor(message: string, readonly retry?: RetryHint, readonly refusal?: RefusalScope) {
     super(message);
   }
 }
@@ -147,6 +159,11 @@ function malformedReplyRetry(status: number, response: HttpResponse): RetryHint 
   return httpRetry(status, response) ?? (status >= 200 && status < 300 ? { delivered: 'unknown' } : undefined);
 }
 
+/** Scope of a refused Slack call, as the dispatcher reads it: the HTTP status of a failed answer, otherwise the Slack error code. */
+function slackCallRefusal(status: number, code: string | undefined): RefusalScope {
+  return status < 200 || status >= 300 ? httpRefusalScope(status) : slackRefusalScope(code);
+}
+
 /** Retry hint for a 2xx reply whose `ok` is neither true nor false: the request may already have been accepted. */
 function unrecognizedSuccessRetry(status: number, ok: boolean | undefined): RetryHint | undefined {
   return status >= 200 && status < 300 && typeof ok !== 'boolean' ? { delivered: 'unknown' } : undefined;
@@ -187,12 +204,13 @@ export function telegramDestination(config: { botToken: string; chatId: string }
     try {
       reply = (JSON.parse(response.body) ?? {}) as TelegramReply;
     } catch {
-      throw new ChannelApiError(`telegram ${method}: HTTP ${response.status}`, malformedReplyRetry(response.status, response));
+      throw new ChannelApiError(`telegram ${method}: HTTP ${response.status}`, malformedReplyRetry(response.status, response), httpRefusalScope(response.status));
     }
     if (response.status < 200 || response.status >= 300 || reply.ok !== true) {
       throw new ChannelApiError(
         `telegram ${method}: ${reply.description ?? `HTTP ${response.status}`}`,
         httpRetry(response.status, response) ?? unrecognizedSuccessRetry(response.status, reply.ok),
+        httpRefusalScope(response.status),
       );
     }
     return reply.result;
@@ -233,7 +251,9 @@ export function discordDestination(config: { botToken: string; channelId: string
       headers: { Authorization: `Bot ${config.botToken}`, 'Content-Type': 'application/json' },
       body: payload === undefined ? undefined : JSON.stringify(payload),
     });
-    if (response.status < 200 || response.status >= 300) throw new ChannelApiError(`discord ${method}: HTTP ${response.status}`, httpRetry(response.status, response));
+    if (response.status < 200 || response.status >= 300) {
+      throw new ChannelApiError(`discord ${method}: HTTP ${response.status}`, httpRetry(response.status, response), httpRefusalScope(response.status));
+    }
     return response;
   };
 
@@ -246,7 +266,7 @@ export function discordDestination(config: { botToken: string; channelId: string
       try {
         return String((JSON.parse(response.body) as { id: string }).id);
       } catch {
-        throw new ChannelApiError(`discord POST: HTTP ${response.status}`, malformedReplyRetry(response.status, response));
+        throw new ChannelApiError(`discord POST: HTTP ${response.status}`, malformedReplyRetry(response.status, response), httpRefusalScope(response.status));
       }
     },
     async editText(messageId, text) {
@@ -280,12 +300,13 @@ export function slackDestination(config: { botToken: string; channelId: string }
     try {
       reply = (JSON.parse(response.body) ?? {}) as SlackReply;
     } catch {
-      throw new ChannelApiError(`slack ${method}: HTTP ${response.status}`, malformedReplyRetry(response.status, response));
+      throw new ChannelApiError(`slack ${method}: HTTP ${response.status}`, malformedReplyRetry(response.status, response), httpRefusalScope(response.status));
     }
     if (response.status < 200 || response.status >= 300 || reply.ok !== true) {
       throw new ChannelApiError(
         `slack ${method}: ${reply.error ?? `HTTP ${response.status}`}`,
         slackRetry(reply.error, response.retryAfter) ?? httpRetry(response.status, response) ?? unrecognizedSuccessRetry(response.status, reply.ok),
+        slackCallRefusal(response.status, reply.error),
       );
     }
     return reply;

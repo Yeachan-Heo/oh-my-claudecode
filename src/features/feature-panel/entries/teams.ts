@@ -40,7 +40,7 @@ const features: FeatureEntry[] = [
     id: 'worker-lean-start',
     group: 'teams',
     title: 'Lighter start for team workers',
-    summary: 'Claude workers of omc team start without the OMC notices, auto memory and code map meant for you.',
+    summary: 'Claude workers of omc team start without the notices, auto memory and code map meant for you. Plugin only.',
     switch: { kind: 'env', env: 'OMC_WORKER_LEAN_START', on: '1', off: '0' },
     whenUnset: { state: 'off' },
     effects: [
@@ -379,7 +379,7 @@ const features: FeatureEntry[] = [
       {
         kind: 'blocks',
         when: 'on',
-        text: 'Pushes to other branches are refused for every worker: Claude workers by the PreToolUse guard, other CLIs by a git push guard. Claude workers are also refused gh pr merge. A completion without a PR: line is refused.',
+        text: 'A worker can push only its own branch, and Claude workers cannot merge a pull request with gh. A task that changed files is not accepted as done without a PR: line with the link. This guards against mistakes: workers other than Claude can get past the push check with git push --no-verify.',
       },
       {
         kind: 'git-or-github',
@@ -930,7 +930,7 @@ const features: FeatureEntry[] = [
       kind: 'manual',
       howTo: 'Set the team.ops block in .claude/omc.jsonc or ~/.config/claude-omc/config.jsonc, e.g. {"team": {"ops": {"maxAgents": 10, "defaultAgentType": "codex", "worktreeMode": "detached", "multiplexer": "herdr", "costMode": "downgrade", "monitorIntervalMs": 30000, "shutdownTimeoutMs": 15000}}}. Only the keys you change are needed. maxAgents: an integer from 1 to 20 (default 20); omc team reads it. defaultAgentType: a built-in provider or a custom provider name (default claude); omc team uses it when the spec names no agent type (no spec, N or N:role). The project file cannot set it under OMC_TEAM_WORKER_PERMISSIONS=guarded or probe. worktreeMode: disabled or off (default: all workers share the leader checkout), detached (a detached worktree per worker) or branch or named (a branch omc-team/<team>/<worker> per worker); the leader checkout must be clean. OMC_TEAM_PR_FLOW=1 and auto-merge force branch mode. OMC_TEAM_WORKTREE_MODE overrides the config when it is set, even to an empty value. linkNodeModules: true (default false) links the packages of the leader node_modules into new worker worktrees; host backend only. It is skipped for workspaces and for different dependencies, and a worker then gets an instruction to install. A file edited inside a linked package also changes the leader package. The same switch applies to task folders from omc worktree create, where it defaults to true. multiplexer: tmux (default) or herdr, which runs the worker panes and the leader session in Herdr; herdr needs the herdr binary, at HERDR_BIN_PATH when that is an absolute path to an existing file, else on PATH. OMC_TEAM_MULTIPLEXER overrides the config when it is tmux or herdr; other values are ignored. costMode, monitorIntervalMs and shutdownTimeoutMs are instructions to the model in skills/team/SKILL.md; omc team does not read them.',
     },
-    whenUnset: { state: 'depends', note: 'Defaults: at most 20 workers (up to 3 start when no count is given, fewer when the task splits into fewer parts, or as many as maxAgents when it is lower), claude, worktrees off, packages not linked, tmux, normal cost mode, 30 s task-list review, 15 s shutdown wait.' },
+    whenUnset: { state: 'depends', note: 'Defaults: at most 20 workers (up to 3 start when no count is given, fewer when the task splits into fewer parts, or as many as maxAgents when it is lower), claude, worktrees off, packages not linked, tmux, normal cost mode, 30 s task-list review, 30 s shutdown wait (omc team shutdown --timeout-ms <ms> overrides it for one run).' },
     effects: [
       {
         kind: 'blocks',
@@ -951,7 +951,7 @@ const features: FeatureEntry[] = [
     id: 'host-load-gate',
     group: 'teams',
     title: 'Check for a busy computer first',
-    summary: 'Before a team starts, warn you or refuse when the processor or memory is already under heavy load.',
+    summary: 'Warn you or refuse when omc team starts on a busy computer. Agents /team starts inside Claude go unchecked.',
     switch: {
       kind: 'env',
       env: 'OMC_HOST_LOAD_GATE',

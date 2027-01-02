@@ -1018,4 +1018,58 @@ describe("plugin session-start.mjs with OMC_MEMORY=1", () => {
     expect(context).toContain("WORKING-CLOSE-AFTER");
     expect(context.split("</working-notes-context>")).toHaveLength(2);
   }, 30_000);
+
+  // The model overlay is fitted before the memory pages, so the pages come after it in the budget. Its index and text are a fixture in the copy
+  // of the plugin, and CLAUDE_MODEL names the one model it matches.
+  const OVERLAY_TEXT = [
+    "OVERLAY-HEAD-MARK",
+    ...Array.from({ length: 12 }, (_unused, line) => `overlay line ${line} ${"o".repeat(40)}`),
+    "OVERLAY-TAIL-MARK",
+  ].join("\n");
+  const OVERLAY_BLOCK = `<model-overlay name="test-overlay">\n${OVERLAY_TEXT}\n</model-overlay>`;
+  // The memory-context frame around the pages text, in characters.
+  const PAGES_FRAME_CHARS = 60;
+  const EMPTY_MEMORY_ANSWER = { blocks: [], shown: [], waitingLine: null };
+  const OVERLAY_ENV = { OMC_MODEL_OVERLAY: "1", CLAUDE_MODEL: "test-model", OMC_MEMORY: "1", CLAUDE_PLUGIN_ROOT: REPO_ROOT };
+
+  function scriptWithOverlay(bridge: string): string {
+    const script = scriptWithBridge(bridge);
+    const templates = join(script, "..", "..", "templates", "model-overlays");
+    mkdirSync(templates, { recursive: true });
+    writeFileSync(
+      join(templates, "index.json"),
+      JSON.stringify({ overlays: [{ name: "test-overlay", pattern: "^test-model$", file: "overlay.md", role: "main" }] }),
+      "utf-8",
+    );
+    writeFileSync(join(templates, "overlay.md"), OVERLAY_TEXT, "utf-8");
+    return script;
+  }
+
+  it("leaves a model overlay out whole when the memory pages push it past the budget, and shows it whole at the next start", () => {
+    // The first start settles the project state; the second measures the context with the overlay and no pages, and that length is the budget.
+    // The pages then take 200 characters more than the room left after the overlay: they fit before it, and the overlay does not fit beside
+    // them. The overlay is left out whole, not cut to its first lines.
+    const probe = scriptWithOverlay(answeringBridge(EMPTY_MEMORY_ANSWER, join(base, "overlay-probe")));
+    runHook(probe, project, home, { ...OVERLAY_ENV, OMC_SESSION_START_CONTEXT_BUDGET: "100000" });
+    const full = runHook(probe, project, home, { ...OVERLAY_ENV, OMC_SESSION_START_CONTEXT_BUDGET: "100000" });
+    expect(full).toContain(OVERLAY_BLOCK);
+    const budget = full.length;
+    const afterOverlay = budget - full.indexOf(OVERLAY_BLOCK) - OVERLAY_BLOCK.length;
+    const pagesText = "P".repeat(afterOverlay + 200 - PAGES_FRAME_CHARS);
+    const pagesScript = scriptWithOverlay(
+      answeringBridge({ blocks: [{ kind: "pages", text: pagesText }], shown: [], waitingLine: null }, join(base, "overlay-pages")),
+    );
+    const context = runHook(pagesScript, project, home, { ...OVERLAY_ENV, OMC_SESSION_START_CONTEXT_BUDGET: String(budget) });
+    expect(context).toContain("[MEMORY CONTEXT]");
+    expect(context).not.toContain("<model-overlay");
+    expect(context).not.toContain(OVERLAY_TEXT.split("\n")[0]);
+    // The next start has room for the overlay and shows it whole.
+    const next = runHook(
+      scriptWithOverlay(answeringBridge(EMPTY_MEMORY_ANSWER, join(base, "overlay-next"))),
+      project,
+      home,
+      { ...OVERLAY_ENV, OMC_SESSION_START_CONTEXT_BUDGET: "100000" },
+    );
+    expect(next).toContain(OVERLAY_BLOCK);
+  }, 60_000);
 });

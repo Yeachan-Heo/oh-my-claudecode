@@ -4223,7 +4223,7 @@ function powerShellMutatesBaseline(text) {
 // Hook integrity (OMC_HOOK_INTEGRITY=warn|enforce): the baseline directory <integrityStateDir()>/hook-integrity is written by the hooks
 // and by omc hook-integrity only. A write tool call, or a shell command (Bash, Monitor with a command), that writes into that
 // directory, into one of its parents (rm -rf of the state root) or by a wildcard that matches one of them is refused. So is a Bash command
-// with a target the scanner cannot place (a variable, ~user, a relative path after a cd it cannot follow) when it names the baseline or .omc.
+// with a target the scanner cannot place (a variable, ~user, a relative path after a cd it cannot follow) when it names the baseline or the whole .omc directory.
 // A PowerShell command has no scanner: powerShellMutatesBaseline judges its words. Fail-open: an error gives no refusal.
 async function evaluateHookIntegrityGuard(toolName, data, directory) {
   const toolInput = data?.tool_input ?? data?.toolInput;
@@ -4240,7 +4240,7 @@ async function evaluateHookIntegrityGuard(toolName, data, directory) {
       : isWriteTool(toolName) ? absoluteWriteTargets(toolName, data, cwd).map((target) => target.path) : [];
     const inside = paths.some((path) => overlapsBaseline(path, baselineDir));
     const unreadNamed = scanned.some((target) => target.unread || !isAbsolute(target.path) || target.path.includes('\u0000'))
-      && /hook-integrity|\.omc/.test(command);
+      && (/hook-integrity/.test(command) || OMC_WHOLE_DIRECTORY.test(command));
     // `omc hook-integrity store` replaces the baseline from the current files, so a shell command that runs it is refused too, PowerShell included.
     const storesBaseline = typeof command === 'string' && runsBaselineStore(command);
     const psRefused = powershell && typeof command === 'string' && powerShellMutatesBaseline(command);
