@@ -2072,6 +2072,40 @@ describe('Agent is handled like Task', () => {
     });
   });
 
+  it('names notepad_write_working, and no path, in the warning when OMC_STATE_DIR is set', () => {
+    withTempDir((tempDir) => {
+      const dir = realpathSync.native(tempDir);
+      const stateDir = join(dir, 'omc-state');
+      mkdirSync(stateDir);
+      const sessionId = 'preemptive-notepad-state-dir';
+      const transcriptPath = join(dir, `${sessionId}.jsonl`);
+      writeFileSync(transcriptPath, `${JSON.stringify({ message: { usage: { input_tokens: 72, context_window: 100 } } })}\n`);
+
+      const out = runPostToolVerifier(
+        {
+          cwd: dir,
+          transcript_path: transcriptPath,
+          tool_name: 'Read',
+          tool_input: {},
+          tool_response: 'read output',
+          session_id: sessionId,
+        },
+        {
+          OMC_QUIET: '2',
+          OMC_STATE_DIR: stateDir,
+          OMC_PREEMPTIVE_COMPACTION_WARNING_PERCENT: '70',
+          OMC_PREEMPTIVE_COMPACTION_CRITICAL_PERCENT: '90',
+        },
+      );
+
+      const context = out.hookSpecificOutput?.additionalContext ?? '';
+      expect(context).toContain('[OMC WARNING] Context at 72%');
+      expect(context).toContain('save work state with notepad_write_working.');
+      expect(context).not.toContain(stateDir);
+      expect(context).not.toContain('notepad.md');
+    });
+  });
+
   it.each(['task', 'agent'])('%s lowercase is handled for background launches', (toolName) => {
     const out = runPostToolVerifier({
       tool_name: toolName,
