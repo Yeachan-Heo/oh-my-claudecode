@@ -506,7 +506,7 @@ describe("speech recognition with disableExternalLLM", () => {
     symlinkSync(join(repo, "sub"), join(dir, "link"));
     symlinkSync(join(dir, "outside"), join(repo, "workspace"));
     symlinkSync(join(dir, "outside"), join(repo, "sub", "out"));
-    for (const session of [join(repo, "sub"), join(dir, "link"), join(repo, "workspace"), join(dir, "link", "out")]) {
+    for (const session of [join(repo, "sub"), join(dir, "link"), join(repo, "workspace"), join(dir, "link", "out"), `${join(dir, "link")}/..`]) {
       const attempt = withWriteOrigin(session, () => transcribe(audio, { env: { OMC_VOICE_STT_URL: REMOTE } }));
       await expect(attempt).rejects.toThrow(REFUSED);
     }
@@ -526,7 +526,7 @@ describe("speech recognition with disableExternalLLM", () => {
     writeFileSync(join(dir, "listener", ".claude", "omc.jsonc"), '{ "security": { "disableExternalLLM": true } }');
     vi.stubEnv("CLAUDE_PROJECT_DIR", join(dir, "listener"));
     vi.spyOn(process, "cwd").mockReturnValue(join(dir, "listener"));
-    const env = { ...process.env, OMC_VOICE_STT_URL: REMOTE };
+    const env = { ...process.env, OMC_VOICE_STT_CMD: undefined, OMC_VOICE_STT_URL: REMOTE };
     mkdirSync(join(dir, "other"));
     await expect(transcribe(audio, { env, projectDirs: [join(dir, "other")] })).resolves.toEqual({ text: "remote text" });
     await expect(transcribe(audio, { env })).rejects.toThrow(REFUSED);

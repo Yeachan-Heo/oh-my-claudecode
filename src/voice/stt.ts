@@ -44,7 +44,8 @@ function configFolders(directory: string | undefined): string[] {
   const withParents = (folder: string): string[] => (dirname(folder) === folder ? [folder] : [folder, ...withParents(dirname(folder))]);
   if (!directory) return [];
   const named = withParents(resolve(directory));
-  const real = named.filter((folder) => existsSync(folder)).flatMap((folder) => withParents(realpathSync(folder)));
+  // `directory` itself is asked too: the system follows a link before a `..` after it, resolve() does not.
+  const real = [directory, ...named].filter((folder) => existsSync(folder)).flatMap((folder) => withParents(realpathSync.native(folder)));
   return [...new Set([...named, ...real])];
 }
 
