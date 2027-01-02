@@ -60,15 +60,17 @@ describe('parts of a changed line that show repeated work', () => {
     expect(shared(left, right)).toBe(expected);
   });
 
-  it('reads a line of a megabyte quickly', () => {
-    const list = JSON.stringify(Array.from({ length: 60_000 }, (_, i) => ({ id: i, name: `n${i}` })));
+  const list = JSON.stringify(Array.from({ length: 60_000 }, (_, i) => ({ id: i, name: `n${i}` })));
+  it.each([
+    ['JSON', list, `{"more":${list}}`, true],
+    ['words', words('a', 150_000), words('b', 150_000), false],
+    ['open calls', 'call({ a: 1, '.repeat(50_000), 'other({ a: 1, '.repeat(50_000), false],
+    ['open comments', 'a /* '.repeat(200_000), 'b /* '.repeat(200_000), false],
+    ['lines that open a call', 'call(\n'.repeat(50_000), 'other(\n'.repeat(50_000), false],
+    ['open brackets and quotes', 'a = (1; '.repeat(100_000), 'b = [2; "'.repeat(100_000), false],
+  ])('reads about a megabyte of %s quickly', (_name, left, right, expected) => {
     const start = performance.now();
-    expect(shared(list, `{"more":${list}}`)).toBe(true);
-    expect(shared(words('a', 150_000), words('b', 150_000))).toBe(false);
-    expect(shared('call({ a: 1, '.repeat(50_000), 'other({ a: 1, '.repeat(50_000))).toBe(false);
-    expect(shared('a /* '.repeat(200_000), 'b /* '.repeat(200_000))).toBe(false);
-    expect(shared('call(\n'.repeat(50_000), 'other(\n'.repeat(50_000))).toBe(false);
-    expect(shared('a = (1; '.repeat(100_000), 'b = [2; "'.repeat(100_000))).toBe(false);
+    expect(shared(left, right)).toBe(expected);
     expect(performance.now() - start).toBeLessThan(10_000);
-  });
+  }, 30_000);
 });

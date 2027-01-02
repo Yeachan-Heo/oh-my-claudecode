@@ -119,31 +119,38 @@ export function* changedPartsOf(lines: string[], side: 'earlier' | 'new'): Gener
   const step = side === 'earlier' ? 4 : 1;
   const counts = lines.map(opens);
   for (const [i, line] of lines.entries()) {
-    yield* linePartsToCompare(line, step);
-    if (isTellingLine(line)) yield `${side} line ${withoutFormat(line)}`;
+    if (isTellingLine(line)) {
+      const plain = withoutFormat(line);
+      yield plain;
+      yield `${side} line ${plain}`;
+      yield* partsInLine(line, step);
+    }
     for (const { part, call } of partsInBrackets(line)) {
       if (!isTellingLine(part)) continue;
-      yield `${side === 'earlier' ? 'new' : 'earlier'} line ${withoutFormat(part)}`;
-      if (call) yield `call ${withoutFormat(call)} ${withoutFormat(part)}`;
+      const plain = withoutFormat(part);
+      yield `${side === 'earlier' ? 'new' : 'earlier'} line ${plain}`;
+      if (call) yield `call ${withoutFormat(call)} ${plain}`;
     }
     let left = counts[i]!;
     if (left <= 0) continue;
     for (let end = i + 1; end < lines.length && end < i + LINES_OF_A_CALL; end += 1) {
       left += counts[end]!;
       if (left > 0) continue;
-      yield* linePartsToCompare(lines.slice(i, end + 1).join(' '), step);
+      const whole = lines.slice(i, end + 1).join(' ');
+      if (isTellingLine(whole)) {
+        yield withoutFormat(whole);
+        yield* partsInLine(whole, step);
+      }
       break;
     }
   }
 }
 
 /**
- * The line itself, what its JSON has on separate lines when it is written over several, and runs of words of a long line, so an edit
+ * What the JSON of a telling line has on separate lines when it is written over several, and runs of words of a long line, so an edit
  * inside one line does not hide the rest of it. A run starts at every `step`th word. Compare parts with step 1 to those of a larger step.
  */
-function* linePartsToCompare(line: string, step: number): Generator<string> {
-  if (!isTellingLine(line)) return;
-  yield withoutFormat(line);
+function* partsInLine(line: string, step: number): Generator<string> {
   if (/^[[{].*[\]}],?$/.test(line)) {
     let formatted: string | undefined;
     try {
