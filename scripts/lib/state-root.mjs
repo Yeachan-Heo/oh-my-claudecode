@@ -448,7 +448,7 @@ export async function projectIdentifierOf(directory, env = process.env) {
   }
   const workspaceRoot = findWorkspaceRoot(directory, env);
   if (workspaceRoot) return workspaceIdentifier(workspaceRoot);
-  return repositoryIdentifierOfRoot(identityTopOf(directory) ?? resolve(directory));
+  return repositoryIdentifierOfRoot(resolve(directory));
 }
 
 /**
