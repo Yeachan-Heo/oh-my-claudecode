@@ -518,7 +518,8 @@ export async function runRecall(input: RecallInput): Promise<RecallResult> {
 
   // A result that arrives after the caller gave up is not injected, so its items are not recorded as injected and stay
   // eligible on the next turn. The judge breaker still counts a timeout that happened, so only its fields are saved.
-  if (input.deadline !== undefined && Date.now() > input.deadline) {
+  // The caller's timer can fire just before the clock reaches the deadline, so its signal counts too.
+  if (input.signal?.aborted === true || (input.deadline !== undefined && Date.now() > input.deadline)) {
     writeState(input.root, input.sessionId, { ...stored, judgeTimeouts: state.judgeTimeouts, judgeOffUntil: state.judgeOffUntil });
     return { mode, context: null };
   }

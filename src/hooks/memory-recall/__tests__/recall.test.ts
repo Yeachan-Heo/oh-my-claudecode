@@ -1514,8 +1514,15 @@ describe('memory index requests in the prompt hook', () => {
     }
   }
 
-  it('aborts an in-flight vector fill when the prompt hook budget expires', async () => {
+  it.each([
+    ['', 0],
+    [' just before the clock reaches the deadline', 50],
+  ])('aborts an in-flight vector fill when the prompt hook budget expires%s', async (_name, clockBehindMs) => {
     const saved = saveEnv();
+    const realNow = Date.now.bind(Date);
+    const startedAt = realNow();
+    // A clock that stays behind once the call has started.
+    const clock = vi.spyOn(Date, 'now').mockImplementation(() => Math.max(startedAt, realNow() - clockBehindMs));
     process.env.OMC_MEMORY_INDEX = '1';
     process.env.OMC_EMBED_URL = 'http://127.0.0.1:9/v1';
     process.env.OMC_EMBED_MODEL = 'model-one';
@@ -1547,6 +1554,7 @@ describe('memory index requests in the prompt hook', () => {
       expect(signals.every(signal => signal?.aborted === true)).toBe(true);
       expect(active).toBe(0);
     } finally {
+      clock.mockRestore();
       fetchSpy.mockRestore();
       for (const reject of rejects) reject(new Error('cleanup'));
       restoreEnv(saved);
