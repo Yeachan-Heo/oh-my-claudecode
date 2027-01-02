@@ -145,6 +145,7 @@ describe('PR flow: task lifecycle commands by worker shell', () => {
   const setPlatform = (value: string): void => {
     Object.defineProperty(process, 'platform', { value });
   };
+  const previousPluginRoot = process.env.CLAUDE_PLUGIN_ROOT;
   const instruction = (agentType: 'codex' | 'claude'): string => buildV2TaskInstruction(
     'pr-team',
     'worker-1',
@@ -153,17 +154,24 @@ describe('PR flow: task lifecycle commands by worker shell', () => {
     agentType,
   );
 
+  beforeEach(() => {
+    // The plugin root changes the PowerShell form when omc is not on PATH, so each case starts without it.
+    delete process.env.CLAUDE_PLUGIN_ROOT;
+  });
+
   afterEach(() => {
     if (realPlatform) Object.defineProperty(process, 'platform', realPlatform);
+    if (previousPluginRoot === undefined) delete process.env.CLAUDE_PLUGIN_ROOT;
+    else process.env.CLAUDE_PLUGIN_ROOT = previousPluginRoot;
   });
 
   it('gives a Windows worker whose agent is not Claude the PowerShell claim, completion and failure commands', () => {
     setPlatform('win32');
     const text = instruction('codex');
     expect(text).not.toContain("<<'OMC_TEXT'");
-    expect(text).toContain(`\$OutputEncoding=[Console]::InputEncoding=[System.Text.UTF8Encoding]::new($false); '{"team_name":"pr-team","task_id":"1","worker":"worker-1"}' | omc team api claim-task --input - --json`);
-    expect(text).toContain(`\$OutputEncoding=[Console]::InputEncoding=[System.Text.UTF8Encoding]::new($false); '{"team_name":"pr-team","task_id":"1","from":"in_progress","to":"completed","claim_token":"<claim_token>","result":"Summary: <what changed>\\nVerification: <tests/checks run>\\nSubagent skip reason: worker protocol forbids nested subagents; completed focused probe in-session"}' | omc team api transition-task-status --input - --json`);
-    expect(text).toContain(`\$OutputEncoding=[Console]::InputEncoding=[System.Text.UTF8Encoding]::new($false); '{"team_name":"pr-team","task_id":"1","from":"in_progress","to":"failed","claim_token":"<claim_token>","error":"<why it failed, what you tried>"}' | omc team api transition-task-status --input - --json`);
+    expect(text).toContain(`[Console]::InputEncoding=\$OutputEncoding=[System.Text.UTF8Encoding]::new($false); '{"team_name":"pr-team","task_id":"1","worker":"worker-1"}' | omc team api claim-task --input - --json`);
+    expect(text).toContain(`[Console]::InputEncoding=\$OutputEncoding=[System.Text.UTF8Encoding]::new($false); '{"team_name":"pr-team","task_id":"1","from":"in_progress","to":"completed","claim_token":"<claim_token>","result":"Summary: <what changed>\\nVerification: <tests/checks run>\\nSubagent skip reason: worker protocol forbids nested subagents; completed focused probe in-session"}' | omc team api transition-task-status --input - --json`);
+    expect(text).toContain(`[Console]::InputEncoding=\$OutputEncoding=[System.Text.UTF8Encoding]::new($false); '{"team_name":"pr-team","task_id":"1","from":"in_progress","to":"failed","claim_token":"<claim_token>","error":"<why it failed, what you tried>"}' | omc team api transition-task-status --input - --json`);
   });
 
   it('keeps the bash claim, completion and failure commands for a Claude worker on Windows', () => {

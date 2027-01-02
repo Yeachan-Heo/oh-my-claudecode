@@ -220,16 +220,6 @@ function diffFromBase(checkout: string, base: string): Diff {
   const inBase = new Set(gitText(checkout, ['ls-tree', '-r', '-z', '--name-only', base]).split('\0'));
   const indexNames = new Set(gitText(checkout, ['ls-files', '-z']).split('\0'));
   const tracked = [...indexNames].filter((path) => path && !inBase.has(path) && !isNeverMerged(path));
-  // On a case-insensitive file system a case-only rename changes no content, so the temporary index sees no change.
-  // Such a name is refused here, before any write.
-  const recased = caseOnlyChanges(checkout, [...indexNames].filter(Boolean), inBase, tracked);
-  if (recased.length > 0) {
-    throw new SandboxError(
-      'merge_unsupported_change',
-      `${checkout} renames by letter case only in the source: ${recased.join(', ')}; nothing was written. ` +
-        'Undo the rename in the source, merge, then run git mv in the main tree.',
-    );
-  }
   const ignored = ignoredPaths(checkout, tracked);
   if (ignored.length > 0) {
     throw new SandboxError(
@@ -270,6 +260,21 @@ function diffFromBase(checkout: string, base: string): Diff {
         throw new SandboxError('merge_unsupported_change', `submodule ${path} changed; a submodule pointer is not merged`);
       }
       files.push(path);
+    }
+    // On a case-insensitive file system a case-only rename changes no content, so the temporary index may see no change.
+    // Such a name is refused here, before any write. The check covers the whole index, but a pair the index already holds
+    // does not block a merge that takes no path in it.
+    const touched = [...new Set([...tracked, ...files])];
+    const indexList = [...indexNames];
+    const recased = ignoresLetterCase(checkout, indexList)
+      ? letterCaseChanges(indexList, inBase, touched, (folder) => namesOnDisk(join(checkout, folder)))
+      : [];
+    if (recased.length > 0) {
+      throw new SandboxError(
+        'merge_unsupported_change',
+        `${checkout} renames by letter case only in the source: ${recased.join(', ')}; nothing was written. ` +
+          'Undo the rename in the source, merge, then run git mv in the main tree.',
+      );
     }
     if (files.length === 0) return { files, patch: Buffer.alloc(0) };
     const patch = gitBytes(checkout, ['diff', ...PATCH_FLAGS, base], { env });
@@ -317,54 +322,78 @@ function ignoresLetterCase(checkout: string, indexNames: readonly string[]): boo
   return false;
 }
 
-/** The names one folder holds on disk, grouped by `caseKey`. A folder that is not on disk holds none. */
-function namesOnDisk(folder: string): Map<string, string[]> {
-  const names = new Map<string, string[]>();
-  let entries: string[];
+/** The names one folder holds on disk. A folder that is not on disk holds none. */
+function namesOnDisk(folder: string): string[] {
   try {
-    entries = readdirSync(folder);
+    return readdirSync(folder);
   } catch {
     // Missing, or not a folder: there is no name on disk to compare with.
-    return names;
+    return [];
   }
-  for (const entry of entries) addToGroup(names, caseKey(entry), entry);
-  return names;
 }
 
 /**
- * The changes that are letter case only, on a file system that ignores letter case, where one file holds both names: a
- * merge would write them into that file. Each is named as `old -> new` and found before any write. A name the change
- * adds is compared with a base name the index no longer has. Each tracked path is compared, component by component, with
- * the names its folders hold on disk; each folder is read once. Two Unicode forms of one name are not a letter change.
+ * The letter-case changes of a merge on a file system that ignores letter case, where one file holds both names: a merge
+ * would write them into that file. Each is named as `old -> new`. `indexNames` is the checkout's index, `inBase` the names
+ * of the base, `touched` the paths the merge takes, and `namesIn(folder)` the names a folder holds on disk.
+ *
+ * A name the change adds is compared with a base name the index no longer has. Every indexed path is compared, component by
+ * component, with the names its folders hold on disk, so a rename git does not see is still found. A prefix the index holds
+ * under two spellings (a folder or a name that already differed by case before the merge, such as Docs and docs) is a pair:
+ * its mismatches are skipped unless a touched path lies in it. Two Unicode forms of one name are not a letter change.
  */
-function caseOnlyChanges(
-  checkout: string,
+export function letterCaseChanges(
   indexNames: readonly string[],
   inBase: ReadonlySet<string>,
-  added: readonly string[],
+  touched: readonly string[],
+  namesIn: (folder: string) => readonly string[],
 ): string[] {
-  if (!ignoresLetterCase(checkout, indexNames)) return [];
   const changes: string[] = [];
+  const paths = indexNames.filter((path) => path !== '' && !isNeverMerged(path));
   const names = new Set(indexNames);
   const removed = new Map<string, string[]>();
   for (const path of inBase) {
     if (path && !names.has(path) && !isNeverMerged(path)) addToGroup(removed, caseKey(path), path);
   }
-  for (const path of added) {
+  for (const path of paths) {
+    if (inBase.has(path)) continue;
     for (const old of removed.get(caseKey(path)) ?? []) {
       if (old.normalize('NFC') !== path.normalize('NFC')) changes.push(`${old} -> ${path}`);
     }
   }
-  const folders = new Map<string, Map<string, string[]>>();
-  for (const path of indexNames) {
-    if (isNeverMerged(path)) continue;
+  // Each prefix of an indexed path, keyed by `caseKey`; a key with two spellings in the index is a pair.
+  const spellings = new Map<string, Set<string>>();
+  for (const path of paths) {
     const parts = path.split('/');
     for (let i = 0; i < parts.length; i++) {
+      const prefix = parts.slice(0, i + 1).join('/');
+      const key = caseKey(prefix);
+      const set = spellings.get(key) ?? new Set<string>();
+      set.add(prefix.normalize('NFC'));
+      spellings.set(key, set);
+    }
+  }
+  const pairs = new Set([...spellings].filter(([, set]) => set.size > 1).map(([key]) => key));
+  const inTouched = new Set<string>();
+  for (const path of touched) {
+    const parts = path.split('/');
+    for (let i = 0; i < parts.length; i++) {
+      const key = caseKey(parts.slice(0, i + 1).join('/'));
+      if (pairs.has(key)) inTouched.add(key);
+    }
+  }
+  const listings = new Map<string, Map<string, string[]>>();
+  for (const path of paths) {
+    const parts = path.split('/');
+    for (let i = 0; i < parts.length; i++) {
+      const key = caseKey(parts.slice(0, i + 1).join('/'));
+      if (pairs.has(key) && !inTouched.has(key)) continue;
       const folder = parts.slice(0, i).join('/');
-      let listing = folders.get(folder);
+      let listing = listings.get(folder);
       if (listing === undefined) {
-        listing = namesOnDisk(join(checkout, folder));
-        folders.set(folder, listing);
+        listing = new Map<string, string[]>();
+        for (const entry of namesIn(folder)) addToGroup(listing, caseKey(entry), entry);
+        listings.set(folder, listing);
       }
       const name = parts[i];
       for (const disk of listing.get(caseKey(name)) ?? []) {
