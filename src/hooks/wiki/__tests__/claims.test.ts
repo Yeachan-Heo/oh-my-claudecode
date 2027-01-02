@@ -21,7 +21,7 @@ import {
 } from '../claims.js';
 import { attachEvidence } from '../wiki-evidence.js';
 import { searchClaims } from '../claims-query.js';
-import { ontologyFingerprint } from '../ontology.js';
+import { ontologyFingerprint, readOntology } from '../ontology.js';
 import { listPages, writePage } from '../storage.js';
 import { WIKI_SCHEMA_VERSION } from '../types.js';
 
@@ -243,6 +243,42 @@ describe('wiki claims (OMC_WIKI_CLAIMS=1)', () => {
       to: 'other.md',
       relation_type: 'CONTRIBUTED_TO',
     });
+  });
+
+  it('reads RELATED_TO in relation_types as nothing, keeps OWNS and writes claims under it', () => {
+    fs.writeFileSync(
+      path.join(tempDir, '.omc', 'wiki', 'ontology.json'),
+      JSON.stringify({ relation_types: ['RELATED_TO', 'OWNS'] }),
+    );
+    expect(readOntology(tempDir)?.ontology.relation_types).toEqual(['OWNS']);
+    const fingerprint = ontologyFingerprint(tempDir) ?? '';
+    const fact = runClaimWrite(tempDir, addInput({ expectedOntologyFingerprint: fingerprint }));
+    expect(fact.status).toBe('written');
+    const owns = runClaimWrite(tempDir, addInput({
+      requestId: rid(),
+      claimKind: 'relation',
+      text: 'Auth owns Other.',
+      to: 'other.md',
+      relationType: 'OWNS',
+      expectedOntologyFingerprint: fingerprint,
+    }));
+    expect(owns.status).toBe('written');
+    expect(() => runClaimWrite(tempDir, addInput({
+      requestId: rid(),
+      claimKind: 'relation',
+      text: 'Auth relates to Other.',
+      to: 'other.md',
+      relationType: 'RELATED_TO',
+      expectedOntologyFingerprint: fingerprint,
+    }))).toThrow(/relation_type_not_in_schema: RELATED_TO/);
+  });
+
+  it('names the bad relation_types value when ontology.json refuses it', () => {
+    fs.writeFileSync(
+      path.join(tempDir, '.omc', 'wiki', 'ontology.json'),
+      JSON.stringify({ relation_types: ['OWNS', 'owns'] }),
+    );
+    expect(() => readOntology(tempDir)).toThrow(/relation_types has a name that is not allowed: "owns"; for example OWNS/);
   });
 
   it('correct makes the old claim superseded and the new one active', () => {
