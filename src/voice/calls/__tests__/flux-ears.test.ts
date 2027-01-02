@@ -280,6 +280,9 @@ describe('fluxEars', () => {
 
   afterEach(async () => {
     vi.restoreAllMocks();
+    for (const ears of opened) ears.close();
+    // Most tests leave their ears open, so the close gets a moment to reach the server before open sockets are checked.
+    await settle();
     // Sockets still open when the test ends are logged with their addresses before they are destroyed below.
     for (const [name, side] of [['Flux', flux], ['Nova-3', nova]] as const) {
       if (side.conn?.isOpen) console.warn(`${name} socket still open at ${side.endpoint} (${side.path})`);
@@ -288,7 +291,6 @@ describe('fluxEars', () => {
     if (held && !held.socket.destroyed && nova.endpoint !== held.endpoint) {
       console.warn(`held Nova-3 socket still open at ${held.endpoint}`);
     }
-    for (const ears of opened) ears.close();
     flux.conn?.close();
     nova.conn?.close();
     held?.socket.destroy();

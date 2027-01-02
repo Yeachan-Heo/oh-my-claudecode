@@ -205,8 +205,6 @@ state_write(mode="team", session_id="<current_session_id>", active=true, current
 ```
 
 > **Note:** The MCP `state_write` tool transports all values as strings. Consumers must coerce `agent_count`, `fix_loop_count`, `max_fix_loops` to numbers and `linked_ralph` to boolean when reading state.
->
-> With `OMC_TEAM_PHASE_GUARD=1`, a `team-plan` write over an inactive or terminal state starts from `fix_loop_count` 0; over an active state the guard does not lower the count or raise the limit (reference.md, Gotchas item 12).
 
 **State schema fields:**
 
@@ -519,7 +517,7 @@ If the lead crashes mid-run, the team skill should detect existing OMC state and
 3. Resume monitor mode instead of spawning duplicate teammates
 4. Continue from the last recorded stage
 
-This prevents duplicate worker spawns and allows graceful recovery from lead failures.
+This prevents duplicate worker spawns and allows recovery from lead failures.
 
 ## Cancellation
 
@@ -531,7 +529,7 @@ Handoffs survive cancellation; uncaptured Team roots remain protected.
 
 ## Configuration
 
-Team settings and per-role provider routing (startup preflight, stickiness, zero-config behavior) are in [reference.md](reference.md). This skill reads `team.ops.maxAgents`, `team.ops.monitorIntervalMs`, `team.ops.shutdownTimeoutMs`, `team.ops.costMode` and `guards.sentinel.enabled` from the project `.claude/omc.jsonc`, then the user config; the project value wins, and a missing key takes the default stated in reference.md.
+Team settings and per-role provider routing (startup preflight, stickiness, zero-config behavior) are in [reference.md](reference.md). This skill reads `team.ops.maxAgents`, `team.ops.monitorIntervalMs`, `team.ops.shutdownTimeoutMs`, `team.ops.costMode` and `guards.sentinel.enabled` from the project `.claude/omc.jsonc`, then the user config; the project value wins, and a missing key takes the default in reference.md.
 
 ## State Cleanup
 
@@ -543,8 +541,6 @@ after it reports `Cleaned up team instance <id>.` Any other result, including
 and report the failure. Neither `state_clear` nor the orphan scan retires the native
 runtime tree.
 
-`omc team shutdown` waits one shared period for all its workers: 30 s by default, or the value of `--timeout-ms <ms>` or `team.ops.shutdownTimeoutMs`. The per-teammate wait of the Shutdown Protocol does not apply to it.
-
 Use `/oh-my-claudecode:cancel` for Team and linked-Ralph cleanup; its
 authoritative flow handles session identity, locks/ownership, graceful versus
 forced waits, and legacy runtime cleanup. Native Claude Code 2.1.178+ has no
@@ -553,14 +549,7 @@ uncaptured Team roots and handoffs are preserved.
 
 ## Git Worktree Integration
 
-Worktree-backed workers are described in `docs/TEAM-WORKTREE-MODE.md`.
-
-### Running omc check
-
-`omc check` writes its pass records and logs under the global OMC state root and runs the project's builds and tests, which can write ignored files into the tree it judges. Only a worker that may write files runs it, and only in its own worktree, because it judges the tree it starts in. When `OMC_RALPH_VERIFY_REUSE=1`, the worker prompt adds one line for a reviewer and one for a read-only role:
-
-- Reviewer: "Do not run `omc check`: a reviewer writes no files, and the check runs builds and tests that write files into the tree under review."
-- Read-only role: "Do not run `omc check`: a read-only role may not write files, and the check runs builds and tests that write files in the tree."
+Worktree-backed workers are described in `docs/TEAM-WORKTREE-MODE.md`. `omc check` in a worker: `reference.md`, section `Running omc check`.
 
 ## Gotchas
 

@@ -83,7 +83,7 @@ export class PlivoProvider implements CallProvider {
       answer_method: 'POST',
       hangup_url: webhook,
       hangup_method: 'POST',
-      // Plivo's default is 4 hours. The call is limited here, as the answer XML keeps it open for KEEP_ALIVE_SECONDS.
+      // 14400 s is Plivo's default call limit (4 hours), sent explicitly. It does not shorten the call.
       time_limit: request.timeLimitSeconds ?? KEEP_ALIVE_SECONDS,
     });
     const uuid = typeof body.request_uuid === 'string' ? body.request_uuid : undefined;

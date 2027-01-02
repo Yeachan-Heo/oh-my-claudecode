@@ -642,7 +642,7 @@ describe('stream session', () => {
     expect(rig.agent.turns[3]?.input.previousHeard).toBe('Dwieście');
   });
 
-  it('a given-back reply that claude has begun keeps the earlier cut, which the callee heard part of', async () => {
+  it('a given-back reply that claude has begun tells the next turn the callee heard none of it, not the earlier cut', async () => {
     vi.useFakeTimers({ toFake: ['Date'] });
     vi.setSystemTime(1_000_000);
     const rig = await startRig();
@@ -666,7 +666,7 @@ describe('stream session', () => {
     expect(rig.agent.turns[2]?.cancelled).toBe(true);
 
     rig.events.ended('Nie, dziękuję.');
-    expect(rig.agent.turns[3]?.input.previousHeard).toBe('Dwieście');
+    expect(rig.agent.turns[3]?.input.previousHeard).toBe('');
   });
 
   it('a queued reply given back after a cut of the line before it keeps the part the callee heard', async () => {

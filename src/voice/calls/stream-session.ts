@@ -478,8 +478,9 @@ class StreamSession implements LiveCall {
    * Stops a reply that has not sounded. Claude forgets a turn it has not begun, so the turn's words, notes, owner lines and any
    * earlier cut go back to the next turn: a reply to an ended line gives its words back to the owed words, while a probe gives back only
    * the words it carried, since its own line is still in progress. A turn claude has begun stays in its memory, so nothing goes
-   * back to it: its words are recorded once here, and the next turn is told what the callee heard before it, since this reply was
-   * not heard. The unheard question is answered by the next turn, unless the callee speaks first and that line replaces it.
+   * back to it: its words are recorded once here, and the next turn is told that the callee heard none of this reply, since it was
+   * not heard. A cut that no turn has been told about yet is newer, and it stays. The unheard question is answered by the next turn,
+   * unless the callee speaks first and that line replaces it.
    */
   private giveBack(turn: Turn): void {
     const begun = turn.fast?.textStarted === true;
@@ -487,7 +488,7 @@ class StreamSession implements LiveCall {
     if (begun) {
       const words = turn.go ? turn.heard : turn.carried;
       this.drop(turn, words === null ? [] : [{ who: 'callee', text: words }]);
-      this.restoreCut(turn.previousHeard ?? '');
+      this.restoreCut('');
       if (words !== null || turn.unheardBefore) this.unheard = true;
       return;
     }

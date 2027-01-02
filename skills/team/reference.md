@@ -50,7 +50,7 @@ Optional settings live in `.claude/omc.jsonc` (project) or `~/.config/claude-omc
 - **ops.maxAgents** - Worker ceiling for `omc team`: an integer from 1 to 20 (default: 20). Any other value (0, a non-integer, or above 20) keeps 20 and prints a warning on stderr. A start with an explicit worker count above the limit fails before any pane, state or cost reservation is created. Without a count, the start uses 3 workers, or fewer when the limit is below 3.
 - **ops.defaultAgentType** - CLI provider when a `/team` invocation does not specify one (`claude` | `codex` | `gemini` | `antigravity` | `grok` | `cursor`, default: `claude`)
 - **ops.monitorIntervalMs** - How often the team skill reviews TodoWrite or the active task-list surface (default: 30s)
-- **ops.shutdownTimeoutMs** - How long the team skill waits for each native teammate's shutdown response (default: 15s). `omc team shutdown` reads the same key, as an integer from 1 to 600000, and waits one shared period for all its workers: 30s when the key is unset or invalid, and `--timeout-ms` overrides it.
+- **ops.shutdownTimeoutMs** - How long the team skill waits for each native teammate's shutdown response (default: 15s). `omc team shutdown` reads the same key, as an integer from 1 to 600000, and waits one shared period for all its workers: 30s when the key is unset or invalid, and `--timeout-ms` overrides it. The per-teammate wait of the Shutdown Protocol does not apply to `omc team shutdown`.
 - **ops.costMode** - `normal` (default) or `downgrade`. `downgrade` makes the team skill use cheaper model tiers for its Claude agents (SKILL.md, Stage Agent Routing). It does not change the models of `omc team` CLI workers.
 - **guards.sentinel.enabled** - `true` makes the team skill run `omc factcheck readiness` before it reports success (SKILL.md, Phase 7). Default: `false`.
 
@@ -440,6 +440,13 @@ state_write(mode="ralph", session_id="<current_session_id>", active=true, iterat
 5. If `team-verify` fails OR architect rejects: team enters `team-fix`, then loops back to `team-exec -> team-verify`
 6. If fix loop exceeds `max_fix_loops` (enforced only with `OMC_TEAM_PHASE_GUARD=1`): the phase guard sets the team to `failed` with `active: false`. It starts no retry; the lead reports what failed in each loop and waits for the decision of the user or the lead (see Gotchas, item 12)
 7. At `max_iterations` the Stop hook adds 10 and Ralph goes on. It does not end the run or set `failed`. The run ends when the lead runs `/oh-my-claudecode:cancel`, or at the hard limit `security.hardMaxIterations` (default 500, 200 with `OMC_SECURITY=strict`). The hard limit ends Ralph only: the Stop hook can still send the lead back to work for the team until `/oh-my-claudecode:cancel`
+
+## Running omc check
+
+`omc check` writes its pass records and logs under the global OMC state root and runs the project's builds and tests, which can write ignored files into the tree it judges. Only a worker that may write files runs it, and only in its own worktree, because it judges the tree it starts in. When `OMC_RALPH_VERIFY_REUSE=1`, the worker prompt adds one line for a reviewer and one for a read-only role:
+
+- Reviewer: "Do not run `omc check`: a reviewer writes no files, and the check runs builds and tests that write files into the tree under review."
+- Read-only role: "Do not run `omc check`: a read-only role may not write files, and the check runs builds and tests that write files in the tree."
 
 ## Gotchas
 
