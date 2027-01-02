@@ -307,6 +307,8 @@ export interface MemoryImportOptions {
   project?: string;
   dryRun?: boolean;
   prune?: boolean;
+  /** Takes the claims this device deleted that the bundle carries, instead of leaving them out. */
+  acceptReturned?: boolean;
 }
 
 export interface MemoryImportFromOptions {
@@ -717,7 +719,7 @@ export async function memoryImportFromCommand(from: string, options: MemoryImpor
   }
 }
 
-/** `omc memory import <dir|file>`: lints first, then writes the elements that differ; --dry-run only plans, --prune removes stale ones. */
+/** `omc memory import <dir|file>`: lints first, then writes the elements that differ; --dry-run only plans, --prune removes stale ones. --accept-returned takes the claims this device deleted. */
 export async function memoryImportCommand(target: string, options: MemoryImportOptions = {}): Promise<number> {
   try {
     const report = await importMemoryBundle({
@@ -725,6 +727,7 @@ export async function memoryImportCommand(target: string, options: MemoryImportO
       files: readBundleTarget(target),
       dryRun: options.dryRun === true,
       prune: options.prune === true,
+      acceptReturned: options.acceptReturned === true,
     });
     if (report.refused !== undefined) {
       console.error(`memory import refused: ${report.refused}`);
@@ -986,6 +989,7 @@ export function registerMemoryBundleCommands(memoryCmd: Command): void {
     .option('--cancel', 'codex: cancel a condensing job')
     .option('--dry-run', 'Only report what would be written')
     .option('--prune', 'Remove elements an earlier import of this bundle wrote and the bundle no longer has')
+    .option('--accept-returned', 'Take the claims this device deleted that the bundle carries, instead of leaving them out (with a bundle path)')
     .option('--project <dir>', 'Project directory (default: the current one)')
     .action(async (target: string | undefined, raw: Record<string, unknown>) => {
       const options = {

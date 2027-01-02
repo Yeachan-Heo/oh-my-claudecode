@@ -2,13 +2,12 @@
  * Import of a memory bundle into a project. The bundle is linted first and a critical issue refuses it. Each element is written
  * through the existing paths (project memory, wiki pages, wiki claim records, skill and notepad files, the events database) only when the live element
  * differs from the bundle once both are masked the same way. A live element that holds a secret or a private block, and that the bundle
- * changes, is kept as it is: the bundle's version goes to the sync conflicts folder and the import warns with the element's name. Under the claims
- * sharing (claimsSharedHere) a claim that is newer here than in the bundle is kept the same way, and a claim this device deleted is not imported (see claimDeletionsTrackedHere). `--prune` removes what an earlier import of the same bundle created and the bundle no longer has; an element changed
+ * changes, is kept as it is: the bundle's version goes to the sync conflicts folder and the import warns with the element's name. A claim that is newer here than in the bundle is kept the same way. A claim this device deleted is not imported unless acceptReturned is given: the deletion markers are read whenever the bundle carries claims, with or without the claims consent. `--prune` removes what an earlier import of the same bundle created and the bundle no longer has; an element changed
  * locally since that import is spared. An element that cannot be read is spared too, with a warning. Under OMC_MEMORY=1 a skill is per checkout:
  * its journal entry names the checkout that wrote it, and a prune removes only the skills its own checkout's imports created.
  */
 import { createHash } from 'node:crypto';
-import { existsSync, mkdirSync, readdirSync, readFileSync, unlinkSync, utimesSync } from 'node:fs';
+import { existsSync, mkdirSync, readFileSync, unlinkSync, utimesSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import { atomicWriteFileSync } from '../../lib/atomic-write.js';
 import { getNotepadPath } from '../../hooks/notepad/index.js';
@@ -81,6 +80,11 @@ export interface ImportOptions {
   prune?: boolean;
   /** Keys of deleted entries that the caller takes back (the sync's acceptReturned): their deletion markers do not hold them out of this import. */
   restoredKeys?: readonly string[];
+  /**
+   * Takes the claims this device deleted, instead of leaving them out. The deletion markers are then not read. They stay in their file: a marker
+   * holds nothing while the claim is here, and the next purge writes it again.
+   */
+  acceptReturned?: boolean;
 }
 
 export interface ImportReport {
@@ -330,70 +334,6 @@ export function consentOf(projectRoot: string): SyncConsent {
 export function claimsSharedWith(consent: SyncConsent): boolean {
   const store = MEMORY_STORES.find((candidate) => candidate.id === 'wiki-claims');
   return store !== undefined && store.sync.kind !== 'no' && consent.claims;
-}
-
-/**
- * Whether this project shares its wiki claims: with the claims consent (see claimsSharedWith). Only then does a sync send or take a claim, and an
- * import keep a newer claim here, with the bundle's version as a conflict copy.
- */
-export function claimsSharedHere(projectRoot: string): boolean {
-  return claimsSharedWith(consentOf(projectRoot));
-}
-
-const CLAIM_KEY_PREFIX = 'claim:';
-const CONFLICT_SIDES = ['local', 'incoming'] as const;
-
-function isClaimKey(key: string): boolean {
-  return key.startsWith(CLAIM_KEY_PREFIX);
-}
-
-/** True when the deletion markers of the project hold a claim key. An unreadable file holds none here: the sync reads it and reports it. */
-function markersHoldClaim(projectRoot: string): boolean {
-  try {
-    return [...readMarkers(markersFileOf(projectRoot, 'project')).keys()].some(isClaimKey);
-  } catch {
-    return false;
-  }
-}
-
-/** True when the version base of the project holds a claim key in a device folder. An unreadable file holds none here. */
-function baseHoldsClaim(projectRoot: string): boolean {
-  const file = baseFile(projectRoot);
-  if (!existsSync(file)) return false;
-  try {
-    const stored = JSON.parse(readFileSync(file, 'utf8')) as { devices?: Record<string, Record<string, unknown>> };
-    return Object.values(stored.devices ?? {}).some((base) => Object.keys(base).some(isClaimKey));
-  } catch {
-    return false;
-  }
-}
-
-/** True when a conflict copy of a claim is kept: its name holds the safe form of the claim key, after the side. Unreadable holds none here. */
-function conflictsHoldClaim(projectRoot: string): boolean {
-  const dir = join(syncDirOf(projectRoot), 'conflicts');
-  if (!existsSync(dir)) return false;
-  try {
-    return readdirSync(dir).some((name) => CONFLICT_SIDES.some((side) => name.includes(`-${side}-${safeName(CLAIM_KEY_PREFIX)}`)));
-  } catch {
-    return false;
-  }
-}
-
-/**
- * Whether the project already holds claim sync state: a claim key in its deletion markers or its version base, or a conflict copy of a claim. A
- * project that never synced its claims holds none.
- */
-function claimSyncStateHeld(projectRoot: string): boolean {
-  return markersHoldClaim(projectRoot) || baseHoldsClaim(projectRoot) || conflictsHoldClaim(projectRoot);
-}
-
-/**
- * Whether a claim's deletion is tracked here: its deletion marker is written and its conflict copies are removed by a purge, and an import does not
- * take the claim back. That is so with the claims sharing (claimsSharedHere), and also when the project already holds claim sync state, so a claim
- * deleted while the consent is off does not come back once the consent is given again.
- */
-export function claimDeletionsTrackedHere(projectRoot: string): boolean {
-  return claimsSharedHere(projectRoot) || claimSyncStateHeld(projectRoot);
 }
 
 /**
@@ -740,11 +680,10 @@ function deletedHere(markers: ReadonlyMap<string, string>, element: BundleElemen
 }
 
 /**
- * The claim records of the bundle: written when the live record differs once masked, or is missing. A record that exists but cannot be read is not
- * replaced. A live record that holds a secret or a private block the bundle changes is kept whole. A claim this device deleted is not imported, and
- * `sharedMarkers` are the deletion markers of the project when a claim deletion is tracked here (claimDeletionsTrackedHere), null otherwise. Under the
- * claims sharing (`claimsShared`, see claimsSharedHere) a live record newer than the bundle's is kept as it is, with the bundle's version as a conflict
- * copy. Written under the wiki lock, as the pages are.
+ * The claim records of the bundle: written when the live record differs once masked, or is missing. A record that exists but cannot be read is not replaced.
+ * A live record that holds a secret or a private block the bundle changes is kept whole. A claim that one of the deletion markers in `markers` names is
+ * not imported. A live record newer than the bundle's is kept as it is, with the bundle's version as a conflict copy. Written under the wiki lock, as the
+ * pages are.
  */
 function importClaimElements(
   projectRoot: string,
@@ -752,8 +691,7 @@ function importClaimElements(
   dryRun: boolean,
   kept: KeptLocal[],
   warnings: string[],
-  sharedMarkers: ReadonlyMap<string, string> | null,
-  claimsShared: boolean,
+  markers: ReadonlyMap<string, string>,
 ): Map<string, Outcome> {
   const outcome = new Map<string, Outcome>();
   const toWrite: Claim[] = [];
@@ -766,8 +704,8 @@ function importClaimElements(
       warnings.push(`claim ${id} was not imported: it cannot be read or its record is not valid`);
       continue;
     }
-    if (live === null && sharedMarkers !== null && deletedHere(sharedMarkers, element)) {
-      warnings.push(`claim ${id} was not imported: this device deleted it`);
+    if (live === null && deletedHere(markers, element)) {
+      warnings.push(`claim ${id} was not imported: this device deleted it; run the same command with --accept-returned to take it`);
       continue;
     }
     if (live === null) {
@@ -788,7 +726,7 @@ function importClaimElements(
       kept.push({ key, label: `claim ${id}`, reason: PRIVATE_KEPT });
       continue;
     }
-    if (claimsShared && isNewerClaim(live.frontmatter, incoming.frontmatter)) {
+    if (isNewerClaim(live.frontmatter, incoming.frontmatter)) {
       outcome.set(key, 'unchanged');
       kept.push({ key, label: `claim ${id}`, reason: NEWER_KEPT });
       continue;
@@ -1125,13 +1063,17 @@ export async function importMemoryBundle(options: ImportOptions): Promise<Import
   } catch (error) {
     return { ...empty, code: 2, refused: (error as Error).message };
   }
-  // The deletion markers are read now, for the claims with a deletion tracked here: an unreadable file refuses the bundle before anything is written.
-  let sharedMarkers: Map<string, string> | null;
-  try {
-    sharedMarkers = claimDeletionsTrackedHere(projectRoot) ? readMarkers(markersFileOf(projectRoot, 'project')) : null;
-    for (const key of options.restoredKeys ?? []) sharedMarkers?.delete(key);
-  } catch (error) {
-    return { ...empty, code: 2, refused: `deletion markers cannot be read: ${(error as Error).message}` };
+  // The deletion markers are read before anything is written, and only for a bundle that carries claims: an unreadable file refuses such a bundle,
+  // and never one without claims.
+  const claims = byKind(['claim']);
+  let claimMarkers = new Map<string, string>();
+  if (claims.length > 0 && options.acceptReturned !== true) {
+    try {
+      claimMarkers = readMarkers(markersFileOf(projectRoot, 'project'));
+    } catch (error) {
+      return { ...empty, code: 2, refused: `deletion markers cannot be read: ${(error as Error).message}` };
+    }
+    for (const key of options.restoredKeys ?? []) claimMarkers.delete(key);
   }
 
   const outcome = new Map<string, Outcome>();
@@ -1142,8 +1084,7 @@ export async function importMemoryBundle(options: ImportOptions): Promise<Import
   if (memory.warning !== undefined) warnings.push(memory.warning);
   for (const [key, value] of memory.outcome) outcome.set(key, value);
   for (const [key, value] of importWikiElements(projectRoot, byKind(['wiki']), dryRun, kept, warnings)) outcome.set(key, value);
-  const claimsShared = claimsSharedHere(projectRoot);
-  for (const [key, value] of importClaimElements(projectRoot, byKind(['claim']), dryRun, kept, warnings, sharedMarkers, claimsShared)) outcome.set(key, value);
+  for (const [key, value] of importClaimElements(projectRoot, claims, dryRun, kept, warnings, claimMarkers)) outcome.set(key, value);
   for (const [key, value] of importFileElements(projectRoot, byKind(['skill', 'notepad']), dryRun, kept, warnings, failed)) outcome.set(key, value);
   for (const [key, value] of importEventElements(memoryOmc, byKind(['observation', 'summary']), dryRun, warnings)) outcome.set(key, value);
   // A kept element is not replaced. Its bundle version goes to the conflicts folder, as the sync keeps it, and the warning names it.
