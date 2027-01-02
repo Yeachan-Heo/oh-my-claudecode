@@ -749,7 +749,8 @@ function withinBudget(pending: Promise<NotificationResult>, ms: number): Promise
  * and `retry.unsent` are the bare text.
  *
  * A part the platform refused for good is dropped: the series stops there, and the parts after it are the unsent ones, so
- * a repeat sends them and never the dropped part. A refusal of the whole chat ends the series with nothing unsent.
+ * a repeat sends them and never the dropped part. The result keeps that refusal next to the unsent parts, so the message is
+ * not taken as accepted by itself. A refusal of the whole chat ends the series with nothing unsent.
  */
 async function sendChunks(
   platform: NotificationPlatform,
@@ -786,7 +787,8 @@ async function sendChunks(
       if (sent.refusal === "chat") return withRetry(failure, undefined, "chat");
       // Refused for this part only: the part is dropped, and the parts after it are unsent. Without any, the refusal is final.
       const after = chunks.slice(index + 1);
-      return withRetry(failure, after.length > 0 ? { delivered: "no", unsent: after } : undefined, "part");
+      const refused: NotificationResult = { ...failure, refusal: "part" };
+      return after.length > 0 ? { ...refused, retry: { delivered: "no", unsent: after } } : refused;
     }
     // A part that ran out of series time or failed with an unknown outcome may already be in the chat: it is the
     // uncertain part, and only the parts after it are unsent.

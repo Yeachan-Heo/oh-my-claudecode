@@ -66,7 +66,8 @@ export function httpRetry(status: number, info: { retryAfter?: string | null; bo
 
 /**
  * What a refusal for good covers: the part it came with, or the whole chat, so every later part is refused too. A refusal
- * whose scope cannot be told from its code is "part".
+ * whose scope cannot be told from its code is "part". A part refusal of a split message may come with the retry hint of the
+ * parts after it.
  */
 export type RefusalScope = "part" | "chat";
 

@@ -4,9 +4,18 @@
 // (claude-omc/config.jsonc) or in a project config (.claude/omc.jsonc). The files are read raw, so only a value the user wrote counts.
 import { existsSync } from 'node:fs';
 import { homedir } from 'node:os';
-import { join } from 'node:path';
+import { dirname, join, resolve } from 'node:path';
 import { stripJsoncComments } from './agent-model-config.mjs';
 import { readRegularFile } from './regular-file.mjs';
+
+// The root of the git checkout `dir` lies in: the nearest directory at or above it with a `.git` entry (a directory, or a file in a
+// linked worktree), or null outside git. It walks up and starts no git process.
+function checkoutRootOf(dir) {
+  for (let current = resolve(dir); ; current = dirname(current)) {
+    if (existsSync(join(current, '.git'))) return current;
+    if (dirname(current) === current) return null;
+  }
+}
 
 // The security section of one config file says disableExternalLLM: true. A file that cannot be read or parsed says nothing, as in
 // src/lib/security-config.ts loadSecurityFromConfigFiles.
@@ -22,10 +31,13 @@ function hasDisabledExternalLlm(path) {
 /**
  * True when external LLM use is off for this environment. `cwd` is a directory whose project config counts, or undefined: a hook
  * passes its payload cwd, and jev/config.ts passes the git top level. The project config is read from CLAUDE_PROJECT_DIR, `cwd` and
- * the process working directory: either file that disables external use is enough.
+ * the process working directory, and from the root of the git checkout each of them lies in: either file that disables external use
+ * is enough, so a switch in a checkout's root also covers a session started in one of its subdirectories.
  */
 export function externalLlmDisabled(cwd, env = process.env) {
-  return externalLlmDisabledIn([env.CLAUDE_PROJECT_DIR, cwd, process.cwd()].filter(Boolean), env);
+  const dirs = [env.CLAUDE_PROJECT_DIR, cwd, process.cwd()].filter(Boolean);
+  const roots = dirs.map(checkoutRootOf).filter(Boolean);
+  return externalLlmDisabledIn([...new Set([...dirs, ...roots])], env);
 }
 
 /** The same check with the project config read from `projectDirs` only, for a caller whose process serves more than one project. */

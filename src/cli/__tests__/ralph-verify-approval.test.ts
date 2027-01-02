@@ -569,26 +569,43 @@ describe('ralph verify approval code and safe command display', () => {
     }
   });
 
-  it('quotes a session directory name that is not a plain word for Windows and for POSIX shells', () => {
+  it('prints the session directory name that verify finds, as an unquoted --session value, on Windows and for POSIX shells', () => {
     const dir = repo();
-    const session = 'poc-spaced';
+    const session = 'poc-dir-name';
     writePrd(dir, ['echo SPACED > spaced_marker.txt']);
     const shown = capture(() => ralphVerify({ writeBaseline: true, session }, dir));
     const code = approvalCodeFrom(shown.output);
     expect(capture(() => ralphVerify({ writeBaseline: true, session, approve: code }, dir)).code).toBe(0);
 
-    // The only baseline is found by its directory name, which is not a valid session id here, so the refusal prints it as --session.
-    const sessionsRoot = join(dir, '.omc', 'state', 'sessions');
-    renameSync(join(sessionsRoot, session), join(sessionsRoot, 'poc spaced'));
+    // The only baseline is found by its directory name, which is a valid session id, so the refusal prints it as --session.
     writePrd(dir, ['echo CHANGED > spaced_marker.txt']);
 
     const onWindows = withPlatform('win32', () => capture(() => ralphVerify({}, dir)));
     expect(onWindows.code).toBe(1);
-    expect(onWindows.output).toContain('--session "poc spaced"');
+    expect(onWindows.output).toContain(`--session ${session}`);
 
     const onPosix = capture(() => ralphVerify({}, dir));
     expect(onPosix.code).toBe(1);
-    expect(onPosix.output).toContain("--session 'poc spaced'");
+    expect(onPosix.output).toContain(`--session ${session}`);
+  });
+
+  it('skips a session directory whose name is not a session id when it looks for the baseline', () => {
+    const dir = repo();
+    const session = 'poc-renamed';
+    writePrd(dir, ['echo HIDDEN > hidden_marker.txt']);
+    const shown = capture(() => ralphVerify({ writeBaseline: true, session }, dir));
+    const code = approvalCodeFrom(shown.output);
+    expect(capture(() => ralphVerify({ writeBaseline: true, session, approve: code }, dir)).code).toBe(0);
+
+    const sessionsRoot = join(dir, '.omc', 'state', 'sessions');
+    renameSync(join(sessionsRoot, session), join(sessionsRoot, 'poc spaced'));
+    writePrd(dir, ['echo CHANGED > hidden_marker.txt']);
+
+    const refused = capture(() => ralphVerify({}, dir));
+    expect(refused.code).toBe(1);
+    expect(refused.output).toContain('omc ralph verify --approve');
+    expect(refused.output).not.toContain('poc spaced');
+    expect(existsSync(join(dir, 'hidden_marker.txt'))).toBe(false);
   });
 
   it('keeps AFK-pinned and loop-pinned commands running without PRD approval', () => {

@@ -1520,9 +1520,10 @@ describe("split message parts a failed series returns", () => {
     const result = (await sendSlackBot(
       { enabled: true, botToken: "xoxb-test", channelId: "C1", textChunkLimit: 2000 },
       { ...basePayload, message },
-    )) as { retry?: { delivered: string; uncertain?: string; unsent?: string[] } };
+    )) as { refusal?: string; retry?: { delivered: string; uncertain?: string; unsent?: string[] } };
 
     expect(fetchMock).toHaveBeenCalledTimes(2);
+    expect(result.refusal).toBe("part");
     expect(result.retry?.delivered).toBe("no");
     expect(result.retry?.uncertain).toBeUndefined();
     expect(result.retry?.unsent).toHaveLength(1);
@@ -1530,6 +1531,24 @@ describe("split message parts a failed series returns", () => {
     expect(result.retry?.unsent?.[0]).not.toContain("bbbb");
     expect(result.retry?.unsent?.[0]).not.toContain("aaaa");
     expect(result.retry?.unsent?.[0]).toContain("xoxb-****");
+  });
+
+  it("marks a part refused with HTTP 400 as refused for that part only, and keeps the parts after it as the retry hint", async () => {
+    const fetchMock = vi
+      .fn()
+      .mockResolvedValueOnce(reply(200, { id: "1" }))
+      .mockResolvedValueOnce(reply(400, { code: 50035, message: "Invalid Form Body" }));
+    vi.stubGlobal("fetch", fetchMock);
+
+    const result = (await sendDiscordBot(
+      { enabled: true, botToken: "test-token", channelId: "123" },
+      { ...basePayload, message },
+    )) as { success: boolean; error?: string; refusal?: string; messageIds?: string[]; retry?: { delivered: string; unsent?: string[] } };
+
+    expect(fetchMock).toHaveBeenCalledTimes(2);
+    expect(result).toMatchObject({ platform: "discord-bot", success: false, error: "HTTP 400", refusal: "part", messageIds: ["1"] });
+    expect(result.retry).toEqual({ delivered: "no", unsent: [expect.stringContaining("cccc")] });
+    expect(result.retry?.unsent?.[0]).not.toContain("bbbb");
   });
 
   it("ends the series when the chat refuses the whole chat, with no unsent part", async () => {

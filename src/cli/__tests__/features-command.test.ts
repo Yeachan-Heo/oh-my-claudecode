@@ -551,11 +551,11 @@ describe('omc features', () => {
     });
 
     it('names the variable when nothing else keeps a state the save did not change', async () => {
-      // The save is reported as done without a write, so the state stays on from the code default and no other source keeps it.
+      // The save is reported as done without a write, so no layer sets the state and the code default decides it.
       vi.mocked(applyChangesWith).mockResolvedValueOnce([{ target: { feature: 'plan-reminder' }, status: 'changed', message: '' }]);
       await run('disable', 'plan-reminder');
       expect(exitCodeNow()).toBe(0);
-      expect(output()).toContain('plan-reminder: the state is on, from the code default (OMC_PLAN_REMINDER).');
+      expect(output()).toContain('plan-reminder: the state is not set, from the code default (OMC_PLAN_REMINDER).');
     });
 
     it('says nothing when the saved value is the one that decides', async () => {

@@ -72,7 +72,7 @@ export const guide: GuideFile = {
       does: 'Your OpenClaw agent learns what happens in a Claude session and can react to it. OpenClaw is a separate agent program. For each event you choose, such as a prompt, a tool call, a question or a stop, OMC sends it a message or runs a command of yours.',
       when: 'OpenClaw already writes to you on your phone, and it should pass on the questions that Claude asks.',
       example: 'Link ask-user-question to your gateway in the config file. When Claude asks something, OpenClaw gets the question and the project name.',
-      after: 'Nothing is sent until ~/.claude/omc_config.openclaw.json has "enabled": true, a gateway (an address or a command) and the events. Then it gets your prompts, tool names, Bash commands, questions, session events and, in tmux, the last terminal lines, for the events you chose. Values saved with the OMC secrets tools are masked while those tools are on, except in terminal lines. Nothing else is masked. The address must use https unless it is local. A stop with no project change may be left out.',
+      after: 'Nothing is sent until config sets "enabled": true, a gateway and events. Prompts, tool names, Bash commands, questions, session events and tmux terminal lines go out for chosen events. Only values saved with OMC secrets tools are masked while they are on, not in terminal lines. Non-local URLs need https. See README.md.',
       with: [
         { feature: 'private-tags', why: 'Leaves text between <private> tags out of the prompts that are sent.' },
       ],
