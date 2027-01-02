@@ -36,7 +36,7 @@ interface RunnerExports {
   codeSimplifierPreCheck(targetPath: string, env: Record<string, string | undefined>): number | null;
   budgetGuardPreCheck(targetPath: string, env: Record<string, string | undefined>): number | null;
   checkQueuePreCheck(targetPath: string, env: Record<string, string | undefined>, platform: NodeJS.Platform): number | null;
-  checkQueueReleasePreCheck(targetPath: string, env: Record<string, string | undefined>): number | null;
+  checkQueueReleasePreCheck(targetPath: string, env: Record<string, string | undefined>, extraArgs?: string[]): number | null;
   turnFailedPreCheck(targetPath: string, env: Record<string, string | undefined>): number | null;
   resolveHookTimeoutMs(targetPath: string, extraArgs: string[]): { event: string; timeoutMs: number } | null;
   memoryHookPreCheck(targetPath: string, env: Record<string, string | undefined>): number | null;
@@ -74,7 +74,7 @@ afterAll(() => rmSync(EMPTY_OMC_HOME, { recursive: true, force: true }));
 // starts for every tool call. git-guardrails.mjs is a trusted Worker registered on both the Bash and PowerShell matchers,
 // so each registration is 1 process.
 // PreToolUse counts check-queue-hook.mjs: 1 process, it exits in run.cjs unless OMC_CHECK_QUEUE=1 with no CI and not on Windows.
-// PermissionDenied, PostToolBatch and Stop count check-queue-release.mjs: 1 process each, it exits in run.cjs without a tool ticket file.
+// PermissionDenied counts check-queue-release.mjs: 1 process, it exits in run.cjs unless the background limit may be set (argument PermissionDenied). PostToolBatch and Stop count check-queue-release.mjs: 1 process each, it exits in run.cjs without a tool ticket file.
 const EXPECTED_LINUX: Record<string, number> = {
   UserPromptSubmit: 5,
   UserPromptExpansion: 1,
@@ -146,9 +146,10 @@ function nodeProcessesForHook(hook: HookCommand, platform: NodeJS.Platform): num
   // The budget guard exits in run.cjs unless it has a job (a positive OMC_RUN_BUDGET_TOKENS, OMC_STOP_PRIMARY=1 or a persistent-mode skip);
   // with the default env it stops in run.cjs, and persistent-mode.mjs keeps the usage ledger.
   if (runner.budgetGuardPreCheck(targetPath, { OMC_HOME: EMPTY_OMC_HOME }) === 0) return 1;
-  // The check queue hook exits in run.cjs without OMC_CHECK_QUEUE=1, and the release hook without a tool ticket in the queue directory.
+  // The check queue hook exits in run.cjs without OMC_CHECK_QUEUE=1, and the release hook without a tool ticket in the queue directory, unless it is
+  // the PermissionDenied entry while a background limit may be set. The user config is isolated too: the limit lookup reads XDG_CONFIG_HOME, APPDATA.
   if (runner.checkQueuePreCheck(targetPath, { OMC_HOME: EMPTY_OMC_HOME }, platform) === 0) return 1;
-  if (runner.checkQueueReleasePreCheck(targetPath, { OMC_HOME: EMPTY_OMC_HOME }) === 0) return 1;
+  if (runner.checkQueueReleasePreCheck(targetPath, { OMC_HOME: EMPTY_OMC_HOME, XDG_CONFIG_HOME: EMPTY_OMC_HOME, APPDATA: EMPTY_OMC_HOME }, extraArgs) === 0) return 1;
   // turn-failed-notify.mjs exits in run.cjs unless a chat switch is 1 and events.turn-failed is enabled; with no switch set it stops there.
   if (runner.turnFailedPreCheck(targetPath, {}) === 0) return 1;
 

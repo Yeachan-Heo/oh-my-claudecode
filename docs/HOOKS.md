@@ -255,14 +255,14 @@ Plugin only. The hook is registered in `hooks/hooks.json` on `PreToolUse` for th
 
 ### `check-queue-release.mjs`
 
-Registered for `PermissionDenied` (matcher `Bash|Monitor`), `PostToolBatch`, `Stop` and `Interrupt` (matcher `*`), each with a 5 s timeout. It frees the tool tickets that PostToolUse never settles:
+Registered for `PermissionDenied` (matcher `Bash|Monitor|PowerShell|Agent|Task`, with the event argument `PermissionDenied`), `PostToolBatch`, `Stop` and `Interrupt` (matcher `*`), each with a 5 s timeout. It frees the tool tickets that PostToolUse never settles and, while the background limit may be set (`permissions.maxBackgroundTasks` or `OMC_MAX_BACKGROUND_TASKS`), the reservation of a refused background call:
 
-- `PermissionDenied`: the ticket of the denied call.
+- `PermissionDenied`: the ticket of the denied call, and the reservation of a denied background call. Without a tool ticket the script starts only while the background limit may be set.
 - `PostToolBatch`: the tickets of every call the batch lists. A call denied by hand ends in a batch too, so this covers it.
 - `Stop`: the tool tickets of the main agent. A subagent's tickets stay.
 - `Interrupt`: every tool ticket of the session, its subagents included. Tickets of other sessions stay.
 
-These events free only tool tickets. A command that became a background process keeps its slot until that process ends, at most 30 minutes after the slot was granted. `PostToolBatch` is registered without a useful matcher, so each batch starts one short node process even with `OMC_CHECK_QUEUE` unset. The hook exits at once when the queue holds no tool ticket file.
+These events free only tool tickets, and `PermissionDenied` also frees the reservation of a denied background call. A command that became a background process keeps its slot until that process ends, at most 30 minutes after the slot was granted. `PostToolBatch` is registered without a useful matcher, so each batch starts one short node process even with `OMC_CHECK_QUEUE` unset. The hook exits at once when the queue holds no tool ticket file, except for `PermissionDenied` while the background limit may be set.
 
 A subagent's tool tickets are freed by `subagent-tracker.mjs stop` after the tracker has settled the subagent's background records. A stop that the tracker blocks keeps them. With `OMC_SKIP_HOOKS=subagent-tracker` the tracker does not run, and those tickets end by the rules in the next section.
 
