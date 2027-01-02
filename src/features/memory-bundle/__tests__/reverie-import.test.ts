@@ -24,13 +24,14 @@ import { tmpdir } from 'node:os';
 import { basename, join, relative, resolve } from 'node:path';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { addBlacklistEntry } from '../../../lib/memory-guard/blacklist.js';
-import { getWikiDir, listPages, readAllPages, writePage, writePageUnsafe } from '../../../hooks/wiki/storage.js';
+import { getWikiDir, listPages, readAllPages, readPage, writePage, writePageUnsafe } from '../../../hooks/wiki/storage.js';
 import { RECEIPTS_DIR, readReceipt, runWikiLifecycle, type WikiLifecycleInput } from '../../../hooks/wiki/lifecycle.js';
 import { linkPage } from '../../../hooks/wiki/relations.js';
 import { globalIndexPath, searchGlobalLibrary } from '../../../hooks/wiki/memory-index.js';
 import { servablePage } from '../../../hooks/memory-recall/candidates.js';
 import { WIKI_SCHEMA_VERSION, type WikiPage } from '../../../hooks/wiki/types.js';
 import {
+  approvalStorePath,
   approveGlobalEntries,
   approvedHashesUnder,
   GLOBAL_STORAGE_KEY,
@@ -45,9 +46,17 @@ import {
   type ReverieFact,
   type ReverieSnapshot,
   type ReverieSupersession,
+  rowKey,
   stableKey,
 } from '../reverie-db.js';
-import { changedByHand, importReverieDb, type ReverieImportOptions, type ReverieImportReport, reverieJournalFile } from '../reverie-import.js';
+import {
+  changedByHand,
+  importReverieDb,
+  type ReverieImportOptions,
+  type ReverieImportReport,
+  ownRowId,
+  reverieJournalFile,
+} from '../reverie-import.js';
 import { mapReverieSnapshot } from '../reverie-map.js';
 
 /** Runs before each write of the library approvals, so a test can change an approval between the read that chose it and the write. */
@@ -1498,7 +1507,7 @@ describe('omc memory import --from reverie: approvals through a replacement', ()
 
     expect(isGlobalApproved(target, shaOfLibraryFile(target))).toBe(false);
     // Only a replaced page is given its approval; the changed target is not.
-    expect(report.approvalsKept).toBe(lifecycleOf('a1') === 'superseded' ? 1 : 0);
+    expect(report.approvalsKept).toBe(1);
   });
 
   it('an approval revoked just before the move is not given back', async () => {
@@ -1532,6 +1541,40 @@ describe('omc memory import --from reverie: approvals through a replacement', ()
     const moved = moveGlobalApprovals([{ entryId: target, fromSha256: other, sha256: 'f'.repeat(64) }]);
     expect(moved.map((approval) => approval.entryId)).toEqual([target]);
     expect(approvedHashesUnder(GLOBAL_STORAGE_KEY).get(target)).toBe('f'.repeat(64));
+  });
+
+  it('a user page that a replacement names keeps its approval when the replacement writes its back link', async () => {
+    await writePage(libraryRoot(), userPage('own-rule.md', 'Own rule', 'Own rule text'));
+    const ownPage = readPage(libraryRoot(), 'own-rule.md');
+    if (ownPage === null) throw new Error('the user page was not written');
+    const copyId = ownRowId(ownPage);
+    approveGlobalEntries([{ entryId: 'own-rule.md', sha256: shaOfLibraryFile('own-rule.md') }]);
+    await approveAll(snapshot([a1()]));
+    // The export holds a copy of the user page. The replacement of a1 names that copy, so a1 is replaced by the user page.
+    const source: ReverieSnapshot = {
+      ...snapshot([a1To(copyId), fact(copyId, 'Own rule text', X1_CREATED)], [{ from: 'a1', to: copyId }]),
+      exportRecords: new Map([[rowKey('fact', copyId), true]]),
+    };
+
+    const report = await run(source, { apply: true });
+
+    expect(lifecycleOf('a1')).toBe('superseded');
+    expect(readPage(libraryRoot(), 'own-rule.md')?.frontmatter.supersedes).toEqual([pageById('a1').filename]);
+    expect(isGlobalApproved('own-rule.md', shaOfLibraryFile('own-rule.md'))).toBe(true);
+    expect(isGlobalApproved(pageById('a1').filename, shaOfLibraryFile(pageById('a1').filename))).toBe(true);
+    expect(report.approvalsKept).toBe(2);
+    expect(report.failures).toEqual([]);
+  });
+
+  it('a damaged approval store is listed as a failure, and the pages are still written', async () => {
+    await approveAll(snapshot([a1()]));
+    writeFileSync(approvalStorePath(), '{ "schemaVersion": 1, "approvals": ');
+
+    const report = await run(snapshot([a1(), x1()]), { apply: true });
+
+    expect(report.written).toBe(1);
+    expect(listPages(libraryRoot())).toHaveLength(2);
+    expect(report.failures).toEqual([expect.objectContaining({ id: '-', action: 'approve' })]);
   });
 });
 
@@ -1745,6 +1788,28 @@ describe('links of the database', () => {
     return { ...snapshot([a1()]), edges: [edge('a1', 'a2', 'supports')] };
   }
 
+  it('an edge added and then removed between approved pages keeps their approval, without --approve', async () => {
+    await approveAll(linked([]));
+    const file = pageById('a1').filename;
+
+    const added = await run(linked([edge('a1', 'a2', 'supports')]), { apply: true });
+
+    expect(added.written).toBe(1);
+    expect(relationsOf('a1')).toHaveLength(1);
+    expect(isGlobalApproved(file, shaOfLibraryFile(file))).toBe(true);
+    expect(added.approved).toBe(0);
+    expect(added.approvalsKept).toBe(1);
+
+    const removed = await run(linked([]), { apply: true });
+
+    expect(removed.written).toBe(1);
+    expect(relationsOf('a1')).toEqual([]);
+    expect(isGlobalApproved(file, shaOfLibraryFile(file))).toBe(true);
+    expect(removed.approved).toBe(0);
+    expect(removed.approvalsKept).toBe(1);
+    expect(removed.failures).toEqual([]);
+  });
+
   it('a link added by a repeat import keeps the approval of an approved page, given to the bytes the link leaves', async () => {
     await approveAll(sourceWithoutTarget());
     const file = pageById('a1').filename;
@@ -1775,7 +1840,8 @@ describe('links of the database', () => {
     expect(shaOfLibraryFile(file)).not.toBe(approvedBefore);
     expect(isGlobalApproved(file, shaOfLibraryFile(file))).toBe(true);
     expect(report.approved).toBe(0);
-    expect(report.approvalsKept).toBe(1);
+    // The entry a2 leaves the database with the link: its page is withdrawn, and its approval is kept as well.
+    expect(report.approvalsKept).toBe(2);
     expect(report.failures).toEqual([]);
   });
 

@@ -9,8 +9,7 @@
  * directory, which is in no project, reads no project memory and creates no .omc folder. Before the page of
  * a purged entry is removed, its deletion marker is recorded (recordDeletion), so another device does not bring it back
  * without asking. An entry that only its archived copy holds is marked from that copy. The marker keeps a key and a digest, never the text.
- * The claims of the entry are marked the same way (recordClaimDeletion) when a claim deletion is tracked here (claimDeletionsTrackedHere): with the
- * claims consent, or with claim sync state the project already holds. Otherwise a purge changes nothing about claims beyond their files and receipts.
+ * The claims of the entry are marked the same way (recordClaimDeletion), with or without the claims consent: a consent given later must not bring a deleted claim back.
  *
  * Locations, relative to the .omc directory of the project (memoryStateRoot), or to the global library (globalWikiDir):
  *   wiki/<id>                       the entry (the global library has the same layout)
@@ -25,7 +24,7 @@
  *                                   that carries the entry's tag for a key of this memory, under any name. The tag comes from the id
  *                                   and the keys, so the copies are found with or without the page. A file without the tag is never
  *                                   removed
- *   state/memory-sync/conflicts/    conflict copies of the entry, and of its claims when the claims are shared here
+ *   state/memory-sync/conflicts/    conflict copies of the entry and of its claims
  *   state/memory-publish/queue/     queued copies of the entry body, while publishing is on (project only)
  *   state/memory-recall.json        recall state: injected previews (legacy file)
  *   state/sessions/<id>/memory-recall.json   recall state per session
@@ -54,7 +53,7 @@ import { basename, dirname, join, sep } from 'path';
 import { atomicWriteFileSync } from '../../lib/atomic-write.js';
 import { lockPathFor } from '../../lib/file-lock.js';
 import { type FtsDatabase, openFtsDatabase } from '../../lib/fts-store.js';
-import { claimDeletionsTrackedHere, copyName } from '../memory-bundle/import.js';
+import { copyName } from '../memory-bundle/import.js';
 import { pageElement } from '../memory-bundle/collect.js';
 import { recordClaimDeletion, recordDeletion } from '../memory-bundle/sync.js';
 import { listClaims, readClaim } from '../../hooks/wiki/claims.js';
@@ -266,7 +265,7 @@ export function purgeEntry(plan: PurgePlan): PurgeResult {
     const live = readPage(wiki, checked.id) ?? readPageFile(join(getWikiDir(wiki), ARCHIVE_DIR, checked.id), checked.id);
     if (live !== null) recordDeletion(checked.scope === 'global' ? null : checked.root, pageElement(live), checked.scope);
   }
-  if (checked.scope === 'project' && claimDeletionsTrackedHere(checked.root)) recordClaimDeletions(checked);
+  recordClaimDeletions(checked);
   const done: PurgeItem[] = [];
   const skipped: PurgeSkip[] = [];
   const queue = sorted(checked.items);
@@ -384,7 +383,8 @@ function scan(target: PurgeTarget): { items: PurgeItem[]; skipped: PurgeSkip[] }
   const folders = realFoldersOf(foldersOf(target));
   const claimIds = claimIdsOf(target);
   const keys = recallKeysOf(target, claimIds);
-  const conflictKeys = [conflictKeyOf(target), ...claimConflictKeysOf(target, claimIds)];
+  // A claim is `claim:claim-<id>` in the sync keys, which name the conflict copies.
+  const conflictKeys = [conflictKeyOf(target), ...claimIds.map(claimId => `claim:claim-${claimId}`)];
   const items = entryItems(target, folders, claimIds);
   const skipped: PurgeSkip[] = [];
   if (target.scope === 'project') {
@@ -539,11 +539,6 @@ function teamCopyItems(target: PurgeTarget): { items: PurgeItem[]; skipped: Purg
   } catch (error) {
     return { items: [], skipped: [{ kind: 'unreadable', path: folder, reason: errorMessage(error) }] };
   }
-}
-
-/** The sync keys of the conflict copies of the claims: a claim is `claim:claim-<id>`. Only when a claim deletion is tracked here (claimDeletionsTrackedHere). */
-function claimConflictKeysOf(target: PurgeTarget, claimIds: readonly string[]): string[] {
-  return target.scope === 'project' && claimDeletionsTrackedHere(target.root) ? claimIds.map(claimId => `claim:claim-${claimId}`) : [];
 }
 
 /** The items of one .omc folder: recall state, pending recall handles, conflict copies of the given keys and the search index. */

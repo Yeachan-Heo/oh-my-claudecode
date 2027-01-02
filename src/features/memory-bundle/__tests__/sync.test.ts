@@ -1610,7 +1610,7 @@ describe('omc memory purge of a wiki claim, with the sync (OMC_MEMORY=1)', () =>
     // A direct import of the same folder does not bring it back either.
     const imported = await importMemoryBundle({ projectRoot: b, files: readBundleDir(folderOfDevice(a)) });
     expect(readClaim(b, 'c1')).toBeNull();
-    expect(imported.warnings).toContain('claim c1 was not imported: this device deleted it');
+    expect(imported.warnings).toContain('claim c1 was not imported: this device deleted it; run the same command with --accept-returned to take it');
   });
 
   it('does not replace a claim withdrawn here with an older bundle, and keeps the bundle version as a conflict copy', async () => {
@@ -1635,6 +1635,12 @@ describe('omc memory purge of a wiki claim, with the sync (OMC_MEMORY=1)', () =>
     beforeEach(() => {
       vi.stubEnv('OMC_MEMORY', '');
     });
+
+    /** Every message the command printed to the error output, as one text. */
+    const errorText = (): string => vi.mocked(console.error).mock.calls.map((call) => call.map(String).join(' ')).join('\n');
+
+    /** The version base of a project's sync state. */
+    const baseOf = (project: string): string => join(memoryOmcRootOf(project), 'state', 'memory-sync', 'base.json');
 
     it('holds a claim purged here back from the folder of A', async () => {
       const a = realpathSync.native(tempDir('omc-sync-claim-switch-off-a-'));
@@ -1695,7 +1701,7 @@ describe('omc memory purge of a wiki claim, with the sync (OMC_MEMORY=1)', () =>
       // A direct import of the folder of A does not bring it back while the consent is off either.
       const imported = await importMemoryBundle({ projectRoot: b, files: readBundleDir(folderOfDevice(a)) });
       expect(readClaim(b, 'c1')).toBeNull();
-      expect(imported.warnings).toContain('claim c1 was not imported: this device deleted it');
+      expect(imported.warnings).toContain('claim c1 was not imported: this device deleted it; run the same command with --accept-returned to take it');
 
       setConsent(b, { claims: true });
       const report = await syncMemory({ projectRoot: b, dir: shared, pull: true, push: false });
@@ -1703,7 +1709,7 @@ describe('omc memory purge of a wiki claim, with the sync (OMC_MEMORY=1)', () =>
       expect(readClaim(b, 'c1')).toBeNull();
     });
 
-    it('records the deletion of a claim purged while the consent is off, when the project holds a claim marker', () => {
+    it('records the deletion of a claim purged while the consent is off, beside an earlier claim marker', () => {
       const dir = realpathSync.native(tempDir('omc-sync-claim-marker-state-'));
       writeClaim(dir, claimOf('c1', CLAIM_TEXT));
       setConsent(dir, { claims: true });
@@ -1719,7 +1725,7 @@ describe('omc memory purge of a wiki claim, with the sync (OMC_MEMORY=1)', () =>
       expect(markers).not.toContain('The tests use vitest');
     });
 
-    it('removes the conflict copy of a claim purged while the consent is off, when the copy is the claim state of the project', () => {
+    it('removes the conflict copy of a claim purged without the claims consent', () => {
       const dir = realpathSync.native(tempDir('omc-sync-claim-copy-state-'));
       writeClaim(dir, claimOf('c1', CLAIM_TEXT));
       mkdirSync(conflictsOf(dir), { recursive: true });
@@ -1732,13 +1738,179 @@ describe('omc memory purge of a wiki claim, with the sync (OMC_MEMORY=1)', () =>
       expect(readFileSync(markersOf(dir), 'utf8')).toContain('"key": "claim:claim-c1"');
     });
 
-    it('records no marker for a claim purged in a project that never synced its claims', () => {
+    it('records the marker of a claim purged in a project that never synced its claims', () => {
       const dir = realpathSync.native(tempDir('omc-sync-claim-never-synced-'));
       writeClaim(dir, claimOf('c1', CLAIM_TEXT));
 
       purgeEntry(planPurge(dir, 'topic.md'));
       expect(readClaim(dir, 'c1')).toBeNull();
-      expect(existsSync(markersOf(dir))).toBe(false);
+      const markers = readFileSync(markersOf(dir), 'utf8');
+      expect(markers).toContain('"key": "claim:claim-c1"');
+      expect(markers).not.toContain(CLAIM_TEXT);
+    });
+
+    it('holds a claim purged after omc memory sync --claims off back, once --claims on is given', async () => {
+      const a = realpathSync.native(tempDir('omc-sync-claim-off-then-on-a-'));
+      const b = realpathSync.native(tempDir('omc-sync-claim-off-then-on-b-'));
+      writeClaim(a, claimOf('c1', CLAIM_TEXT));
+      setConsent(a, { claims: true });
+      setConsent(b, { claims: true });
+      expect(await memorySyncCommand({ project: a, dir: shared, push: true })).toBe(0);
+      expect(await memorySyncCommand({ project: b, dir: shared, pull: true })).toBe(0);
+      expect(readFileSync(baseOf(b), 'utf8')).toContain('claim:claim-c1');
+
+      expect(await memorySyncCommand({ project: b, dir: shared, claims: false })).toBe(0);
+      expect(readClaim(b, 'c1')).not.toBeNull();
+      expect(readFileSync(baseOf(b), 'utf8')).not.toContain('claim:claim-c1');
+
+      purgeEntry(planPurge(b, 'topic.md'));
+      expect(readFileSync(markersOf(b), 'utf8')).toContain('"key": "claim:claim-c1"');
+
+      expect(await memorySyncCommand({ project: b, dir: shared, claims: true })).toBe(3);
+      expect(readClaim(b, 'c1')).toBeNull();
+      expect(errorText()).toContain(`returned claim:claim-c1 from ${deviceIdOf(a).id}: deleted on this device`);
+
+      expect(await memorySyncCommand({ project: b, dir: shared, acceptReturned: true })).toBe(0);
+      expect(readClaim(b, 'c1')?.text).toBe(CLAIM_TEXT);
+      expect(readFileSync(markersOf(b), 'utf8')).not.toContain('claim:claim-c1');
+    });
+
+    it('holds a claim purged on a device that only pushed its claims', async () => {
+      const a = realpathSync.native(tempDir('omc-sync-claim-push-only-a-'));
+      const b = realpathSync.native(tempDir('omc-sync-claim-push-only-b-'));
+      writeClaim(b, claimOf('c1', CLAIM_TEXT));
+      setConsent(a, { claims: true });
+      setConsent(b, { claims: true });
+      expect(await memorySyncCommand({ project: b, dir: shared, push: true })).toBe(0);
+      expect(await memorySyncCommand({ project: a, dir: shared })).toBe(0);
+      expect(readClaim(a, 'c1')).not.toBeNull();
+
+      expect(await memorySyncCommand({ project: b, dir: shared, push: true, claims: false })).toBe(0);
+      expect(existsSync(baseOf(b))).toBe(false);
+
+      purgeEntry(planPurge(b, 'topic.md'));
+      expect(await memorySyncCommand({ project: b, dir: shared, claims: true })).toBe(3);
+      expect(readClaim(b, 'c1')).toBeNull();
+    });
+
+    it('takes a deleted claim back from a bundle only with omc memory import --accept-returned', async () => {
+      const b = realpathSync.native(tempDir('omc-sync-claim-import-b-'));
+      writeClaim(b, claimOf('c1', CLAIM_TEXT));
+      setConsent(b, { claims: true });
+      expect(await memorySyncCommand({ project: b, dir: shared, push: true })).toBe(0);
+
+      purgeEntry(planPurge(b, 'topic.md'));
+      expect(await memoryImportCommand(folderOfDevice(b), { project: b })).toBe(1);
+      expect(readClaim(b, 'c1')).toBeNull();
+      expect(errorText()).toContain('run the same command with --accept-returned to take it');
+
+      expect(await memoryImportCommand(folderOfDevice(b), { project: b, acceptReturned: true })).toBe(0);
+      expect(readClaim(b, 'c1')?.text).toBe(CLAIM_TEXT);
+
+      purgeEntry(planPurge(b, 'topic.md'));
+      expect(await memoryImportCommand(folderOfDevice(b), { project: b })).toBe(1);
+      expect(readClaim(b, 'c1')).toBeNull();
+    });
+
+    it('keeps a newer local claim on a direct import without the claims consent', async () => {
+      const a = realpathSync.native(tempDir('omc-sync-claim-newer-a-'));
+      const b = realpathSync.native(tempDir('omc-sync-claim-newer-b-'));
+      writeClaim(a, claimOf('c1', CLAIM_TEXT));
+      const older = await buildMemoryBundle({ projectRoot: a, bundleId: 'device-a', includeClaims: true });
+
+      writeClaim(b, claimOf('c1', CLAIM_TEXT, { revision: 2, lifecycle: 'withdrawn', updated_at: '2026-12-02T10:00:00.000Z' }));
+      const report = await importMemoryBundle({ projectRoot: b, files: older });
+
+      expect(readClaim(b, 'c1')).toMatchObject({ frontmatter: { lifecycle: 'withdrawn', revision: 2 } });
+      expect(report.warnings.some((warning) => warning.startsWith('claim c1 was not replaced'))).toBe(true);
+      expect(readdirSync(conflictsOf(b))).toHaveLength(1);
+    });
+
+    it('refuses a bundle with claims when the deletion markers cannot be read, and imports one without claims', async () => {
+      const a = realpathSync.native(tempDir('omc-sync-claim-markers-unreadable-a-'));
+      const b = realpathSync.native(tempDir('omc-sync-claim-markers-unreadable-b-'));
+      await writeProjectMemory(a, [note('plain note')]);
+      writeClaim(a, claimOf('c1', CLAIM_TEXT));
+      const withClaims = await buildMemoryBundle({ projectRoot: a, bundleId: 'device-a', includeClaims: true });
+      const plain = await buildMemoryBundle({ projectRoot: a, bundleId: 'device-a' });
+
+      setConsent(b, { claims: true });
+      writeText(markersOf(b), '{ not json');
+
+      const refused = await importMemoryBundle({ projectRoot: b, files: withClaims });
+      expect(refused.code).toBe(2);
+      expect(refused.refused).toMatch(/^deletion markers cannot be read: /);
+      expect(readClaim(b, 'c1')).toBeNull();
+      expect((await loadProjectMemory(b))?.customNotes ?? []).toEqual([]);
+
+      const imported = await importMemoryBundle({ projectRoot: b, files: plain });
+      expect(imported.refused).toBeUndefined();
+      expect((await loadProjectMemory(b))?.customNotes.map((entry) => entry.content)).toContain('plain note');
+
+      const accepted = await importMemoryBundle({ projectRoot: b, files: withClaims, acceptReturned: true });
+      expect(accepted.refused).toBeUndefined();
+      expect(readClaim(b, 'c1')).not.toBeNull();
+    });
+
+    it('holds a purged claim that two other devices carry, and restores it once', async () => {
+      const a = realpathSync.native(tempDir('omc-sync-claim-two-a-'));
+      const b = realpathSync.native(tempDir('omc-sync-claim-two-b-'));
+      const c = realpathSync.native(tempDir('omc-sync-claim-two-c-'));
+      writeClaim(a, claimOf('c1', CLAIM_TEXT));
+      setConsent(a, { claims: true });
+      setConsent(b, { claims: true });
+      setConsent(c, { claims: true });
+      expect(await memorySyncCommand({ project: a, dir: shared, push: true })).toBe(0);
+      expect(await memorySyncCommand({ project: b, dir: shared, pull: true })).toBe(0);
+      expect(await memorySyncCommand({ project: c, dir: shared })).toBe(0);
+
+      purgeEntry(planPurge(b, 'topic.md'));
+      const held = await syncMemory({ projectRoot: b, dir: shared, pull: true, push: false });
+      expect(held.returned.map((item) => item.key)).toEqual(['claim:claim-c1', 'claim:claim-c1']);
+      expect(held.returned.map((item) => item.device).sort()).toEqual([deviceIdOf(a).id, deviceIdOf(c).id].sort());
+
+      const accepted = await syncMemory({ projectRoot: b, dir: shared, pull: true, push: false, acceptReturned: true });
+      expect(accepted.restored).toHaveLength(1);
+      expect(readClaim(b, 'c1')?.text).toBe(CLAIM_TEXT);
+    });
+
+    it('holds a superseded claim purged here, and takes the claim that replaced it', async () => {
+      const a = realpathSync.native(tempDir('omc-sync-claim-superseded-a-'));
+      const b = realpathSync.native(tempDir('omc-sync-claim-superseded-b-'));
+      writeClaim(a, claimOf('c1', CLAIM_TEXT));
+      setConsent(a, { claims: true });
+      setConsent(b, { claims: true });
+      expect(await memorySyncCommand({ project: a, dir: shared, push: true })).toBe(0);
+      expect(await memorySyncCommand({ project: b, dir: shared, pull: true })).toBe(0);
+      purgeEntry(planPurge(b, 'topic.md'));
+
+      writeClaim(a, claimOf('c1', CLAIM_TEXT, { revision: 2, lifecycle: 'superseded', superseded_by: ['c1b'], updated_at: '2026-12-02T10:00:00.000Z' }));
+      writeClaim(a, claimOf('c1b', 'The build uses npm', { supersedes: ['c1'] }));
+      expect(await memorySyncCommand({ project: a, dir: shared, push: true })).toBe(0);
+
+      const report = await syncMemory({ projectRoot: b, dir: shared, pull: true, push: false });
+      expect(report.returned.map((item) => item.key)).toEqual(['claim:claim-c1']);
+      expect(readClaim(b, 'c1')).toBeNull();
+      expect(readClaim(b, 'c1b')?.text).toBe('The build uses npm');
+    });
+
+    it('keeps and sends a claim written again with the text of a purged one', async () => {
+      const a = realpathSync.native(tempDir('omc-sync-claim-again-a-'));
+      const b = realpathSync.native(tempDir('omc-sync-claim-again-b-'));
+      writeClaim(a, claimOf('c1', CLAIM_TEXT));
+      setConsent(a, { claims: true });
+      setConsent(b, { claims: true });
+      expect(await memorySyncCommand({ project: a, dir: shared, push: true })).toBe(0);
+      expect(await memorySyncCommand({ project: b, dir: shared, pull: true })).toBe(0);
+      purgeEntry(planPurge(b, 'topic.md'));
+
+      writeClaim(b, claimOf('c2', CLAIM_TEXT));
+      expect(await memorySyncCommand({ project: b, dir: shared })).toBe(3);
+      expect(readClaim(b, 'c1')).toBeNull();
+      expect(readClaim(b, 'c2')?.text).toBe(CLAIM_TEXT);
+
+      expect(await memorySyncCommand({ project: a, dir: shared, pull: true })).toBe(0);
+      expect(readClaim(a, 'c2')?.text).toBe(CLAIM_TEXT);
     });
   });
 });
