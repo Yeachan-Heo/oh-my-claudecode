@@ -1218,9 +1218,29 @@ describe('memory_save to the global library', () => {
     });
 
     expect(outcome.isError).toBe(true);
-    expect(outcome.text).toContain('other library');
+    expect(outcome.text).toContain(`${lib.id} is in the global library: save with keep_both`);
     expect(pagesIn(library).filter(isPageFilename)).toEqual([lib.id]);
     expect(wikiFiles()).toEqual([]);
+  });
+
+  it('a global save that replaces an entry of the project is refused with the project named, and writes nothing', async () => {
+    const proj = createEntry(project, { title: 'Payment policy', body: 'Refunds in 14 days', decidedOn: '2027-01-10' });
+    const before = wikiFiles();
+
+    const outcome = await call({
+      title: 'Payment policy revised',
+      content: 'Refunds in 30 days',
+      decided_at: '2027-01-15',
+      scope: 'global',
+      replaces: proj.id,
+      expected_revision: 1,
+    });
+
+    expect(outcome.isError).toBe(true);
+    expect(outcome.text).toContain(`${proj.id} is in the project: save with keep_both`);
+    expect(pagesIn(library)).toEqual([]);
+    expect(wikiFiles()).toEqual(before);
+    expect(readEntry(project, proj.id)).toMatchObject({ lifecycle: 'active' });
   });
 
   it('replaces names an entry of the other library while the same text is active here: it is refused and writes nothing', async () => {
@@ -1237,7 +1257,7 @@ describe('memory_save to the global library', () => {
     });
 
     expect(outcome.isError).toBe(true);
-    expect(outcome.text).toContain('other library');
+    expect(outcome.text).toContain(`${lib.id} is in the global library, and this save does not retire it`);
     expect(pagesIn(library).filter(isPageFilename)).toEqual([lib.id]);
     expect(readEntry(globalWikiOf(project), lib.id)).toMatchObject({ lifecycle: 'active' });
     expect(wikiFiles()).toEqual(before);

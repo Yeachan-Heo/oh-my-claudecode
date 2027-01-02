@@ -320,10 +320,16 @@ function isActive(target: WikiRoot, found: Found[], id: string): boolean {
   return found.some(f => sameStore(f.root, target) && f.entry.id === id) || readEntry(target, id)?.lifecycle === 'active';
 }
 
-/** True when the named entry is active in a store of the place other than the target, so a replacement there is not taken. */
-function inOtherLibrary(place: Place, found: Found[], id: string): boolean {
-  return found.some(f => !sameStore(f.root, place.target) && f.entry.id === id)
-    || place.stores.some(root => !sameStore(root, place.target) && readEntry(root, id)?.lifecycle === 'active');
+/** The store of the place other than the target that holds the named entry as active, or null: a replacement there is not taken. */
+function otherLibraryOf(place: Place, found: Found[], id: string): WikiRoot | null {
+  const similar = found.find(f => !sameStore(f.root, place.target) && f.entry.id === id);
+  if (similar !== undefined) return similar.root;
+  return place.stores.find(root => !sameStore(root, place.target) && readEntry(root, id)?.lifecycle === 'active') ?? null;
+}
+
+/** The store a refusal names: the project, or the global library. */
+function storeNameOf(root: WikiRoot): string {
+  return typeof root === 'string' ? 'the project' : 'the global library';
 }
 
 /** The way to retire an active entry of the target store: a note is changed with the command it names, a wiki page is withdrawn. */
@@ -520,9 +526,10 @@ function save(place: Place, args: MemorySaveArgs, mirror: string | undefined, li
           `the text is already active as ${identical.entry.id}, so nothing was written. To retire ${args.replaces} too, ${retireWayOf(place, found, args.replaces)}`,
         );
       }
-      if (inOtherLibrary(place, found, args.replaces)) {
+      const other = otherLibraryOf(place, found, args.replaces);
+      if (other !== null) {
         throw new Error(
-          `the text is already active as ${identical.entry.id}, so nothing was written; ${args.replaces} is in the other library, and this save does not retire it`,
+          `the text is already active as ${identical.entry.id}, so nothing was written; ${args.replaces} is in ${storeNameOf(other)}, and this save does not retire it`,
         );
       }
     }
@@ -539,8 +546,9 @@ function save(place: Place, args: MemorySaveArgs, mirror: string | undefined, li
   if (args.replaces !== undefined) {
     const match = found.find(f => f.entry.id === args.replaces && sameStore(f.root, place.target));
     if (match === undefined) {
-      if (found.some(f => f.entry.id === args.replaces)) {
-        throw new Error(`${args.replaces} is in the other library: save with keep_both, or with the scope of that library`);
+      const other = otherLibraryOf(place, found, args.replaces);
+      if (other !== null) {
+        throw new Error(`${args.replaces} is in ${storeNameOf(other)}: save with keep_both, or with the scope of that library`);
       }
       return staleOf(place, draft);
     }
