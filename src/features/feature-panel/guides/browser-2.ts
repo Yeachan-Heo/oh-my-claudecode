@@ -156,7 +156,7 @@ export const guide: GuideFile = {
       does: 'You can use a chat in the browser on your code without copying files one by one. omc webchat copy puts the files you name and your request on the clipboard. omc webchat paste takes the answer from the clipboard and changes the files.',
       when: 'You pay for a chat that cannot see your project, and its answer should go straight into two of your files.',
       example: 'omc webchat copy --add src/cart.ts "fix the total", paste into the chat, copy the answer, then run omc webchat paste --dry-run to see the changes.',
-      after: 'What you paste into the chat goes to its provider; OMC hides keys it knows and refuses .env and key files. omc webchat paste writes at once, also to files you did not add; --dry-run shows the changes first. If one part does not fit, nothing is written. It needs a git project; on Linux, wl-clipboard, xclip or xsel.',
+      after: 'What you paste into the chat goes to its provider; OMC hides keys it knows and refuses .env, .pem and id_rsa files. omc webchat paste writes at once, also to files you did not add; --dry-run shows them first. If one part does not fit, nothing is written. Needs a git project; on Linux, wl-clipboard, xclip or xsel.',
       with: [],
     },
     'tools-mermaid': {

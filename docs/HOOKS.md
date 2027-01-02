@@ -826,7 +826,7 @@ Opt-in. `omc notify send --to <platforms> [message]` sends one message to enable
 
 #### `omc notify send --file` path check (`OMC_NOTIFY_SEND_FILE_IN_PROJECT`)
 
-Opt-in. By default `omc notify send --file <path>` reads the path as given, relative to the directory the command runs in. Set `OMC_NOTIFY_SEND_FILE_IN_PROJECT=1` to read the file only under the upload-file rules: a relative path is resolved from the directory the command runs in, the resolved path must lie inside the project (the git top level), and key and credential files are refused.
+Opt-in. By default `omc notify send --file <path>` reads the path as given, relative to the directory the command runs in. Set `OMC_NOTIFY_SEND_FILE_IN_PROJECT=1` to read the file only under the upload-file rules: a relative path is resolved from the directory the command runs in, the resolved path must lie inside the project (the git top level), and key files (`.env*`, `*.pem`, `id_rsa*`) and the login files of Claude Code are refused. A file such as `credentials.json` is not.
 
 #### `message_channel` tool (`OMC_CHANNEL_MESSAGE_TOOL=1`)
 
