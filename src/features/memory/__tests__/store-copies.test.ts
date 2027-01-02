@@ -11,8 +11,9 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { openFtsDatabase } from '../../../lib/fts-store.js';
 import { clearWorktreeCache, getOmcRoot } from '../../../lib/worktree-paths.js';
 import { createEntry } from '../entries.js';
+import { registerProject } from '../projects.js';
 import { MEMORY_STORES, type MemoryStore } from '../stores.js';
-import { findEntryCopies, findTextCopies, MIN_LINE, READ_LIMIT_BYTES, type StoreCopy, uncoveredStores } from '../store-copies.js';
+import { findEntryCopies, findTextCopies, MAX_FILES_PER_STORE, MIN_LINE, READ_LIMIT_BYTES, type StoreCopy, uncoveredStores } from '../store-copies.js';
 
 // Links need a privilege on Windows, so the link case runs on the other systems only.
 const itWithLinks = process.platform === 'win32' ? it.skip : it;
@@ -105,6 +106,21 @@ function lineOf(index: number): string {
 /** The copies of a body in one store, searched with a title that is not a copy of anything. */
 function copiesIn(storeId: string, body: string): StoreCopy[] {
   return findTextCopies(project, { title: 'Port', body }).copies.filter(copy => copy.storeId === storeId);
+}
+
+/** Git with a fixed identity, given in the environment. */
+function gitIn(cwd: string, args: string[]): void {
+  execFileSync('git', args, {
+    cwd,
+    stdio: 'ignore',
+    env: {
+      ...process.env,
+      GIT_AUTHOR_NAME: 'test',
+      GIT_AUTHOR_EMAIL: 'test@example.com',
+      GIT_COMMITTER_NAME: 'test',
+      GIT_COMMITTER_EMAIL: 'test@example.com',
+    },
+  });
 }
 
 /** Writes a file at the first place of a store, creating its folder. */
@@ -259,6 +275,41 @@ describe('copies of an entry in the other stores', () => {
     expect(gone.copies).toEqual([]);
     expect(gone.unchecked).toEqual([expect.objectContaining({ storeId: 'all stores', path: project })]);
   });
+
+  it('finds a copy in the store of another worktree of the project', () => {
+    gitIn(project, ['commit', '--allow-empty', '-q', '-m', 'init']);
+    const worktree = join(base, 'linked-worktree');
+    gitIn(project, ['worktree', 'add', '-q', '-b', 'feature', worktree]);
+    registerProject(project);
+    registerProject(worktree);
+    const id = createEntry(project, { title: 'Port rule', body: TEXT }).id;
+    const notes = registered('notepad').locate(worktree)[0];
+    if (notes === undefined) throw new Error('the notepad store names no place for the worktree');
+    mkdirSync(dirname(notes), { recursive: true });
+    writeFileSync(notes, `${TEXT}\n`);
+
+    expect(findEntryCopies(project, id).copies).toContainEqual(expect.objectContaining({ storeId: 'notepad', match: 'exact', path: notes }));
+  });
+
+  it('reads at most MAX_FILES_PER_STORE files of a store, and lists the file past the limit as not checked', () => {
+    expect(MAX_FILES_PER_STORE).toBe(5000);
+    const folder = firstPathOf(registered('notepad'));
+    mkdirSync(folder, { recursive: true });
+    // The names sort by number: the first 5000 files are walked, and the 5001st is the one left out.
+    for (let index = 0; index <= MAX_FILES_PER_STORE; index++) {
+      const copy = index === 0 || index === MAX_FILES_PER_STORE;
+      writeFileSync(join(folder, `f${String(index).padStart(4, '0')}.md`), copy ? `${TEXT}\n` : 'x\n');
+    }
+
+    const found = findTextCopies(project, { title: '', body: TEXT });
+
+    expect(found.copies.filter(copy => copy.storeId === 'notepad').map(copy => copy.path)).toEqual([join(folder, 'f0000.md')]);
+    const lines = found.unchecked.filter(place => place.storeId === 'notepad');
+    expect(lines).toEqual([expect.objectContaining({
+      path: join(folder, `f${MAX_FILES_PER_STORE}.md`),
+      reason: `more than ${MAX_FILES_PER_STORE} files: the rest is not read`,
+    })]);
+  }, 60_000);
 
   it('leaves out the paths the purge changes in this run, so a copy it removes is not named as left behind', () => {
     const id = createEntry(project, { title: 'Port rule', body: TEXT }).id;

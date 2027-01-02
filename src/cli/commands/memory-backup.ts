@@ -112,7 +112,11 @@ export async function memoryRestoreCommand(name: string, scope: MemoryBackupScop
     });
     console.log(`restored ${result.restored} files from ${name}, removed ${result.removed}`);
     if (result.scope === 'shared') {
-      console.log(`only the shared memory (project memory, notepad, wiki) was restored; ${result.skipped} files of another checkout (events database, skills) were left as they are; --whole-set restores them too`);
+      const otherCheckout = result.skipped - result.projectEventsSkipped;
+      const left: string[] = [];
+      if (result.projectEventsSkipped > 0) left.push('the events database of the project, shared by its worktrees, was left as it is');
+      if (otherCheckout > 0) left.push(`${otherCheckout} ${otherCheckout === 1 ? 'file' : 'files'} of another checkout (events database, skills) ${otherCheckout === 1 ? 'was' : 'were'} left as they are`);
+      console.log(`only the shared memory (project memory, notepad, wiki) was restored; ${left.join('; ')}; --whole-set restores them too`);
     }
     console.log(`pre-restore snapshot: ${result.preRestore}`);
     return 0;
@@ -141,7 +145,7 @@ export function registerMemoryBackupCommands(memoryCmd: Command): void {
     });
   withProject(memoryCmd.command('restore <snapshot>').description('Restore the memory set from a snapshot (a pre-restore snapshot is taken first)'))
     .option('--other-project', 'Restore a snapshot taken in another project (refused otherwise)')
-    .option('--whole-set', 'Restore the events database and skills of the snapshot too, also from another checkout or a removed worktree')
+    .option('--whole-set', 'Restore the events database and skills of the snapshot too, also from another checkout or a removed worktree; the events database goes back to the snapshot, so observations added after it are removed')
     .option('--library', 'Restore the global library from a library snapshot')
     .action(async (snapshot: string, options: { project?: string; otherProject?: boolean; wholeSet?: boolean; library?: boolean }) => {
       process.exitCode = await memoryRestoreCommand(snapshot, { project: options.project, otherProject: options.otherProject, wholeSet: options.wholeSet, library: options.library });

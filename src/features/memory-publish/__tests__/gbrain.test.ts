@@ -4,12 +4,21 @@
  * command starts and the entry is held.
  */
 import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
+import { spawn } from 'node:child_process';
+import { EventEmitter } from 'node:events';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import { PassThrough } from 'node:stream';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { createMemoryEgress, type MemoryEgress } from '../../../../scripts/lib/memory-egress.mjs';
 import { createGbrainSink, type GbrainCommandResult, GBRAIN_MAX_CONTENT_CHARS, launchOf, runGbrainCommand } from '../gbrain.js';
 import { projectSegment, type PublishEntry } from '../queue.js';
+
+// The spawn of the command runner is a pass-through spy: a test replaces it once to hand out a child whose kill fails.
+vi.mock('node:child_process', async importOriginal => {
+  const actual = await importOriginal<typeof import('node:child_process')>();
+  return { ...actual, spawn: vi.fn(actual.spawn) };
+});
 
 // A stand-in for the gbrain command: it logs its arguments and the page on stdin, then answers by GBRAIN_MODE.
 const FAKE_GBRAIN = `#!/bin/sh
@@ -181,6 +190,25 @@ describe('gbrain sink', () => {
     chmodSync(slow, 0o755);
     const result = await runGbrainCommand(slow, [], '', 200);
     expect(result.timedOut).toBe(true);
+  });
+
+  it('keeps the timeout result when the kill of the timed-out command fails', async () => {
+    // Node emits 'error' synchronously when a kill fails (not ESRCH); that error must not replace the timeout.
+    const child = Object.assign(new EventEmitter(), {
+      stdin: new PassThrough(),
+      stdout: new PassThrough(),
+      stderr: new PassThrough(),
+      pid: undefined,
+      exitCode: null,
+      signalCode: null,
+      kill: (): boolean => {
+        child.emit('error', Object.assign(new Error('kill EPERM'), { code: 'EPERM' }));
+        return false;
+      },
+    });
+    vi.mocked(spawn).mockImplementationOnce(() => child as unknown as ReturnType<typeof spawn>);
+    const result = await runGbrainCommand('stuck-gbrain', [], '', 20);
+    expect(result).toEqual({ exitCode: null, stdout: '', stderr: '', timedOut: true });
   });
 
   it('stops the sink when the binary is missing', async () => {

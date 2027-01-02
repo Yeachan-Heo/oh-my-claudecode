@@ -776,6 +776,8 @@ export interface RestoreResult {
   scope: 'all' | 'shared';
   /** Snapshot files not restored, as `scope` says. */
   skipped: number;
+  /** Of `skipped`, the files of the project's events database (and its log) left as they are, which its worktrees share (OMC_MEMORY=1). */
+  projectEventsSkipped: number;
 }
 
 /**
@@ -906,6 +908,7 @@ export async function restoreMemoryBackup(options: {
     }
     for (const chunk of batches(writes)) atomicWriteBatchSync(chunk);
     const skipped = files.length - restorable.length;
-    return { restored: restorable.length, removed, preRestore: preRestore.name, scope: skipped > 0 ? 'shared' : 'all', skipped };
+    const projectEventsSkipped = projectEvents && !observations ? files.filter((file) => (places.get(file.path) as Place).area.id === EVENTS_AREA_ID).length : 0;
+    return { restored: restorable.length, removed, preRestore: preRestore.name, scope: skipped > 0 ? 'shared' : 'all', skipped, projectEventsSkipped };
   });
 }

@@ -1618,3 +1618,66 @@ describe('omc memory backup of every store the registry takes', () => {
     await expect(restoreMemoryBackup({ projectRoot: project, name: good.name, now: at(3) })).resolves.toMatchObject({ scope: 'all' });
   });
 });
+
+describe('omc memory restore messages for a snapshot taken in another checkout under OMC_MEMORY=1', () => {
+  let base: string;
+  let logged: string[];
+
+  beforeEach(() => {
+    base = realpathSync.native(mkdtempSync(join(tmpdir(), 'omc-restore-message-')));
+    mkdirSync(join(base, 'home'));
+    vi.stubEnv('OMC_MEMORY', '1');
+    vi.stubEnv('OMC_STATE_DIR', '');
+    vi.stubEnv('HOME', join(base, 'home'));
+    vi.stubEnv('USERPROFILE', join(base, 'home'));
+    logged = [];
+    vi.spyOn(console, 'log').mockImplementation((...args: unknown[]) => { logged.push(args.map(String).join(' ')); });
+  });
+
+  afterEach(() => {
+    vi.restoreAllMocks();
+    vi.unstubAllEnvs();
+    rmSync(base, { recursive: true, force: true });
+  });
+
+  it('names the events database of the project when a restore from a linked worktree leaves it as it is', async () => {
+    const { main, linked } = linkedWorktreeOf(base);
+    writeObservation(getOmcRoot(main), 'before snapshot', T0);
+    const snap = runMemoryBackup({ projectRoot: linked, now: new Date(T0) });
+    writeObservation(getOmcRoot(main), 'after snapshot', T0 + HOUR);
+    logged.length = 0;
+
+    expect(await memoryRestoreCommand(snap.name, { project: linked, now: new Date(T0 + 2 * HOUR) })).toBe(0);
+    const text = logged.join('\n');
+    expect(text).toContain('the events database of the project, shared by its worktrees, was left as it is');
+    expect(text).not.toContain('of another checkout');
+    expect(text).toContain('--whole-set restores them too');
+  });
+
+  it('names both the events database of the project and the files of another checkout when both are left as they are', async () => {
+    const { main, linked } = linkedWorktreeOf(base);
+    writeObservation(getOmcRoot(main), 'project observation', T0);
+    writeText(join(linked, '.omc', 'skills', 'linked.md'), 'linked skill\n');
+    const snap = runMemoryBackup({ projectRoot: linked, now: new Date(T0) });
+    logged.length = 0;
+
+    expect(await memoryRestoreCommand(snap.name, { project: main, now: new Date(T0 + HOUR) })).toBe(0);
+    const text = logged.join('\n');
+    expect(text).toContain('the events database of the project, shared by its worktrees, was left as it is');
+    expect(text).toContain('1 file of another checkout (events database, skills) was left as they are');
+    expect(text).toContain('--whole-set restores them too');
+  });
+
+  it('names only the files of another checkout when the snapshot holds no events database of the project', async () => {
+    const { main, linked } = linkedWorktreeOf(base);
+    writeText(join(main, '.omc', 'skills', 'main.md'), 'main skill\n');
+    const snap = runMemoryBackup({ projectRoot: main, now: new Date(T0) });
+    logged.length = 0;
+
+    expect(await memoryRestoreCommand(snap.name, { project: linked, now: new Date(T0 + HOUR) })).toBe(0);
+    const text = logged.join('\n');
+    expect(text).toContain('1 file of another checkout (events database, skills) was left as they are');
+    expect(text).not.toContain('events database of the project');
+    expect(text).toContain('--whole-set restores them too');
+  });
+});
