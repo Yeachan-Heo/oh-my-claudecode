@@ -397,7 +397,10 @@ function missingOf(need: Need, context: NeedContext, registry: Registry): string
       const read = configReadOf(context, need.file, need.path);
       if (!read.ok) return [`The config key ${need.path} cannot be read.`];
       if (need.path === 'notifications.enabled') return notificationsNeedOf(context, need.file, need.blockRequired === true);
-      return read.present && !holdsNothing(read.value) ? [] : [`Set ${need.path} in the config file.`];
+      if (read.present && !holdsNothing(read.value)) return [];
+      // omc finalize reads finalize.* only from the project file, so the sentence names that file.
+      const place = need.path.startsWith('finalize.') ? 'the project file .claude/omc.jsonc' : 'the config file';
+      return [`Set ${need.path} in ${place}.`];
     }
     case 'command': {
       // The panel cannot see whether a started program runs, so a command is always reported.

@@ -8,12 +8,14 @@
  * it. A page of another origin under the same title is never touched: the gbrain page is written beside it, under a title that ends with
  * the gbrain slug. Five `gbrain get` failures in a row stop the import.
  * With the memory guard on, a page whose title or text matches the blacklist stops the import; that page is not written or recorded.
+ * Under security.disableExternalLLM the import is refused before any gbrain command runs, a preview included.
  * The design follows claude-mem's gbrain import (src/integrations/gbrain-import, Apache-2.0).
  */
 import { existsSync, mkdirSync, readFileSync, renameSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import { atomicWriteFileSync } from '../../lib/atomic-write.js';
 import { assertNotBlacklisted } from '../../lib/memory-guard/blacklist.js';
+import { isExternalLLMDisabled } from '../../lib/security-config.js';
 import {
   appendLogUnsafe,
   extractWikiLinkNames,
@@ -296,8 +298,14 @@ function placePage(root: string, title: string, page: ListedPage, body: string, 
   });
 }
 
-/** Lists the gbrain pages and, with `apply`, takes in the new ones up to the limit. A preview writes nothing. */
+/**
+ * Lists the gbrain pages and, with `apply`, takes in the new ones up to the limit. A preview writes nothing. Under
+ * security.disableExternalLLM it is refused before the first gbrain command, as the provider imports are refused before their first request.
+ */
 export async function importGbrainPages(options: GbrainImportOptions): Promise<GbrainImportReport> {
+  if (isExternalLLMDisabled(options.projectRoot)) {
+    throw new Error('import from gbrain is refused: security.disableExternalLLM is set, so no gbrain command is started');
+  }
   const run = options.run ?? runGbrainCommand;
   const listed = await listAll(options, run);
   const file = stateFile(options.projectRoot);

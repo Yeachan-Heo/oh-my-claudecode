@@ -45,7 +45,15 @@ describe('config needs read the project file', () => {
 
   it('does not count finalize.commands set only in the user file, which omc finalize ignores', () => {
     expect(missingNeeds([finalizeCommands], contextWith({ 'finalize.commands': COMMANDS }))).toEqual([
-      'Set finalize.commands in the config file.',
+      'Set finalize.commands in the project file .claude/omc.jsonc.',
+    ]);
+  });
+
+  it('names the project file for a missing finalize key, and the config file for any other key', () => {
+    const need: Need = { kind: 'config', file: 'omc-jsonc', path: 'companyContext.name' };
+    expect(missingNeeds([finalizeCommands, need], contextWith({}))).toEqual([
+      'Set finalize.commands in the project file .claude/omc.jsonc.',
+      'Set companyContext.name in the config file.',
     ]);
   });
 
