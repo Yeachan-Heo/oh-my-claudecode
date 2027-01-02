@@ -15,7 +15,8 @@
  *
  * A copy in another store is never removed unless its row is chosen: the list shows each row with a key, and `--copy <key>` (repeatable)
  * removes that row. A row is removed only while its line or database row still holds the text the list showed; the copies in the
- * Claude Code record are listed but never removed. A row chosen with --copy is removed before the entry, so a row that cannot be removed
+ * Claude Code record and in the replan hints, ultragoal decisions and wishes are listed but never removed. A team file with no tag
+ * is named as left in place, since it is not a copy of the entry. A row chosen with --copy is removed before the entry, so a row that cannot be removed
  * stops the run with the entry still in memory.
  */
 import { basename, resolve, sep } from 'node:path';
@@ -43,6 +44,7 @@ import {
   type StoreCopyList,
   storeSearchEnabled,
 } from '../../features/memory/store-copies.js';
+import { untaggedTeamFiles } from '../../features/memory/team.js';
 import {
   type CopyList,
   type OutOfReachCopy,
@@ -187,8 +189,17 @@ const COPY_KIND: Record<CopyMatch, string> = {
   similar: 'possible copy: a summary or a reworded text that keeps most of its words',
 };
 
-/** Stores whose copies are Claude Code's record of a conversation or of its memory edits: a row there is listed and never removed. */
-const KEPT_STORES: ReadonlySet<string> = new Set(['transcripts', 'claude-memory-history']);
+/**
+ * Stores whose copies are listed and never removed by this command, with the sentence each one is listed with: Claude Code's records, and
+ * records that no command removes. A row there is shown without a key, so it cannot be chosen with --copy.
+ */
+const KEPT_STORES: ReadonlyMap<string, string> = new Map([
+  ['transcripts', 'kept, a record of Claude Code this command does not change'],
+  ['claude-memory-history', 'kept, a record of Claude Code this command does not change'],
+  ['replan-hints', 'kept, this command does not change the replan hints'],
+  ['ultragoal-decisions', 'kept, this command does not change the ultragoal decision rows'],
+  ['wishes', 'kept, this command does not change the wishes'],
+]);
 
 /** The most characters of a row's text that a list shows. */
 const PREVIEW_CHARS = 80;
@@ -231,8 +242,9 @@ function printStoreCopies(found: StoreCopyList): void {
   if (found.copies.length > 0) {
     console.log('Copies in other stores. Nothing is removed unless a row key is given with --copy:');
     for (const copy of found.copies) {
-      if (KEPT_STORES.has(copy.storeId)) {
-        console.log(`  ${terminalText(copy.storeId)}: ${COPY_KIND[copy.match]} in ${terminalText(copy.path)}: kept, a record of Claude Code this command does not change`);
+      const kept = KEPT_STORES.get(copy.storeId);
+      if (kept !== undefined) {
+        console.log(`  ${terminalText(copy.storeId)}: ${COPY_KIND[copy.match]} in ${terminalText(copy.path)}: ${kept}`);
       } else if (copy.rows.length === 0) {
         console.log(`  ${terminalText(copy.storeId)}: ${COPY_KIND[copy.match]} in ${terminalText(copy.path)}: not removable here (not a plain text file or a database row)`);
       } else {
@@ -287,6 +299,21 @@ function printRemoved(removed: readonly PurgeItem[]): void {
       console.log(`Left without a replacement, no decision applies: ${terminalText(basename(item.path))}.`);
     }
   }
+}
+
+/** Names the team files of the project that have no team tag and stay: they are not copies of the entry, so the delete does not touch them. */
+function printUntaggedTeamFiles(project: string): void {
+  let files: ReturnType<typeof untaggedTeamFiles>;
+  try {
+    files = untaggedTeamFiles(project);
+  } catch (error) {
+    // The purge already names an unreadable team folder as not checked.
+    console.error(`Team files with no tag not listed: ${errorMessage(error)}`);
+    return;
+  }
+  if (files.length === 0) return;
+  console.log('Team files left as they are, with no team tag, so not copies of this entry:');
+  for (const file of files) console.log(`  ${terminalText(file.path)}`);
 }
 
 /** Whether the item lies in a project whose memory could not be changed: reportSkipped names that project. */
@@ -493,6 +520,8 @@ export async function memoryDeleteCommand(
     console.log('Copies outside OMC, not touched:');
     for (const copy of copies.outOfReach) console.log(`  ${describeCopy(copy)}`);
   }
+  // A team file with no tag is not a copy of any entry: it stays, and is named here so it is not taken for one.
+  if (plan.scope === 'project') printUntaggedTeamFiles(plan.root);
   // A copy stays listed while one of its rows is left, or when it has no row this command can remove.
   const gone = new Set(rowsRemoved.map(choice => copyRowKey(choice.path, choice.row)));
   const listed = storeCopies.copies.filter(copy => copy.rows.length === 0 || copy.rows.some(row => !gone.has(copyRowKey(copy.path, row))));

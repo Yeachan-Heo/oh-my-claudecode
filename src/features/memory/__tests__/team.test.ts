@@ -697,6 +697,33 @@ describe('team entries', () => {
     expect(readOtherTeamEntries(dir, []).map(entry => entry.id)).toEqual([copy.id, 'colleague.md'].sort());
   });
 
+  it('leaves out the copy of an entry that a merge chain took in, when only the archive names it', () => {
+    delete process.env.OMC_MEMORY;
+    process.env.OMC_WIKI_HISTORY = '1';
+    const dir = project('merge-chain-copies');
+    const first = createEntry(dir, { title: 'Port rule', body: BODY, decidedOn: '2027-01-10' });
+    const copy = shareEntry(dir, first.id);
+    const second = createEntry(dir, { title: 'Port rule two', body: 'Reservations keep port 9090.', decidedOn: '2027-01-10' });
+    runWikiLifecycle(dir, { action: 'merge', page: second.id, other: first.id, requestId: 'merge-chain-first', reason: 'duplicate' });
+    const third = createEntry(dir, { title: 'Port rule three', body: 'Reservations keep port 7070.', decidedOn: '2027-01-10' });
+    runWikiLifecycle(dir, { action: 'merge', page: third.id, other: second.id, requestId: 'merge-chain-second', reason: 'duplicate' });
+    shareEntry(dir, third.id);
+
+    // The search passes the live page and the merged_from names of the live pages: the third page names the second, and the copy of
+    // the first is named only by the archived second page.
+    expect(readFileSync(copy.path, 'utf-8')).toContain('lifecycle: superseded');
+    expect(readOtherTeamEntries(dir, [third.id, second.id]).map(entry => entry.id)).toEqual([]);
+  });
+
+  it('refuses a share under a name that differs from the file on disk only in letter case, and names the file on disk', () => {
+    const dir = project('share-other-case');
+    const ref = createEntry(dir, { title: 'JWT', body: BODY, decidedOn: '2027-01-10' });
+    renameSync(ref.path, join(ref.path, '..', 'JWT.md'));
+
+    expect(() => shareEntry(dir, 'jwt.md')).toThrow('the entry is named JWT.md on disk, so give that name');
+    expect(existsSync(sharedFolder(dir))).toBe(false);
+  });
+
   it('refuses a share while the key file is damaged, and leaves the copies and the keys as they are', () => {
     const dir = project('damaged-keys');
     const ref = seed(dir);

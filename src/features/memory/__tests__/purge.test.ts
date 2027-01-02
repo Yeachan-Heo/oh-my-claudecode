@@ -676,11 +676,11 @@ describe('purge of a memory entry', () => {
   });
 
   it('keeps a team file another person wrote under the name of the own copy of this entry, in this run and the next', () => {
-    const dir = project('team-same-name');
+    const dir = project('team-file-of-another-person');
     const id = createEntry(dir, { title: 'Bakery hours', body: 'Bakery opens at six.', decidedOn: '2027-01-02' }).id;
     const copy = shareEntry(dir, id).path;
     // A colleague shared an entry with the same title and creation time; their copy is put under the name of the own copy here.
-    const colleague = project('team-same-name-colleague');
+    const colleague = project('team-file-of-another-person-colleague');
     const theirs = shareEntry(colleague, createEntry(colleague, { title: 'Bakery hours', body: 'Bakery opens at seven.', decidedOn: '2027-01-02' }).id).path;
     const theirText = readFileSync(theirs, 'utf8');
     writeText(copy, theirText);

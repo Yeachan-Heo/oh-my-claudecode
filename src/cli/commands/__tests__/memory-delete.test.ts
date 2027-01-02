@@ -955,6 +955,49 @@ describe('memory delete: choosing copy rows from the list', () => {
   });
 });
 
+describe('memory delete: stores and team files left in place', () => {
+  it.each(['replan-hints', 'ultragoal-decisions', 'wishes'])(
+    'names a copy in %s as kept, with its own sentence and no key to choose, and leaves it',
+    async (storeId) => {
+      vi.stubEnv('OMC_WISHLIST', '1');
+      const id = seed();
+      const store = MEMORY_STORES.find((item) => item.id === storeId);
+      if (store === undefined) throw new Error(`no store ${storeId} in the register`);
+      const [path] = store.locate(project);
+      mkdirSync(dirname(path), { recursive: true });
+      writeFileSync(path, `${ENTRY_TEXT}\n`);
+
+      expect(await memoryDeleteCommand(id, { project, yes: true })).toBe(1);
+
+      expect(readEntry(project, id)).toBeNull();
+      expect(readFileSync(path, 'utf8')).toBe(`${ENTRY_TEXT}\n`);
+      const line = logs.find((item) => item.startsWith(`  ${storeId}: `));
+      expect(line).toBeDefined();
+      expect(line).toContain(`in ${path}: kept, `);
+      expect(line).not.toContain('Claude Code');
+      expect(line).not.toContain('--copy');
+      expect(line).not.toMatch(/\[[0-9a-f]{12}\]/);
+    },
+  );
+
+  it('names a team file with no tag as left in place, and names no copy of another entry there', async () => {
+    const id = seed();
+    const other = createEntry(project, { title: 'Bakery hours', body: 'Bakery opens at six.', decidedOn: '2027-01-02' }).id;
+    const otherCopy = shareEntry(project, other).path;
+    const untagged = join(project, '.omc', 'wiki-shared', 'colleague.md');
+    writeFileSync(untagged, '---\ntitle: "Colleague"\n---\n\n# Colleague\n\nNo team tag here.\n');
+
+    expect(await memoryDeleteCommand(id, { project, yes: true })).toBe(0);
+
+    expect(readEntry(project, id)).toBeNull();
+    expect(existsSync(untagged)).toBe(true);
+    expect(existsSync(otherCopy)).toBe(true);
+    expect(logged()).toContain('Team files left as they are, with no team tag, so not copies of this entry:');
+    expect(logged()).toContain(`  ${untagged}`);
+    expect(logged()).not.toContain(otherCopy);
+  });
+});
+
 describe('registerMemoryDeleteCommand', () => {
   it('registers delete with its options', () => {
     const memory = new Command('memory');

@@ -12,7 +12,7 @@
  */
 
 import { existsSync, lstatSync, mkdirSync, readdirSync, readFileSync, unlinkSync } from 'fs';
-import { join } from 'path';
+import { basename, join } from 'path';
 import { maskSecrets } from '../../../scripts/lib/jev-mask.mjs';
 import { stripPrivate } from '../../../scripts/lib/private-tags.mjs';
 import { maskStoredSecretsIn } from '../../../scripts/lib/secret-literals.mjs';
@@ -31,6 +31,7 @@ import {
   parseFrontmatter,
   readAllPages,
   readPage,
+  readPageFile,
   serializePage,
   titleToSlug,
   type WikiRoot,
@@ -187,19 +188,18 @@ function copyNameOf(maskedTitle: string, tag: string): string {
 }
 
 /**
- * The name an entry has in the wiki folder, or in its archive, when the name given differs from it only in letter case and both name
- * the same file (a system that ignores case). Otherwise the id as given. A copy's tag is computed from this name, so the same entry
- * keeps its tag whatever case the name was typed in.
+ * The id of an entry in the wiki folder or its archive. An id that is on disk as written is returned as it is. An id that differs from a
+ * file name on disk only in letter case is refused, and the name on disk is given in the message, as the purge refuses it: a copy's tag
+ * is computed from this id, so a second spelling would tag the same entry differently. Otherwise the id is returned as given.
  */
 export function storedIdOf(root: WikiRoot, id: string): string {
   const wikiDir = getWikiDir(root);
-  for (const dir of [wikiDir, join(wikiDir, ARCHIVE_DIR)]) {
-    if (!existsSync(dir)) continue;
-    const names = readdirSync(dir);
-    if (names.includes(id)) return id;
-    const variant = names.find(name => name.toLowerCase() === id.toLowerCase() && isSameFile(join(dir, name), join(dir, id)));
-    if (variant !== undefined) return variant;
-  }
+  const names = [wikiDir, join(wikiDir, ARCHIVE_DIR)]
+    .filter(dir => existsSync(dir))
+    .flatMap(dir => readdirSync(dir));
+  if (names.includes(id)) return id;
+  const onDisk = names.find(name => name.toLowerCase() === id.toLowerCase());
+  if (onDisk !== undefined) throw new Error(`no entry ${id}: the entry is named ${onDisk} on disk, so give that name`);
   return id;
 }
 
@@ -394,13 +394,42 @@ export function readTeamEntries(project: string): TeamEntry[] {
 }
 
 /**
- * The team entries of a project, left out the copies of the given own ids: the copies of other projects and of files without a tag
- * are kept. A folder that does not exist has none. Reads the keys only when the folder exists.
+ * The ids that the given ids took in through merges: the names in the merged_from of each one, followed through the archived pages.
+ * Without the memory switch a merge does not carry the names of an earlier merge into the survivor, so the page that the earlier merge
+ * archived is reached only through the archived page that named it.
+ */
+function mergeChainOf(root: WikiRoot, ids: Iterable<string>): Set<string> {
+  const archiveDir = join(getWikiDir(root), ARCHIVE_DIR);
+  const chain = new Set<string>();
+  const pending = [...ids];
+  for (let id = pending.pop(); id !== undefined; id = pending.pop()) {
+    if (chain.has(id)) continue;
+    chain.add(id);
+    if (!isPageFilename(id) || basename(id) !== id) continue;
+    const archived = readPageFile(join(archiveDir, id), id);
+    if (archived !== null) pending.push(...(archived.frontmatter.merged_from ?? []));
+  }
+  return chain;
+}
+
+/**
+ * The team entries of a project, left out the copies of the given own ids and of the entries those took in through merges: the copies of
+ * other projects and of files without a tag are kept. A folder that does not exist has none. Reads the keys only when the folder exists.
  */
 export function readOtherTeamEntries(project: string, ownIds: Iterable<string>): TeamEntry[] {
   const root = rootOf(project);
   const dir = sharedDirOf(root, false);
   if (dir === null) return [];
-  const own = teamTagsOf(readTeamKeys(root), ownIds);
+  const own = teamTagsOf(readTeamKeys(root), mergeChainOf(root, ownIds));
   return entriesOf(sharedFilesIn(dir).filter(file => file.tag === null || !own.has(file.tag)));
+}
+
+/**
+ * The page files of the shared folder of a project that carry no team tag. They are copies of no entry, so no delete removes them; a
+ * delete names them as left in place. A folder that does not exist has none. Refused when the folder or a page in it is a link.
+ */
+export function untaggedTeamFiles(project: string): EntryRef[] {
+  const dir = sharedDirOf(rootOf(project), false);
+  if (dir === null) return [];
+  return sharedFilesIn(dir).filter(file => file.tag === null).map(refOf);
 }
