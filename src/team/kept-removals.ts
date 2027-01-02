@@ -63,6 +63,7 @@ export function keepsRemovalOf(repoRoot: string, commit: string, tip: string, ba
   const links = changes.filter(([, { from, to }]) => (from.mode === SYMLINK_MODE || from.mode === '160000') && to.mode === '000000');
   if ((files.length === 0 && links.length === 0) || bases.length === 0) return false;
   const states = statesOf(repoRoot, tip, commit);
+  const statesAt = entriesIn(repoRoot, commit, states);
   const othersAt = entriesIn(repoRoot, commit, [leaderSha, ...bases]);
   let renames: Map<string, Set<string>> | undefined;
   const renamed = (path: string): Set<string> | undefined => (renames ??= renamesSince(repoRoot, `${commit}^`, tip)).get(path);
@@ -77,11 +78,9 @@ export function keepsRemovalOf(repoRoot: string, commit: string, tip: string, ba
     const left = lacked(repoRoot, from.sha, to.sha);
     for (const entry of others) for (const line of lacked(repoRoot, from.sha, entry!.sha)) left.delete(line);
     if (left.size === 0) return false;
-    const names = [...(renamed(path) ?? []), path];
     const seen = new Set<string>();
-    for (const state of states) {
-      const entry = names.map((name) => entryAt(repoRoot, state, name)).find((found) => found?.mode.startsWith('100'));
-      if (!entry) return false;
+    for (const entry of statesAt(path)) {
+      if (!entry?.mode.startsWith('100')) return false;
       if (seen.has(entry.sha)) continue;
       seen.add(entry.sha);
       const gone = takenOut(repoRoot, from.sha, entry.sha);
@@ -108,16 +107,11 @@ export function keepsModeChangeOf(repoRoot: string, commit: string, tip: string,
   const changes = Array.from(changedPaths(repoRoot, `${commit}^`, commit))
     .filter(([, { from, to }]) => from.mode !== to.mode && from.mode.startsWith('100') && to.mode.startsWith('100'));
   if (changes.length === 0 || bases.length === 0) return false;
-  const states = statesOf(repoRoot, tip, commit);
+  const statesAt = entriesIn(repoRoot, commit, statesOf(repoRoot, tip, commit));
   const othersAt = entriesIn(repoRoot, commit, [leaderSha, ...bases]);
-  let renames: Map<string, Set<string>> | undefined;
   return changes.some(([path, { from, to }]) => {
     const others = othersAt(path);
     if (others.some((entry) => entry?.mode !== from.mode)) return false;
-    const names = [...((renames ??= renamesSince(repoRoot, `${commit}^`, tip)).get(path) ?? []), path];
-    return states.every((state) => {
-      const entry = names.map((name) => entryAt(repoRoot, state, name)).find((found) => found?.mode.startsWith('100'));
-      return entry?.mode === to.mode;
-    });
+    return statesAt(path).every((entry) => entry?.mode === to.mode);
   });
 }

@@ -14,6 +14,9 @@ describe('dropped leader calls that the worker split over two adjacent lines', (
     ['holds it with a comment behind the first line', ['enableSlow // now', '(1);'], true],
     ['holds it with a long comment there', [`enableSlow // ${'now '.repeat(150)}`, '(1);'], true],
     ['holds it with a call through an element', ['handlers["slow"]', '(1);'], true],
+    ['holds it with a constructor without brackets', ['new', 'Slow;'], true],
+    ['holds it with such a constructor behind another word', ['await new', 'Slow;'], true],
+    ['merges one that replaced it with keywords', ['return', 'true;'], false],
     ['merges one that replaced it with a text in brackets on a line of its own', ['- use the other mode', '(slow)'], false],
   ])('%s', async (_name, lines, held) => {
     const cwd = fixture.workers[0]!.worktreePath;
