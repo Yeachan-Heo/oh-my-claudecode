@@ -413,6 +413,68 @@ describe("chat outbox worker", () => {
     expect(report).toMatchObject({ sent: 0, dropped: 1, pending: 0 });
   });
 
+  it("keeps a reply refused with a 401 in the queue until a new key is set", async () => {
+    writeConfig({ "discord-bot": discordBot("chan-1", "tok-old") });
+    queueReply("chan-1", ["part A", "part B"]);
+    respond = () => status(401);
+
+    const first = await run({ once: true });
+    expect(calls).toHaveLength(1);
+    expect(queueFiles().map((name) => readEntry(chatDir, name).parts)).toEqual([["part A", "part B"]]);
+    expect(first).toMatchObject({ sent: 0, dropped: 0, pending: 1 });
+
+    await run({ once: true });
+    expect(calls).toHaveLength(1);
+
+    writeConfig({ "discord-bot": discordBot("chan-1", "tok-new") });
+    respond = () => ok();
+    const second = await run({ once: true });
+    expect(calls).toHaveLength(3);
+    expect(calls[1].auth).toBe("Bot tok-new");
+    expect(calls[1].body).toContain("part A");
+    expect(calls[2].body).toContain("part B");
+    expect(queueFiles()).toEqual([]);
+    expect(second).toMatchObject({ sent: 2, dropped: 0, pending: 0 });
+  });
+
+  it("keeps a reply refused with a 429 in the queue, due after its retry_after", async () => {
+    writeConfig({ "discord-bot": discordBot("chan-1", "tok-1") });
+    queueReply("chan-1", ["part A", "part B"]);
+    respond = () => status(429, JSON.stringify({ retry_after: 40 }));
+
+    const first = await run({ once: true });
+    expect(calls).toHaveLength(1);
+    const [entry] = queueFiles().map((name) => readEntry(chatDir, name));
+    expect(entry.parts).toEqual(["part A", "part B"]);
+    expect(entry.attempts).toBe(1);
+    expect(entry.dueAt).toBe(iso(clock + 40_000));
+    expect(first).toMatchObject({ sent: 0, dropped: 0, pending: 1 });
+
+    clock += 40_000;
+    respond = () => ok();
+    const later = await run({ once: true });
+    expect(calls).toHaveLength(3);
+    expect(calls[1].body).toContain("part A");
+    expect(calls[2].body).toContain("part B");
+    expect(queueFiles()).toEqual([]);
+    expect(later).toMatchObject({ sent: 2, dropped: 0, pending: 0 });
+  });
+
+  it("drops a reply part the chat refuses with a 400, and sends the parts after it", async () => {
+    writeConfig({ "discord-bot": discordBot("chan-1", "tok-1") });
+    queueReply("chan-1", ["part A", "part B", "part C"]);
+    respond = (call) => (call.body.includes("part B") ? status(400, '{"message":"Invalid Form Body"}') : ok());
+
+    const report = await run({ once: true });
+
+    expect(calls).toHaveLength(3);
+    expect(calls.filter((call) => call.body.includes("part B"))).toHaveLength(1);
+    expect(calls[2].body).toContain("part C");
+    expect(logs.lines).toContain("chat outbox: discord-bot reply part refused, dropped");
+    expect(queueFiles()).toEqual([]);
+    expect(report).toMatchObject({ sent: 2, dropped: 1, pending: 0 });
+  });
+
   it("holds a whole chat for the retry_after of a 429, so the second alert waits too", async () => {
     writeConfig({ "discord-bot": discordBot("chan-1", "tok-1") });
     queue("chan-1", ["first"]);

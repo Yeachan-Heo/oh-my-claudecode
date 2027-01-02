@@ -833,8 +833,10 @@ async function sendPart(entry: ChatEntry, config: ChatPlatformConfig, at: number
     const messageId = await destination.sendText(entry.parts[0] ?? "", false);
     return { success: true, messageIds: [messageId] };
   } catch (error) {
-    const refusal = error instanceof ChannelApiError ? error.refusal : undefined;
-    return { success: false, messageIds: [], retry: retryOf(error), refusal };
+    const retry = retryOf(error);
+    // A refusal for good comes only without a retry hint: with one, the failure may be repeated and is settled as such.
+    const refusal = retry === undefined && error instanceof ChannelApiError ? error.refusal : undefined;
+    return { success: false, messageIds: [], retry, refusal };
   }
 }
 

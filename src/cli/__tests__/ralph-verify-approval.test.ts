@@ -596,6 +596,8 @@ describe('ralph verify approval code and safe command display', () => {
     const shown = capture(() => ralphVerify({ writeBaseline: true, session }, dir));
     const code = approvalCodeFrom(shown.output);
     expect(capture(() => ralphVerify({ writeBaseline: true, session, approve: code }, dir)).code).toBe(0);
+    // The approved run wrote the marker; remove it so the refused run below is the one that is checked.
+    rmSync(join(dir, 'hidden_marker.txt'), { force: true });
 
     const sessionsRoot = join(dir, '.omc', 'state', 'sessions');
     renameSync(join(sessionsRoot, session), join(sessionsRoot, 'poc spaced'));

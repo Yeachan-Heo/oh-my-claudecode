@@ -568,6 +568,9 @@ async function generateMedia(kind: MediaKind, flags: MediaFlags): Promise<Done> 
   const prompt = await readPrompt(flags);
   const options = mediaOptions(flags);
   const timeoutMs = flags.timeoutMs === undefined ? MEDIA_WAIT_MS : positiveInt(flags.timeoutMs, '--timeout-ms');
+  if (isExternalLLMDisabled(policyProjectDir())) {
+    throw new InferError('external_llm_disabled', `${kind} generation is refused: disableExternalLLM is set in the security configuration.`);
+  }
   const omcRoot = getOmcRoot(validateWorkingDirectory());
   const started = startGeneration(omcRoot, kind, prompt, flags.provider, options);
   if ('error' in started) {
