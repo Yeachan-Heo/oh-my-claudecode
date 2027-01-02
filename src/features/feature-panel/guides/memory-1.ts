@@ -31,7 +31,7 @@ export const guide: GuideFile = {
     memory: {
       does: 'Claude gets tools to save a decision, find it, correct it and undo a change. With each message you write, OMC looks for matching saved pages. Approved pages give Claude their text; others give only titles. The search tool also covers the notes Claude Code keeps itself.',
       when: 'On Monday you explained why the shop keeps prices in cents, and on Thursday Claude asks about it again.',
-      example: 'Write: remember: we keep prices in cents to avoid rounding errors. In a new session, ask: how do we store prices? In any language, you can start with omc: remember.',
+      example: 'Write: remember: we keep prices in cents to avoid rounding errors. In a new session, ask: how do we keep prices? In any language, you can start with omc: remember.',
       after: 'It works from the next session. Pages and their old versions go to .omc/wiki in the project, or to a folder for all projects if you ask for that. If a similar page exists, nothing is saved until you or Claude choose: replace it or keep both. omc features disable memory turns it off; the files stay.',
       with: [
         { feature: 'memory-capture', why: 'Collects lines worth keeping from your messages. You turn it on separately.' },

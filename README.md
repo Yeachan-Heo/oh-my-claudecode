@@ -371,7 +371,7 @@ This prints what it will write and saves `OMC_MEMORY=1` to `settings.json`. It a
 The first run:
 
 1. **Save.** Start a message with `omc: remember`, for example `omc: remember we keep prices in cents`. Claude saves the decision, and the entry is approved for automatic prompts on this computer. Without that first line, the saved entry waits until you run `omc memory approve <id>` or `omc memory review`.
-2. **Start a new session and ask** in your own words, for example `how do we store prices?`. Approved entries are searched locally for every message, and up to three matches are added to it.
+2. **Start a new session and ask** in your own words, for example `how do we keep prices?`. Approved entries are searched locally for every message, and up to three matches are added to it.
 3. **Change.** Write the new decision with `omc: remember`. If a similar entry exists, Claude either names it to replace or keeps both, so a decision is never replaced by similarity alone. The replaced version stays in the history: `omc memory history <slug>` needs `OMC_WIKI_HISTORY=1`, which `OMC_MEMORY=1` sets.
 4. **Delete.** `omc memory delete <id>` lists the entry and its copies, then asks. `--yes` skips the question when there is no terminal.
 
