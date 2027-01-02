@@ -13,7 +13,7 @@ import { endVerifiedHooks, hookDescendants } from '../runtime-owner-fenced-hooks
 import { inspectServiceOwnerGroup, terminateServiceOwnerProcessGroup } from '../runtime-owner-process-tree.js';
 import { RESIDENT_RUNTIME_INSTANCE_ENV_KEY, readLinuxBootId, readLinuxProcStat } from '../scale-up-descendants.js';
 import { currentProcessStartIdentity, currentStrictProcessStartIdentity } from '../team-owner-epoch.js';
-import { startOwnerWithMovingHook } from './helpers/moving-hook.js';
+import { hasChildren, startOwnerWithMovingHook } from './helpers/moving-hook.js';
 
 /** Test files run at the same time: with a shared ID, one would find and end the hooks of the other. */
 const INSTANCE_ID = `outside-instance-${randomUUID()}`;
@@ -226,15 +226,18 @@ while True:
     expect(readLinuxProcStat(ownerPid)?.state ?? 'X').toMatch(/^[ZX]$/);
   }, 30_000);
 
-  it.each(['no child', 'a child', 'a detached child'] as const)('ends a hook that moves out of the team paths while its owner and Git are ended, with %s', async (kind) => {
+  it.each([
+    ['no child', 'runs'], ['a child', 'runs'], ['a detached child', 'runs'], ['no child', 'has ended'], ['a detached child', 'has ended'],
+  ] as const)('ends a hook that moves out of the team paths while its owner and Git are ended, with %s, when the hook that started it %s', async (kind, hook) => {
     const root = tempDir('omc-moving-hook-');
     const env: NodeJS.ProcessEnv = { ...process.env, [RESIDENT_RUNTIME_INSTANCE_ENV_KEY]: INSTANCE_ID };
     delete env.GIT_PREFIX;
-    const { owner: child, helperPid, childPid, hasMoved } = startOwnerWithMovingHook(root, tempDir('omc-moving-hook-outside-'), env, kind);
+    const { owner: child, helperPid, childPid, hasMoved } = startOwnerWithMovingHook(root, tempDir('omc-moving-hook-outside-'), env, kind, hook);
     pids.push(child.pid!);
     await expect.poll(helperPid, { timeout: 10_000 }).toBeGreaterThan(0);
     const helper = helperPid();
     pids.push(helper);
+    if (hook === 'has ended') await expect.poll(() => hasChildren(child.pid!), { timeout: 10_000 }).toBe(false);
     const ticks = readLinuxProcStat(child.pid!)!.startTicks;
     const identity = [child.pid!, `linux:${ticks}`, `linux:${readLinuxBootId()}:${ticks}`] as const;
     await expect(terminateServiceOwnerProcessGroup(...identity, 10_000, [root], INSTANCE_ID)).resolves.toBe('terminated');
@@ -289,6 +292,8 @@ while True:
     }, { timeout: 10_000 }).not.toBe(0);
     pids.push(Number(readFileSync(terminalFile, 'utf8').trim()));
     expect(endVerifiedHooks([above])).toBe('unknown');
+    // A tmux server that the owner started itself can get its first terminal after the scan.
+    expect(endVerifiedHooks([{ ...above, startedByGit: false }])).toBe('none');
     expect(endVerifiedHooks([agent])).toBe('none');
     for (const { pid } of [above, agent]) expect(readLinuxProcStat(pid)?.state).toMatch(/^[^ZX]$/);
   }, 20_000);

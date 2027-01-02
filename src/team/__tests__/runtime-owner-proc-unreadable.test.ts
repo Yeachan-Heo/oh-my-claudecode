@@ -47,7 +47,7 @@ vi.mock('node:fs', async (importOriginal) => {
   };
 });
 
-import { inspectServiceOwnerGroup, isServiceOwnerGroupConfirmedStopped } from '../runtime-owner-process-tree.js';
+import { inspectServiceOwnerGroup, isServiceOwnerGroupConfirmedStopped, terminateServiceOwnerProcessGroup } from '../runtime-owner-process-tree.js';
 import { readLinuxProcStat } from '../scale-up-descendants.js';
 import { currentProcessStartIdentity, currentStrictProcessStartIdentity } from '../team-owner-epoch.js';
 
@@ -231,6 +231,23 @@ describe('service owner group inspection tolerates unreadable /proc entries', ()
       fault.exitsPerScan = 10;
       expect(isServiceOwnerGroupConfirmedStopped(2_147_483_647, start)).toBe(true);
     },
+  );
+
+  it.skipIf(process.platform !== 'linux')(
+    'ends an owner whose parent reads its exit late while other processes end during every scan',
+    async () => {
+      // `exec sleep` never reads the exit of the owner. After it, init does.
+      const parent = spawn('sh', ['-c', 'setsid sleep 60 & echo $!; exec sleep 2'], { stdio: ['ignore', 'pipe', 'ignore'] });
+      const pid = Number(await new Promise<string>((resolve) => parent.stdout!.once('data', (data) => resolve(String(data)))));
+      startedPids.push(parent.pid!, pid);
+      await waitFor(() => readLinuxProcStat(pid)?.session === pid);
+      const identity = [pid, currentProcessStartIdentity(pid)!, currentStrictProcessStartIdentity(pid)!] as const;
+      fault.exitsPerScan = Number.MAX_SAFE_INTEGER;
+      await expect(terminateServiceOwnerProcessGroup(...identity, 10_000)).resolves.toBe('terminated');
+      expect(readLinuxProcStat(pid)?.state ?? 'X').toMatch(/^[ZX]$/);
+      expect(inspectServiceOwnerGroup(...identity)).toEqual({ status: 'stopped' });
+    },
+    20_000,
   );
 
   it.skipIf(process.platform !== 'linux')(

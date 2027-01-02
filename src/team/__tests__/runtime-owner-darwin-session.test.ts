@@ -13,7 +13,7 @@ import {
 import { endVerifiedDarwinHooks } from '../runtime-owner-darwin-fenced-hooks.js';
 import { RESIDENT_RUNTIME_INSTANCE_ENV_KEY } from '../scale-up-descendants.js';
 import { strictProcessStartIdentityForPlatform } from '../team-owner-epoch.js';
-import { startOwnerWithMovingHook } from './helpers/moving-hook.js';
+import { hasChildren, startOwnerWithMovingHook } from './helpers/moving-hook.js';
 
 const native = vi.hoisted(() => ({
   isMac: process.platform === 'darwin',
@@ -249,14 +249,17 @@ describe.skipIf(process.platform !== 'linux' && process.platform !== 'darwin')('
     expect(inspectServiceOwnerGroup(pid, startedAt, startedAt)).toEqual({ status: 'unknown' });
   });
 
-  it.each(['no child', 'a child', 'a detached child'] as const)('ends a hook that moves out of the team paths while its owner and Git are ended, with %s', async (kind) => {
+  it.each([
+    ['no child', 'runs'], ['a child', 'runs'], ['a detached child', 'runs'], ['no child', 'has ended'], ['a detached child', 'has ended'],
+  ] as const)('ends a hook that moves out of the team paths while its owner and Git are ended, with %s, when the hook that started it %s', async (kind, hook) => {
     const root = tempDir('omc-darwin-moving-hook-');
     const env = markedEnv('darwin-moving-hook');
     delete env.GIT_PREFIX;
-    const { owner: child, helperPid, childPid, hasMoved } = startOwnerWithMovingHook(root, tempDir('omc-darwin-moving-outside-'), env, kind);
+    const { owner: child, helperPid, childPid, hasMoved } = startOwnerWithMovingHook(root, tempDir('omc-darwin-moving-outside-'), env, kind, hook);
     owner = child;
     await vi.waitFor(() => expect(helperPid()).toBeGreaterThan(0), { timeout: 10_000 });
     hookPid = helperPid();
+    if (hook === 'has ended') await vi.waitFor(() => expect(hasChildren(child.pid!)).toBe(false), { timeout: 10_000 });
     asDarwin();
     const startedAt = strictProcessStartIdentityForPlatform(child.pid!, 'darwin')!;
     await expect(terminateServiceOwnerProcessGroup(child.pid!, startedAt, startedAt, 10_000, [root], 'darwin-moving-hook')).resolves.toBe('terminated');
@@ -280,6 +283,8 @@ describe.skipIf(process.platform !== 'linux' && process.platform !== 'darwin')('
       startIdentity: strictProcessStartIdentityForPlatform(pid, 'darwin')!,
     });
     expect(endVerifiedDarwinHooks([member(server)])).toBe('unknown');
+    // A tmux server that the owner started itself can get its first terminal after the scan.
+    expect(endVerifiedDarwinHooks([{ ...member(server), startedByGit: false }])).toBe('none');
     expect(endVerifiedDarwinHooks([member(agent)])).toBe('none');
     for (const pid of [server, agent]) expect(isAlive(pid)).toBe(true);
   }, 30_000);

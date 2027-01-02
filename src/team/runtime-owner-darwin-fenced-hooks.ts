@@ -493,7 +493,7 @@ export function darwinHookDescendants(members: readonly OwnerGroupMember[]): Own
       if (!from) continue;
       const [startIdentity, command] = [identityOf(pid), readDarwinCommand(pid)];
       if (startIdentity === null || command === null || isAgent(command)) continue;
-      const member = { pid, session: sessions.get(pid)!, startTicks: 0, hookMarker: from.hookMarker, startedByGit: true, startIdentity };
+      const member = { pid, session: sessions.get(pid)!, startTicks: 0, hookMarker: from.hookMarker, startedByGit: from.startedByGit, startIdentity };
       known.set(pid, member);
       found.push(member);
     }
@@ -517,8 +517,9 @@ export function endVerifiedDarwinHooks(members: readonly OwnerGroupMember[]): 'k
     if (!listing) return 'unknown';
     const ancestors = terminalAncestorPids(listing.entries);
     const live = left.filter(({ pid }) => !/^[ZX]/.test(listing.entries.get(pid)?.stat ?? 'X'));
-    if (live.some(({ pid }) => ancestors.has(pid) || hasTerminalOrTerminalAncestor(listing.entries.get(pid)!, listing.entries))) return 'unknown';
-    return killOwnerDarwinFencedHooks(live);
+    const inTerminal = ({ pid }: OwnerGroupMember): boolean => ancestors.has(pid) || hasTerminalOrTerminalAncestor(listing.entries.get(pid)!, listing.entries);
+    if (live.some((member) => member.startedByGit && inTerminal(member))) return 'unknown';
+    return killOwnerDarwinFencedHooks(live.filter((member) => !inTerminal(member)));
   } catch {
     return 'unknown';
   }

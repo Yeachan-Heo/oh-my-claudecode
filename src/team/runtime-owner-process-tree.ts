@@ -38,11 +38,12 @@ export { ownerTeamTreePaths, windowsOwnerTreeTerminationScript };
 type OwnerGroupInspection =
   | { status: 'stopped' }
   | { status: 'alive'; members: OwnerGroupMember[] }
-  | { status: 'unknown' };
+  | { status: 'unknown'; unsettled?: boolean };
 
 type DetailedOwnerGroupState =
   | { status: 'stopped' }
-  | { status: 'unknown'; pids?: number[] }
+  /** `unsettled`: nothing of the owner was seen to run, but processes ended during every scan, as also a killed owner does until its parent reads its exit. */
+  | { status: 'unknown'; pids?: number[]; unsettled?: boolean }
   | { status: 'ours-running'; pids: number[]; leaderAlive: boolean; members: OwnerGroupMember[]; pidReused?: boolean };
 
 /**
@@ -285,7 +286,8 @@ function inspectOwnerGroup(groupId: number, fencedHooks?: FencedOwnerHookContext
     // While a busy host starts and ends processes without a pause, every scan can meet an exit, and shutdown must still
     // finish. A member stays unseen here only if it and each successor forked and exited between being listed and read,
     // once per scan. An unreadable entry of our own user stays inconclusive.
-    return !scanState.ownUnreadable && isProcessGroupConfirmedEmpty(groupId) ? { status: 'stopped' } : { status: 'unknown' };
+    if (scanState.ownUnreadable) return { status: 'unknown' };
+    return isProcessGroupConfirmedEmpty(groupId) ? { status: 'stopped' } : { status: 'unknown', unsettled: true };
   }
   if (process.platform === 'darwin') {
     return inspectDarwinOwnerGroup(groupId);
@@ -436,7 +438,7 @@ function inspectServiceOwnerTree(
     }
 
     const group = inspectOwnerGroup(pid, fencedHooks);
-    if (group.status === 'unknown') return { status: 'unknown' };
+    if (group.status === 'unknown') return { status: 'unknown', unsettled: group.unsettled };
     if (group.status === 'stopped') return { status: 'stopped' };
     const memberPids = uniquePids(group.members.map(member => member.pid));
     const pids = leaderStat && leaderStat.state !== 'Z' && leaderStat.state !== 'X'
@@ -620,10 +622,10 @@ export async function terminateServiceOwnerProcessGroup(
   if (initial.status === 'unknown') return 'unknown';
   const deadline = Date.now() + deadlineMs;
   let result: ServiceOwnerGroupTermination = 'already-dead';
-  // The hooks of Git that left the session. Once Git has ended, one of them can move to where a scan no longer knows it.
+  // The hooks that left the session, also those whose Git has ended. One of them can move to where a scan no longer knows it.
   const ownHooks = new Map<number, OwnerGroupMember>();
   const remember = (members: readonly OwnerGroupMember[]): void => {
-    for (const member of members) if (member.hookMarker !== undefined && member.startedByGit) ownHooks.set(member.pid, member);
+    for (const member of members) if (member.hookMarker !== undefined) ownHooks.set(member.pid, member);
   };
   remember(initial.members);
   // Without a live process in the owner's group or session, ending the other hooks removes no trace of an unresolved one.
@@ -665,6 +667,10 @@ export async function terminateServiceOwnerProcessGroup(
   }
   while (true) {
     const current = inspectServiceOwnerTree(pid, processStartedAt, serviceOwnerStartedAt, teamPaths, instanceId);
+    if (current.status === 'unknown' && current.unsettled && Date.now() < deadline) {
+      await new Promise(resolve => setTimeout(resolve, 50));
+      continue;
+    }
     if (current.status === 'unknown') return 'unknown';
     try {
       const hooks = Array.from(ownHooks.values());
