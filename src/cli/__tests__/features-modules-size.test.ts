@@ -12,6 +12,7 @@ const MODULES = [
   'features-screen/pages.ts',
   'commands/features.ts',
   'commands/features-bundle.ts',
+  'commands/features-bundle-save.ts',
 ];
 
 describe('feature module split', () => {

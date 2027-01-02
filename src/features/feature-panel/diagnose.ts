@@ -338,9 +338,11 @@ function conflictFindings(run: Run, name: string): Finding[] {
   const out: Finding[] = [];
   if (found !== undefined && found.source !== 'settings' && user !== undefined && !sameValue(found.value, user.value)) {
     if (found.source === 'shell') {
-      // A Claude Code session gets the env of settings.json when it starts, so after a change its shell still holds the old value.
+      // A Claude Code session gets the env of settings.json when it starts, so after a change its shell still holds the old value. Only a
+      // session that the host names (CLAUDE_CODE_SESSION_ID) is known to hold it; an inherited CLAUDECODE alone is not.
+      const inSession = (files.shell.CLAUDE_CODE_SESSION_ID ?? '').trim() !== '';
       const step =
-        files.shell.CLAUDECODE === '1'
+        files.shell.CLAUDECODE === '1' && inSession
           ? 'This session still holds the old value; start a new session. If the old value is still there after a restart, remove it from the shell that starts Claude Code.'
           : `Remove ${name} from the shell, then start a new terminal and Claude Code session. A session that is already running keeps the value it started with.`;
       out.push(problem(`${name} is set in the shell and overrides a different value in settings.json.`, step));

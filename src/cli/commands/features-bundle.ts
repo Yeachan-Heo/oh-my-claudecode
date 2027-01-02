@@ -13,9 +13,7 @@ import {
   type PlanOptions,
   type PlanRow,
 } from '../../features/feature-panel/bundle-plan.js';
-import { REGISTRY, variableOf } from '../../features/feature-panel/registry.js';
 import { applyChangesWith, loadBundlePanelWith, type PanelDeps, withoutOldSessionValues } from '../../features/feature-panel/panel.js';
-import { readUserSettingsEnv } from '../../features/whats-new/index.js';
 import type {
   BundleGuide,
   BundleMember,
@@ -28,6 +26,15 @@ import type {
   ViewState,
 } from '../../features/feature-panel/types.js';
 import type { Effect, FeatureGuide, Mode, SettingView, Source, SwitchView, WhenUnset } from '../../features/feature-panel/types.js';
+import {
+  appliesAfterOfRow,
+  planJson,
+  RESTART_NOTE,
+  resultExitCode,
+  resultLine,
+  settingsHadOf,
+  undoOf,
+} from './features-bundle-save.js';
 
 /** What the bundle commands take from `features.ts`: the same deps and the same printing as the single-feature commands. */
 export interface BundleHost {
@@ -46,8 +53,6 @@ const CONSENT_TITLE: Record<ConsentKind, string> = {
   'costs-money': 'This bundle costs money:',
   'removes-protection': 'This change removes protection:',
 };
-/** The sentence that `omc features enable` prints for a change that applies in the next Claude Code session. */
-const RESTART_NOTE = 'A change applies to the next Claude Code session.';
 const ROLE_LABEL: Record<PlanRow['role'], string> = {
   uses: 'uses',
   core: 'core',
@@ -422,99 +427,6 @@ function previewLines(plan: BundlePlan, title: string, options: PlanCommandOptio
   lines.push('', `Plan: ${plan.code}`);
   if (plan.changes.length > 0) lines.push(`To save: ${saveCommand(plan, options)}`);
   return lines;
-}
-
-/** The variable that a row's switch reads from settings.json, or undefined when it names none (a config key, a command). */
-function variableOfRow(row: PlanRow): string | undefined {
-  if (row.id.startsWith('option:')) return row.id.slice('option:'.length);
-  const sw = REGISTRY.features.find((feature) => feature.id === row.id)?.switch;
-  return sw === undefined || sw.kind === 'config' ? undefined : variableOf(sw);
-}
-
-/** The variables of the plan that settings.json holds. Read before a save, so the undo knows what the save added. */
-function settingsHadOf(plan: BundlePlan): Set<string> {
-  const names = plan.rows.flatMap((row) => {
-    const name = variableOfRow(row);
-    return name === undefined ? [] : [name];
-  });
-  try {
-    return new Set(names.filter((name) => readUserSettingsEnv(name) !== undefined));
-  } catch {
-    // An unreadable settings.json refuses the save; treating every variable as present keeps the undo the view gives.
-    return new Set(names);
-  }
-}
-
-/**
- * The command that puts a switch back as the row found it: the state in `from`, with its mode. A variable that settings.json did not
- * hold before the save (`settingsHad`) goes back to unset: `reset` or `unset` removes it, where `disable` would write 0. Without that
- * the code default goes back the same way. Other variables go back to their state.
- */
-function undoOf(model: PanelModel, row: PlanRow, settingsHad: ReadonlySet<string>): string {
-  const state = row.from.split(',')[0] ?? '';
-  const modeIndex = row.from.indexOf(', ');
-  const mode = modeIndex === -1 ? undefined : row.from.slice(modeIndex + 2);
-  const variable = variableOfRow(row);
-  const absentBefore = variable !== undefined && !settingsHad.has(variable);
-  if (row.id.startsWith('option:')) {
-    const name = row.id.slice('option:'.length);
-    const owner = model.features.find((feature) => feature.settings.some((setting) => setting.name === name));
-    const control = owner?.settings.find((setting) => setting.name === name)?.control;
-    const ownerId = owner?.id ?? '<feature>';
-    if (control?.canReset && (control.source === 'default' || absentBefore)) return `omc features unset ${ownerId} ${name}`;
-    if (state === 'on') return `omc features set ${ownerId} ${name} ${mode ?? 'on'}`;
-    if (state === 'off') return `omc features set ${ownerId} ${name} off`;
-    return `omc features unset ${ownerId} ${name}`;
-  }
-  const view = model.features.find((feature) => feature.id === row.id);
-  if (view?.canReset && (view.source === 'default' || absentBefore)) return `omc features reset ${row.id}`;
-  if (state === 'on') return `omc features enable ${row.id}${mode === undefined ? '' : ` --mode ${mode}`}`;
-  if (state === 'off') return `omc features disable ${row.id}`;
-  return `omc features reset ${row.id}`;
-}
-
-/** The `appliesAfter` of the feature that a plan row changes: the feature itself, or the feature that owns the setting. */
-function appliesAfterOfRow(model: PanelModel, row: PlanRow | undefined): FeatureView['appliesAfter'] | undefined {
-  if (row === undefined) return undefined;
-  if (!row.id.startsWith('option:')) return model.features.find((feature) => feature.id === row.id)?.appliesAfter;
-  const name = row.id.slice('option:'.length);
-  return model.features.find((feature) => feature.settings.some((setting) => setting.name === name))?.appliesAfter;
-}
-
-function resultLine(row: PlanRow | undefined, result: ChangeResult): string {
-  const title = row?.title ?? ('feature' in result.target ? result.target.feature : result.target.option);
-  if (result.status === 'changed') return `${title}: saved`;
-  if (result.status === 'unchanged') return `${title}: already as planned`;
-  return `${title}: ${result.status}.${result.message === '' ? '' : ` ${result.message}`}`;
-}
-
-/**
- * The exit code of a save. 0: every change saved or was already in place. 2: every change was refused. 1: a change failed or was
- * skipped, or some were refused while others were not.
- */
-function resultExitCode(results: ChangeResult[]): number {
-  if (results.every((result) => result.status === 'refused')) return 2;
-  if (results.some((result) => result.status === 'refused' || result.status === 'failed' || result.status === 'skipped')) return 1;
-  return 0;
-}
-
-function planJson(plan: BundlePlan, results: ChangeResult[], undo: string[]): Record<string, unknown> {
-  return {
-    bundle: plan.bundle,
-    to: plan.to,
-    status: plan.status,
-    ...(plan.problem === undefined ? {} : { problem: plan.problem }),
-    saved: results.some((result) => result.status === 'changed'),
-    code: plan.code,
-    rows: plan.rows,
-    left: plan.left,
-    byHand: plan.byHand,
-    questions: plan.questions,
-    consent: plan.consent,
-    warnings: plan.warnings,
-    results,
-    undo,
-  };
 }
 
 async function planCommand(host: BundleHost, id: string, to: 'on' | 'off', options: PlanCommandOptions): Promise<void> {

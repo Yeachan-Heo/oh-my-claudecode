@@ -756,16 +756,19 @@ describe('keepers and refusals that name the layer', () => {
     const deps: PanelDeps = { registry, env: { OMC_MULTI: '1' }, cwd: project, home, adapters: ADAPTERS };
     expect(keepersOf(deps, { feature: 'multi' }, 'off')).toEqual([
       { name: 'OMC_MULTI=1', source: 'shell' },
-      { name: 'OMC_MULTI=1', source: 'project' },
+      { name: 'OMC_MULTI=1 (.claude/settings.json)', source: 'project' },
       { name: 'OMC_MULTI=1', source: 'settings', command: 'omc features disable multi' },
     ]);
   });
 
-  it('names a value that settings.local.json and settings.json of the project both hold once, as one project row', () => {
+  it('names the project file of each project row, so settings.local.json and settings.json of the project are two rows', () => {
     writeFileSync(join(project, '.claude', 'settings.json'), JSON.stringify({ env: { OMC_MULTI: '1' } }));
     writeFileSync(join(project, '.claude', 'settings.local.json'), JSON.stringify({ env: { OMC_MULTI: '1' } }));
     const deps: PanelDeps = { registry, env: {}, cwd: project, home, adapters: ADAPTERS };
-    expect(keepersOf(deps, { feature: 'multi' }, 'off')).toEqual([{ name: 'OMC_MULTI=1', source: 'project' }]);
+    expect(keepersOf(deps, { feature: 'multi' }, 'off')).toEqual([
+      { name: 'OMC_MULTI=1 (.claude/settings.local.json)', source: 'project' },
+      { name: 'OMC_MULTI=1 (.claude/settings.json)', source: 'project' },
+    ]);
   });
 
   it('replaces a value in settings.json when only the shell value is custom', async () => {

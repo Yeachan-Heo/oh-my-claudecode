@@ -40,9 +40,10 @@ import { keptOnByReset, resetViewOf } from '../features-screen/state.js';
 import { loadedFromSettings } from '../settings-env.js';
 import { bundleCommand, conflictsOfFeature, controlOf, placeText, placesOfFeature, settingDetails, stateWord, titleOf } from './features-bundle.js';
 import type { Control, FeatureDetails, SettingDetails } from './features-bundle.js';
+import { RESTART_NOTE } from './features-bundle-save.js';
 
 const APPLY_NOTE: Record<FeatureView['appliesAfter'], string> = {
-  restart: 'A change applies to the next Claude Code session.',
+  restart: RESTART_NOTE,
   'next-command': 'A change applies to the next omc command.',
   now: 'A change applies now.',
 };

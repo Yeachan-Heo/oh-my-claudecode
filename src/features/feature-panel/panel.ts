@@ -1265,10 +1265,14 @@ function commandFor(registry: Registry, variable: string, item?: string): string
   return owner === undefined ? undefined : `omc features disable ${owner.id}`;
 }
 
-/** A keeper from a layer. The command is added only when the layer is settings.json, the one the panel writes. */
-function keeperOf(registry: Registry, name: string, source: Source, variable: string, item?: string): Keeper {
-  const command = source === 'settings' ? commandFor(registry, variable, item) : undefined;
-  return command === undefined ? { name, source } : { name, source, command };
+/**
+ * A keeper from a layer. A project file is named in the keeper, so that two project files that hold the value show as two rows. The command
+ * is added only when the layer is settings.json, the one the panel writes.
+ */
+function keeperOf(registry: Registry, name: string, layer: Lookup, variable: string, item?: string): Keeper {
+  const named = layer.source === 'project' && layer.file !== undefined ? `${name} (${layer.file})` : name;
+  const command = layer.source === 'settings' ? commandFor(registry, variable, item) : undefined;
+  return command === undefined ? { name: named, source: layer.source } : { name: named, source: layer.source, command };
 }
 
 /**
@@ -1285,7 +1289,7 @@ function envKeepers(registry: Registry, variable: string, onOff: OnOff, wanted: 
     if (layerState !== state) return [];
     // A known value is named, so the user sees which one holds the state; a value the registry does not know is not printed.
     const shown = layerState === 'custom' ? variable : `${variable}=${String(layer.value)}`;
-    return [keeperOf(registry, shown, layer.source, variable)];
+    return [keeperOf(registry, shown, layer, variable)];
   });
 }
 
@@ -1302,14 +1306,14 @@ function listKeepers(registry: Registry, sw: ListSwitch, wanted: 'on' | 'off', l
     for (const layer of keeps ? layers.all(sw.env) : []) {
       if (listedIn(sw.env, sw.item, layer.value) !== listed) continue;
       const name = listed ? `${sw.item} in ${sw.env}` : `${sw.env} without ${sw.item}`;
-      keepers.push(keeperOf(registry, name, layer.source, sw.env, listed ? sw.item : undefined));
+      keepers.push(keeperOf(registry, name, layer, sw.env, listed ? sw.item : undefined));
     }
   }
   // The disabled list wins over the enabled one: each layer that lists the item in OMC_DISABLE_TOOLS keeps it off.
   if (wanted === 'on' && sw.env === 'OMC_ENABLE_TOOLS') {
     for (const layer of layers.all('OMC_DISABLE_TOOLS')) {
       if (!listedIn('OMC_DISABLE_TOOLS', sw.item, layer.value)) continue;
-      keepers.push(keeperOf(registry, `${sw.item} in OMC_DISABLE_TOOLS`, layer.source, 'OMC_DISABLE_TOOLS'));
+      keepers.push(keeperOf(registry, `${sw.item} in OMC_DISABLE_TOOLS`, layer, 'OMC_DISABLE_TOOLS'));
     }
   }
   return keepers;
@@ -1353,7 +1357,7 @@ function secondKeepers(registry: Registry, reader: AlsoOnReader, own: string | u
       });
       if (alone?.on !== true) continue;
       keepers.push(
-        keeperOf(registry, list ? `${item} in ${variable}` : `${variable}=${item}`, found.source, variable, list ? item : undefined),
+        keeperOf(registry, list ? `${item} in ${variable}` : `${variable}=${item}`, found, variable, list ? item : undefined),
       );
     }
   }
@@ -1373,7 +1377,7 @@ export function keepersOf(deps: PanelDeps, target: Change['target'], wanted: 'on
   const own = ownKeepers(deps.registry, subject.sw, wanted, ctx.layers, alreadyOn);
   const second = wanted === 'off' && isAlsoOnReader(subject.reader) ? secondKeepers(deps.registry, subject.reader, ownVariable, ctx) : [];
   const keepers = [...own, ...second];
-  // Two files of one layer (settings.local.json and settings.json of the project) can hold the same value: one row per name and source.
+  // A value that two sources give under one name is one row; a project file is named in its row, so two project files are two rows.
   return keepers.filter(
     (keeper, index) => keepers.findIndex((other) => other.name === keeper.name && other.source === keeper.source) === index,
   );
