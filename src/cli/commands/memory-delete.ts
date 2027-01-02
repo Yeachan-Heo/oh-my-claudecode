@@ -208,6 +208,9 @@ const KEPT_STORES: ReadonlyMap<string, string> = new Map([
 /** The most characters of a row's text that a list shows. */
 const PREVIEW_CHARS = 80;
 
+/** The most lines of one copy that a run names as still there; the rest of them are counted. */
+const STILL_THERE_LINES = 20;
+
 /** A text as a list shows it: on one line, and cut to PREVIEW_CHARS. */
 function previewOf(text: string): string {
   const flat = text.replace(/\s+/g, ' ').trim();
@@ -306,6 +309,18 @@ function printRemoved(removed: readonly PurgeItem[]): void {
     if (item.kind === 'predecessor') {
       console.log(`Left without a replacement, no decision applies: ${terminalText(basename(item.path))}.`);
     }
+  }
+}
+
+/** Lines for the text that removed rows left in their copies: the first STILL_THERE_LINES of each copy, then how many more it holds. */
+function printStillThere(leftBy: ReadonlyMap<StoreCopy, readonly LeftText[]>): void {
+  for (const [copy, left] of leftBy) {
+    for (const item of left.slice(0, STILL_THERE_LINES)) {
+      console.log(
+        `  Still there: ${terminalText(copy.storeId)} ${terminalText(copy.path)}: ${terminalText(item.place)}: "${terminalText(previewOf(item.text))}"`,
+      );
+    }
+    if (left.length > STILL_THERE_LINES) console.log(`  and ${left.length - STILL_THERE_LINES} more still there in this copy, not listed`);
   }
 }
 
@@ -469,11 +484,20 @@ export async function memoryDeleteCommand(
   }
 
   // The chosen rows go before the entry, while its text is still in the wiki. A row that is refused stops the run with the entry in memory.
-  const rowsRemoved: CopyRowChoice[] = [];
+  // The text a removed row left in its copy is checked at once, before a refusal or a later stop can end the run, so it is named on every path.
+  const gone = new Set<string>();
+  const leftBy = new Map<StoreCopy, LeftText[]>();
   if (choices.length > 0) {
     const rows = removeCopyRows(choices);
-    rowsRemoved.push(...rows.done);
-    for (const choice of rows.done) console.log(`Removed the copy row ${describeChoice(choice)}.`);
+    for (const choice of rows.done) {
+      gone.add(copyRowKey(choice.path, choice.row));
+      console.log(`Removed the copy row ${describeChoice(choice)}.`);
+    }
+    for (const copy of storeCopies.copies) {
+      if (searched === null || !copy.rows.some(row => gone.has(copyRowKey(copy.path, row)))) continue;
+      leftBy.set(copy, leftTextIn(copy, searched));
+    }
+    printStillThere(leftBy);
     if (rows.refused.length > 0) {
       return failed(
         'some copy rows were not removed; the entry was not deleted',
@@ -534,19 +558,6 @@ export async function memoryDeleteCommand(
   if (plan.scope === 'project') printUntaggedTeamFiles(plan.root);
   // A copy stays listed while one of its rows is left, when it has no row this command can remove, or while a line of its text is left
   // in its place: a short line counts, so a copy is not taken for gone while a line of it is still there.
-  const gone = new Set(rowsRemoved.map(choice => copyRowKey(choice.path, choice.row)));
-  const leftBy = new Map<StoreCopy, LeftText[]>();
-  for (const copy of storeCopies.copies) {
-    if (searched === null || !copy.rows.some(row => gone.has(copyRowKey(copy.path, row)))) continue;
-    leftBy.set(copy, leftTextIn(copy, searched));
-  }
-  for (const [copy, left] of leftBy) {
-    for (const item of left) {
-      console.log(
-        `  Still there: ${terminalText(copy.storeId)} ${terminalText(copy.path)}: ${terminalText(item.place)}: "${terminalText(previewOf(item.text))}"`,
-      );
-    }
-  }
   const listed = storeCopies.copies.filter(
     copy =>
       copy.rows.length === 0 || copy.rows.some(row => !gone.has(copyRowKey(copy.path, row))) || (leftBy.get(copy)?.length ?? 0) > 0,

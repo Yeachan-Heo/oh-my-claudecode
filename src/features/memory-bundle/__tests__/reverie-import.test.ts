@@ -22,14 +22,22 @@ import {
 import { createHash } from 'node:crypto';
 import { tmpdir } from 'node:os';
 import { basename, join, relative, resolve } from 'node:path';
-import { afterEach, beforeEach, describe, expect, it } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { addBlacklistEntry } from '../../../lib/memory-guard/blacklist.js';
 import { getWikiDir, listPages, readAllPages, writePage, writePageUnsafe } from '../../../hooks/wiki/storage.js';
 import { RECEIPTS_DIR, readReceipt, runWikiLifecycle, type WikiLifecycleInput } from '../../../hooks/wiki/lifecycle.js';
 import { linkPage } from '../../../hooks/wiki/relations.js';
 import { globalIndexPath, searchGlobalLibrary } from '../../../hooks/wiki/memory-index.js';
+import { servablePage } from '../../../hooks/memory-recall/candidates.js';
 import { WIKI_SCHEMA_VERSION, type WikiPage } from '../../../hooks/wiki/types.js';
-import { approvedHashesUnder, GLOBAL_STORAGE_KEY, isGlobalApproved, revokeGlobalApproval } from '../../memory/approvals.js';
+import {
+  approveGlobalEntries,
+  approvedHashesUnder,
+  GLOBAL_STORAGE_KEY,
+  isGlobalApproved,
+  moveGlobalApprovals,
+  revokeGlobalApproval,
+} from '../../memory/approvals.js';
 import { globalWikiOf } from '../../memory/global.js';
 import {
   type ReverieEntity,
@@ -41,6 +49,24 @@ import {
 } from '../reverie-db.js';
 import { changedByHand, importReverieDb, type ReverieImportOptions, type ReverieImportReport, reverieJournalFile } from '../reverie-import.js';
 import { mapReverieSnapshot } from '../reverie-map.js';
+
+/** Runs before each write of the library approvals, so a test can change an approval between the read that chose it and the write. */
+let beforeLibraryApprovalsWrite: (() => void) | null = null;
+
+vi.mock('../../memory/approvals.js', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('../../memory/approvals.js')>();
+  return {
+    ...actual,
+    approveGlobalEntries: (entries: Parameters<typeof actual.approveGlobalEntries>[0]) => {
+      beforeLibraryApprovalsWrite?.();
+      return actual.approveGlobalEntries(entries);
+    },
+    moveGlobalApprovals: (moves: Parameters<typeof actual.moveGlobalApprovals>[0]) => {
+      beforeLibraryApprovalsWrite?.();
+      return actual.moveGlobalApprovals(moves);
+    },
+  };
+});
 
 type Restate = Extract<WikiLifecycleInput, { action: 'restate' }>;
 
@@ -1363,18 +1389,22 @@ describe('omc memory import --from reverie: approvals through a replacement', ()
   it('without --approve, the page replaced to keeps its approval for the bytes the replacement leaves', async () => {
     await approveAll(snapshot([a1(), x1()]));
     const target = pageById('x1').filename;
+    const replacedFile = pageById('a1').filename;
     const before = shaOfLibraryFile(target);
+    const replacedBefore = shaOfLibraryFile(replacedFile);
     expect(approvedHashesUnder(GLOBAL_STORAGE_KEY).get(target)).toBe(before);
 
     const report = await run(replacing(), { apply: true });
 
-    expect(supersedesOf('x1')).toEqual([pageById('a1').filename]);
+    expect(supersedesOf('x1')).toEqual([replacedFile]);
     expect(shaOfLibraryFile(target)).not.toBe(before);
     expect(isGlobalApproved(target, shaOfLibraryFile(target))).toBe(true);
-    // The replaced page is no longer active, so its approval is not given on: the one it had names bytes it no longer has.
-    const replacedFile = pageById('a1').filename;
-    expect(isGlobalApproved(replacedFile, shaOfLibraryFile(replacedFile))).toBe(false);
-    expect(report.approvalsKept).toBe(1);
+    // The replaced page is superseded and not served, whatever its approval; its approval is given to the bytes it has now, as the target's is.
+    expect(lifecycleOf('a1')).toBe('superseded');
+    expect(servablePage(pageById('a1'), Date.now())).toBe(false);
+    expect(shaOfLibraryFile(replacedFile)).not.toBe(replacedBefore);
+    expect(isGlobalApproved(replacedFile, shaOfLibraryFile(replacedFile))).toBe(true);
+    expect(report.approvalsKept).toBe(2);
     expect(report.approved).toBe(0);
     expect(report.failures).toEqual([]);
   });
@@ -1391,7 +1421,7 @@ describe('omc memory import --from reverie: approvals through a replacement', ()
     expect(isGlobalApproved(target, shaOfLibraryFile(target))).toBe(true);
     expect(isGlobalApproved(pageById('a2').filename, shaOfLibraryFile(pageById('a2').filename))).toBe(true);
     expect(report.approved).toBe(1);
-    expect(report.approvalsKept).toBe(1);
+    expect(report.approvalsKept).toBe(2);
     expect(report.failures).toEqual([]);
   });
 
@@ -1407,7 +1437,8 @@ describe('omc memory import --from reverie: approvals through a replacement', ()
     expect(supersedesOf('x1')).toEqual([]);
     expect(shaOfLibraryFile(target)).not.toBe(replaced);
     expect(isGlobalApproved(target, shaOfLibraryFile(target))).toBe(true);
-    expect(report.approvalsKept).toBe(1);
+    expect(isGlobalApproved(pageById('a1').filename, shaOfLibraryFile(pageById('a1').filename))).toBe(true);
+    expect(report.approvalsKept).toBe(2);
     expect(report.failures).toEqual([]);
   });
 
@@ -1420,7 +1451,9 @@ describe('omc memory import --from reverie: approvals through a replacement', ()
 
     expect(supersedesOf('x1')).toEqual([pageById('a1').filename]);
     expect(approvedHashesUnder(GLOBAL_STORAGE_KEY).has(target)).toBe(false);
-    expect(report.approvalsKept).toBe(0);
+    // Only the replaced page is given its approval back; the revoked target is not.
+    expect(isGlobalApproved(pageById('a1').filename, shaOfLibraryFile(pageById('a1').filename))).toBe(true);
+    expect(report.approvalsKept).toBe(1);
   });
 
   it('an approval revoked while the run writes does not come back with the replacement', async () => {
@@ -1438,7 +1471,7 @@ describe('omc memory import --from reverie: approvals through a replacement', ()
 
     expect(supersedesOf('x1')).toEqual([pageById('a1').filename]);
     expect(approvedHashesUnder(GLOBAL_STORAGE_KEY).has(target)).toBe(false);
-    expect(report.approvalsKept).toBe(0);
+    expect(report.approvalsKept).toBe(1);
     expect(report.failures).toEqual([]);
   });
 
@@ -1452,7 +1485,7 @@ describe('omc memory import --from reverie: approvals through a replacement', ()
     expect(actionOf(report, 'x1')).toBe('update');
     expect(supersedesOf('x1')).toEqual([pageById('a1').filename]);
     expect(isGlobalApproved(target, shaOfLibraryFile(target))).toBe(false);
-    expect(report.approvalsKept).toBe(0);
+    expect(report.approvalsKept).toBe(1);
   });
 
   it('a page changed by hand after its approval gets no approval from the replacement', async () => {
@@ -1464,7 +1497,41 @@ describe('omc memory import --from reverie: approvals through a replacement', ()
     const report = await run(replacing(), { apply: true });
 
     expect(isGlobalApproved(target, shaOfLibraryFile(target))).toBe(false);
-    expect(report.approvalsKept).toBe(0);
+    // Only a replaced page is given its approval; the changed target is not.
+    expect(report.approvalsKept).toBe(lifecycleOf('a1') === 'superseded' ? 1 : 0);
+  });
+
+  it('an approval revoked just before the move is not given back', async () => {
+    await approveAll(snapshot([a1(), x1()]));
+    const target = pageById('x1').filename;
+    // The run keeps the approvals of the replaced pages in one write, and the revoke lands just before that write.
+    beforeLibraryApprovalsWrite = () => {
+      revokeGlobalApproval(target);
+    };
+    const report = await run(replacing(), { apply: true }).finally(() => {
+      beforeLibraryApprovalsWrite = null;
+    });
+
+    expect(supersedesOf('x1')).toEqual([pageById('a1').filename]);
+    expect(approvedHashesUnder(GLOBAL_STORAGE_KEY).has(target)).toBe(false);
+    expect(isGlobalApproved(target, shaOfLibraryFile(target))).toBe(false);
+    expect(report.approvalsKept).toBe(1);
+    expect(report.failures).toEqual([]);
+  });
+
+  it('a move gives a new sha256 only to an approval that still holds the one it was read with', async () => {
+    await approveAll(snapshot([a1(), x1()]));
+    const target = pageById('x1').filename;
+    const read = shaOfLibraryFile(target);
+    const other = 'e'.repeat(64);
+    approveGlobalEntries([{ entryId: target, sha256: other }]);
+
+    expect(moveGlobalApprovals([{ entryId: target, fromSha256: read, sha256: 'f'.repeat(64) }])).toEqual([]);
+    expect(approvedHashesUnder(GLOBAL_STORAGE_KEY).get(target)).toBe(other);
+
+    const moved = moveGlobalApprovals([{ entryId: target, fromSha256: other, sha256: 'f'.repeat(64) }]);
+    expect(moved.map((approval) => approval.entryId)).toEqual([target]);
+    expect(approvedHashesUnder(GLOBAL_STORAGE_KEY).get(target)).toBe('f'.repeat(64));
   });
 });
 

@@ -1630,4 +1630,115 @@ describe('omc memory purge of a wiki claim, with the sync (OMC_MEMORY=1)', () =>
     expect(copies).toHaveLength(1);
     expect(readFileSync(join(conflictsOf(b), copies[0]), 'utf8')).toContain(CLAIM_TEXT);
   });
+
+  describe('without the memory switch', () => {
+    beforeEach(() => {
+      vi.stubEnv('OMC_MEMORY', '');
+    });
+
+    it('holds a claim purged here back from the folder of A', async () => {
+      const a = realpathSync.native(tempDir('omc-sync-claim-switch-off-a-'));
+      const b = realpathSync.native(tempDir('omc-sync-claim-switch-off-b-'));
+      writeClaim(a, claimOf('c1', CLAIM_TEXT));
+      setConsent(a, { claims: true });
+      setConsent(b, { claims: true });
+      expect(await memorySyncCommand({ project: a, dir: shared, push: true })).toBe(0);
+      expect(await memorySyncCommand({ project: b, dir: shared, pull: true })).toBe(0);
+      expect(readClaim(b, 'c1')).not.toBeNull();
+
+      purgeEntry(planPurge(b, 'topic.md'));
+      expect(readClaim(b, 'c1')).toBeNull();
+
+      const report = await syncMemory({ projectRoot: b, dir: shared, pull: true, push: false });
+      expect(report.returned).toEqual([{ device: deviceIdOf(a).id, key: 'claim:claim-c1' }]);
+      expect(readClaim(b, 'c1')).toBeNull();
+    });
+
+    it('holds a claim that A withdrew back when B purged it before pulling, and an accepted return restores it', async () => {
+      const a = realpathSync.native(tempDir('omc-sync-claim-withdrawn-a-'));
+      const b = realpathSync.native(tempDir('omc-sync-claim-withdrawn-b-'));
+      writeClaim(a, claimOf('c1', CLAIM_TEXT));
+      setConsent(a, { claims: true });
+      setConsent(b, { claims: true });
+      expect(await memorySyncCommand({ project: a, dir: shared, push: true })).toBe(0);
+      expect(await memorySyncCommand({ project: b, dir: shared, pull: true })).toBe(0);
+
+      // A withdraws the claim. B purges its copy before it pulls that change: the text is the same, the state is not.
+      writeClaim(a, claimOf('c1', CLAIM_TEXT, { revision: 2, lifecycle: 'withdrawn', updated_at: '2026-12-02T10:00:00.000Z' }));
+      expect(await memorySyncCommand({ project: a, dir: shared, push: true })).toBe(0);
+      purgeEntry(planPurge(b, 'topic.md'));
+      expect(readClaim(b, 'c1')).toBeNull();
+
+      const held = await syncMemory({ projectRoot: b, dir: shared, pull: true, push: false });
+      expect(held.returned).toEqual([{ device: deviceIdOf(a).id, key: 'claim:claim-c1' }]);
+      expect(readClaim(b, 'c1')).toBeNull();
+
+      const accepted = await syncMemory({ projectRoot: b, dir: shared, pull: true, push: false, acceptReturned: true });
+      expect(accepted.restored).toEqual([{ device: deviceIdOf(a).id, key: 'claim:claim-c1' }]);
+      expect(readClaim(b, 'c1')).toMatchObject({ text: CLAIM_TEXT, frontmatter: { lifecycle: 'withdrawn', revision: 2 } });
+    });
+
+    it('holds a claim purged while the claims consent is off back from the folder of A, once the consent is given again', async () => {
+      const a = realpathSync.native(tempDir('omc-sync-claim-consent-off-a-'));
+      const b = realpathSync.native(tempDir('omc-sync-claim-consent-off-b-'));
+      writeClaim(a, claimOf('c1', CLAIM_TEXT));
+      setConsent(a, { claims: true });
+      setConsent(b, { claims: true });
+      expect(await memorySyncCommand({ project: a, dir: shared, push: true })).toBe(0);
+      expect(await memorySyncCommand({ project: b, dir: shared, pull: true })).toBe(0);
+
+      setConsent(b, { claims: false });
+      purgeEntry(planPurge(b, 'topic.md'));
+      expect(readClaim(b, 'c1')).toBeNull();
+      expect(readFileSync(markersOf(b), 'utf8')).toContain('"key": "claim:claim-c1"');
+
+      // A direct import of the folder of A does not bring it back while the consent is off either.
+      const imported = await importMemoryBundle({ projectRoot: b, files: readBundleDir(folderOfDevice(a)) });
+      expect(readClaim(b, 'c1')).toBeNull();
+      expect(imported.warnings).toContain('claim c1 was not imported: this device deleted it');
+
+      setConsent(b, { claims: true });
+      const report = await syncMemory({ projectRoot: b, dir: shared, pull: true, push: false });
+      expect(report.returned).toEqual([{ device: deviceIdOf(a).id, key: 'claim:claim-c1' }]);
+      expect(readClaim(b, 'c1')).toBeNull();
+    });
+
+    it('records the deletion of a claim purged while the consent is off, when the project holds a claim marker', () => {
+      const dir = realpathSync.native(tempDir('omc-sync-claim-marker-state-'));
+      writeClaim(dir, claimOf('c1', CLAIM_TEXT));
+      setConsent(dir, { claims: true });
+      purgeEntry(planPurge(dir, 'topic.md'));
+      expect(readFileSync(markersOf(dir), 'utf8')).toContain('"key": "claim:claim-c1"');
+
+      writeClaim(dir, claimOf('c2', 'The tests use vitest'));
+      setConsent(dir, { claims: false });
+      purgeEntry(planPurge(dir, 'topic.md'));
+      expect(readClaim(dir, 'c2')).toBeNull();
+      const markers = readFileSync(markersOf(dir), 'utf8');
+      expect(markers).toContain('"key": "claim:claim-c2"');
+      expect(markers).not.toContain('The tests use vitest');
+    });
+
+    it('removes the conflict copy of a claim purged while the consent is off, when the copy is the claim state of the project', () => {
+      const dir = realpathSync.native(tempDir('omc-sync-claim-copy-state-'));
+      writeClaim(dir, claimOf('c1', CLAIM_TEXT));
+      mkdirSync(conflictsOf(dir), { recursive: true });
+      const copy = join(conflictsOf(dir), copyName('2026-12-03T10-00-00-000Z', 'laptop', 'incoming', 'claim:claim-c1'));
+      writeFileSync(copy, `${CLAIM_TEXT} conflict copy\n`);
+
+      purgeEntry(planPurge(dir, 'topic.md'));
+      expect(readClaim(dir, 'c1')).toBeNull();
+      expect(existsSync(copy)).toBe(false);
+      expect(readFileSync(markersOf(dir), 'utf8')).toContain('"key": "claim:claim-c1"');
+    });
+
+    it('records no marker for a claim purged in a project that never synced its claims', () => {
+      const dir = realpathSync.native(tempDir('omc-sync-claim-never-synced-'));
+      writeClaim(dir, claimOf('c1', CLAIM_TEXT));
+
+      purgeEntry(planPurge(dir, 'topic.md'));
+      expect(readClaim(dir, 'c1')).toBeNull();
+      expect(existsSync(markersOf(dir))).toBe(false);
+    });
+  });
 });

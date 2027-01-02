@@ -900,8 +900,9 @@ export async function restoreMemoryBackup(options: {
 
   return withProjectMemoryLock(memoryRoot, async () => {
     // Taken from the root this restore writes the events database to, so the pre-restore snapshot holds the database the restore replaces. The areas the
-    // restore replaces are held too, also those the registry leaves out of a snapshot taken without OMC_MEMORY=1.
-    const replaced = new Set(areasOf().filter((area) => inSnapshot(area) && gateOpen(area)).map((area) => area.id));
+    // restore replaces are held too, also those the registry leaves out of a snapshot taken without OMC_MEMORY=1. A flat area is not held that way:
+    // without the switch the pre-restore takes it flat as well, so it does not take the skill folders the restore leaves alone.
+    const replaced = new Set(areasOf().filter((area) => inSnapshot(area) && gateOpen(area) && !flatOf(area)).map((area) => area.id));
     const preRestore = takeSnapshot({ projectRoot, env: options.env, now: options.now, prefix: 'pre-restore-' }, eventsRoot, replaced);
     const keep = new Set(restorable.map((file) => targets.get(file.path) as string));
     let removed = 0;
