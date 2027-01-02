@@ -131,4 +131,112 @@ describe('dropped leader work that the worker edited', () => {
     expect(records === '').toBe(takeOut);
     expect(unmerged).toHaveLength(takeOut ? 0 : 1);
   }, 60_000);
+
+  // Both independent dropped histories are recorded, so the hold outlives the reflogs after one edited heading is removed.
+  it('keeps a worker that retains the edited heading of one of two independent dropped histories after the reflogs expire', async () => {
+    const { repoRoot, leaderBranch } = config;
+    const worker = fixture.workers[0]!;
+    const wt = worker.worktreePath;
+    const body = (heading?: string): string => `${['first line of the file', ...(heading ? [heading] : []), 'last line of the file', ''].join('\n')}`;
+    const mergeKeeping = (path: string, kept: string): void => {
+      spawnSync('git', ['merge', '--no-commit', '--no-ff', leaderBranch], { cwd: wt });
+      writeFileSync(join(wt, path), kept);
+      git(wt, 'add', '-A', '--', '*.txt');
+      git(wt, 'commit', '-m', 'Merge the leader');
+    };
+    writeFileSync(join(repoRoot, 'a.txt'), body());
+    writeFileSync(join(repoRoot, 'b.txt'), body());
+    commit(repoRoot);
+    git(wt, 'reset', '-q', '--hard', leaderBranch);
+    const base = fixture.getBranchSha(leaderBranch);
+    let handle = active = await startMergeOrchestrator(config);
+    await handle.registerWorker(worker.name, base);
+
+    writeFileSync(join(repoRoot, 'a.txt'), body('# Fast A'));
+    commit(repoRoot);
+    git(wt, 'merge', '-q', '--ff-only', leaderBranch);
+    writeFileSync(join(repoRoot, 'a.txt'), body());
+    commit(repoRoot);
+    const aTip = fixture.getBranchSha(leaderBranch);
+    writeFileSync(join(wt, 'a.txt'), body('# Slow A'));
+    commit(wt);
+    mergeKeeping('a.txt', body('# Slow A'));
+    git(repoRoot, 'reset', '-q', '--hard', base);
+
+    writeFileSync(join(repoRoot, 'b.txt'), body('# Fast B'));
+    commit(repoRoot);
+    git(wt, 'merge', '-q', '--no-edit', leaderBranch);
+    writeFileSync(join(repoRoot, 'b.txt'), body());
+    commit(repoRoot);
+    const bTip = fixture.getBranchSha(leaderBranch);
+    writeFileSync(join(wt, 'b.txt'), body('# Slow B'));
+    commit(wt);
+    mergeKeeping('b.txt', body('# Slow B'));
+    writeFileSync(join(wt, 'worker.txt'), 'worker work\n');
+    commit(wt);
+    git(repoRoot, 'reset', '-q', '--hard', base);
+
+    for (let i = 0; i < 4; i += 1) await handle.pollOnce();
+    const dropped = (): string[] => git(repoRoot, 'for-each-ref', '--format=%(refname)', 'refs/omc/team-merge/')
+      .split('\n').filter((ref) => ref.includes('/dropped/'));
+    expect(dropped()).toEqual(expect.arrayContaining([
+      expect.stringMatching(new RegExp(`/dropped/${aTip}$`)), expect.stringMatching(new RegExp(`/dropped/${bTip}$`)),
+    ]));
+    await handle.drainAndStop({ handOff: true });
+    const recorded = dropped().map((ref) => ref.slice(ref.lastIndexOf('/') + 1));
+    const removeB = recorded.includes(bTip) || !recorded.includes(aTip);
+    const remainingPath = removeB ? 'a.txt' : 'b.txt';
+    writeFileSync(join(wt, removeB ? 'b.txt' : 'a.txt'), body());
+    commit(wt);
+    git(repoRoot, 'reflog', 'expire', '--expire=all', '--all');
+    handle = active = await startMergeOrchestrator(config);
+    await handle.registerWorker(worker.name, base);
+    for (let i = 0; i < 4; i += 1) await handle.pollOnce();
+
+    const files = git(repoRoot, 'ls-tree', '--name-only', leaderBranch).split('\n');
+    const remaining = git(repoRoot, 'show', `${leaderBranch}:${remainingPath}`);
+    const { unmerged } = await handle.drainAndStop();
+    expect(remaining).toBe(body().trim());
+    expect(files).not.toContain('worker.txt');
+    expect(unmerged).toHaveLength(1);
+  }, 60_000);
+
+  // Registered only after the leader dropped the commit. `undone`: the leader had removed the work in another commit first.
+  it.each([
+    { name: 'kept the work', undone: false, restored: false },
+    { name: 'kept an edited copy of undone work', undone: true, restored: false },
+    { name: 'control: the leader has the work again', undone: false, restored: true },
+  ])('without the leader reflog, registered after the drop: $name', async ({ undone, restored }) => {
+    const { repoRoot, leaderBranch } = config;
+    const worker = fixture.workers[0]!;
+    const wt = worker.worktreePath;
+    const base = fixture.getBranchSha(leaderBranch);
+    writeFileSync(join(repoRoot, 'removed.txt'), text(LINES));
+    commit(repoRoot);
+    const dropped = fixture.getBranchSha(leaderBranch);
+    git(wt, 'merge', '-q', '--ff-only', leaderBranch);
+    if (undone) {
+      git(wt, 'mv', 'removed.txt', 'kept.txt');
+      git(wt, 'commit', '-qm', 'rename');
+      git(repoRoot, 'rm', '-q', 'removed.txt');
+      git(repoRoot, 'commit', '-qm', 'undo');
+      git(wt, 'merge', '-q', '-s', 'ours', '--no-edit', leaderBranch);
+    }
+    writeFileSync(join(wt, 'worker.txt'), 'worker work\n');
+    commit(wt);
+    git(repoRoot, 'reset', '-q', '--hard', base);
+    const handle = active = await startMergeOrchestrator(config);
+    await handle.registerWorker(worker.name, base);
+    await handle.pollOnce();
+    git(repoRoot, 'reflog', 'expire', '--expire=all', `refs/heads/${leaderBranch}`, 'HEAD');
+    if (restored) git(repoRoot, 'cherry-pick', dropped);
+    writeFileSync(join(wt, 'last.txt'), 'last\n');
+    commit(wt);
+    for (let i = 0; i < 4; i += 1) await handle.pollOnce();
+    const files = git(repoRoot, 'ls-tree', '--name-only', leaderBranch).split('\n');
+    const { unmerged } = await handle.drainAndStop();
+    expect(files.includes('last.txt')).toBe(restored);
+    expect(files).not.toContain('kept.txt');
+    expect(unmerged).toHaveLength(restored ? 0 : 1);
+  }, 60_000);
 });

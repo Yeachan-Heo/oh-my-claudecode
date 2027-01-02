@@ -82,12 +82,17 @@ import {
   pauseHookViaSentinel,
   resumeHookViaSentinel,
 } from './worker-commit-cadence.js';
+import { keepsModeChangeOf, keepsRemovalOf } from './kept-removals.js';
 import {
-  loadCarriedCommits, loadDroppedLeaderCommits, loadHeldWorkers, loadMergedTips, loadWithdrawnCommits, mergedTipRef, pinCarriedCommits,
-  pinDroppedLeaderCommits, pinHeldWorker, pinMergedTip, pinPendingMergedTip, pinWithdrawnCommits, unpinCarriedCommits, unpinHeldWorker,
+  carryingTipAt, loadCarriedCommits, loadCarryingTip, loadDroppedLeaderCommits, loadHeldWorkers, loadMergedTips, loadWithdrawnCommits, mergedTipRef, pinCarriedCommits,
+  pinCarryingTip, pinDroppedLeaderCommits, pinHeldWorker, pinMergedTip, pinPendingMergedTip, pinWithdrawnCommits, unpinCarriedCommits, unpinHeldWorker,
   unpinMergedTip,
 } from './merge-tip-refs.js';
-import { addsLinesOf, movesLinesOf, remerge } from './undone-change.js';
+import { leaderHasChangesOf, sameInPathsOf } from './restored-changes.js';
+import { copiesLinesOf, keepsEditedLinesOf } from './copied-lines.js';
+import {
+  addsAnything, addsLinesOf, addsOnlyLinesOf, dropsLinesOf, editsPlaceOf, keepsAddedLinesOf, keepsLinesOf, keepsOpaqueFileOf, movesLinesOf, remerge, renamedAfterRestore, tookVersionOf,
+} from './undone-change.js';
 
 // ---------------------------------------------------------------------------
 // Public API
@@ -330,6 +335,7 @@ function gitOutput(cwd: string, ...args: string[]): string {
     encoding: 'utf-8',
     stdio: 'pipe',
     windowsHide: true,
+    maxBuffer: PATCH_BUFFER_SIZE,
   }).trim();
 }
 
@@ -886,7 +892,7 @@ export async function startMergeOrchestrator(
     try {
       // A tip that was merged before has nothing new, also when the leader now has it only as a copy.
       if (Array.from(mergedTips).some((tip) => isAncestor(tips.workerSha, tip))) return;
-      staleBaseSha = formerLeaderCommit(tips);
+      staleBaseSha = formerLeaderCommit(tips) ?? droppedLeaderCommit(tips);
       if (!staleBaseSha && (!baseSha || isAncestor(baseSha, tips.leaderSha))) return;
     } catch {
       // Git could not tell; the message is owed until a later check can.
@@ -910,6 +916,58 @@ export async function startMergeOrchestrator(
     persistState();
   }
 
+  /** Keeps the dropped leader commits that a held worker has, so the hold outlasts the leader's reflog. False if Git refused: that is owed. */
+  function recordCarriedCommits(entry: WorkerEntry, commits: string[], { workerSha, leaderSha }: WorkerTips): boolean {
+    const hadCommits = carriedByBranch.get(entry.workerBranch) ?? new Set<string>();
+    const carriedDropped = commits.filter((sha) => !recordedDroppedCommits.has(sha) || !hadCommits.has(sha));
+    if (carriedDropped.length > 0) {
+      try {
+        pinDroppedLeaderCommits(config.repoRoot, config.teamName, carriedDropped);
+        for (const sha of carriedDropped) recordedDroppedCommits.add(sha);
+        pinCarriedCommits(config.repoRoot, config.teamName, entry.workerBranch, carriedDropped);
+        carriedByBranch.set(entry.workerBranch, new Set([...hadCommits, ...carriedDropped]));
+      } catch {
+        entry.noticeOwed = true; // the next poll records the evidence, although nothing moved
+        return false;
+      }
+    }
+    try {
+      // After a rewrite, only the history of the tip before leads from a dropped line to an edited one, so the record has both.
+      if (commits.length > 0) {
+        const saved = loadCarryingTip(config.repoRoot, config.teamName, entry.workerBranch);
+        const tip = carryingTipAt(config.repoRoot, saved, workerSha, leaderSha);
+        if (tip !== saved) pinCarryingTip(config.repoRoot, config.teamName, entry.workerBranch, tip);
+      }
+    } catch {
+      entry.noticeOwed = true;
+      return false;
+    }
+    return true;
+  }
+
+  /**
+   * Forgets the dropped commits that a worker was held for: all of them once its work is in the leader. Before that, those whose change
+   * the leader has again stay: the merge can still fail, and the leader can drop the change once more. One that only takes something out or changes a mode
+   * stays while the worker keeps a part of that against the merge base. A commit that Git has pruned can no longer be compared.
+   */
+  function releaseCarriedCommits(entry: WorkerEntry, tips?: WorkerTips): void {
+    const hadCommits = Array.from(carriedByBranch.get(entry.workerBranch) ?? []);
+    const keepsPart = (sha: string, { workerSha, leaderSha }: WorkerTips): boolean => {
+      const saved = loadCarryingTip(config.repoRoot, config.teamName, entry.workerBranch);
+      const bases = mergeBases(workerSha, leaderSha);
+      if (saved === undefined || bases.length === 0) return false;
+      const tip = carryingTipAt(config.repoRoot, saved, workerSha, leaderSha);
+      return keepsRemovalOf(config.repoRoot, sha, tip, bases, bases[0]!) || keepsModeChangeOf(config.repoRoot, sha, tip, bases, bases[0]!);
+    };
+    const released = hadCommits.filter((sha) => tips === undefined || isMissingObject(sha) || isDroppedLeaderCommit(sha, tips.leaderSha)
+      || (!addsAnything(config.repoRoot, sha) && !keepsPart(sha, tips)));
+    if (released.length === 0) return;
+    const kept = hadCommits.filter((sha) => !released.includes(sha));
+    if (kept.length > 0) carriedByBranch.set(entry.workerBranch, new Set(kept));
+    else carriedByBranch.delete(entry.workerBranch);
+    unpinCarriedCommits(config.repoRoot, config.teamName, entry.workerBranch, released, kept.length === 0);
+  }
+
   async function applyWithdrawnStatus(
     entry: WorkerEntry,
     status: 'integrated' | 'inherited' | 'withdrawn' | 'eligible' | 'unknown',
@@ -931,11 +989,7 @@ export async function startMergeOrchestrator(
       if (status !== 'unknown' && heldWorkers.delete(sanitizeName(entry.workerName))) {
         unpinHeldWorker(config.repoRoot, config.teamName, entry.workerName);
       }
-      const hadCommits = carriedByBranch.get(entry.workerBranch);
-      if (status !== 'unknown' && hadCommits) {
-        carriedByBranch.delete(entry.workerBranch);
-        unpinCarriedCommits(config.repoRoot, config.teamName, entry.workerBranch, Array.from(hadCommits));
-      }
+      if (status !== 'unknown') releaseCarriedCommits(entry, status === 'integrated' ? undefined : tips);
       if (status === 'unknown') {
         // The leader may be merging the tip it was told about while the worker commits more, so keep that tip
         // unless the worker rewrote its branch.
@@ -945,7 +999,10 @@ export async function startMergeOrchestrator(
           entry.heldTipSha = tips.workerSha;
           if (changed) persistState();
         }
+        // The worker's base can be one that both still have. Without this record it would count again once the reflog has expired.
+        const recorded = recordCarriedCommits(entry, droppedCommitsToRecord(entry.workerBranch, tips), tips);
         await reportUnknownBase(entry, tips);
+        if (!recorded) entry.noticeOwed = true; // the message does not settle the evidence
       }
       return;
     }
@@ -956,19 +1013,7 @@ export async function startMergeOrchestrator(
       heldWorkers.set(heldName, saved);
       if (!saved) entry.noticeOwed = true; // the next poll checks the worker again, although nothing moved
     }
-    const hadCommits = carriedByBranch.get(entry.workerBranch) ?? new Set<string>();
-    const carriedDropped = carriedDroppedLeaderCommits(entry.workerBranch, tips)
-      .filter((sha) => !recordedDroppedCommits.has(sha) || !hadCommits.has(sha));
-    if (carriedDropped.length > 0) {
-      try {
-        pinDroppedLeaderCommits(config.repoRoot, config.teamName, carriedDropped);
-        for (const sha of carriedDropped) recordedDroppedCommits.add(sha);
-        pinCarriedCommits(config.repoRoot, config.teamName, entry.workerBranch, carriedDropped);
-        carriedByBranch.set(entry.workerBranch, new Set([...hadCommits, ...carriedDropped]));
-      } catch {
-        entry.noticeOwed = true; // the next poll records the evidence, although nothing moved
-      }
-    }
+    recordCarriedCommits(entry, droppedCommitsToRecord(entry.workerBranch, tips), tips);
     if (entry.withdrawnReported) return;
     const told = await tellLeader(entry, formatWorkerWithdrawnMessage({
       workerName: entry.workerName,
@@ -1084,6 +1129,96 @@ export async function startMergeOrchestrator(
     } catch (err) {
       if ((err as { status?: number }).status === 1) return undefined;
       throw err;
+    }
+  }
+
+  /**
+   * The commits the leader branch no longer has but the worker still contains, from the leader's reflog and the records
+   * kept for held workers, without those that another one contains. --fork-point alone finds only the newest shared commit, which is the leader's tip once
+   * the worker merged the leader again.
+   */
+  function formerLeaderTips(tips: WorkerTips): string[] {
+    const shas = (...args: string[]): string[] => gitOutput(config.repoRoot, ...args).split('\n').filter((sha) => OBJECT_SHA.test(sha));
+    const outside = new Set(shas('rev-list', tips.workerSha, `^${tips.leaderSha}`));
+    const former = new Set(shas('log', '-g', '--format=%H', `refs/heads/${leaderBranchName}`, '--').filter((sha) => outside.has(sha)));
+    for (const sha of recordedDroppedCommits) if (outside.has(sha)) former.add(sha);
+    const forkPoint = formerLeaderCommit(tips);
+    if (forkPoint) former.add(forkPoint);
+    return former.size > 1 ? shas('merge-base', '--independent', ...former) : Array.from(former);
+  }
+
+  /** A dropped leader commit whose changes the worker would bring back. */
+  function droppedLeaderCommit(tips: WorkerTips): string | undefined {
+    return formerLeaderTips(tips).find((tip) => bringsBack(tip, tips));
+  }
+
+  /**
+   * The dropped leader commits to record for a held worker: all of them, because it can take out the work of one and keep that of another.
+   * With each tip go the commits below it that the worker kept. A squash takes the tip out of its history, and the tip alone can be a removal.
+   */
+  function droppedCommitsToRecord(workerBranch: string, tips: WorkerTips): string[] {
+    return Array.from(new Set([
+      ...formerLeaderTips(tips).flatMap((tip) => {
+        const kept = Array.from(broughtBack(tip, tips));
+        return kept.length > 0 ? [tip, ...kept] : [];
+      }),
+      ...carriedDroppedLeaderCommits(workerBranch, tips),
+    ]));
+  }
+
+  /** Whether the worker would bring back changes of this dropped leader commit, judged from file contents. */
+  function bringsBack(tip: string, tips: WorkerTips): boolean {
+    return !broughtBack(tip, tips).next().done;
+  }
+
+  /** The commits up to this dropped one whose changes the worker would bring back; only `tip` where they cannot be told apart. */
+  function* broughtBack(tip: string, tips: WorkerTips): Generator<string, void> {
+    const { workerSha, leaderSha } = tips;
+    const { repoRoot } = config;
+    const bases = mergeBases(tip, leaderSha);
+    if (bases.length === 0) return yield tip;
+    const missing = gitOutput(repoRoot, 'rev-list', '--parents', tip, `^${leaderSha}`).split('\n').filter(Boolean)
+      .map((line) => line.split(' ') as [string, string?])
+      .filter(([sha, parent]) => !parent || !leaderHasChangesOf(repoRoot, sha, [parent], leaderSha));
+    const workerBases = mergeBases(workerSha, leaderSha);
+    // The worker can have kept what one commit changed although a later one undid it, which the result does not show.
+    const keepsUndone = (sha: string, parent: string): boolean => {
+      const renamed = renamedAfterRestore(repoRoot, sha, tip, workerSha);
+      return editsPlaceOf(repoRoot, sha, tip, leaderSha, workerSha)
+        || (remerge(repoRoot, sha, parent, leaderSha) === 'same' && remerge(repoRoot, sha, parent, workerSha, renamed) === 'altered')
+        || workerBases.some((base) => dropsLinesOf(repoRoot, sha, base, leaderSha, workerSha, renamed)
+          || keepsLinesOf(repoRoot, sha, base, leaderSha, workerSha) || copiesLinesOf(repoRoot, sha, base, leaderSha, workerSha));
+    };
+    if (leaderHasChangesOf(repoRoot, tip, bases, leaderSha)) {
+      // The leader has the result again. Text that one of these commits added and a later one removed is not in that
+      // result, so a worker that kept a part of it or moved it to another file would bring it back, unless the leader
+      // took both again.
+      const copies = patchSetNotIn(leaderSha, tip).ids;
+      const patches = patchSetNotIn(tip, leaderSha).byCommit;
+      for (const [sha, parent] of missing) {
+        if (parent && !copies.has(patches.get(sha) ?? '')
+          && ((movesLinesOf(repoRoot, sha, leaderSha, workerSha)
+            // Where the leader renamed the file, lines that the worker shares with it look new. A merge adds none of them.
+            && (workerBases.length === 0 || workerBases.some((base) => movesLinesOf(repoRoot, sha, base, workerSha))))
+            || keepsUndone(sha, parent))) yield sha;
+      }
+      return;
+    }
+    if (missing.some(([, parent]) => !parent)) return yield tip;
+    // The worker can have taken the commits out together, where one of them alone would conflict.
+    // Or it merged the leader again and took the leader's version where the two conflicted. Without such a merge, a conflict shows an edit.
+    const tookOut = (base: string): boolean => remerge(repoRoot, tip, base, workerSha) === 'same';
+    const dropped = missing.map(([sha]) => sha);
+    if ((bases.every(tookOut)
+      || (workerBases.some((base) => !isAncestor(base, tip)) && workerBases.every((base) => tookVersionOf(repoRoot, dropped, tip, base, workerSha))))
+      && !workerBases.some((base) => addsOnlyLinesOf(repoRoot, dropped, base, workerSha)
+        || dropped.some((sha) => movesLinesOf(repoRoot, sha, base, workerSha)))
+      && !missing.some(([sha, parent]) => keepsUndone(sha, parent!))) return;
+    for (const [sha, parent] of missing) {
+      // Where the worker's files are the leader's, a merge changes nothing; only moved lines could still come back.
+      if (sameInPathsOf(repoRoot, parent!, sha, leaderSha, workerSha)
+        ? addsLinesOf(repoRoot, [sha], leaderSha, workerSha)
+        : stillInWorker([sha], tips)) yield sha;
     }
   }
 
@@ -1219,29 +1354,44 @@ export async function startMergeOrchestrator(
   }
 
   /**
+   * Whether the worker still has a part of a dropped commit that it had when it was held, although it rewrote its branch since: an edited line,
+   * a file without telling lines, or the removal of a line.
+   */
+  function keepsEditedWorkOfHeldTip(sha: string, bases: string[], workerBranch: string, { workerSha, leaderSha }: WorkerTips): boolean {
+    const saved = loadCarryingTip(config.repoRoot, config.teamName, workerBranch);
+    if (saved === undefined || !isAncestor(sha, saved) || isAncestor(sha, workerSha)) return false;
+    const tip = carryingTipAt(config.repoRoot, saved, workerSha, leaderSha);
+    return keepsOpaqueFileOf(config.repoRoot, sha, leaderSha, tip) || keepsRemovalOf(config.repoRoot, sha, tip, bases, leaderSha)
+      || keepsModeChangeOf(config.repoRoot, sha, tip, bases, leaderSha) || keepsEditedLinesOf(config.repoRoot, sha, tip, bases, leaderSha, workerSha);
+  }
+
+  /**
    * Whether the worker still adds a part of a dropped commit that it once had: it edited the work, which then conflicts
    * with the commit, or kept or moved only some of it. A worker that never had the commit wrote such lines itself.
    */
   function addsEditedDroppedWork(sha: string, inWorker: 'altered' | 'conflict', bases: string[], workerBranch: string, workerSha: string): boolean {
-    return bases.some((base) => (inWorker === 'conflict' && addsLinesOf(config.repoRoot, [sha], base, workerSha))
+    return bases.some((base) => (inWorker === 'conflict' && keepsAddedLinesOf(config.repoRoot, sha, base, workerSha))
       || movesLinesOf(config.repoRoot, sha, base, workerSha)) && workerOnceHad(workerBranch, sha);
   }
 
   /**
    * Commits the leader dropped whose change the worker has under any commit id, whole or edited, and still adds to the merge base.
-   * Merging it again would bring back work the leader removed.
+   * Merging it again would bring back work the leader removed. With `underNewIds`, commits that the worker still contains
+   * are left out: droppedLeaderCommit() judges those by what the worker's files have of them.
    */
-  function carriedDroppedLeaderCommits(workerBranch: string, tips: WorkerTips): string[] {
+  function carriedDroppedLeaderCommits(workerBranch: string, tips: WorkerTips, underNewIds = false): string[] {
     const { workerSha, leaderSha } = tips;
     const dropped = droppedLeaderEvidence(leaderSha);
     if (dropped.length === 0) return [];
     const carried: string[] = [];
     let bases: string[] | undefined;
     for (const sha of dropped) {
+      if (underNewIds && isAncestor(sha, workerSha)) continue;
       const inWorker = remerge(config.repoRoot, `${sha}^`, sha, workerSha);
       bases ??= mergeBases(workerSha, leaderSha);
       if (inWorker !== 'same') {
-        if (addsEditedDroppedWork(sha, inWorker, bases, workerBranch, workerSha) && !addedAgainAfterRemoval(sha, bases, tips)) carried.push(sha);
+        if ((addsEditedDroppedWork(sha, inWorker, bases, workerBranch, workerSha) || keepsEditedWorkOfHeldTip(sha, bases, workerBranch, tips))
+          && !addedAgainAfterRemoval(sha, bases, tips)) carried.push(sha);
         continue;
       }
       // Work already in the merge base is not added again by merging the worker.
@@ -1253,8 +1403,8 @@ export async function startMergeOrchestrator(
     return carried;
   }
 
-  function carriesDroppedLeaderWork(workerBranch: string, tips: WorkerTips): boolean {
-    return carriedDroppedLeaderCommits(workerBranch, tips).length > 0;
+  function carriesDroppedLeaderWork(workerBranch: string, tips: WorkerTips, underNewIds = false): boolean {
+    return carriedDroppedLeaderCommits(workerBranch, tips, underNewIds).length > 0;
   }
 
   // The dropped leader commits for the last reflog content seen.
@@ -1497,15 +1647,19 @@ export async function startMergeOrchestrator(
     if (entry.heldTipSha) baseCandidates.push(entry.heldTipSha);
     // After a held worker is released by a restored (copied) change, its old base can be the
     // common ancestor rather than the tip remembered while it was held.
-    if (entry.withdrawnBaseSha) baseCandidates.push(...mergeBases(workerSha, leaderSha));
+    // The saved hold and the recorded merged work that both share show this also after a restart.
+    if (heldWorkers.has(sanitizeName(entry.workerName)) || outsideLeader.some(({ sharedBases }) => sharedBases.length > 0)) baseCandidates.push(...mergeBases(workerSha, leaderSha));
     for (let i = 0; i < baseCandidates.length; i += 1) {
       const baseSha = baseCandidates[i];
       if (!baseSha) continue;
       if (isAncestor(baseSha, workerSha) && isAncestor(baseSha, leaderSha)) {
-        // The worker may have picked up a later leader commit that the leader dropped since. Only a worker released
-        // by a restored change still contains such commits rightly.
-        if ((i === 0 || baseSha === entry.heldTipSha) && formerLeaderCommit(tips)) continue;
-        if (carriesDroppedLeaderWork(entry.workerBranch, tips)) return 'withdrawn';
+        // The worker may have picked up a later leader commit that the leader dropped since.
+        if (droppedLeaderCommit(tips)) {
+          // A withdrawn worker's commits are recorded, so the hold outlasts the leader's reflog.
+          if (!formerLeaderCommit(tips) && carriesDroppedLeaderWork(entry.workerBranch, tips)) return 'withdrawn';
+          continue;
+        }
+        if (carriesDroppedLeaderWork(entry.workerBranch, tips, true)) return 'withdrawn';
         entry.baseSha = baseSha;
         entry.withdrawnBaseSha = undefined;
         return 'eligible';
@@ -1846,6 +2000,7 @@ export async function startMergeOrchestrator(
         if (!isAncestor(workerSha, mergedLeaderSha)) return 'worker-base-unknown';
         entry.baseSha = workerSha;
         entry.lastCheckedLeaderSha = mergedLeaderSha;
+        releaseCarriedCommits(entry);
         entry.consecutiveFailures = 0;
         await logEvent({
           type: 'merge_succeeded',
@@ -1981,7 +2136,13 @@ export async function startMergeOrchestrator(
             // Keep the creation base for when a withdraw-before-restart is later restored to the leader.
             if (status === 'withdrawn' && freshWorktreeBaseSha) entry.baseSha = freshWorktreeBaseSha;
           }
-          if (status === 'unknown') entry.reportBaseSha = freshWorktreeBaseSha;
+          if (status === 'unknown' && freshWorktreeBaseSha) {
+            // A base that both still have is judged again on every poll, so the worker is released when the leader has the dropped
+            // commits again.
+            const shared = [entry.lastObservedSha, leaderSha].every((tip) => isAncestor(freshWorktreeBaseSha, tip));
+            if (shared) entry.baseSha = freshWorktreeBaseSha;
+            else entry.reportBaseSha = freshWorktreeBaseSha;
+          }
           await applyWithdrawnStatus(entry, status, tips);
         }
       } catch {

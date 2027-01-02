@@ -24,6 +24,8 @@
 
 import { execFileSync } from 'node:child_process';
 
+import { JOINED_HISTORY } from './undone-change.js';
+import { entryWithText, headerOf, partlySavedFiles, treeWith, type SavedEntry } from './saved-files.js';
 import { sanitizeName } from './team-name.js';
 import { teamWorkspaceHash } from './state-paths.js';
 
@@ -215,13 +217,164 @@ export function pinCarriedCommits(cwd: string, teamName: string, workerBranch: s
   updateCarriedCommits(cwd, shas.map((sha) => `update ${carriedCommitRefPrefix(cwd, teamName)}${workerBranch}/${sha} ${sha}\n`));
 }
 
-/** Best effort: a record that stays can only hold a branch of the same name that adds lines of these commits. */
-export function unpinCarriedCommits(cwd: string, teamName: string, workerBranch: string, shas: string[]): void {
+/**
+ * Removes these commits from the record, and with `isLast` the saved tip too. Best effort: a record that stays can only hold a branch of
+ * the same name that adds lines of these commits.
+ */
+export function unpinCarriedCommits(cwd: string, teamName: string, workerBranch: string, shas: string[], isLast: boolean): void {
   try {
+    if (isLast && loadCarryingTip(cwd, teamName, workerBranch)) updateCarriedCommits(cwd, [`delete ${carryingTipRef(cwd, teamName, workerBranch)}\n`]);
     updateCarriedCommits(cwd, shas.map((sha) => `delete ${carriedCommitRefPrefix(cwd, teamName)}${workerBranch}/${sha}\n`));
   } catch {
     // Left in place.
   }
+}
+
+function carryingTipRef(cwd: string, teamName: string, workerBranch: string): string {
+  return `${mergedTipRefPrefix(cwd, teamName)}carrying/${workerBranch}`;
+}
+
+/** The saved tip of a held worker branch, whose history has the dropped commits recorded for it. Throws when Git cannot list it. */
+export function loadCarryingTip(cwd: string, teamName: string, workerBranch: string): string | undefined {
+  return gitOutput(cwd, 'for-each-ref', '--format=%(objectname)', carryingTipRef(cwd, teamName, workerBranch)).trim() || undefined;
+}
+
+/** What a tree did to a file: the lines it took out, the places where it has more lines than before and how many, and its new mode or kind. */
+interface FileChange { gone: Set<number>; grown: Array<[start: number, end: number, by: number]>; modes: Set<string> }
+
+/** What each of these trees changed against `from`, by file. */
+function changesFrom(cwd: string, from: string, trees: string[]): Map<string, Map<string, FileChange>> {
+  const output = execFileSync('git', [
+    'diff-tree', '--stdin', '-r', '-p', '--text', '--unified=0', '--inter-hunk-context=0', '--no-renames', '--no-ext-diff', '--no-textconv', '--no-color', '--ignore-submodules=none',
+  ], {
+    cwd, input: Array.from(new Set(trees), (tree) => `${from} ${tree}\n`).join(''), encoding: 'utf-8', stdio: 'pipe', windowsHide: true, maxBuffer: 256 * 1024 * 1024,
+  });
+  const changed = new Map<string, Map<string, FileChange>>();
+  let files = new Map<string, FileChange>();
+  let change: FileChange = { gone: new Set(), grown: [], modes: new Set() };
+  for (const line of output.split('\n')) {
+    const pair = /^[0-9a-f]{40,64} ([0-9a-f]{40,64})$/.exec(line);
+    const hunk = /^@@ -(\d+)(?:,(\d+))? \+\d+(?:,(\d+))? @@/.exec(line);
+    if (pair) changed.set(pair[1]!, files = new Map());
+    else if (line.startsWith('diff --git ')) files.set(line, change = { gone: new Set(), grown: [], modes: new Set() });
+    else if (/^(?:new mode|new file mode|deleted file mode) /.test(line)) change.modes.add(line);
+    else if (hunk) {
+      const [first, count, added] = [Number(hunk[1]), Number(hunk[2] ?? 1), Number(hunk[3] ?? 1)];
+      for (let gone = first; gone < first + count; gone += 1) change.gone.add(gone);
+      // An insertion lies between two lines.
+      if (added > count) change.grown.push(count === 0 ? [first + 0.5, first + 0.5, added] : [first - 0.5, first + count - 0.5, added - count]);
+    }
+  }
+  return changed;
+}
+
+/** How much of what the saved tip did to a file another tree did not do. */
+function lacksOf(saved: FileChange, own: FileChange | undefined): number {
+  if (!own) return saved.gone.size + saved.grown.reduce((sum, [, , by]) => sum + by, 0) + saved.modes.size;
+  return Array.from(saved.gone).filter((line) => !own.gone.has(line)).length
+    + saved.grown.reduce((sum, [start, end, by]) => (
+      sum + Math.max(0, own.grown.reduce((left, [first, last, more]) => (first <= end && start <= last ? left - more : left), by))
+    ), 0)
+    + Array.from(saved.modes).filter((mode) => !own.modes.has(mode)).length;
+}
+
+/**
+ * The worker's commits that follow the saved tip, which is not in its history, from the oldest, without those of the leader. A squash or a rebase has the saved files again
+ * in one of its commits, but a small commit can come first. So the history goes on at the commit that did the most of what the saved tip had
+ * done to the files, and of those at the first one that lacks the fewest saved lines. What a commit adds says nothing: the worker can
+ * take that out again later, after it changed the saved lines. Each file is judged on its own: one that comes back later than the others
+ * is as it was saved in the trees until then, so that what the worker did to the others in between still shows. The same goes for the lines of a
+ * file, if each saved one comes back at some time.
+ */
+function commitsAfterRewrite(cwd: string, saved: string, savedTree: string, workerSha: string, leaderSha: string): Array<[sha: string, tree: string]> {
+  const commits = gitOutput(cwd, 'log', '--first-parent', '--reverse', '--no-show-signature', '--format=%H %T %P', workerSha, `^${saved}`, `^${leaderSha}`).split('\n').filter(Boolean)
+    .map((line) => line.split(' '));
+  const steps = commits.map(([sha, tree]): [string, string] => [sha!, tree!]);
+  const parent = commits[0]?.[2];
+  // The worker only went on with the commit that was saved.
+  if (parent !== undefined && gitOutput(cwd, 'rev-parse', '--verify', `${parent}^{tree}`) === savedTree) return steps;
+  if (steps.length < 2) return steps;
+  const sizes = new Map<string, number>();
+  const sizesByFile = new Map<string, number>();
+  let current = '';
+  const output = execFileSync('git', ['diff-tree', '--stdin', '-r', '--numstat', '--diff-filter=a', '--no-renames', '--no-ext-diff', '--no-textconv', '--ignore-submodules=none'], {
+    cwd, input: steps.map(([, tree]) => `${savedTree} ${tree}\n`).join(''), encoding: 'utf-8', stdio: 'pipe', windowsHide: true, maxBuffer: 256 * 1024 * 1024,
+  });
+  for (const line of output.split('\n')) {
+    const [, removed, file] = line.split('\t');
+    if (removed === undefined) current = line.split(' ')[1] ?? current;
+    // Git counts no lines of a binary file.
+    else {
+      const size = removed === '-' ? 1 : Number(removed);
+      sizes.set(current, (sizes.get(current) ?? 0) + size);
+      sizesByFile.set(`${current}\t${file}`, size);
+    }
+  }
+  const counts = steps.map(([, tree]) => sizes.get(tree) ?? 0);
+  if (parent === undefined) return steps.slice(counts.indexOf(counts.reduce((least, count) => Math.min(least, count))));
+  const from = gitOutput(cwd, 'rev-parse', '--verify', `${parent}^{tree}`).trim();
+  const changed = changesFrom(cwd, from, [savedTree, ...steps.map(([, tree]) => tree)]);
+  // The saved entries of the files that the saved tip changed.
+  const entries = gitOutput(cwd, 'diff-tree', '-r', '--raw', '--no-abbrev', '--no-renames', '--ignore-submodules=none', from, savedTree).split('\n').filter(Boolean)
+    .map((line): SavedEntry & { back: number; isWhole: boolean } => {
+      const [info, path] = [line.slice(0, line.indexOf('\t')), line.slice(line.indexOf('\t') + 1)];
+      const [oldMode, mode, oldSha, sha] = info.slice(1).split(' ') as [string, string, string, string];
+      const change = changed.get(savedTree)?.get(headerOf(path));
+      const lacks = steps.map(([, tree]) => (change ? lacksOf(change, changed.get(tree)?.get(headerOf(path))) : 0));
+      const sizesOf = steps.map(([, tree]) => sizesByFile.get(`${tree}\t${path}`) ?? 0);
+      const back = steps.map((_, i) => i).reduce((least, i) => (
+        lacks[i]! < lacks[least]! || (lacks[i] === lacks[least] && sizesOf[i]! < sizesOf[least]!) ? i : least
+      ), 0);
+      return { oldMode, mode, oldSha, sha, path, back, isWhole: lacks[back] === 0 && sizesOf[back] === 0 };
+    });
+  if (entries.length === 0) return steps.slice(counts.indexOf(Math.min(...counts)));
+  const parts = partlySavedFiles(cwd, from, savedTree, steps.map(([, tree]) => tree), entries.filter(({ back, isWhole }) => back > 0 || !isWhole));
+  const start = entries.map(({ path, back }) => parts.get(path)?.first ?? back).reduce((least, first) => Math.min(least, first));
+  return steps.slice(start).map(([sha, tree], i) => [sha, treeWith(cwd, tree, entries.flatMap((entry) => {
+    const part = parts.get(entry.path);
+    if (!part) return entry.back > start + i ? [`${entry.mode} ${entry.sha}\t${entry.path}\n`] : [];
+    const text = part.textAt(start + i);
+    return text === undefined ? [] : [entryWithText(cwd, entry, text)];
+  }))]);
+}
+
+
+/** The joined tips that were made last, by the tips and the leader. */
+const joinedTips = new Map<string, string>();
+
+/**
+ * The tip whose history leads from the saved tip to what the worker has now. After the worker rewrote its branch, that is a commit for each
+ * of the worker's commits since, with the same files and both the one before and the worker's as parents: so a line that the worker took out
+ * in one of them is gone. It is always the same one for the same tips, and no branch gets it.
+ */
+export function carryingTipAt(cwd: string, saved: string | undefined, workerSha: string, leaderSha: string): string {
+  if (saved === undefined || saved === workerSha) return workerSha;
+  const isIn = (sha: string, tip: string): boolean => gitOutput(cwd, 'rev-list', '--max-count=1', sha, `^${tip}`).trim() === '';
+  if (isIn(saved, workerSha)) return workerSha;
+  const treeOf = (sha: string): string => gitOutput(cwd, 'rev-parse', '--verify', `${sha}^{tree}`).trim();
+  const tree = treeOf(workerSha);
+  if (treeOf(saved) === tree && isIn(workerSha, saved)) return saved;
+  const key = `${cwd}\0${saved}\0${workerSha}\0${leaderSha}`;
+  const known = joinedTips.get(key);
+  if (known !== undefined) return known;
+  const who = { NAME: 'oh-my-claudecode', EMAIL: 'omc@localhost', DATE: '@0 +0000' };
+  const env = { ...process.env };
+  for (const [key, value] of Object.entries(who)) for (const role of ['AUTHOR', 'COMMITTER']) env[`GIT_${role}_${key}`] = value;
+  const steps = commitsAfterRewrite(cwd, saved, treeOf(saved), workerSha, leaderSha);
+  // A worker that only went back has no commit of its own after the saved tip.
+  const tip = (steps.length > 0 ? steps : [[workerSha, tree] as const]).reduce((before, [sha, files]) => (
+    execFileSync('git', ['commit-tree', files, '-p', before, '-p', sha, '-m', JOINED_HISTORY], {
+      cwd, env, encoding: 'utf-8', stdio: 'pipe', windowsHide: true,
+    }).trim()
+  ), saved);
+  if (joinedTips.size >= 64) joinedTips.clear();
+  joinedTips.set(key, tip);
+  return tip;
+}
+
+/** Records that tip. Throws when Git refuses. */
+export function pinCarryingTip(cwd: string, teamName: string, workerBranch: string, workerSha: string): void {
+  updateCarriedCommits(cwd, [`update ${carryingTipRef(cwd, teamName, workerBranch)} ${workerSha}\n`]);
 }
 
 function updateCarriedCommits(cwd: string, commands: string[]): void {
