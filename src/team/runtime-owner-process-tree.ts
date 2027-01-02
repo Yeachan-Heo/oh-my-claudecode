@@ -519,12 +519,14 @@ const ownerKeyOf = (pid: number, processStartedAt: string): string => `${pid}:${
 
 /** What is left of an owner that a scan no longer finds. */
 function inspectUnfinishedHooks(key: string): ServiceOwnerGroupState {
-  const hooks = Array.from(unfinishedHooks.get(key)?.values() ?? []);
-  if (hooks.length === 0) return { status: 'stopped' };
+  const hooks = unfinishedHooks.get(key);
+  if (!hooks) return { status: 'stopped' };
   let running: RunningHooks | 'unknown';
   try {
-    running = process.platform === 'darwin'
-      ? runningDarwinHooks([...hooks, ...darwinHookDescendants(hooks)]) : runningHooks([...hooks, ...hookDescendants(hooks)]);
+    // A child found now is known later only from here: its hook can end before the next shutdown.
+    const known = Array.from(hooks.values());
+    for (const member of process.platform === 'darwin' ? darwinHookDescendants(known) : hookDescendants(known)) hooks.set(member.pid, member);
+    running = process.platform === 'darwin' ? runningDarwinHooks(Array.from(hooks.values())) : runningHooks(Array.from(hooks.values()));
   } catch {
     return { status: 'unknown' };
   }
