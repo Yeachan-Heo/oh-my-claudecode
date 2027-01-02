@@ -168,6 +168,8 @@ class HostSync {
   private sentRun: string | undefined;
   private sentAlive = false;
   private wasAlive = false;
+  /** Whether this connection has reviewed its files once. Until then no state says drained, so a refusal stored earlier is announced first. */
+  private reviewed = false;
   /** The state read last. A tick reads it once; a verdict gate, a file gate or a commit reads it again, and the state line sends this value. */
   private latest!: RemoteWorkerState;
 
@@ -297,6 +299,7 @@ class HostSync {
     this.sendApi();
     this.sendGone();
     await this.scanFiles(before.head);
+    this.reviewed = true;
     this.emitState();
   }
 
@@ -348,7 +351,7 @@ class HostSync {
       launch_attempt_id: launchAttemptId,
       head: state.head ?? '',
       dirty: state.dirty ?? false,
-      drained: held ? false : state.drained,
+      drained: (held || !this.reviewed) ? false : state.drained,
       ...(state.started === undefined ? {} : { started: state.started }),
       ...(held || state.exit === undefined ? {} : { exit: state.exit }),
       ...(this.lastError === undefined ? {} : { error: this.lastError.slice(0, ERROR_MAX_CHARS) }),

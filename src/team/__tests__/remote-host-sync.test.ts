@@ -1123,6 +1123,34 @@ describe('host refusals', () => {
     });
     conn.close();
   });
+
+  it('names a refusal stored earlier before any drained state on a new connection of a dead agent', async () => {
+    const { id, stateRoot } = prepare();
+    const path = `workers/${WORKER}/heartbeat.json`;
+    const reason = 'larger than 65536 bytes';
+    writeWorkerFile(stateRoot, 'heartbeat.json', oversized);
+    writeFileSync(join(remoteWorkerDir(id), 'delivered.json'), JSON.stringify({
+      [path]: { sha256: sha256Of(oversized), rejected: reason, host_refused: true },
+    }));
+
+    const conn = connect(id);
+    await waitUntil(() => linesOf(conn, 'state').some((line) => line.drained === true));
+    const states = linesOf(conn, 'state');
+    const firstError = states.findIndex((line) => line.error === `${path}: ${reason}`);
+    const firstDrained = states.findIndex((line) => line.drained === true);
+    expect(firstError).toBeGreaterThanOrEqual(0);
+    expect(firstDrained).toBeGreaterThan(firstError);
+    conn.close();
+  });
+
+  it('sends a drained state on a new connection of a dead agent with no refusal', async () => {
+    const { id } = prepare();
+
+    const conn = connect(id);
+    await waitUntil(() => linesOf(conn, 'state').some((line) => line.alive === false && line.drained === true));
+    expect(errorsOf(conn)).toEqual([]);
+    conn.close();
+  });
 });
 
 describe.skipIf(!REAL_TMUX)('nudge in a real tmux session', () => {
