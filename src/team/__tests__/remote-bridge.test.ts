@@ -2967,6 +2967,7 @@ describe.skipIf(SKIP_ON_WINDOWS)('syncRemoteWorker', () => {
   });
 
   it('gives up on a wait that never ends when its limit has passed', async () => {
+    expect(UNTIL_MS).toBeLessThan(30_000);
     const started = Date.now();
     await expect(until(() => false, 50)).rejects.toThrow('the bridge did not reach the expected state');
     expect(Date.now() - started).toBeLessThan(5_000);
