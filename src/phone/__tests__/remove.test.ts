@@ -5,6 +5,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { UNIT_MARKER } from '../../features/service/units.js';
 import { getRuntimePackageVersion } from '../../lib/version.js';
 import { readPhoneConfig, writePhoneConfig } from '../config.js';
+import type { IncomingCallDeps } from '../incoming-call.js';
 import { livekitDir, type LivekitIo } from '../livekit.js';
 import type { MissedCallReceiverProcess, NumberSettings, TwilioNumbers } from '../missed-call.js';
 import { phonePaths } from '../paths.js';
@@ -30,6 +31,7 @@ const OUR_SID = `PN${'1'.repeat(32)}`;
 const FOREIGN_SID = `PN${'2'.repeat(32)}`;
 const TRUNK_ID = 'ST_testtrunk1';
 const RECEIVER_ADDRESS = 'https://phone.example.test';
+const LIVEKIT_URL = 'wss://omc-test.livekit.cloud';
 /** The voice settings of our number before the missed call: the copy restore puts back. */
 const SAVED_URL = 'https://app.example.test/voice';
 /** The voice settings of the foreign number. No run of remove may change it. */
@@ -44,6 +46,8 @@ const LIVEKIT_FILES = ['compose.yaml', 'livekit.yaml', 'sip.yaml', 'redis.conf']
 let events: string[];
 let tokens: string[];
 let numbers: Map<string, NumberSettings>;
+/** What each call of the incoming calls factory was given. */
+let incomingCalls: Array<{ accountSid: string; authToken: string; python: string; dir: string }>;
 let root: string;
 let saved: Record<string, string | undefined>;
 /** Makes the systemctl stop of the phone unit fail, as a stop that does not finish does. */
@@ -166,9 +170,37 @@ interface Faults {
   trunkRemoval?: boolean;
   livekitDown?: boolean;
   serviceStopFails?: boolean;
+  incomingRuleRemoval?: boolean;
 }
 
-/** Runs the removal with fakes for Twilio, the receiver, the trunks and LiveKit. */
+/** The LiveKit rule and the Twilio calls of the incoming calls, recorded in `events`. The owner's number sits on the phone trunk. */
+function fakeIncomingCall(ruleRemovalFails: boolean): IncomingCallDeps {
+  return {
+    twilio: {
+      number: async () => ({ sid: OUR_SID, trunkSid: TRUNK_ID, appManaged: false }),
+      trunk: async () => TRUNK_ID,
+      attach: async (trunkSid, numberSid) => {
+        events.push(`incoming attach ${trunkSid} ${numberSid}`);
+      },
+      detach: async (trunkSid, numberSid) => {
+        events.push(`incoming detach ${trunkSid} ${numberSid}`);
+      },
+      route: async () => {},
+      unroute: async (trunkSid) => {
+        events.push(`incoming unroute ${trunkSid}`);
+      },
+    },
+    livekit: {
+      ensure: async () => {},
+      remove: async () => {
+        events.push('incoming livekit remove');
+        if (ruleRemovalFails) throw new Error('LiveKit refused the request');
+      },
+    },
+  };
+}
+
+/** Runs the removal with fakes for Twilio, the receiver, the trunks, the incoming calls and LiveKit. */
 async function removeNow(answers: string[] = [], faults: Faults = {}): Promise<{ code: number; io: RemoveIo }> {
   serviceStopFails = faults.serviceStopFails === true;
   const io = new RemoveIo(answers, faults.trunkRemoval === true);
@@ -182,19 +214,25 @@ async function removeNow(answers: string[] = [], faults: Faults = {}): Promise<{
         receiver: new FakeReceiver(faults.receiverStop === true),
       };
     },
+    incomingCall: (accountSid, authToken, python, dir) => {
+      incomingCalls.push({ accountSid, authToken, python, dir });
+      return fakeIncomingCall(faults.incomingRuleRemoval === true);
+    },
     livekit: livekitIo(faults.livekitDown === true),
   });
   return { code, io };
 }
 
-/** A finished phone: calls.json with the settings, and a finished install. The missed call and the trunk are on when asked. */
-async function installedPhone(options: { missedCall?: boolean; trunk?: boolean } = {}): Promise<void> {
+/** A finished phone: calls.json with the settings, and a finished install. The missed call, the incoming calls and the trunk are on when asked. */
+async function installedPhone(options: { missedCall?: boolean; incomingCall?: boolean; trunk?: boolean } = {}): Promise<void> {
   writePhoneConfig({
     accountId: ACCOUNT_SID,
     from: TWILIO_NUMBER,
     ownerNumber: OWNER,
     missedCall: options.missedCall === true,
     publicBaseUrl: options.missedCall === true ? RECEIVER_ADDRESS : undefined,
+    incomingCall: options.incomingCall === true,
+    livekitUrl: options.incomingCall === true ? LIVEKIT_URL : undefined,
     trunkId: options.trunk === true ? TRUNK_ID : undefined,
   });
   await ensurePythonEnv(getRuntimePackageVersion(), fakePython);
@@ -234,6 +272,7 @@ beforeEach(() => {
   });
   events = [];
   tokens = [];
+  incomingCalls = [];
   numbers = new Map<string, NumberSettings>([
     [TWILIO_NUMBER, { sid: OUR_SID, voiceUrl: `${RECEIVER_ADDRESS}/voice/twilio`, voiceMethod: 'POST', appManaged: false }],
     [FOREIGN_NUMBER, { sid: FOREIGN_SID, voiceUrl: FOREIGN_URL, voiceMethod: 'POST', appManaged: false }],
@@ -334,6 +373,93 @@ describe('omc phone remove with the missed call on', () => {
     expect(events).toEqual([]);
     expect(existsSync(join(phonePaths().runDir, 'missed-call-number.json'))).toBe(true);
     expect(existsSync(phonePaths().root)).toBe(true);
+  });
+});
+
+describe('omc phone remove with the incoming calls on', () => {
+  it('turns them off before the trunks are deleted', async () => {
+    await installedPhone({ incomingCall: true, trunk: true });
+
+    const { code, io } = await removeNow();
+
+    expect(code).toBe(0);
+    expect(events).toEqual([
+      'incoming livekit remove',
+      `incoming detach ${TRUNK_ID} ${OUR_SID}`,
+      `incoming unroute ${TRUNK_ID}`,
+      'trunks',
+    ]);
+    expect(incomingCalls.map((call) => [call.accountSid, call.authToken])).toEqual([[ACCOUNT_SID, ENV_TOKEN]]);
+    expect(io.text).toContain('the incoming calls are off');
+    expect(existsSync(phonePaths().root)).toBe(false);
+  });
+
+  it('refuses when LiveKit keeps the rule: the removal stops before the trunks, and the settings stay', async () => {
+    await installedPhone({ incomingCall: true, trunk: true });
+
+    const { code, io } = await removeNow([], { incomingRuleRemoval: true });
+
+    expect(code).toBe(1);
+    expect(io.text).toContain('The LiveKit rule was not removed');
+    expect(io.text).toContain('run omc phone remove again');
+    expect(events).toEqual(['incoming livekit remove']);
+    expect(io.removals).toEqual([]);
+    expect(existsSync(phonePaths().root)).toBe(true);
+    expect(readPhoneConfig()).toMatchObject({ incomingCall: true, trunkId: TRUNK_ID });
+  });
+
+  it('a second remove after the refusal turns them off and removes the phone', async () => {
+    await installedPhone({ incomingCall: true, trunk: true });
+    expect((await removeNow([], { incomingRuleRemoval: true })).code).toBe(1);
+    events = [];
+
+    const { code } = await removeNow();
+
+    expect(code).toBe(0);
+    expect(events).toEqual([
+      'incoming livekit remove',
+      `incoming detach ${TRUNK_ID} ${OUR_SID}`,
+      `incoming unroute ${TRUNK_ID}`,
+      'trunks',
+    ]);
+    expect(existsSync(phonePaths().root)).toBe(false);
+  });
+
+  it('refuses with no token answer, calls nothing, and keeps the settings', async () => {
+    delete process.env.OMC_TWILIO_AUTH_TOKEN;
+    await installedPhone({ incomingCall: true, trunk: true });
+
+    const { code, io } = await removeNow(['']);
+
+    expect(code).toBe(1);
+    expect(io.text).toContain('The Twilio Auth Token is needed to turn the incoming calls off.');
+    expect(incomingCalls).toEqual([]);
+    expect(events).toEqual([]);
+    expect(readPhoneConfig()).toMatchObject({ incomingCall: true, trunkId: TRUNK_ID });
+  });
+
+  it('asks for the token once and gives the answer to the incoming calls and the trunks', async () => {
+    delete process.env.OMC_TWILIO_AUTH_TOKEN;
+    await installedPhone({ incomingCall: true, trunk: true });
+
+    const { code, io } = await removeNow([TYPED_TOKEN]);
+
+    expect(code).toBe(0);
+    expect(io.asked).toEqual(['Twilio Auth Token']);
+    expect(incomingCalls.map((call) => call.authToken)).toEqual([TYPED_TOKEN]);
+    expect(io.removals[0]?.OMC_TWILIO_AUTH_TOKEN).toBe(TYPED_TOKEN);
+    expect(io.text).not.toContain(TYPED_TOKEN);
+  });
+
+  it('with the incoming calls off, calls nothing for them and asks for no token', async () => {
+    await installedPhone({ trunk: true });
+
+    const { code, io } = await removeNow();
+
+    expect(code).toBe(0);
+    expect(incomingCalls).toEqual([]);
+    expect(events).toEqual(['trunks']);
+    expect(io.asked).toEqual([]);
   });
 });
 
