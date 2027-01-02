@@ -71,10 +71,10 @@ function fakeRecognizer(name: string, text: string, exit = 0): void {
   fake(name, `echo call >> "${callsFile(name)}"\n${PARSE_OUT}\nprintf '%s' '${text}' > "$out/$stem.txt"\nexit ${exit}`);
 }
 
-function runHook(prompt: string, env: Record<string, string> = {}, cwd = paths.project) {
+function runHook(prompt: string, env: Record<string, string> = {}, cwd = paths.project, processCwd = cwd) {
   const started = Date.now();
   const result = spawnSync(process.execPath, [HOOK], {
-    cwd,
+    cwd: processCwd,
     input: JSON.stringify({ hook_event_name: 'UserPromptSubmit', session_id: 'media-test', cwd, prompt }),
     encoding: 'utf8',
     timeout: 30_000,
@@ -393,6 +393,20 @@ describe('media understanding hook: video speech', () => {
     const context = contextOf(runHook(`mira ${paths.video}`, env).stdout);
     expect(context).toContain('remote words');
     expect(requests()).toBe(1);
+  });
+
+  it('sends no request when the project of the prompt or the directory of the hook disables external LLMs', () => {
+    fakeFfmpeg(WITH_AUDIO);
+    mkdirSync(join(paths.project, '.claude'));
+    writeFileSync(join(paths.project, '.claude', 'omc.jsonc'), '{ "security": { "disableExternalLLM": true } }');
+    const env = { OMC_MEDIA_VIDEO_SPEECH: '1', OMC_VOICE_STT_URL: REMOTE, ...remoteStub('never sent') };
+    for (const file of [paths.audio, paths.video]) {
+      for (const [cwd, processCwd] of [[paths.project, paths.home], [paths.home, paths.project]]) {
+        const context = contextOf(runHook(`mira ${file}`, env, cwd, processCwd).stdout);
+        expect(context).toContain('disableExternalLLM is set, so the recording is not sent');
+      }
+    }
+    expect(requests()).toBe(0);
   });
 
   it('sends the audio file to the remote recognizer once with OMC_MEDIA_REMOTE=1', () => {
