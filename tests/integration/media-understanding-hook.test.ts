@@ -395,14 +395,16 @@ describe('media understanding hook: video speech', () => {
     expect(requests()).toBe(1);
   });
 
-  it('sends no request when the project of the prompt disables external LLMs, also when the hook runs in another directory', () => {
+  it('sends no request when the project of the prompt or the directory of the hook disables external LLMs', () => {
     fakeFfmpeg(WITH_AUDIO);
     mkdirSync(join(paths.project, '.claude'));
     writeFileSync(join(paths.project, '.claude', 'omc.jsonc'), '{ "security": { "disableExternalLLM": true } }');
     const env = { OMC_MEDIA_VIDEO_SPEECH: '1', OMC_VOICE_STT_URL: REMOTE, ...remoteStub('never sent') };
     for (const file of [paths.audio, paths.video]) {
-      const context = contextOf(runHook(`mira ${file}`, env, paths.project, paths.home).stdout);
-      expect(context).toContain('disableExternalLLM is set, so the recording is not sent');
+      for (const [cwd, processCwd] of [[paths.project, paths.home], [paths.home, paths.project]]) {
+        const context = contextOf(runHook(`mira ${file}`, env, cwd, processCwd).stdout);
+        expect(context).toContain('disableExternalLLM is set, so the recording is not sent');
+      }
     }
     expect(requests()).toBe(0);
   });

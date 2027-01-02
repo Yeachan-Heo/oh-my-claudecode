@@ -39,16 +39,13 @@ export const TRANSCRIBE_TIMEOUT_MS = 60_000;
 /** The code of the error `transcribe` throws when the switch keeps the recording on this machine. */
 const EXTERNAL_DISABLED_CODE = "EXTERNAL_LLM_DISABLED";
 
-/** `directory` and every folder above it, so a subfolder has the config of its repository. For a link, its target and the folders above that too. */
+/** `directory` and every folder above it, so a subfolder has the config of its repository. Where one of them is a link, its target and the folders above that too. */
 function configFolders(directory: string | undefined): string[] {
+  const withParents = (folder: string): string[] => (dirname(folder) === folder ? [folder] : [folder, ...withParents(dirname(folder))]);
   if (!directory) return [];
-  const folders = [resolve(directory)];
-  if (existsSync(directory)) folders.push(realpathSync(directory));
-  return folders.flatMap((folder) => {
-    const chain = [folder];
-    while (dirname(chain[0]) !== chain[0]) chain.unshift(dirname(chain[0]));
-    return chain;
-  });
+  const named = withParents(resolve(directory));
+  const real = named.filter((folder) => existsSync(folder)).flatMap((folder) => withParents(realpathSync(folder)));
+  return [...new Set([...named, ...real])];
 }
 
 /** Largest recognizer output, in bytes, that is kept: stdout is stopped beyond it, and a transcript file is cut to it. */

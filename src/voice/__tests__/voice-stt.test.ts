@@ -505,7 +505,8 @@ describe("speech recognition with disableExternalLLM", () => {
     mkdirSync(join(dir, "outside"));
     symlinkSync(join(repo, "sub"), join(dir, "link"));
     symlinkSync(join(dir, "outside"), join(repo, "workspace"));
-    for (const session of [join(repo, "sub"), join(dir, "link"), join(repo, "workspace")]) {
+    symlinkSync(join(dir, "outside"), join(repo, "sub", "out"));
+    for (const session of [join(repo, "sub"), join(dir, "link"), join(repo, "workspace"), join(dir, "link", "out")]) {
       const attempt = withWriteOrigin(session, () => transcribe(audio, { env: { OMC_VOICE_STT_URL: REMOTE } }));
       await expect(attempt).rejects.toThrow(REFUSED);
     }

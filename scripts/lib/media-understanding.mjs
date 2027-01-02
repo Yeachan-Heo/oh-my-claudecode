@@ -244,7 +244,7 @@ export async function mediaContext(data, maxChars = Infinity) {
     }
     const settings = media.mediaSettings(process.env);
     // The speech environment is the process one unless OMC_MEDIA_ASK_REMOTE=1 holds back a remote recognizer without OMC_MEDIA_REMOTE=1.
-    const speech = { ...media.speechEnv(process.env), projectDirs: [project, process.env.CLAUDE_PROJECT_DIR] };
+    const speech = { ...media.speechEnv(process.env), projectDirs: [project, process.cwd(), process.env.CLAUDE_PROJECT_DIR] };
     const videoSpeech = process.env.OMC_MEDIA_VIDEO_SPEECH === '1';
     // The .omc of the repository or workspace, or of the project outside git (never the home directory).
     const omcRoot = await projectOmcRoot(project);
