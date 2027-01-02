@@ -2151,7 +2151,7 @@ The project file is `.claude/omc.jsonc` in the project folder. The user file is 
 - The project file's list is used when it has one; otherwise the user file's list is used. The two lists are not merged.
 - Words are case-insensitive and match whole words only. A word that begins or ends with a symbol, such as `#deep` or `c++`, still matches.
 - Words inside code blocks and inline code are ignored.
-- The hook drops a word that is one of the defaults of its category: `search`, `find`, `locate` (search); `analyze`, `investigate`, `examine` (analyze); `ultrathink`, `think`, `reason`, `ponder` (ultrathink). Listing one of them there does nothing.
+- A word listed there that is a built-in word of its category (`search`, `find`, `locate` for search; `analyze`, `investigate`, `examine` for analyze; `ultrathink`, `think`, `reason`, `ponder` for ultrathink) is ignored: your list does not activate the mode with it, and the built-in triggers are unchanged.
 - A word starts its mode only where the hook's own trigger for that mode would. The hook has no built-in trigger for `ultrathink`, so the words you list there are its only triggers.
 - The SDK (`createOmcSession().detectKeywords`) uses your list instead of the defaults. To keep the defaults in the SDK too, list them.
 
@@ -2233,7 +2233,7 @@ So a 150-word prompt that mentions a typo is small, and a 5-word prompt that say
 
 - A mode whose own state for this session is active and was updated within the last 2 hours. A state with a `workflow` field is always kept.
 - A prompt that starts with `force:` or `!`. Only a prefix at the very start counts: a `force:` or `!` later in the prompt bypasses neither this filter nor the ralph gate in the next item.
-- A short `ralph` prompt: 15 words or fewer, with no file path, symbol, issue or PR number, list, error name or test command. The words `ralph`, `autopilot` and `team` do not count. It is not muted but sent to `ralplan` for planning first, with or without this filter, and the slash form `/ralph` is included. `force: ralph …` runs `ralph` directly. After an approved `ralplan` plan with a launch hint, a short `ralph` request (`ralph`, `ralph please`, `run ralph`, `start ralph`, `launch ralph`, `go ralph` or `/ralph`) starts `ralph` at once.
+- A short `ralph` prompt: 15 words or fewer, with none of: a file path, a symbol, an issue or PR number, a list, an error name, a test command, `acceptance criteria`, `test spec`, `test plan`, `test case`, `should return`, `should throw`, `should render`, `should display`, `should create`, `should delete`, `should update`, or `pull request`. The words `ralph`, `autopilot` and `team` do not count. It is not muted but sent to `ralplan` for planning first, with or without this filter, and the slash form `/ralph` is included. `force: ralph …` runs `ralph` directly. After an approved `ralplan` plan with a launch hint, a short `ralph` request (`ralph`, `ralph please`, `run ralph`, `start ralph`, `launch ralph`, `go ralph` or `/ralph`) starts `ralph` at once.
 - A prompt that starts with `/`, unless `OMC_SLASH_SEED_AFTER_FILTERS=1` is set and the slash is `/ralph` or `/autopilot` (see REFERENCE.md).
 - `team`: the hook does not start it from a word, so the filter has nothing to mute.
 

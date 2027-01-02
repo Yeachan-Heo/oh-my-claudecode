@@ -1,8 +1,8 @@
 import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest';
 import { execFileSync } from 'child_process';
 import { mkdir, mkdtemp, readFile, rm, writeFile } from 'fs/promises';
-import { writeFileSync } from 'fs';
-import { join } from 'path';
+import { mkdirSync, realpathSync, writeFileSync } from 'fs';
+import { delimiter, join } from 'path';
 import { tmpdir } from 'os';
 import { TeamPaths, absPath } from '../state-paths.js';
 import { removeWithPushGuards } from './push-guard-cleanup.js';
@@ -557,6 +557,42 @@ describe('runtime-v2 PR flow wiring', () => {
     const worker = (await readTeamConfig('pr-flow-resume-ok', cwd))?.workers[0];
     expect(worker?.worktree_branch).toBe('feature/resume');
     expect(execFileSync('git', ['branch', '--show-current'], { cwd: worker!.worktree_path!, encoding: 'utf8' }).trim()).toBe('feature/resume');
+  });
+
+  // The push guard needs git 2.31 or newer and checks it before the worker pane is split: on an older git no pane opens.
+  it.skipIf(process.platform === 'win32')('refuses a worker on git older than 2.31 before any pane is split', async () => {
+    vi.stubEnv('OMC_TEAM_PR_FLOW', '1');
+    const realGit = execFileSync('sh', ['-c', 'command -v git'], { encoding: 'utf8' }).trim();
+    const binDir = join(realpathSync.native(home), 'old-git-bin');
+    mkdirSync(binDir);
+    writeFileSync(
+      join(binDir, 'git'),
+      [
+        '#!/bin/sh',
+        'if [ "$1" = "version" ]; then',
+        '  echo "git version 2.30.2"',
+        '  exit 0',
+        'fi',
+        `exec "${realGit}" "$@"`,
+        '',
+      ].join('\n'),
+      { mode: 0o755 },
+    );
+    vi.stubEnv('PATH', `${binDir}${delimiter}${process.env.PATH ?? ''}`);
+    const { startTeamV2 } = await import('../runtime-v2.js');
+
+    await expect(
+      startTeamV2({
+        teamName: 'pr-flow-old-git',
+        workerCount: 1,
+        agentTypes: ['claude'],
+        tasks: [{ subject: 'Task', description: 'Do it' }],
+        cwd,
+        pluginConfig: {},
+      }),
+    ).rejects.toThrow('git 2.31 or newer is required');
+    expect(mocks.splitTeamWorkerPaneWithEvidence).not.toHaveBeenCalled();
+    expect(mocks.spawnOwnedWorkerInPane).not.toHaveBeenCalled();
   });
 
   // A recovered worker is started from the team's stored flow, not from the caller's environment: the stored flow wins both ways.

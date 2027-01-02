@@ -166,6 +166,12 @@ function refused(refusal: Refusal): WakeTeamResult {
   return { code: 2, reason: refusal.reason, message: refusal.message, report: null };
 }
 
+/** Whether this process runs in a Claude session other than the team's leader. Such a session may not wake the team. */
+export function isForeignLeaderSession(config: TeamConfig): boolean {
+  const callerSession = process.env.CLAUDE_CODE_SESSION_ID?.trim();
+  return !!callerSession && callerSession !== config.leader_session_id;
+}
+
 /** Whether the owner of the runtime that holds the recovery of this team is known to be gone. */
 function ownerDead(config: TeamConfig): boolean {
   return config.runtime_owner_epoch !== undefined && isProcessIdentityDead(config.runtime_owner_epoch);
@@ -561,8 +567,7 @@ export async function wakeTeam(teamName: string, cwd: string, options: WakeTeamO
       return refused({ reason: 'team_instance_authority_missing', message: `Team "${teamName}" has no instance id, so it cannot be woken.` });
     }
 
-    const callerSession = process.env.CLAUDE_CODE_SESSION_ID?.trim();
-    if (callerSession && callerSession !== config.leader_session_id) {
+    if (isForeignLeaderSession(config)) {
       return refused({ reason: 'not_leader', message: `Run omc team takeover ${teamName} first.` });
     }
 

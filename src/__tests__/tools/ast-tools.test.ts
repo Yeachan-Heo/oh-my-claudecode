@@ -1,8 +1,8 @@
 import { afterEach, describe, it, expect } from 'vitest';
-import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { astGrepReplaceTool, getFilesForLanguages, type WalkLimit } from '../../tools/ast-tools.js';
+import { astGrepReplaceTool, astGrepSearchTool, getFilesForLanguages, type WalkLimit } from '../../tools/ast-tools.js';
 
 describe('getFilesForLanguages', () => {
   // Four source files in one folder: two TypeScript and two Python.
@@ -33,6 +33,66 @@ describe('getFilesForLanguages', () => {
       expect({ total: [...listed.values()].flat().length, stopped: limit.stopped }).toEqual({ total: 2, stopped: true });
     } finally {
       rmSync(dir, { recursive: true, force: true });
+    }
+  });
+});
+
+describe('long ast searches yield to the event loop', () => {
+  const directories: string[] = [];
+
+  afterEach(() => {
+    for (const directory of directories.splice(0)) {
+      rmSync(directory, { recursive: true, force: true });
+    }
+  });
+
+  // Sixty files: the search and the replace each yield more than once.
+  function folderOfSixty(): string {
+    const directory = mkdtempSync(join(tmpdir(), 'omc-ast-yield-'));
+    directories.push(directory);
+    for (let index = 0; index < 60; index += 1) {
+      writeFileSync(join(directory, `f${String(index).padStart(2, '0')}.ts`), 'export const one = foo(1);\n', 'utf-8');
+    }
+    return directory;
+  }
+
+  // Queues a task that re-queues itself on every event-loop turn until the work ends; returns how many turns it ran.
+  async function runAlongside<T>(work: () => Promise<T>): Promise<{ result: T; otherTaskTurns: number }> {
+    let otherTaskTurns = 0;
+    let finished = false;
+    const otherTask = (): void => {
+      otherTaskTurns += 1;
+      if (!finished) setImmediate(otherTask);
+    };
+    setImmediate(otherTask);
+    try {
+      const result = await work();
+      return { result, otherTaskTurns };
+    } finally {
+      finished = true;
+    }
+  }
+
+  it('lets another task run during a search and keeps every result', async () => {
+    const directory = folderOfSixty();
+    const { result, otherTaskTurns } = await runAlongside(() =>
+      astGrepSearchTool.handler({ pattern: 'foo($X)', language: 'typescript', path: directory, context: 0, maxResults: 100 }),
+    );
+
+    expect(otherTaskTurns).toBeGreaterThan(1);
+    expect(result.content[0]?.text).toContain('Found 60 match(es) in 60 file(s)');
+  });
+
+  it('lets another task run during a replace and applies every change', async () => {
+    const directory = folderOfSixty();
+    const { result, otherTaskTurns } = await runAlongside(() =>
+      astGrepReplaceTool.handler({ pattern: 'foo($A)', replacement: 'bar($A)', language: 'typescript', path: directory, dryRun: false }),
+    );
+
+    expect(otherTaskTurns).toBeGreaterThan(1);
+    expect(result.content[0]?.text).toContain('Found 60 replacement(s) in 60 file(s)');
+    for (const name of readdirSync(directory)) {
+      expect(readFileSync(join(directory, name), 'utf-8')).toBe('export const one = bar(1);\n');
     }
   });
 });

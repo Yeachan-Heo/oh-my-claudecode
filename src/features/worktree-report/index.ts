@@ -95,9 +95,13 @@ const BASE_CANDIDATES = ['refs/remotes/origin/HEAD', 'origin/main', 'origin/mast
 const ORIGIN_HEAD = 'refs/remotes/origin/HEAD';
 /** Newest base commits, after the fork point, that a copy's patches are compared with. */
 const BASE_COMMIT_LIMIT = 300;
-/** `git log -p` arguments for patch ids: no ext diff, no textconv, no rename pairing, so each file is one diff. */
+/**
+ * `git log -p` arguments for patch ids: no ext diff, no textconv, no rename pairing, so each file is one diff.
+ * The medium format with full commit ids keeps the `commit` lines that patch ids are matched by, whatever `log.*` config says.
+ */
 const LOG_PATCH_ARGS: readonly string[] = [
-  'log', '-p', '--no-merges', '--no-color', '--no-ext-diff', '--no-textconv', '--no-renames',
+  'log', '-p', '--no-merges', '--no-color', '--no-ext-diff', '--no-textconv', '--no-renames', '--pretty=medium',
+  '--no-abbrev-commit',
 ];
 
 interface GitRun<Stdout extends string | Buffer> {
@@ -690,7 +694,10 @@ function hasGitEntry(dir: string, depth: number): boolean {
 
 /** Rules 7 to 15 for a copy whose directory exists. */
 function decideCheckout(copy: ListedWorktree, repo: RepoInfo, shared: Shared, state: CopyState): Decision {
-  const status = git(copy.path, ['status', '--porcelain=v1', '-z', '--ignored=traditional', '--untracked-files=normal']);
+  // Submodule changes count too, whatever diff.ignoreSubmodules or submodule.<name>.ignore say.
+  const status = git(copy.path, [
+    'status', '--porcelain=v1', '-z', '--ignored=traditional', '--untracked-files=normal', '--ignore-submodules=none',
+  ]);
   if (!status.ok) {
     return keep('unreadable', status.timedOut ? 'git status did not finish within 15 s' : 'git status failed; check this copy by hand');
   }

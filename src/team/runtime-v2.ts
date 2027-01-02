@@ -124,7 +124,11 @@ import {
 import type { TeamPhase } from "./phase-controller.js";
 import { sanitizeTeamName, validateTeamName } from "./team-name.js";
 import { TASK_ID_SAFE_PATTERN, WORKER_NAME_SAFE_PATTERN } from "./contracts.js";
-import { externalWorkerPushGuardEnv, removeTeamStateTree } from "./external-push-guard.js";
+import {
+  assertPushGuardGitVersion,
+  externalWorkerPushGuardEnv,
+  removeTeamStateTree,
+} from "./external-push-guard.js";
 import { accountPassthrough, accountToken, readGithubAccount } from "../../scripts/lib/github-account.mjs";
 import type { CliAgentType, WorkerLaunchConfig } from "./model-contract.js";
 import { ACP_WORKER_START_TIMEOUT_MS, type AcpWorkerProvider } from "./acp-worker.js";
@@ -7116,8 +7120,12 @@ async function drainDeadRemoteWorker(
         worktree: worker.worktree_path,
         branch: worker.worktree_branch,
         fetchedHead: link.fetched_head,
-        saveFetchedHead: (saved) =>
-          writeRemoteLink(input.teamName, worker.name, leaderCwd, { ...link, fetched_head: saved }),
+        saveFetchedHead: async (saved) => {
+          // Read again: the bridge may have stored verdicts or a mark since the link was read above. Only fetched_head changes here.
+          const current = await readRemoteLink(input.teamName, worker.name, leaderCwd);
+          if (current === null) throw new Error(`the leader has no link record of ${worker.name}`);
+          await writeRemoteLink(input.teamName, worker.name, leaderCwd, { ...current, fetched_head: saved });
+        },
       },
       after.state.head,
     );
@@ -7454,6 +7462,25 @@ async function runRecoverDeadWorkerV2OwnerAttempt(
         input,
         recoveryId,
         recoveryError(input, recoveryId, "launch_descriptor_unresolvable"),
+      );
+    }
+    // The push guard of the recovered worker needs git 2.31 or newer. This is checked before any pane is split, and the
+    // refusal names the reason in the message. The PR flow is the one the team stores, as buildRecoveryPaneContext reads it.
+    try {
+      assertPushGuardGitVersion({
+        agentType: launchDescriptor.provider,
+        prFlow: owner.config.pr_flow_base_branch !== undefined,
+      });
+    } catch (error) {
+      return finalizeBoundRecoveryOwnerTerminal(
+        input,
+        recoveryId,
+        recoveryError(
+          input,
+          recoveryId,
+          "launch_descriptor_unresolvable",
+          error instanceof Error ? error.message : String(error),
+        ),
       );
     }
     if (!owner.config.tmux_session)

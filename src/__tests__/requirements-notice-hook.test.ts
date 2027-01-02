@@ -1,5 +1,5 @@
 import { execFileSync, spawnSync } from 'node:child_process';
-import { chmodSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { chmodSync, copyFileSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { delimiter, dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -7,7 +7,9 @@ import { afterAll, describe, expect, it } from 'vitest';
 import { noticeShown, recordNotice } from '../../scripts/lib/project-requirements.mjs';
 // @ts-expect-error Local hook helper is a JS module loaded directly by the tests.
 import { isWorkflowRuntimeSupported } from '../../scripts/lib/workflow-profile-runtime.mjs';
+import { provisionStandaloneStateLockBridge } from '../installer/index.js';
 import { getOmcRoot } from '../lib/worktree-paths.js';
+import { copyHookLibDir } from './helpers/hook-lib.js';
 
 // The requires section of a project (`requires.env: ['A_KEY']`) reaches the session from the keyword detector (ralph, autopilot,
 // /team) and from the post-tool verifier (a Skill call). Each case runs the real script over stdin, in a git project of its own.
@@ -15,6 +17,7 @@ import { getOmcRoot } from '../lib/worktree-paths.js';
 const root = join(dirname(fileURLToPath(import.meta.url)), '..', '..');
 const KEYWORD_DETECTOR = join(root, 'scripts', 'keyword-detector.mjs');
 const POST_TOOL_VERIFIER = join(root, 'scripts', 'post-tool-verifier.mjs');
+const TEMPLATE_KEYWORD_DETECTOR = join(root, 'templates', 'hooks', 'keyword-detector.mjs');
 const SECRET = 'sekret-9d1c';
 const REQUIRES_A_KEY = JSON.stringify({ requires: { env: ['A_KEY'] } });
 const RALPH_PROMPT = '/ralph fix the login bug in src/login.ts';
@@ -78,7 +81,8 @@ function runHook(script: string, project: Project, input: Record<string, unknown
     timeout: 55000,
   });
   expect(result.status, `exit status of ${script}: ${result.stderr}`).toBe(0);
-  return JSON.parse(result.stdout.trim()) as HookOutput;
+  const line = result.stdout.trim().split('\n').pop() ?? '';
+  return JSON.parse(line) as HookOutput;
 }
 
 function keywordPrompt(project: Project, text: string, sessionId = 'sess-a', env: Record<string, string> = {}): HookOutput {
@@ -96,12 +100,12 @@ function skillCall(project: Project, skill: string, sessionId: string): HookOutp
 }
 
 // A named run stores its transcript boundary, so the session's transcript must exist under CLAUDE_CONFIG_DIR/projects (runHook sets it).
-function autopilotPrompt(project: Project, text: string, sessionId: string): HookOutput {
+function autopilotPrompt(project: Project, text: string, sessionId: string, script = KEYWORD_DETECTOR): HookOutput {
   const projects = join(project.home, '.claude', 'projects');
   mkdirSync(projects, { recursive: true });
   const transcriptPath = join(projects, `${sessionId}.jsonl`);
   writeFileSync(transcriptPath, '');
-  return runHook(KEYWORD_DETECTOR, project, { hook_event_name: 'UserPromptSubmit', session_id: sessionId, prompt: text, transcript_path: transcriptPath });
+  return runHook(script, project, { hook_event_name: 'UserPromptSubmit', session_id: sessionId, prompt: text, transcript_path: transcriptPath });
 }
 
 // The state file of a session's named run, under the root the hook resolves for the project's OMC_STATE_DIR.
@@ -135,6 +139,19 @@ function withPathFirst(dir: string): Record<string, string> {
   return { PATH: `${dir}${delimiter}${process.env.PATH ?? ''}` };
 }
 
+// The keyword detector as the installer lays out a standalone install: templates/hooks/keyword-detector.mjs in a hooks/ directory with its
+// lib/ beside it. `withoutRequirementsLib` drops the requires library, which the hook must run without.
+function installStandaloneKeywordDetector(project: Project, withoutRequirementsLib = false): string {
+  const hooks = join(dirname(project.cwd), 'hooks');
+  const script = join(hooks, 'keyword-detector.mjs');
+  mkdirSync(hooks, { recursive: true });
+  copyFileSync(TEMPLATE_KEYWORD_DETECTOR, script);
+  copyHookLibDir(join(hooks, 'lib'));
+  provisionStandaloneStateLockBridge(root, join(hooks, 'lib', 'state-lock.mjs'));
+  if (withoutRequirementsLib) rmSync(join(hooks, 'lib', 'project-requirements.mjs'));
+  return script;
+}
+
 describe('requires notice in the keyword detector', () => {
   it('names the missing variable when /ralph starts a run', () => {
     const output = keywordPrompt(makeProject(REQUIRES_A_KEY), RALPH_PROMPT);
@@ -164,6 +181,14 @@ describe('requires notice in the keyword detector', () => {
     const project = makeProject(`{ "requires": { "env": ["A_KEY"] }, "note": "${SECRET}"`);
     const output = keywordPrompt(project, RALPH_PROMPT);
     expect(output.systemMessage).toContain('is not a valid JSON object');
+    expect(JSON.stringify(output)).not.toContain(SECRET);
+  });
+
+  it('says nothing of requires for an unreadable file that has no requires section', () => {
+    const project = makeProject(`{ "note": "${SECRET}"`);
+    const output = keywordPrompt(project, RALPH_PROMPT);
+    expect(output.systemMessage).toContain('is not a valid JSON object');
+    expect(output.systemMessage).not.toMatch(/\brequires\b/);
     expect(JSON.stringify(output)).not.toContain(SECRET);
   });
 
@@ -236,6 +261,32 @@ describe('requires notice for an autopilot run', () => {
     expect(output.hookSpecificOutput?.additionalContext).toContain('ship the release');
     expect(output.hookSpecificOutput?.additionalContext).not.toContain('ignored replacement task');
     expect(JSON.parse(readFileSync(statePath, 'utf8'))).toMatchObject({ active: true, prompt: 'ship the release', workflowRunId: paused.workflowRunId });
+  });
+});
+
+describe('requires notice in the standalone keyword detector', () => {
+  it('names the missing variable when /autopilot starts a run', () => {
+    const project = makeProject(AUTOPILOT_CONFIG);
+    const output = autopilotPrompt(project, AUTOPILOT_PROMPT, 'sess-a', installStandaloneKeywordDetector(project));
+    expect(output.systemMessage).toContain('variable A_KEY');
+  });
+
+  it.skipIf(!isWorkflowRuntimeSupported())('names the missing variable when a named workflow run starts', () => {
+    const project = makeProject(AUTOPILOT_CONFIG);
+    const output = autopilotPrompt(project, NAMED_AUTOPILOT_PROMPT, 'sess-a', installStandaloneKeywordDetector(project));
+    expect(output.hookSpecificOutput?.additionalContext).toContain('## PIPELINE STAGE: RALPLAN');
+    expect(output.systemMessage).toContain('variable A_KEY');
+  });
+
+  it('starts the run without a notice when the requirements library is absent', () => {
+    const project = makeProject(REQUIRES_A_KEY);
+    const output = runHook(installStandaloneKeywordDetector(project, true), project, {
+      hook_event_name: 'UserPromptSubmit',
+      session_id: 'sess-a',
+      prompt: RALPH_PROMPT,
+    });
+    expect(output.systemMessage).toBeUndefined();
+    expect(output.hookSpecificOutput?.additionalContext).toContain('[MAGIC KEYWORD: RALPH]');
   });
 });
 

@@ -290,6 +290,19 @@ describe('worktree report verdicts', () => {
     }
   });
 
+  it('counts a rebased copy as merged when the repository abbreviates commit ids in git log', () => {
+    const repo = makeRepo('app');
+    const copy = branchCopy(repo, 'rebased-abbrev', 'feat/rebased-abbrev');
+    commitIn(copy, 'a.txt', 'one\n', 'first');
+    commitIn(copy, 'b.txt', 'two\n', 'second');
+    ageCopy(copy);
+    commitIn(repo, 'a.txt', 'one\n', 'first on base');
+    commitIn(repo, 'b.txt', 'two\n', 'second on base');
+    git(repo, 'config', 'log.abbrevCommit', 'true');
+
+    expect(entryAt(report(repo), copy).reason).toBe('merged');
+  });
+
   it('does not count a commit as merged when the base has the same change with other indentation', () => {
     const repo = makeRepo('app');
     const copy = detachedCopy(repo, 'indent');
@@ -497,6 +510,23 @@ describe('worktree report safety', () => {
     const entry = entryAt(report(repo), copy);
     expect(entry.verdict).toBe('keep');
     expect(entry.reason).toBe('submodules');
+  });
+
+  it('keeps a copy with an unsaved change in a checked-out submodule, even when git ignores submodule changes by config', () => {
+    const sub = makeRepo('lib');
+    const repo = makeRepo('app');
+    git(repo, '-c', 'protocol.file.allow=always', 'submodule', 'add', '-q', sub, 'libsub');
+    git(repo, 'commit', '-q', '-m', 'add submodule');
+    git(repo, 'config', 'diff.ignoreSubmodules', 'all');
+    const copy = detachedCopy(repo, 'submodule-edit');
+    git(copy, '-c', 'protocol.file.allow=always', 'submodule', 'update', '--init', '-q');
+    write(join(copy, 'libsub', 'README.md'), 'unsaved\n');
+    ageCopy(copy);
+
+    const entry = entryAt(report(repo), copy);
+    expect(entry.verdict).toBe('keep');
+    expect(entry.reason).toBe('dirty');
+    expect(entry.detail).toBe('1 uncommitted or untracked file');
   });
 
   it('keeps a copy whose submodule was deinitialized but left its modules directory', () => {

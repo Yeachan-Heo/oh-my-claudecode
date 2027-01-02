@@ -51,7 +51,7 @@ function noticeHash(text) {
 export function projectRequirementsNotice(cwd, env, platform) {
   const requirements = readProjectRequirements(cwd);
   if (requirements.state === 'unreadable') {
-    return `${requirements.path} is not a valid JSON object, so its requires list was not checked. Correct the file.`;
+    return `${requirements.path} is not a valid JSON object. Correct the file.`;
   }
   if (requirements.state === 'invalid') {
     return `${requirements.path}: ${requirements.problems.join('; ')}. Correct the requires section.`;
