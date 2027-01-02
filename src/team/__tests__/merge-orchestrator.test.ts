@@ -99,6 +99,37 @@ const mocks = vi.hoisted(() => {
   };
 });
 
+// Holds the leader inbox write of a running transition, so a test can keep that transition in flight.
+const leaderInboxHold = vi.hoisted(() => ({ gate: undefined as Promise<void> | undefined }));
+vi.mock('../leader-inbox.js', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('../leader-inbox.js')>();
+  return {
+    ...actual,
+    appendToLeaderInbox: async (...args: Parameters<typeof actual.appendToLeaderInbox>) => {
+      await leaderInboxHold.gate;
+      return actual.appendToLeaderInbox(...args);
+    },
+  };
+});
+
+// Holds the event writes of a running transition, keyed by event type, so a test can look at the state while such a write is still pending.
+const eventHold = vi.hoisted(() => ({ holds: new Map<string, () => Promise<void>>() }));
+vi.mock('node:fs/promises', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('node:fs/promises')>();
+  return {
+    ...actual,
+    appendFile: async (...args: Parameters<typeof actual.appendFile>) => {
+      const [path, data] = args;
+      if (String(path).endsWith('orchestrator-events.jsonl')) {
+        for (const [type, hold] of eventHold.holds) {
+          if (String(data).includes(`"${type}"`)) await hold();
+        }
+      }
+      return actual.appendFile(...args);
+    },
+  };
+});
+
 vi.mock('node:child_process', async (importOriginal) => {
   const actual = await importOriginal<typeof import('node:child_process')>();
   return {
@@ -130,6 +161,8 @@ vi.mock('child_process', async (importOriginal) => {
 
 import {
   startMergeOrchestrator,
+  quiesceMergeOrchestrators,
+  resumeMergeOrchestrators,
   recoverFromRestart,
   type OrchestratorConfig,
 } from '../merge-orchestrator.js';
@@ -1425,6 +1458,538 @@ describe('worker registration', () => {
 // FIX 5: drain race — fan-out is suppressed once `stopped` is set
 // ---------------------------------------------------------------------------
 
+describe('quiesce', () => {
+  const branchA = `omc-team/demo-team/${sanitizeName('alice')}`;
+  const branchB = `omc-team/demo-team/${sanitizeName('bob')}`;
+
+  /** Alice's new commit conflicts with the leader, so her transition ends in the leader inbox write. Bob has a new commit that merges cleanly. */
+  function aliceConflictsBobMerges(): void {
+    let aCount = 0;
+    let bCount = 0;
+    on(
+      (args) => args[0] === 'rev-parse' && args[1] === `refs/heads/${branchA}`,
+      () => {
+        aCount += 1;
+        return aCount === 1 ? `${leaderHeadSha}\n` : 'a-1\n';
+      },
+    );
+    on(
+      (args) => args[0] === 'rev-parse' && args[1] === `refs/heads/${branchB}`,
+      () => {
+        bCount += 1;
+        return bCount === 1 ? `${leaderHeadSha}\n` : 'b-1\n';
+      },
+    );
+    on(
+      (args) => args[0] === 'merge-tree' && args.at(-1) === 'a-1',
+      () => ({ throwStatus: 1, stdout: 'CONFLICT (content): Merge conflict in foo.ts\nfoo\n' }),
+    );
+    on(
+      (args) => args[0] === 'merge-tree',
+      () => '',
+    );
+  }
+
+  function mergesOf(branch: string): GitCall[] {
+    return mocks.calls.filter((c) => c.cmd === 'git' && c.args[0] === 'merge' && c.args[1] === '--no-ff' && c.args.some((a) => a.includes(branch)));
+  }
+
+  /** Holds the leader inbox writes from now on. Returns the function that lets the held and the later writes through. */
+  function holdLeaderInbox(): () => void {
+    let open: () => void = () => undefined;
+    leaderInboxHold.gate = new Promise<void>((resolve) => {
+      open = () => resolve();
+    });
+    return () => {
+      leaderInboxHold.gate = undefined;
+      open();
+    };
+  }
+
+  /** Alice's merge is clean and bob is behind the leader, so bob's worktree is rebased after alice's merge. */
+  function aliceMergesBobRebases(bobWtPath: string): void {
+    let aCount = 0;
+    on(
+      (args) => args[0] === 'rev-parse' && args[1] === `refs/heads/${branchA}`,
+      () => {
+        aCount += 1;
+        return aCount === 1 ? `${leaderHeadSha}\n` : 'a-1\n';
+      },
+    );
+    on(
+      (args) => args[0] === 'rev-parse' && args[1] === `refs/heads/${branchB}`,
+      () => `${leaderHeadSha}\n`,
+    );
+    on((args) => args[0] === 'merge-tree', () => '');
+    on((args, cwd) => args[0] === 'rebase' && cwd === bobWtPath, () => '');
+  }
+
+  function rebasesIn(worktreePath: string): GitCall[] {
+    return mocks.calls.filter((c) => c.cmd === 'git' && c.args[0] === 'rebase' && c.cwd === worktreePath);
+  }
+
+  function eventTypes(repoRoot: string): string[] {
+    const eventLog = omcPath(repoRoot, 'state', 'team', sanitizeName('demo-team'), 'orchestrator-events.jsonl');
+    if (!existsSync(eventLog)) return [];
+    return readFileSync(eventLog, 'utf-8').trim().split('\n').map((l) => (JSON.parse(l) as { type: string }).type);
+  }
+
+  it('waits for the running transition to end and starts no other one', async () => {
+    const repoRoot = makeRepoRoot();
+    let handle: Awaited<ReturnType<typeof startMergeOrchestrator>> | undefined;
+    let release: () => void = () => undefined;
+    try {
+      const cfg = { ...defaultConfig(repoRoot), pollIntervalMs: 10000 };
+      defaultHappyPath(repoRoot, cfg.leaderBranch);
+      aliceConflictsBobMerges();
+      handle = await startMergeOrchestrator(cfg);
+      await handle.registerWorker('alice');
+      await handle.registerWorker('bob');
+
+      // Alice's poll cycle is in flight; it reaches the leader inbox write and stays there.
+      release = holdLeaderInbox();
+      const poll = handle.pollOnce();
+      await vi.waitFor(() => {
+        expect(mocks.calls.some((c) => c.args[0] === 'merge-tree' && c.args.at(-1) === 'a-1')).toBe(true);
+      }, { timeout: 5000, interval: 20 });
+
+      let quiesced: boolean | undefined;
+      const quiescing = quiesceMergeOrchestrators(5000).then((ok) => {
+        quiesced = ok;
+        return ok;
+      });
+      await new Promise((resolve) => setImmediate(resolve));
+      expect(quiesced).toBeUndefined();
+
+      release();
+      await expect(quiescing).resolves.toBe(true);
+      await poll;
+
+      // The leader inbox write finished and the conflict was logged: the transition ended whole.
+      expect(eventTypes(repoRoot)).toContain('merge_conflict');
+      // Bob's transition in the same poll cycle was not started.
+      expect(mergesOf('bob')).toHaveLength(0);
+    } finally {
+      release();
+      await handle?.drainAndStop();
+      rmSync(repoRoot, { recursive: true, force: true });
+    }
+  });
+
+  it('returns false at its bound while a transition is still running', async () => {
+    const repoRoot = makeRepoRoot();
+    let handle: Awaited<ReturnType<typeof startMergeOrchestrator>> | undefined;
+    let release: () => void = () => undefined;
+    try {
+      const cfg = { ...defaultConfig(repoRoot), pollIntervalMs: 10000 };
+      defaultHappyPath(repoRoot, cfg.leaderBranch);
+      aliceConflictsBobMerges();
+      handle = await startMergeOrchestrator(cfg);
+      await handle.registerWorker('alice');
+      await handle.registerWorker('bob');
+      release = holdLeaderInbox();
+      const poll = handle.pollOnce();
+      await vi.waitFor(() => {
+        expect(mocks.calls.some((c) => c.args[0] === 'merge-tree' && c.args.at(-1) === 'a-1')).toBe(true);
+      }, { timeout: 5000, interval: 20 });
+
+      // The gate stays closed, so the running transition cannot end: only the bound can return.
+      await expect(quiesceMergeOrchestrators(50)).resolves.toBe(false);
+      expect(eventTypes(repoRoot)).not.toContain('merge_conflict');
+
+      release();
+      await poll;
+    } finally {
+      release();
+      await handle?.drainAndStop();
+      rmSync(repoRoot, { recursive: true, force: true });
+    }
+  });
+
+  it('merges again in the same process once it is resumed, driven by the poll clock alone', async () => {
+    const repoRoot = makeRepoRoot();
+    let handle: Awaited<ReturnType<typeof startMergeOrchestrator>> | undefined;
+    try {
+      const cfg = defaultConfig(repoRoot);
+      defaultHappyPath(repoRoot, cfg.leaderBranch);
+      let bobCommitted = false;
+      on(
+        (args) => args[0] === 'rev-parse' && args[1] === `refs/heads/${branchA}`,
+        () => `${leaderHeadSha}\n`,
+      );
+      on(
+        (args) => args[0] === 'rev-parse' && args[1] === `refs/heads/${branchB}`,
+        () => (bobCommitted ? 'b-1\n' : `${leaderHeadSha}\n`),
+      );
+      on((args) => args[0] === 'merge-tree', () => '');
+      let oursDriver: string | undefined;
+      on(
+        (args) => args[0] === 'config' && args[1] === '--local' && args[2] === 'merge.ours.driver' && args.length === 4,
+        (args) => {
+          oursDriver = args[3];
+          return '';
+        },
+      );
+      on(
+        (args) => args[0] === 'config' && args[1] === '--local' && args[2] === '--get',
+        () => (oursDriver === undefined ? { throw: true, message: 'git config exited 1' } : `${oursDriver}\n`),
+      );
+      on(
+        (args) => args[0] === 'config' && args[1] === '--local' && args[2] === '--unset',
+        () => {
+          oursDriver = undefined;
+          return '';
+        },
+      );
+      handle = await startMergeOrchestrator(cfg);
+      await handle.registerWorker('alice');
+      await handle.registerWorker('bob');
+
+      expect(await quiesceMergeOrchestrators(5000)).toBe(true);
+      resumeMergeOrchestrators();
+      bobCommitted = true;
+
+      // No pollOnce call here: only the restarted poll clock can merge bob and set the harness attributes again.
+      await vi.waitFor(() => {
+        expect(oursDriver).toBe('true');
+        expect(mergesOf('bob')).toHaveLength(1);
+      }, { timeout: 5000, interval: 20 });
+    } finally {
+      await handle?.drainAndStop();
+      rmSync(repoRoot, { recursive: true, force: true });
+    }
+  });
+
+  it('releases the harness merge attributes it holds when it quiesces', async () => {
+    const repoRoot = makeRepoRoot();
+    let handle: Awaited<ReturnType<typeof startMergeOrchestrator>> | undefined;
+    try {
+      const cfg = { ...defaultConfig(repoRoot), pollIntervalMs: 10000 };
+      defaultHappyPath(repoRoot, cfg.leaderBranch);
+      let oursDriver: string | undefined;
+      on(
+        (args) => args[0] === 'config' && args[1] === '--local' && args[2] === 'merge.ours.driver' && args.length === 4,
+        (args) => {
+          oursDriver = args[3];
+          return '';
+        },
+      );
+      on(
+        (args) => args[0] === 'config' && args[1] === '--local' && args[2] === '--get',
+        () => (oursDriver === undefined ? { throw: true, message: 'git config exited 1' } : `${oursDriver}\n`),
+      );
+      on(
+        (args) => args[0] === 'config' && args[1] === '--local' && args[2] === '--unset',
+        () => {
+          oursDriver = undefined;
+          return '';
+        },
+      );
+      handle = await startMergeOrchestrator(cfg);
+      mocks.calls.length = 0;
+
+      expect(await quiesceMergeOrchestrators(5000)).toBe(true);
+
+      expect(mocks.calls.some((call) =>
+        call.args[0] === 'config' && call.args[1] === '--local' && call.args[2] === '--unset' && call.args[3] === 'merge.ours.driver',
+      )).toBe(true);
+    } finally {
+      await handle?.drainAndStop();
+      rmSync(repoRoot, { recursive: true, force: true });
+    }
+  });
+
+  it('reports no branch as unmerged when a drain meets a quiesce', async () => {
+    const repoRoot = makeRepoRoot();
+    let handle: Awaited<ReturnType<typeof startMergeOrchestrator>> | undefined;
+    let release: () => void = () => undefined;
+    let drained: Promise<unknown> | undefined;
+    try {
+      // A long drain bound: the drain must end by the merge, not by the bound.
+      const cfg = { ...defaultConfig(repoRoot), pollIntervalMs: 10000, drainTimeoutMs: 30000 };
+      defaultHappyPath(repoRoot, cfg.leaderBranch);
+      aliceConflictsBobMerges();
+      handle = await startMergeOrchestrator(cfg);
+      await handle.registerWorker('alice');
+      await handle.registerWorker('bob');
+      release = holdLeaderInbox();
+      const poll = handle.pollOnce();
+      await vi.waitFor(() => {
+        expect(mocks.calls.some((c) => c.args[0] === 'merge-tree' && c.args.at(-1) === 'a-1')).toBe(true);
+      }, { timeout: 5000, interval: 20 });
+
+      // Both calls start while alice's transition still holds the merge lock: the drain then meets the quiesce.
+      const quiescing = quiesceMergeOrchestrators(5000);
+      drained = handle.drainAndStop();
+      release();
+      await poll;
+
+      expect(await drained).toEqual({ unmerged: [] });
+      expect(await quiescing).toBe(true);
+    } finally {
+      release();
+      await (drained ?? handle?.drainAndStop());
+      rmSync(repoRoot, { recursive: true, force: true });
+    }
+  });
+
+  it('removes the sentinel of a succeeded fan-out rebase before its event write, so a passed quiesce bound leaves none', async () => {
+    const repoRoot = makeRepoRoot();
+    let handle: Awaited<ReturnType<typeof startMergeOrchestrator>> | undefined;
+    let releaseSuccess: () => void = () => undefined;
+    try {
+      const cfg = { ...defaultConfig(repoRoot), pollIntervalMs: 10000 };
+      defaultHappyPath(repoRoot, cfg.leaderBranch);
+      const bobWtPath = omcPath(repoRoot, 'team', sanitizeName(cfg.teamName), 'worktrees', sanitizeName('bob'));
+      const sentinel = join(bobWtPath, '.hook-paused');
+      let aliceCount = 0;
+      on(
+        (args) => args[0] === 'rev-parse' && args[1] === `refs/heads/${branchA}`,
+        () => {
+          aliceCount += 1;
+          return aliceCount === 1 ? `${leaderHeadSha}\n` : 'a-1\n';
+        },
+      );
+      on(
+        (args) => args[0] === 'rev-parse' && args[1] === `refs/heads/${branchB}`,
+        () => `${leaderHeadSha}\n`,
+      );
+      on((args) => args[0] === 'merge-tree', () => '');
+      on((args, cwd) => args[0] === 'rebase' && cwd === bobWtPath, () => '');
+
+      // The rebase of bob has succeeded and its event write is held: the sentinel is looked at during that write.
+      let sentinelAtSuccess: boolean | undefined;
+      eventHold.holds.set('rebase_succeeded', () => new Promise<void>((resolve) => {
+        sentinelAtSuccess = existsSync(sentinel);
+        releaseSuccess = resolve;
+      }));
+      handle = await startMergeOrchestrator(cfg);
+      await handle.registerWorker('alice');
+      await handle.registerWorker('bob');
+      const poll = handle.pollOnce();
+      await vi.waitFor(() => {
+        expect(sentinelAtSuccess).toBeDefined();
+      }, { timeout: 5000, interval: 20 });
+
+      // The bound passes while the event write is still pending.
+      expect(await quiesceMergeOrchestrators(50)).toBe(false);
+      releaseSuccess();
+      eventHold.holds.delete('rebase_succeeded');
+      await poll;
+
+      expect(sentinelAtSuccess).toBe(false);
+      expect(existsSync(sentinel)).toBe(false);
+      expect(await quiesceMergeOrchestrators(5000)).toBe(true);
+    } finally {
+      releaseSuccess();
+      eventHold.holds.delete('rebase_succeeded');
+      await handle?.drainAndStop();
+      rmSync(repoRoot, { recursive: true, force: true });
+    }
+  });
+
+  it('starts no fan-out rebase once quiesce has begun', async () => {
+    const repoRoot = makeRepoRoot();
+    let handle: Awaited<ReturnType<typeof startMergeOrchestrator>> | undefined;
+    let releaseMerge: () => void = () => undefined;
+    try {
+      const cfg = { ...defaultConfig(repoRoot), pollIntervalMs: 10000 };
+      defaultHappyPath(repoRoot, cfg.leaderBranch);
+      const bobWtPath = omcPath(repoRoot, 'team', sanitizeName(cfg.teamName), 'worktrees', sanitizeName('bob'));
+      aliceMergesBobRebases(bobWtPath);
+
+      // Alice's merge is done and its event write is held: bob's fan-out rebase is the next step.
+      let holding = false;
+      eventHold.holds.set('merge_succeeded', () => new Promise<void>((resolve) => {
+        holding = true;
+        releaseMerge = resolve;
+      }));
+      handle = await startMergeOrchestrator(cfg);
+      await handle.registerWorker('alice');
+      await handle.registerWorker('bob');
+      const poll = handle.pollOnce();
+      await vi.waitFor(() => {
+        expect(holding).toBe(true);
+      }, { timeout: 5000, interval: 20 });
+
+      const quiescing = quiesceMergeOrchestrators(5000);
+      releaseMerge();
+      eventHold.holds.delete('merge_succeeded');
+      expect(await quiescing).toBe(true);
+      await poll;
+
+      expect(rebasesIn(bobWtPath)).toHaveLength(0);
+    } finally {
+      releaseMerge();
+      eventHold.holds.delete('merge_succeeded');
+      await handle?.drainAndStop();
+      rmSync(repoRoot, { recursive: true, force: true });
+    }
+  });
+
+  it('finishes the fan-out rebase that quiesce stopped, once resumed', async () => {
+    const repoRoot = makeRepoRoot();
+    let handle: Awaited<ReturnType<typeof startMergeOrchestrator>> | undefined;
+    let releaseMerge: () => void = () => undefined;
+    try {
+      const cfg = { ...defaultConfig(repoRoot), pollIntervalMs: 10000 };
+      defaultHappyPath(repoRoot, cfg.leaderBranch);
+      const bobWtPath = omcPath(repoRoot, 'team', sanitizeName(cfg.teamName), 'worktrees', sanitizeName('bob'));
+      aliceMergesBobRebases(bobWtPath);
+
+      let holding = false;
+      eventHold.holds.set('merge_succeeded', () => new Promise<void>((resolve) => {
+        holding = true;
+        releaseMerge = resolve;
+      }));
+      handle = await startMergeOrchestrator(cfg);
+      await handle.registerWorker('alice');
+      await handle.registerWorker('bob');
+      const poll = handle.pollOnce();
+      await vi.waitFor(() => {
+        expect(holding).toBe(true);
+      }, { timeout: 5000, interval: 20 });
+
+      // Quiesce arrives during alice's merge: the fan-out stops before bob and leaves bob owed.
+      const quiescing = quiesceMergeOrchestrators(5000);
+      releaseMerge();
+      eventHold.holds.delete('merge_succeeded');
+      expect(await quiescing).toBe(true);
+      await poll;
+      expect(rebasesIn(bobWtPath)).toHaveLength(0);
+
+      resumeMergeOrchestrators();
+      await vi.waitFor(() => {
+        expect(rebasesIn(bobWtPath)).toHaveLength(1);
+      }, { timeout: 5000, interval: 20 });
+    } finally {
+      releaseMerge();
+      eventHold.holds.delete('merge_succeeded');
+      await handle?.drainAndStop();
+      rmSync(repoRoot, { recursive: true, force: true });
+    }
+  });
+
+  it('resumes on the next call when git refused the lease of the first, and the poll clock restarts', async () => {
+    const repoRoot = makeRepoRoot();
+    let handle: Awaited<ReturnType<typeof startMergeOrchestrator>> | undefined;
+    try {
+      const cfg = defaultConfig(repoRoot);
+      defaultHappyPath(repoRoot, cfg.leaderBranch);
+      let bobCommitted = false;
+      on(
+        (args) => args[0] === 'rev-parse' && args[1] === `refs/heads/${branchA}`,
+        () => `${leaderHeadSha}\n`,
+      );
+      on(
+        (args) => args[0] === 'rev-parse' && args[1] === `refs/heads/${branchB}`,
+        () => (bobCommitted ? 'b-1\n' : `${leaderHeadSha}\n`),
+      );
+      on((args) => args[0] === 'merge-tree', () => '');
+      let oursDriver: string | undefined;
+      let refusedSets = 0;
+      on(
+        (args) => args[0] === 'config' && args[1] === '--local' && args[2] === 'merge.ours.driver' && args.length === 4,
+        (args) => {
+          if (refusedSets > 0) {
+            refusedSets -= 1;
+            return { throw: true, message: 'git config refused' };
+          }
+          oursDriver = args[3];
+          return '';
+        },
+      );
+      on(
+        (args) => args[0] === 'config' && args[1] === '--local' && args[2] === '--get',
+        () => (oursDriver === undefined ? { throw: true, message: 'git config exited 1' } : `${oursDriver}\n`),
+      );
+      on(
+        (args) => args[0] === 'config' && args[1] === '--local' && args[2] === '--unset',
+        () => {
+          oursDriver = undefined;
+          return '';
+        },
+      );
+      handle = await startMergeOrchestrator(cfg);
+      await handle.registerWorker('alice');
+      await handle.registerWorker('bob');
+      expect(await quiesceMergeOrchestrators(5000)).toBe(true);
+
+      // git refuses the lease on this resume: it throws and quiesce stays in place.
+      refusedSets = 1;
+      expect(() => resumeMergeOrchestrators()).toThrow();
+      resumeMergeOrchestrators();
+      bobCommitted = true;
+
+      await vi.waitFor(() => {
+        expect(oursDriver).toBe('true');
+        expect(mergesOf('bob')).toHaveLength(1);
+      }, { timeout: 5000, interval: 20 });
+    } finally {
+      await handle?.drainAndStop();
+      rmSync(repoRoot, { recursive: true, force: true });
+    }
+  });
+
+  it('resumes every quiesced orchestrator when git refuses the lease of the first, and a retry resumes only that one', async () => {
+    const repoRoot = makeRepoRoot();
+    const handles: Awaited<ReturnType<typeof startMergeOrchestrator>>[] = [];
+    try {
+      const first = defaultConfig(repoRoot);
+      // A second team in the same repo, so both orchestrators hold the harness lease.
+      const second = { ...defaultConfig(repoRoot), teamName: 'other-team' };
+      defaultHappyPath(repoRoot, first.leaderBranch);
+      let oursDriver: string | undefined;
+      let refusedSets = 0;
+      on(
+        (args) => args[0] === 'config' && args[1] === '--local' && args[2] === 'merge.ours.driver' && args.length === 4,
+        (args) => {
+          if (refusedSets > 0) {
+            refusedSets -= 1;
+            return { throw: true, message: 'git config refused' };
+          }
+          oursDriver = args[3];
+          return '';
+        },
+      );
+      on(
+        (args) => args[0] === 'config' && args[1] === '--local' && args[2] === '--get',
+        () => (oursDriver === undefined ? { throw: true, message: 'git config exited 1' } : `${oursDriver}\n`),
+      );
+      on(
+        (args) => args[0] === 'config' && args[1] === '--local' && args[2] === '--unset',
+        () => {
+          oursDriver = undefined;
+          return '';
+        },
+      );
+      handles.push(await startMergeOrchestrator(first));
+      handles.push(await startMergeOrchestrator(second));
+      expect(await quiesceMergeOrchestrators(5000)).toBe(true);
+
+      // git refuses the lease of the first resume only. The error comes out at the end, and the second orchestrator has resumed.
+      refusedSets = 1;
+      expect(() => resumeMergeOrchestrators()).toThrow('git config refused');
+      expect(oursDriver).toBe('true');
+
+      // A resume takes the lease with one git call. The retry makes it for the first orchestrator alone; the second one is already running.
+      const commonDirReads = (): number =>
+        mocks.calls.filter((call) => call.args[0] === 'rev-parse' && call.args[1] === '--git-common-dir').length;
+      const beforeRetry = commonDirReads();
+      resumeMergeOrchestrators();
+      expect(commonDirReads() - beforeRetry).toBe(1);
+
+      // Nothing is quiesced now, so another call takes no lease.
+      const beforeNoop = commonDirReads();
+      resumeMergeOrchestrators();
+      expect(commonDirReads() - beforeNoop).toBe(0);
+    } finally {
+      for (const handle of handles) await handle.drainAndStop();
+      rmSync(repoRoot, { recursive: true, force: true });
+    }
+  });
+});
+
 describe('drainAndStop suppresses fan-out rebase', () => {
   it('removes harness merge attributes only after the last merge of the drain', async () => {
     const repoRoot = makeRepoRoot();
@@ -1923,6 +2488,61 @@ describe('rebase that git refuses to start', () => {
         reason: expect.stringContaining('unstaged changes'),
       }));
     } finally {
+      rmSync(repoRoot, { recursive: true, force: true });
+    }
+  });
+
+  it('removes the sentinel before the rebase_start_failed event write', async () => {
+    const repoRoot = makeRepoRoot();
+    let handle: Awaited<ReturnType<typeof startMergeOrchestrator>> | undefined;
+    let releaseFailure: () => void = () => undefined;
+    try {
+      const cfg = defaultConfig(repoRoot);
+      defaultHappyPath(repoRoot, cfg.leaderBranch);
+      const bobWtPath = omcPath(repoRoot, 'team', sanitizeName(cfg.teamName), 'worktrees', sanitizeName('bob'));
+      const sentinel = join(bobWtPath, '.hook-paused');
+      const branchA = `omc-team/demo-team/${sanitizeName('alice')}`;
+      const branchB = `omc-team/demo-team/${sanitizeName('bob')}`;
+      let aCount = 0;
+      on(
+        (args) => args[0] === 'rev-parse' && args[1] === `refs/heads/${branchA}`,
+        () => {
+          aCount += 1;
+          return aCount === 1 ? `${leaderHeadSha}\n` : 'a-1\n';
+        },
+      );
+      on(
+        (args) => args[0] === 'rev-parse' && args[1] === `refs/heads/${branchB}`,
+        () => `${leaderHeadSha}\n`,
+      );
+      on((args) => args[0] === 'merge-tree', () => '');
+      on(
+        (args, cwd) => args[0] === 'rebase' && cwd === bobWtPath,
+        () => ({ throwStatus: 128, stderr: 'cannot rebase: You have unstaged changes.' }),
+      );
+
+      // git refused the rebase and the failure event write is held: the sentinel is looked at during that write.
+      let sentinelAtFailure: boolean | undefined;
+      eventHold.holds.set('rebase_start_failed', () => new Promise<void>((resolve) => {
+        sentinelAtFailure = existsSync(sentinel);
+        releaseFailure = resolve;
+      }));
+      handle = await startMergeOrchestrator(cfg);
+      await handle.registerWorker('alice');
+      await handle.registerWorker('bob');
+      const poll = handle.pollOnce();
+      await vi.waitFor(() => {
+        expect(sentinelAtFailure).toBeDefined();
+      }, { timeout: 5000, interval: 20 });
+      expect(sentinelAtFailure).toBe(false);
+
+      releaseFailure();
+      eventHold.holds.delete('rebase_start_failed');
+      await poll;
+    } finally {
+      releaseFailure();
+      eventHold.holds.delete('rebase_start_failed');
+      await handle?.drainAndStop();
       rmSync(repoRoot, { recursive: true, force: true });
     }
   });

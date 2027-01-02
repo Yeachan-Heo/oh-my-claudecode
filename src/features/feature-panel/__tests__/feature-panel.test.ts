@@ -948,3 +948,14 @@ describe('memory switches that OMC_MEMORY turns on', () => {
     expect(viewOf(id, { [variable]: '' })).toMatchObject({ state: 'off' });
   });
 });
+
+describe('the push check of the team command', () => {
+  it('says that omc team runs the push check only with OMC_TEAM_PREFLIGHT=1', () => {
+    const setting = REGISTRY.settings.find((entry) => entry.name === 'OMC_PUSH_CHECK');
+    expect(setting?.kind).toBe('option');
+    const onText = setting?.kind === 'option'
+      ? setting.effects.filter((effect) => effect.when === 'on').map((effect) => effect.text).join(' ')
+      : '';
+    expect(onText).toContain('omc team with OMC_TEAM_PREFLIGHT=1 runs it even when you ask only for a push.');
+  });
+});

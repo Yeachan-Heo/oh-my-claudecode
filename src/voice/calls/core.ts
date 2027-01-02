@@ -507,7 +507,7 @@ export class CallManager implements LiveCallWriter {
 
   /**
    * Hangs up and marks the call completed. A failed call that can still be connected is hung up too, and stays failed.
-   * A failed hangup leaves the call as it was.
+   * A failed hangup leaves the call as it was, unless a webhook has recorded the hangup in the meantime: then the call is ended.
    */
   async end(callId: string): Promise<CallRecord> {
     const record = this.get(callId);
@@ -515,8 +515,27 @@ export class CallManager implements LiveCallWriter {
     if (record.providerCallId === undefined) {
       return record.state === 'failed' ? record : this.write({ ...record, state: 'completed' });
     }
-    await this.options.provider.hangup({ callId, providerCallId: record.providerCallId });
-    // A webhook can change the call while the provider hangs up.
+    // A webhook can bind a new id while the provider hangs up (Plivo: the request id of a ringing call, then the call UUID).
+    // Each id is hung up once; an id that the webhook repeats is not hung up again, so the loop ends.
+    // A failed hangup moves on only to a new id; without one, the error goes on to the caller, unless a webhook has already
+    // recorded the hangup: then the call is ended and the failed request is not an error.
+    const hungUpIds = new Set<string>();
+    const freshId = (): string | undefined => {
+      const current = this.get(callId);
+      if (current.hungUp || current.providerCallId === undefined || hungUpIds.has(current.providerCallId)) return undefined;
+      return current.providerCallId;
+    };
+    let next: string | undefined = record.providerCallId;
+    while (next !== undefined) {
+      hungUpIds.add(next);
+      try {
+        await this.options.provider.hangup({ callId, providerCallId: next });
+      } catch (error) {
+        if (this.get(callId).hungUp) break;
+        if (freshId() === undefined) throw error;
+      }
+      next = freshId();
+    }
     const latest = this.get(callId);
     return this.write({ ...latest, state: latest.state === 'failed' ? 'failed' : 'completed', hungUp: true });
   }

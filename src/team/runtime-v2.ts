@@ -109,6 +109,7 @@ import type {
   TmuxServerIdentity,
   TeamTask,
   TeamTaskDelegationPlan,
+  TeamTaskV2,
   WorkerInfo,
   WorkerLaunchDescriptor,
   WorkerTransport,
@@ -150,6 +151,7 @@ import {
 import {
   containerForwardedEnv,
   containerNameFor,
+  containerRunEnvNames,
   containerRuntimeOfDescriptor,
   isContainerLaunch,
   resolveExecutionBackend,
@@ -219,6 +221,7 @@ import {
   isHerdrSessionTarget,
   providerForTeamTarget,
   type PaneTreeTermination,
+  type TeamPaneProvider,
   warnPaneTreeSurvivors,
 } from "./tmux-session.js";
 import {
@@ -254,6 +257,7 @@ import {
   generatePromptModeStartupPrompt,
   renderRecoveryContinuationInstruction,
   renderCursorWorkerGuidance,
+  renderTeamApiJsonCommand,
   renderTeamApiTextCommand,
   renderWorkerMessageProtocol,
   renderWorkerExitContract,
@@ -457,6 +461,8 @@ import {
   withWorkerLaunchAttemptFence,
   WORKER_LAUNCH_RECORD_UNREADABLE,
   type WorkerLaunchAttempt,
+  parseEnvPassthrough,
+  workerReceivesEnvName,
 } from "./worker-launch-ack.js";
 import { getWorkerProviderLiveness } from "./worker-provider-liveness.js";
 import {
@@ -464,7 +470,7 @@ import {
   type WorkerProviderError,
 } from "./worker-provider-error.js";
 import { readCodexWorkerLimit, type CodexUsageLimit } from "./codex-usage-limit.js";
-import { adoptionLeaseMs, readRemoteLink, writeRemoteLink, type RemoteLinkRecord } from "./remote-link.js";
+import { adoptionLeaseMs, readRemoteLink, remoteLinkFileExists, writeRemoteLink, type RemoteLinkRecord } from "./remote-link.js";
 import {
   buildRemoteLaunchDescriptor,
   finalizeRemoteWorker,
@@ -472,9 +478,11 @@ import {
   readRemoteSpec,
   remotePanelConfigEnv,
   remoteSpecPath,
+  verdictReasons,
   writeRemoteSpec,
   type RemoteFinalizeResult,
 } from "./remote-launch.js";
+import { RemoteError } from "../../scripts/lib/remote-runs.mjs";
 import { fetchRemoteBranch } from "./remote-branch.js";
 import { keptCopyNotice } from "./remote-protocol.js";
 import { HOST_JSON_MAX_BYTES } from "./remote-sync-wire.js";
@@ -516,6 +524,8 @@ export interface RecoverDeadWorkerV2Options {
   timeoutMs?: number;
   /** Re-open the worker's provider conversation when it was recorded; absent means a fresh start. */
   resumeConversation?: boolean;
+  /** Lend this process's environment for the worker's missing launch variables (names are recorded, never values). */
+  callerEnvironment?: true;
 }
 
 export interface RuntimeOwnerRecoveryClient {
@@ -527,6 +537,7 @@ export interface RuntimeOwnerRecoveryClient {
     instanceId: TeamInstanceId;
     timeoutMs?: number;
     resumeConversation?: boolean;
+    callerEnvironment?: true;
   }): Promise<RecoverDeadWorkerV2Result>;
 }
 
@@ -560,6 +571,7 @@ export async function recoverDeadWorkerV2(
     instanceId: expectedInstanceId,
     timeoutMs = 180_000,
     resumeConversation,
+    callerEnvironment,
   }: RecoverDeadWorkerV2Options,
 ): Promise<RecoverDeadWorkerV2Result> {
   try {
@@ -682,6 +694,7 @@ export async function recoverDeadWorkerV2(
     instanceId,
     timeoutMs,
     ...(resumeConversation === true ? { resumeConversation: true } : {}),
+    ...(callerEnvironment === true ? { callerEnvironment: true as const } : {}),
   };
   const client = runtimeOwnerRecoveryClient ?? {
     requestRuntimeOwnerRecovery: (input: typeof ownerInput) =>
@@ -744,6 +757,9 @@ interface TeamCadenceEntry {
 
 const cadenceByTeam = new Map<string, { entries: TeamCadenceEntry[] }>();
 
+/** Teams whose commit cadence a recovery owner hands off. Nothing installs the cadence again in this process until it is resumed. */
+const handingOffCadenceTeams = new Set<string>();
+
 function registerTeamOrchestrator(
   teamName: string,
   handle: OrchestratorHandle,
@@ -774,6 +790,57 @@ function registerTeamCadence(
   cadenceByTeam.set(teamName, entry);
 }
 
+/**
+ * Stops every poller of these entries at once, so no commit starts after this call. Returns the pollers that could not be
+ * stopped, to keep for a retry, and one wait for the commits already running. Each wait is bounded by its poller, and the
+ * waits run together, so a teardown waits no longer than one bound.
+ */
+function stopCadencePollers(entries: TeamCadenceEntry[]): {
+  unstopped: Map<TeamCadenceEntry, FallbackPollerHandle>;
+  commitsEnded: Promise<unknown>;
+} {
+  const unstopped = new Map<TeamCadenceEntry, FallbackPollerHandle>();
+  const stops: Promise<void>[] = [];
+  for (const cadence of entries) {
+    if (!cadence.poller) continue;
+    try {
+      stops.push(cadence.poller.stop());
+    } catch {
+      unstopped.set(cadence, cadence.poller);
+    }
+  }
+  return { unstopped, commitsEnded: Promise.all(stops) };
+}
+
+/**
+ * Stops the pollers of these entries and removes their hooks. The hooks come off before the wait for the commits already running,
+ * so a long commit does not keep a hook installed. Returns the entries that could not be removed, to keep for a retry.
+ */
+async function teardownCadenceEntries(
+  entries: TeamCadenceEntry[],
+): Promise<{ retained: TeamCadenceEntry[]; converged: boolean }> {
+  const { unstopped, commitsEnded } = stopCadencePollers(entries);
+  const retained: TeamCadenceEntry[] = [];
+  let converged = true;
+  for (const cadence of entries) {
+    const poller = unstopped.get(cadence);
+    if (poller) converged = false;
+    let context = cadence.context;
+    if (context) {
+      try {
+        await uninstallCommitCadence(context);
+        context = undefined;
+      } catch {
+        converged = false;
+      }
+    }
+    if (poller || context)
+      retained.push({ workerName: cadence.workerName, poller, context });
+  }
+  await commitsEnded;
+  return { retained, converged };
+}
+
 async function stopTeamCadence(
   teamName: string,
   strict = false,
@@ -781,33 +848,26 @@ async function stopTeamCadence(
   const entry = cadenceByTeam.get(teamName);
   if (!entry) return;
   cadenceByTeam.delete(teamName);
-  const failedEntries: TeamCadenceEntry[] = [];
-  for (const cadence of entry.entries) {
-    let poller = cadence.poller;
-    let context = cadence.context;
-    if (poller) {
-      try {
-        poller.stop();
-        poller = undefined;
-      } catch {
-        /* retain for retry */
-      }
-    }
-    if (context) {
-      try {
-        await uninstallCommitCadence(context);
-        context = undefined;
-      } catch {
-        /* retain for retry */
-      }
-    }
-    if (poller || context)
-      failedEntries.push({ workerName: cadence.workerName, poller, context });
-  }
-  if (failedEntries.length > 0) {
-    cadenceByTeam.set(teamName, { entries: failedEntries });
+  const { retained } = await teardownCadenceEntries(entry.entries);
+  if (retained.length > 0) {
+    cadenceByTeam.set(teamName, { entries: retained });
     if (strict) throw new Error("service_teardown_incomplete");
   }
+}
+
+/**
+ * Stops the commit cadence this process installed for a team, before a recovery owner exits, and marks the team as handed
+ * off so that the cadence is not installed again here. Throws when a part of the cadence could not be removed; the entries
+ * it failed to remove stay registered.
+ */
+export async function stopTeamCadenceForHandOff(teamName: string): Promise<void> {
+  handingOffCadenceTeams.add(teamName);
+  await stopTeamCadence(teamName, true);
+}
+
+/** Lifts the hand-off mark of a team, for an owner that keeps running after its hand-off was cancelled. */
+export function resumeTeamCadenceAfterHandOff(teamName: string): void {
+  handingOffCadenceTeams.delete(teamName);
 }
 
 function cadenceContextMatches(
@@ -842,43 +902,30 @@ async function removeStaleTeamCadence(
 ): Promise<boolean> {
   const entry = cadenceByTeam.get(teamName);
   if (!entry) return true;
-  const retained: TeamCadenceEntry[] = [];
+  const kept = new Set<TeamCadenceEntry>();
   const matched = new Set<string>();
-  let converged = true;
   for (const cadence of entry.entries) {
     const expected = expectedContexts.find(
       (context) => context.workerName === cadence.workerName,
     );
-    const isExpected =
+    if (
       expected &&
       !matched.has(expected.workerName) &&
-      cadenceContextMatches(cadence, expected);
-    if (isExpected) {
+      cadenceContextMatches(cadence, expected)
+    ) {
       matched.add(expected.workerName);
-      retained.push(cadence);
-      continue;
+      kept.add(cadence);
     }
-    let poller = cadence.poller;
-    let context = cadence.context;
-    if (poller) {
-      try {
-        poller.stop();
-        poller = undefined;
-      } catch {
-        converged = false;
-      }
-    }
-    if (context) {
-      try {
-        await uninstallCommitCadence(context);
-        context = undefined;
-      } catch {
-        converged = false;
-      }
-    }
-    if (poller || context)
-      retained.push({ workerName: cadence.workerName, poller, context });
   }
+  const { retained: staleRetained, converged } = await teardownCadenceEntries(
+    entry.entries.filter((cadence) => !kept.has(cadence)),
+  );
+  // A hand-off or another sync replaced the team's entries while the commits ran. They are not written back over.
+  if (cadenceByTeam.get(teamName) !== entry) return false;
+  const retained = [
+    ...entry.entries.filter((cadence) => kept.has(cadence)),
+    ...staleRetained,
+  ];
   if (retained.length > 0) cadenceByTeam.set(teamName, { entries: retained });
   else cadenceByTeam.delete(teamName);
   return converged;
@@ -901,8 +948,8 @@ const AUTO_MERGE_SERVICE_READY_POLL_MS = 100;
 const AUTO_MERGE_SERVICE_STALL_LIMIT_MS = 60_000;
 
 const AUTO_MERGE_SERVICE_RETRY_MAX_MS = 30_000;
-// The orchestrator drain is bounded by 10 s; the shutdown waits that bound plus a margin for the receipt.
-const AUTO_MERGE_SERVICE_DRAIN_WAIT_MS = 15_000;
+// The service stops the commit cadence (bounded by its 10 s commit wait), then drains (bounded by 10 s); the shutdown waits both plus a margin for the receipt.
+const AUTO_MERGE_SERVICE_DRAIN_WAIT_MS = 25_000;
 const AUTO_MERGE_SERVICE_FLUSH_POLL_MS = 200;
 const AUTO_MERGE_SERVICE_STATUS_FILE = "auto-merge-service.json";
 const AUTO_MERGE_SERVICE_SUPERSEDED_LOG = "auto-merge-service-superseded.jsonl";
@@ -1347,6 +1394,14 @@ function endAutoMergeServiceWithoutMerge(input: AutoMergeServiceInput, reason: s
 
 /** Drains the local service of a closed team, releases it, and writes the receipt the shutdown waits for. */
 async function endAutoMergeService(input: AutoMergeServiceInput): Promise<void> {
+  // The cadence stops before the drain, so no commit starts while the drain flushes. A failed stop does not skip the drain;
+  // its error is raised once the receipt is written.
+  let stopFailure: { error: unknown } | undefined;
+  try {
+    await stopTeamCadence(input.teamName, true);
+  } catch (error) {
+    stopFailure = { error };
+  }
   const local = orchestratorByTeam.get(input.teamName);
   let unmerged: UnmergedWork = [];
   if (local) {
@@ -1357,7 +1412,6 @@ async function endAutoMergeService(input: AutoMergeServiceInput): Promise<void> 
       process.stderr.write(`[auto-merge-service] repo root missing, not drained; registered workers: ${local.handle.getState().workers.join(", ") || "none"}\n`);
     }
   }
-  await stopTeamCadence(input.teamName, true);
   unregisterTeamOrchestrator(input.teamName);
   writeAutoMergeServiceStatus(input.teamName, input.cwd, {
     pid: process.pid,
@@ -1366,6 +1420,7 @@ async function endAutoMergeService(input: AutoMergeServiceInput): Promise<void> 
     state: "drained",
     unmerged,
   });
+  if (stopFailure) throw stopFailure.error;
 }
 
 /**
@@ -1415,6 +1470,8 @@ export async function reconcileCommittedTeamServices(
   config: TeamConfig,
   cwd: string,
 ): Promise<"synced" | "repair_required"> {
+  // A handed-off cadence is not installed again here: the recovery owner that handed it off is exiting.
+  if (handingOffCadenceTeams.has(config.name)) return "repair_required";
   registerTeamCustomProviders(cwd);
   if (blockingScaleUpFence(config)) return "repair_required";
 
@@ -1556,9 +1613,17 @@ export async function reconcileCommittedTeamServices(
       );
       if (installed) continue;
       if (!(await assertLifecycleStillActive())) return "repair_required";
+      // A hand-off that came during the wait above: the cadence is not installed for a team that is handing it off.
+      if (handingOffCadenceTeams.has(config.name)) return "repair_required";
       const installedCadence = await installCommitCadence(context);
       // Ownership refused: nothing is installed, so the team cannot be synced.
       if (installedCadence.method === "none") return "repair_required";
+      // A hand-off that came during the install: the hook just installed is removed again, and no poller is started for it.
+      // The removal checks the owner, so a hook that a newer generation installed stays.
+      if (handingOffCadenceTeams.has(config.name)) {
+        await uninstallCommitCadence(context);
+        return "repair_required";
+      }
       registerTeamCadence(
         config.name,
         context,
@@ -1707,6 +1772,8 @@ export interface ShutdownOptionsV2 {
   instanceId?: TeamInstanceId;
   /** Why the team closes; recorded in the team history. */
   closedBy?: TeamClosedBy;
+  /** Close only a shutdown that is already in progress. Checked under the lifecycle lock, before any state change or pane kill. */
+  onlyIfShuttingDown?: boolean;
 }
 
 export type ShutdownTeamV2Result =
@@ -2290,39 +2357,28 @@ export function buildV2TaskInstruction(
   prFlowBaseBranch?: string,
   transport?: WorkerTransport,
 ): string {
-  const claimTaskCommand = formatOmcCliInvocation(
-    `team api claim-task --input '${JSON.stringify({ team_name: teamName, task_id: taskId, worker: workerName })}' --json`,
-    {},
+  const claimTaskInput = { team_name: teamName, task_id: taskId, worker: workerName };
+  const claimTaskCommand = renderTeamApiJsonCommand(
+    agentType,
+    "claim-task",
+    claimTaskInput,
+    formatOmcCliInvocation(`team api claim-task --input '${JSON.stringify(claimTaskInput)}' --json`, {}),
   );
   // Under the team PR flow the API refuses completion without a `PR: <url>` line, so the completion command carries one. The newline
   // is a real one here: JSON.stringify writes it as the \n escape the worker sends, and the API matches the PR line at its start.
   const prResultLine = prFlowBaseBranch === undefined ? "" : "\nPR: <url>";
-  const completeTaskOneLine = formatOmcCliInvocation(
-    `team api transition-task-status --input '${JSON.stringify({ team_name: teamName, task_id: taskId, from: "in_progress", to: "completed", claim_token: "<claim_token>", result: `Summary: <what changed>\\nVerification: <tests/checks run>\\nSubagent skip reason: worker protocol forbids nested subagents; completed focused probe in-session${prResultLine}` })}' --json`,
-  );
-  const completeTaskCommand = renderTeamApiTextCommand(
-    agentType,
-    {
-      operation: "transition-task-status",
-      input: { team_name: teamName, task_id: taskId, from: "in_progress", to: "completed", claim_token: "<claim_token>" },
-      field: "result",
-      text: `Summary: <what changed>\nVerification: <tests/checks run>\nSubagent skip reason: worker protocol forbids nested subagents; completed focused probe in-session${prResultLine}`,
-    },
-    completeTaskOneLine,
-  );
-  const failTaskOneLine = formatOmcCliInvocation(
-    `team api transition-task-status --input '${JSON.stringify({ team_name: teamName, task_id: taskId, from: "in_progress", to: "failed", claim_token: "<claim_token>", error: "<why it failed, what you tried>" })}' --json`,
-  );
-  const failTaskCommand = renderTeamApiTextCommand(
-    agentType,
-    {
-      operation: "transition-task-status",
-      input: { team_name: teamName, task_id: taskId, from: "in_progress", to: "failed", claim_token: "<claim_token>" },
-      field: "error",
-      text: "<why it failed, what you tried>",
-    },
-    failTaskOneLine,
-  );
+  const completeTaskCommand = renderTeamApiTextCommand(agentType, {
+    operation: "transition-task-status",
+    input: { team_name: teamName, task_id: taskId, from: "in_progress", to: "completed", claim_token: "<claim_token>" },
+    field: "result",
+    text: `Summary: <what changed>\nVerification: <tests/checks run>\nSubagent skip reason: worker protocol forbids nested subagents; completed focused probe in-session${prResultLine}`,
+  });
+  const failTaskCommand = renderTeamApiTextCommand(agentType, {
+    operation: "transition-task-status",
+    input: { team_name: teamName, task_id: taskId, from: "in_progress", to: "failed", claim_token: "<claim_token>" },
+    field: "error",
+    text: "<why it failed, what you tried>",
+  });
   const persistentCursor = agentType === "cursor";
   const cursorReviewer = persistentCursor && Boolean(cliOutputContract);
   // The publication step exists only under the PR flow, and not for a reviewer: the caller passes no base for a reviewer role (see
@@ -2447,7 +2503,7 @@ interface WorkerStartupBaseline {
   statusFingerprint: string;
 }
 
-function workerTaskStartupFingerprint(task: TeamTask): string {
+export function workerTaskStartupFingerprint(task: TeamTask): string {
   return JSON.stringify({
     owner: task.owner ?? null,
     status: task.status,
@@ -2480,14 +2536,14 @@ async function readWorkerStartupTask(
   teamName: string,
   taskId: string,
   cwd: string,
-): Promise<TeamTask | null> {
+): Promise<TeamTaskV2 | null> {
   try {
     return JSON.parse(
       await readFile(
         absPath(cwd, TeamPaths.taskFile(teamName, taskId)),
         "utf-8",
       ),
-    ) as TeamTask;
+    ) as TeamTaskV2;
   } catch {
     return null;
   }
@@ -2538,7 +2594,56 @@ export async function hasCurrentWorkerStartupEvidence(
     ["working", "blocked", "done", "failed"].includes(status.state) &&
     status.launch_attempt_id === launchAttemptId &&
     workerStatusStartupFingerprint(status) !== baseline.statusFingerprint;
-  return currentClaim || currentStatus;
+  return (
+    currentClaim ||
+    currentStatus ||
+    (await hasOwnClaimCheckpointEvidence(
+      teamName,
+      workerName,
+      task,
+      cwd,
+      launchAttemptId,
+    ))
+  );
+}
+
+/** The runtime marks the checkpoints it writes for a stopped worker with this source. */
+function isRuntimeWrittenCheckpointPayload(payload: unknown): boolean {
+  return typeof payload === "object" && payload !== null && (payload as { source?: unknown }).source === "omc-runtime";
+}
+
+/**
+ * A checkpoint the worker published under its own current claim proves the start without any baseline. The claim must
+ * belong to this worker and this launch attempt, and the checkpoint must carry the claim's token, the task's current
+ * version and the worker's name. That rejects the checkpoint an adoption resumed from (it belongs to the dead claim and
+ * an older version), checkpoints of an earlier attempt, and checkpoints of another worker. A checkpoint the runtime wrote
+ * when a worker stopped is not the worker's own, so it proves nothing.
+ */
+async function hasOwnClaimCheckpointEvidence(
+  teamName: string,
+  workerName: string,
+  task: TeamTaskV2 | null,
+  cwd: string,
+  launchAttemptId: string,
+): Promise<boolean> {
+  if (
+    !task ||
+    task.status !== "in_progress" ||
+    task.owner !== workerName ||
+    !task.claim ||
+    task.claim.owner !== workerName ||
+    task.claim.launch_attempt_id !== launchAttemptId
+  ) {
+    return false;
+  }
+  const selected = await selectTaskRecoveryCheckpoint(teamName, task, cwd);
+  return (
+    selected.ok &&
+    !isRuntimeWrittenCheckpointPayload(selected.checkpoint.resume_payload) &&
+    selected.checkpoint.worker_name === workerName &&
+    selected.checkpoint.claim_token === task.claim.token &&
+    selected.checkpoint.task_version === task.version
+  );
 }
 export interface WorkerStartupEvidencePolicy {
   initialBudgetMs: number;
@@ -4073,6 +4178,12 @@ function validateRecoveryAttemptSecret(
 
 const pendingRecoveryPanes = new Map<string, PendingRecoveryPane>();
 
+/** Names of the launch variables a recovery's new pane does not pass on, recorded at the spawn and kept until the recovery's final result is written. */
+const recoveryMissingEnvNames = new Map<string, string[]>();
+
+/** Reasons of the verdicts a replaced remote agent left unstored, recorded when the replacement is chosen and kept until the final result is written. */
+const recoveryUnstoredVerdicts = new Map<string, string[]>();
+
 /**
  * Written before a recovery splits a pane, and again with the pane id once the split proved it. Removed once that pane is
  * dead or carried by the worker row. Until then the pane may be alive and tracked nowhere else, so the owner deadline
@@ -4579,6 +4690,11 @@ async function paneProvenDead(ownership: WorkerPaneOwnership | null): Promise<bo
  */
 const unpersistedRecoveryPaneIds = new Map<string, string>();
 
+/** Whether this owner process holds a recovery pane it could not persist. Such an owner must not yield its ownership. */
+export function hasUnpersistedRecoveryPanes(): boolean {
+  return unpersistedRecoveryPaneIds.size > 0;
+}
+
 async function hasPersistedRecoveryGateRefusal(
   input: RecoverDeadWorkerOwnerInput,
   recoveryId: string,
@@ -4965,6 +5081,57 @@ function launchRecordUnreadable(error: unknown): boolean {
   return error instanceof Error && error.message === WORKER_LAUNCH_RECORD_UNREADABLE;
 }
 
+/** The start-time environment recorded on the worker fills only the variables this process lacks: a current value wins. */
+function recoveryLaunchEnvironment(worker: { launch_env?: Record<string, string> }): NodeJS.ProcessEnv {
+  const env: NodeJS.ProcessEnv = { ...process.env };
+  for (const [key, value] of Object.entries(worker.launch_env ?? {})) {
+    if (env[key] === undefined) env[key] = value;
+  }
+  return env;
+}
+
+/**
+ * The names a worker's record marks as not kept that a new recovery pane does not pass on, or undefined for a remote worker, whose
+ * host environment this process cannot see. A name reaches the pane through the gate environment, or through the passthrough list
+ * where the tmux panel reads it (POSIX tmux); a container worker also needs a `-e` for it in the run arguments. Baseline and identity
+ * names are always received and left out, and so is OMC_WORKER_ALERT_LEAD: recovery derives it from the chat settings of the process
+ * that recovers the worker. Names only, never values.
+ */
+export function recoveryMissingEnvNamesFor(
+  worker: WorkerInfo,
+  gateEnv: NodeJS.ProcessEnv,
+  paneEnv: NodeJS.ProcessEnv,
+  provider: TeamPaneProvider,
+  containerRunArgs: readonly string[] | undefined,
+): string[] | undefined {
+  if (worker.remote !== undefined) return undefined;
+  const listCarries = provider === "tmux" && process.platform !== "win32";
+  const listed = new Set(parseEnvPassthrough(paneEnv.OMC_TEAM_WORKER_ENV_PASSTHROUGH));
+  const passedByRun = containerRunArgs === undefined ? undefined : containerRunEnvNames(containerRunArgs);
+  return (worker.launch_env_missing_names ?? []).filter((name) => {
+    if (name === "OMC_WORKER_ALERT_LEAD" || workerReceivesEnvName(name, worker.launch_env ?? {}, {})) return false;
+    const reachesPane = gateEnv[name] !== undefined || (listCarries && listed.has(name) && paneEnv[name] !== undefined);
+    return !reachesPane || (passedByRun !== undefined && !passedByRun.has(name));
+  });
+}
+
+/**
+ * Attaches what a recovery keeps until its final result is written (persistRecoveryFinal): the names its new pane lacks, an empty list
+ * included, and the reasons of the verdicts the replaced agent left unstored. A retry that adopts the pane or the choice reports them too.
+ */
+function withRecoveryReportFields(
+  recoveryId: string,
+  result: RecoverDeadWorkerV2Result,
+): RecoverDeadWorkerV2Result {
+  const names = recoveryMissingEnvNames.get(recoveryId);
+  const reasons = recoveryUnstoredVerdicts.get(recoveryId);
+  return {
+    ...result,
+    ...(names === undefined ? {} : { missing_env_names: names }),
+    ...(reasons === undefined ? {} : { unstored_verdicts: reasons }),
+  };
+}
+
 /**
  * `requireReadableLaunch` is set for a committed pane, which is adopted only with its recorded start: a start that cannot be read now throws
  * WORKER_LAUNCH_RECORD_UNREADABLE, and the caller retries. Otherwise such a start is read as no start, as a fresh spawn does.
@@ -5005,11 +5172,7 @@ export async function buildRecoveryPaneContext(
   }
   const workerCwd = worker.working_dir ?? input.cwd;
   const promptMode = usesPromptMode(agentType, descriptor.transport);
-  // The start-time environment recorded on the worker fills only the variables this process lacks: a current value wins.
-  const env: NodeJS.ProcessEnv = { ...process.env };
-  for (const [key, value] of Object.entries(worker.launch_env ?? {})) {
-    if (env[key] === undefined) env[key] = value;
-  }
+  const env = recoveryLaunchEnvironment(worker);
   const providerEnv: Record<string, string> = {
     ...getModelWorkerEnv(
       input.teamName,
@@ -5221,8 +5384,9 @@ function recoveryError(
 function persistRecoveryFinal(
   input: RecoverDeadWorkerOwnerInput,
   recoveryId: string,
-  result: RecoverDeadWorkerV2Result,
+  settled: RecoverDeadWorkerV2Result,
 ): RecoverDeadWorkerV2Result {
+  const result = withRecoveryReportFields(recoveryId, settled);
   if (
     result.requestId !== input.requestId ||
     result.recoveryId !== recoveryId ||
@@ -5242,8 +5406,11 @@ function persistRecoveryFinal(
       teamName: input.teamName,
       workerName: input.workerName,
     })
-  )
+  ) {
+    recoveryMissingEnvNames.delete(recoveryId);
+    recoveryUnstoredVerdicts.delete(recoveryId);
     return existing.result;
+  }
   const succeeded =
     result.outcome === "recovered" || result.outcome === "already_running";
   const failureResult = succeeded
@@ -5280,6 +5447,8 @@ function persistRecoveryFinal(
     completed_at: new Date().toISOString(),
     expires_at: new Date(Date.now() + 7 * 86400000).toISOString(),
   });
+  recoveryMissingEnvNames.delete(recoveryId);
+  recoveryUnstoredVerdicts.delete(recoveryId);
   return result;
 }
 
@@ -5413,7 +5582,7 @@ async function withConversationOutcome(
 export async function finalizeRecoveryOwnerResult(
   input: RecoverDeadWorkerOwnerInput,
   recoveryId: string,
-  reported: RecoverDeadWorkerV2Result,
+  settledResult: RecoverDeadWorkerV2Result,
   deps: RecoveryOwnerFinalizationDeps = {
     readRevisionedConfig: readRevisionedTeamConfig,
     saveConfigAtRevision: saveTeamConfigAtRevision,
@@ -5421,6 +5590,7 @@ export async function finalizeRecoveryOwnerResult(
     withConfigLock: withTeamConfigMutationLock,
   },
 ): Promise<RecoverDeadWorkerV2Result> {
+  const reported = withRecoveryReportFields(recoveryId, settledResult);
   if (!hasRequiredRecoveryPaneIdentities(reported)) {
     return recoveryError(
       input,
@@ -5473,6 +5643,9 @@ export async function finalizeRecoveryOwnerResult(
           active_recovery: {
             ...pending.config.active_recovery,
             phase,
+            ...(result.outcome === "failed" || result.outcome === "commit_unknown"
+              ? { last_failure: redactBoundedDiagnostic(result.message || result.error, 500) }
+              : {}),
             state_revision: nextRevision,
             updated_at: new Date().toISOString(),
           },
@@ -5494,6 +5667,8 @@ export async function finalizeRecoveryOwnerResult(
     active.owner_epoch === terminal.config.runtime_owner_epoch?.epoch &&
     active.owner_nonce === terminal.config.runtime_owner_epoch?.nonce
   ) {
+    // last_failure describes a recovery still in progress; the finished record does not keep it.
+    const { last_failure: _lastFailure, ...finished } = active;
     const phase =
       result.outcome === "recovered" || result.outcome === "already_running"
         ? ("adopted" as const)
@@ -5514,7 +5689,7 @@ export async function finalizeRecoveryOwnerResult(
         : {}),
       active_recovery: undefined,
       last_recovery: {
-        ...active,
+        ...finished,
         phase,
         ...(result.outcome === "failed" &&
         result.error === "recovery_request_timeout"
@@ -6974,6 +7149,8 @@ interface RemoteRecoveryChoice {
   host_attempt_id: string | null;
   /** The launch attempt the worker had in the team config when the way was chosen, before the new panel; null when it had none. */
   previous_attempt_id: string | null;
+  /** The reasons of the verdicts the replaced agent left unstored, when the link held any. Absent in a choice written before this field. */
+  unstored_verdicts?: string[];
 }
 
 type RemoteRecoveryDecision =
@@ -7027,7 +7204,8 @@ async function readRemoteWorkerHostState(
     const reason = event === "error" && typeof code === "string" ? code : event;
     return { ok: false, message: `${remote.host} did not report the state of the worker: ${reason}` };
   }
-  if (missing === true && (await readRemoteLink(teamName, workerName, cwd)) !== null) {
+  // Only an absent link file shows that the leader never held one: a link that cannot be read still counts as held.
+  if (missing === true && (await remoteLinkFileExists(teamName, workerName, cwd))) {
     return {
       ok: false,
       message: `${remote.host} does not know ${workerName} under the current grant. Its agent may still run under the previous one.`,
@@ -7083,8 +7261,12 @@ async function drainDeadRemoteWorker(
         worktree: worker.worktree_path,
         branch: worker.worktree_branch,
         fetchedHead: link.fetched_head,
-        saveFetchedHead: (saved) =>
-          writeRemoteLink(input.teamName, worker.name, leaderCwd, { ...link, fetched_head: saved }),
+        saveFetchedHead: async (saved) => {
+          // Read again: the bridge may have stored verdicts since the link was read above. Only fetched_head changes here.
+          const current = await readRemoteLink(input.teamName, worker.name, leaderCwd);
+          if (current === null) throw new RemoteError("remote_link_missing", "the leader has no link record of the worker");
+          await writeRemoteLink(input.teamName, worker.name, leaderCwd, { ...current, fetched_head: saved });
+        },
       },
       after.state.head,
     );
@@ -7116,17 +7298,22 @@ async function readRemoteRecoveryChoice(path: string): Promise<RemoteRecoveryCho
     mode,
     host_attempt_id: hostAttemptId,
     previous_attempt_id: previousAttemptId,
+    unstored_verdicts: unstoredVerdicts,
   } = value as Record<string, unknown>;
   const modeKnown = mode === "reattach" || mode === "replace";
   const idKnown = hostAttemptId === null || typeof hostAttemptId === "string";
   const previousKnown = previousAttemptId === null || typeof previousAttemptId === "string";
-  if (!modeKnown || !idKnown || !previousKnown || (mode === "reattach" && typeof hostAttemptId !== "string")) {
+  const unstoredKnown =
+    unstoredVerdicts === undefined ||
+    (Array.isArray(unstoredVerdicts) && unstoredVerdicts.every((reason) => typeof reason === "string"));
+  if (!modeKnown || !idKnown || !previousKnown || !unstoredKnown || (mode === "reattach" && typeof hostAttemptId !== "string")) {
     throw new Error("invalid_persisted_state");
   }
   return {
     mode: mode as RemoteRecoveryChoice["mode"],
     host_attempt_id: hostAttemptId as string | null,
     previous_attempt_id: previousAttemptId as string | null,
+    ...(unstoredVerdicts !== undefined ? { unstored_verdicts: unstoredVerdicts as string[] } : {}),
   };
 }
 
@@ -7191,12 +7378,20 @@ async function chooseRemoteRecoveryMode(
     const drainFailure = await drainDeadRemoteWorker(input, leaderCwd, worker, remote, state);
     if (drainFailure !== null) return { ok: false, message: drainFailure };
   }
+  // The new panel writes a new link, which drops the verdicts the old one holds; their reasons are kept in the choice instead.
+  const unstoredVerdicts = verdictReasons(await readRemoteLink(input.teamName, worker.name, leaderCwd));
   const choice = await saveRemoteRecoveryChoice(path, {
     mode: "replace",
     host_attempt_id: state.launchAttemptId,
     previous_attempt_id: previousAttemptId,
+    ...(unstoredVerdicts.length > 0 ? { unstored_verdicts: unstoredVerdicts } : {}),
   });
   return { ok: true, choice };
+}
+
+/** Keeps the reasons a chosen way carries, so the final result of the recovery reports them, also for a retry that reads the choice. */
+function rememberUnstoredVerdicts(recoveryId: string, choice: RemoteRecoveryChoice): void {
+  if (choice.unstored_verdicts !== undefined) recoveryUnstoredVerdicts.set(recoveryId, choice.unstored_verdicts);
 }
 
 async function runRecoverDeadWorkerV2OwnerAttempt(
@@ -7209,6 +7404,7 @@ async function runRecoverDeadWorkerV2OwnerAttempt(
   );
   const recoveryId = reservation?.recovery_id ?? randomUUID();
   let ownerBound = false;
+  let ownerFence: OwnerFence | undefined;
   try {
     if (!isValidTeamInstanceId(input.instanceId)) {
       return recoveryError(
@@ -7288,6 +7484,7 @@ async function runRecoverDeadWorkerV2OwnerAttempt(
       if (!decision.ok)
         return recoveryError(input, recoveryId, "worker_liveness_unknown", decision.message);
       remoteChoice = decision.choice;
+      rememberUnstoredVerdicts(recoveryId, decision.choice);
     }
     const instance = createTeamInstanceBinding({
       teamName: input.teamName,
@@ -7346,6 +7543,7 @@ async function runRecoverDeadWorkerV2OwnerAttempt(
       },
     );
     ownerBound = true;
+    ownerFence = owner.fence;
     const expired = await finalizeRecoveryPastDeadline(
       input,
       recoveryId,
@@ -7494,6 +7692,7 @@ async function runRecoverDeadWorkerV2OwnerAttempt(
       if (!decision.ok)
         return recoveryError(input, recoveryId, "worker_liveness_unknown", decision.message);
       remoteChoice = decision.choice;
+      rememberUnstoredVerdicts(recoveryId, decision.choice);
     }
 
     const refusalSettlementPending = await hasRecoveryRefusalSettlement(
@@ -8698,6 +8897,7 @@ async function runRecoverDeadWorkerV2OwnerAttempt(
         } catch {
           return { ok: false, error: "runtime_owner_unavailable" };
         }
+        const paneEnv = recoveryLaunchEnvironment(currentWorker);
         const split = await splitTeamWorkerPaneWithEvidence(
           splitTarget,
           splitDirection,
@@ -8708,6 +8908,7 @@ async function runRecoverDeadWorkerV2OwnerAttempt(
           recoveryProvider === "herdr"
             ? herdrWorkspaceIdFromSessionTarget(owner.config.tmux_session!)
             : undefined,
+          paneEnv,
         );
         const ownershipResult = proveWorkerPaneOwnership(split, {
           providerTarget: owner.config.tmux_session!,
@@ -8877,6 +9078,17 @@ async function runRecoverDeadWorkerV2OwnerAttempt(
           // A killed pane can leave its container running under the deterministic name, and the new spawn would fail on that name.
           // Only a new spawn needs the name free: an adopted live pane keeps its container.
           removeWorkerContainer(launchDescriptor, input.teamName, sagaInput.workerName, config.leader_cwd ?? input.cwd);
+          // Only a new pane is checked here: an adopted pane keeps the environment it was started with.
+          const missingEnvNames = recoveryMissingEnvNamesFor(
+            currentWorker,
+            pending.gate.env ?? {},
+            paneEnv,
+            recoveryProvider,
+            isContainerLaunch(launchDescriptor, input.teamName, sagaInput.workerName, config.leader_cwd ?? input.cwd)
+              ? launchDescriptor.args
+              : undefined,
+          );
+          if (missingEnvNames !== undefined) recoveryMissingEnvNames.set(sagaInput.recoveryId, missingEnvNames);
           pending.startupContext = await spawnOwnedWorkerInPane(
             config.tmux_session,
             pending.ownership,
@@ -8885,6 +9097,7 @@ async function runRecoverDeadWorkerV2OwnerAttempt(
               instanceId: instance.instance_id,
               workerName: sagaInput.workerName,
               envVars: { OMC_RECOVERY_GATE_SPEC: JSON.stringify(pending.gate) },
+              envPassthrough: parseEnvPassthrough(paneEnv.OMC_TEAM_WORKER_ENV_PASSTHROUGH),
               launchBinary: process.execPath,
               launchArgs: [runtimeCliPath, "--recovery-gate"],
               cwd: pending.gate.cwd,
@@ -9871,6 +10084,18 @@ async function runRecoverDeadWorkerV2OwnerAttempt(
       );
     }
     const result = recoveryError(input, recoveryId, code, message);
+    // A failure the saga threw (for example a missing startup proof) never reaches the saga's own result, so the transient
+    // reason is recorded here. An owner that no longer holds its fence writes nothing.
+    if (
+      ownerBound &&
+      code !== "team_not_found" &&
+      code !== "invalid_persisted_state" &&
+      ownerFence !== undefined &&
+      checkOwnerFence(input.cwd, input.teamName, ownerFence).ok
+    ) {
+      await finalizeRecoveryOwnerResult(input, recoveryId, result).catch(() => undefined);
+      return result;
+    }
     return ownerBound &&
       (code === "team_not_found" || code === "invalid_persisted_state")
       ? await finalizeBoundRecoveryOwnerTerminal(input, recoveryId, result)
@@ -13271,6 +13496,15 @@ const conversationLookupStartedMs = new Map<string, number>();
  * Not awaited: a lookup reads rollout files, and the monitor of other workers must not wait for it. The record it writes
  * is read by a later monitor cycle. Failures leave the conversation unrecorded; the next lookup tries again.
  */
+/**
+ * An `ended` link of another launch attempt is the record of a run that is over; it says nothing about the worker running now.
+ * A worker without an attempt keeps its link as it is.
+ */
+function linkOfCurrentAttempt(link: RemoteLinkRecord | null, worker: WorkerInfo): RemoteLinkRecord | null {
+  if (link?.state === "ended" && worker.launch_attempt_id && link.launch_attempt_id !== worker.launch_attempt_id) return null;
+  return link;
+}
+
 function startCodexConversationLookup(cwd: string, teamName: string, worker: WorkerInfo): void {
   const attemptId = worker.launch_attempt_id;
   if (worker.worker_cli !== "codex" || attemptId === undefined) return;
@@ -13407,7 +13641,7 @@ export async function monitorTeamV2(
           : Promise.resolve(""),
         readProviderState(sanitized, worker.name, cwd, worker.launch_attempt_id),
         readWorkerProviderError(sanitized, cwd, worker),
-        readRemoteLink(sanitized, worker.name, cwd),
+        readRemoteLink(sanitized, worker.name, cwd).then((link) => linkOfCurrentAttempt(link, worker)),
       ]);
       // A Codex worker stopped at its limit records nothing; its rollout does. Read it only where a busy pane cannot mean the work resumed.
       const providerName = worker.launch_descriptor?.provider ?? worker.worker_cli;
@@ -13932,14 +14166,14 @@ async function shutdownTeamState(
       cwd,
       instanceId: options.instanceId,
     });
+    let retried: Awaited<ReturnType<typeof retryTeamInstanceDisposal>> | null = null;
     try {
       // A retained receipt authorizes only this original transaction, even
       // when a replacement now occupies the canonical team name.
-      await retryTeamInstanceDisposal(
+      retried = await retryTeamInstanceDisposal(
         originalInstance,
         TEAM_INSTANCE_FINAL_DISPOSAL_AUTHORIZATION,
       );
-      return { outcome: "cleaned" };
     } catch (error) {
       if (
         !(
@@ -13953,6 +14187,13 @@ async function shutdownTeamState(
           detail: error instanceof Error ? error.message : String(error),
         };
       }
+    }
+    if (retried) {
+      // A completed receipt is no shutdown in progress: it must not close a team that a replacement now holds, or release its reservation.
+      if (retried.outcome === "already_cleaned" && options.onlyIfShuttingDown) {
+        throw new Error("shutdown_not_in_progress");
+      }
+      return { outcome: "cleaned" };
     }
   }
   const assertShutdownGate = async (
@@ -14057,6 +14298,8 @@ async function shutdownTeamState(
       });
       instance = boundInstance;
       await assertTeamInstanceUnderLock(boundInstance);
+      if (options.onlyIfShuttingDown && current.config.lifecycle_state !== "shutting_down")
+        throw new Error("shutdown_not_in_progress");
       if (
         !current.config.tmux_session ||
         (!current.config.tmux_session.startsWith("cmux:") &&
@@ -14313,6 +14556,10 @@ async function shutdownTeamState(
   };
 
   const finalizeAutoMerge = async (): Promise<void> => {
+    // The cadence stops before the drain, so no commit starts while the drain flushes. A failed stop does not skip the drain.
+    await stopTeamCadence(sanitized).catch((err: unknown) => {
+      process.stderr.write(`[team/runtime-v2] commit cadence stop: ${err}\n`);
+    });
     const orchestrator = getTeamOrchestrator(sanitized);
     if (orchestrator) {
       try {
@@ -14342,11 +14589,8 @@ async function shutdownTeamState(
           `[team/runtime-v2] orchestrator drainAndStop: ${err}\n`,
         );
       } finally {
-        await stopTeamCadence(sanitized);
         unregisterTeamOrchestrator(sanitized);
       }
-    } else {
-      await stopTeamCadence(sanitized);
     }
     // Every exit of the shutdown asks a live service to flush: one that stops here must not keep merging.
     await flushAutoMergeServiceAtShutdown(sanitized, cwd, config);
@@ -14768,11 +15012,14 @@ async function shutdownTeamState(
     return outcome;
   };
   const settled = await Promise.allSettled(config.workers.map((worker) => closeWorker(worker)));
-  // The first failure, in config.workers order, is thrown once every worker has been closed.
-  const closed = settled.map((result) => {
-    if (result.status === "rejected") throw result.reason;
-    return result.value;
-  });
+  // The first failure, in config.workers order, is thrown once every worker has been closed. The shutdown fence is rolled back first, so the
+  // team is not left in shutting_down with no owner to finish it.
+  const firstRejected = settled.find((result): result is PromiseRejectedResult => result.status === "rejected");
+  if (firstRejected) {
+    if (!(await rollbackShutdownForRetry())) await finalizeAutoMerge();
+    throw firstRejected.reason;
+  }
+  const closed = settled.flatMap((result) => (result.status === "fulfilled" ? [result.value] : []));
   const providerCleanupFailures = closed.filter((o) => o.providerFailed).map((o) => o.name);
   const paneCleanupAlive = closed.filter((o) => o.pane === "alive").map((o) => o.name);
   const paneCleanupUnknown = closed.filter((o) => o.pane === "unknown").map((o) => o.name);
@@ -14973,7 +15220,8 @@ async function shutdownTeamState(
   }
   // A remote worker's copy is finished here, after its panel was stopped above: its agent stops, its work is fetched, and only then its
   // copy is removed. Every remote worker is tried. A failed finish keeps the team state. A forced shutdown goes on instead and reports that
-  // the agent may still run on its host, except when the leader session ended: then the team state is the only record left, so it stays.
+  // the agent may still run on its host, except when the leader session ended or the runtime closes the team by itself: then the team
+  // state is the only record left, so it stays.
   const remoteFailures: Array<{ worker: WorkerInfo; message: string }> = [];
   for (const worker of config.workers) {
     if (
@@ -14997,7 +15245,7 @@ async function shutdownTeamState(
     }
   }
   if (remoteFailures.length > 0) {
-    if (!force || options.closedBy === "leader-session-ended") {
+    if (!force || options.closedBy === "leader-session-ended" || options.closedBy === "runtime-exit") {
       if (!(await rollbackShutdownForRetry())) await finalizeAutoMerge();
       return {
         outcome: "failed",

@@ -34,6 +34,9 @@ export const TEAM_EVENT_TYPES = [
   'shutdown_gate_forced',
   'approval_decision',
   'team_leader_nudge',
+  'team_sleep',
+  'team_wake',
+  'team_takeover',
 ] as const;
 export type TeamEventType = (typeof TEAM_EVENT_TYPES)[number];
 

@@ -6,7 +6,7 @@
  * command of the OMC CLI.
  */
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
-import { execFileSync, spawn, type ChildProcess } from 'child_process';
+import { execFileSync, spawn, spawnSync, type ChildProcess } from 'child_process';
 import { createHash } from 'crypto';
 import { copyFileSync, cpSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'fs';
 import { once } from 'events';
@@ -23,6 +23,8 @@ const GIT_IDENTITY = {
 };
 const TEN_MIB = 10 * 1024 * 1024;
 const FILE_LIMIT = 64 * 1024 * 1024;
+/** util-linux script gives a command a terminal, which the attach needs; its -c form is not on the other systems. */
+const hasLinuxScript = process.platform === 'linux' && spawnSync('script', ['--version']).status === 0;
 
 type WireEvent = Record<string, unknown>;
 
@@ -418,6 +420,21 @@ describe('worker-attach', () => {
 
     const denied = await serve('d', '', { SSH_ORIGINAL_COMMAND: `worker-attach ${WORKER_ID}` });
     expect(eventsOf(denied.out)).toEqual([expect.objectContaining({ event: 'error', code: 'op_not_allowed' })]);
+  });
+
+  it.skipIf(!hasLinuxScript)('exits 1 when the attach to the worker terminal fails', async () => {
+    await prepare();
+    // script gives the runner a terminal on stdin and stdout, so the attach passes the terminal check. The runner's PATH has no tmux,
+    // so the attach cannot start and the runner reports attach_failed.
+    const noTmux = join(root, 'no-tmux');
+    mkdirSync(noTmux);
+    const command = `env PATH='${noTmux}' '${process.execPath}' '${REMOTE_SERVE}' --grant b; echo EXIT=$?`;
+    // script runs the command in $SHELL, so the POSIX shell is named here.
+    const env = { ...process.env, SHELL: '/bin/sh', OMC_HOME: home, HOME: root, USERPROFILE: root, SSH_ORIGINAL_COMMAND: `worker-attach ${WORKER_ID}` };
+    const run = spawnSync('script', ['-qec', command, '/dev/null'], { env, encoding: 'utf8', input: '', timeout: 30_000 });
+    expect(run.error).toBeUndefined();
+    expect(run.stdout).toContain('"code":"attach_failed"');
+    expect(run.stdout).toContain('EXIT=1');
   });
 
   it('ignores an original command that is not worker-attach', async () => {

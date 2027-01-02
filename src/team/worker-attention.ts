@@ -31,6 +31,8 @@ const MINUTE_MS = 60_000;
 const REASON_MAX_LENGTH = 300;
 const OPEN_STATUSES: ReadonlySet<string> = new Set(['pending', 'blocked', 'in_progress']);
 const REMOTE_DISCONNECTED_MS = 10 * MINUTE_MS;
+/** Labels the held-branch text in a reason. */
+const HELD_PREFIX = 'branch held: ';
 
 /** A worker stopped on purpose by a sleep or a parked record is not dead, whatever its provider reports. */
 export function isWorkerDead(worker: SnapshotWorker): boolean {
@@ -39,7 +41,7 @@ export function isWorkerDead(worker: SnapshotWorker): boolean {
 }
 
 /** The worker's open tasks: owned by it, or unowned and listed in its assignedTasks. */
-function openTasks(worker: SnapshotWorker, tasks: SnapshotTasks): SnapshotTask[] {
+export function openTasks(worker: SnapshotWorker, tasks: SnapshotTasks): SnapshotTask[] {
   return tasks.items.filter(
     (task) =>
       OPEN_STATUSES.has(task.status) &&
@@ -117,10 +119,12 @@ function attentionFor(
   const providerState = worker.providerState;
 
   if (isWorkerDead(worker) && open.length > 0) {
+    // A held branch ends the reason: the leader removes its cause before the worker is recovered.
+    const held = textOrNull(worker.remoteLink?.held);
     return {
       worker: worker.name,
       kind: 'dead',
-      reason: 'the worker process has exited',
+      reason: held === null ? 'the worker process has exited' : `the worker process has exited; ${HELD_PREFIX}${held}`,
       since: unchangedSince,
       task_ids: open,
       key: `dead:${worker.name}:${open.join(',')}`,
@@ -187,14 +191,24 @@ function attentionFor(
     };
   }
 
-  // A worker whose remote link is down keeps working on its host, so the link is the problem here, not a stall or silence.
+  // While the link reconnects, the worker may keep working on its host, so the link is the problem here, not a stall or silence.
+  // An ended link means the sync stopped, not necessarily the agent: the agent on the host may still work, so the entry stays until the worker is recovered.
+  // A held branch of an ended link is named first: formatWorkerAttention cuts the reason, and the held branch is what the leader must fix.
   const link = worker.remoteLink;
-  if (link?.state === 'reconnecting' && open.length > 0 && now - Date.parse(link.since) >= REMOTE_DISCONNECTED_MS) {
-    const downMs = now - Date.parse(link.since);
+  const linkDown = link?.state === 'reconnecting' || link?.state === 'ended';
+  if (link && linkDown && open.length > 0 && now - Date.parse(link.since) >= REMOTE_DISCONNECTED_MS) {
+    const minutes = Math.floor((now - Date.parse(link.since)) / MINUTE_MS);
+    const held =
+      link.state === 'ended' && link.held !== undefined
+        ? `${HELD_PREFIX}${link.held}; `
+        : '';
     return {
       worker: worker.name,
       kind: 'remote_disconnected',
-      reason: `the remote link to ${link.host} has been down for ${Math.floor(downMs / MINUTE_MS)}m`,
+      reason:
+        link.state === 'ended'
+          ? `${held}the remote link to ${link.host} ended ${minutes}m ago and the worker still has open tasks; its agent on the host may still be working`
+          : `the remote link to ${link.host} has been down for ${minutes}m`,
       since: link.since,
       task_ids: open,
       key: `remote_disconnected:${worker.name}`,
@@ -214,7 +228,7 @@ function attentionFor(
     };
   }
 
-  if (worker.stallReason && unchangedSince !== null && link?.state !== 'reconnecting') {
+  if (worker.stallReason && unchangedSince !== null && !linkDown) {
     const taskIds = worker.stallReason === 'missing_dependency' ? open : workable;
     if (idleMs >= stallGraceMs && taskIds.length > 0) {
       // Stale reports use the screen clock: a heartbeat-only refresh does not move
@@ -240,7 +254,7 @@ function attentionFor(
   if (
     worker.liveness === 'alive' &&
     !worker.stallReason &&
-    link?.state !== 'reconnecting' &&
+    !linkDown &&
     silenceMs > 0 &&
     now - silentSince >= silenceMs &&
     workable.length > 0

@@ -3,7 +3,7 @@
  * with no identity of its own. The host looks at its files every TICK_MS; the waits poll the output until it shows the expected line,
  * so no test depends on how fast the machine is.
  */
-import { afterEach, beforeEach, describe, expect, it } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { execFileSync, spawnSync } from 'child_process';
 import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, symlinkSync, utimesSync, writeFileSync } from 'fs';
 import { tmpdir } from 'os';
@@ -17,6 +17,34 @@ import { sha256Of } from '../remote-files.js';
 import { encodeLine, encodeParts, type WireLine } from '../remote-sync-wire.js';
 import { currentStrictProcessStartIdentity } from '../team-owner-epoch.js';
 
+const runState = vi.hoisted(() => ({ reads: 0 }));
+
+const rmdirFault = vi.hoisted(() => ({ code: undefined as string | undefined }));
+
+// Makes rmdir fail with the code the test sets, as a folder that another process has just filled or locked would.
+vi.mock('fs', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('fs')>();
+  return {
+    ...actual,
+    rmdirSync: ((...args: Parameters<typeof actual.rmdirSync>) => {
+      if (rmdirFault.code !== undefined) throw Object.assign(new Error(`${rmdirFault.code}: rmdir refused`), { code: rmdirFault.code });
+      return actual.rmdirSync(...args);
+    }) as typeof actual.rmdirSync,
+  };
+});
+
+// Counts the reads of the git state: each read runs git in the worktree.
+vi.mock('../remote-host-run.js', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('../remote-host-run.js')>();
+  return {
+    ...actual,
+    workerState: (...args: Parameters<typeof actual.workerState>) => {
+      runState.reads += 1;
+      return actual.workerState(...args);
+    },
+  };
+});
+
 const GRANT = 'grant-a';
 const TEAM = 'team-a';
 const WORKER = 'worker-1';
@@ -27,6 +55,20 @@ const WAIT_MS = 5_000;
 const ERROR_MAX_CHARS = 2000;
 const LONG_OUTPUT_BYTES = 100 * 1024;
 const REAL_TMUX = process.platform !== 'win32' && spawnSync('tmux', ['-V']).status === 0;
+
+/** Whether this system lets the test create a link: Windows does not without a privilege. */
+function canCreateLinks(): boolean {
+  const dir = realpathSync.native(mkdtempSync(join(tmpdir(), 'omc-link-probe-')));
+  try {
+    symlinkSync(dir, join(dir, 'link'));
+    return true;
+  } catch {
+    return false;
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+}
+const LINKS = canCreateLinks();
 const MESSAGE_ID = '6f1e2c9a-5b3d-4e8f-9a7b-2c4d6e8f0a1b';
 const OTHER_MESSAGE_ID = '0b9c1d2e-3f40-4a5b-8c6d-7e8f90a1b2c3';
 const ENV_KEYS = [
@@ -151,6 +193,11 @@ function linesOf(connection: Connection, event: string): Line[] {
   return connection.lines().filter((line) => line.event === event);
 }
 
+/** The error of each state line that carries one, in the order the lines were sent. */
+function errorsOf(connection: Connection): string[] {
+  return linesOf(connection, 'state').flatMap((line) => (typeof line.error === 'string' ? [line.error] : []));
+}
+
 function fileLinesAt(connection: Connection, path: string): Line[] {
   return linesOf(connection, 'file').filter((line) => line.path === path);
 }
@@ -180,15 +227,15 @@ function sendReply(connection: Connection, id: string, answer: unknown): void {
  * Writes the run record of the worker: alive when the pid of this test process is the agent, dead when its identity is another one.
  * The record carries `started` only when the agent has received its command.
  */
-function writeAgentRun(dir: string, alive: boolean, started = false): void {
+function writeAgentRun(dir: string, alive: boolean, started = false, run = 1, launchAttemptId = 'attempt-1'): void {
   const own = currentStrictProcessStartIdentity(process.pid);
   if (own === null) throw new Error('this process has no start identity');
   const identity = alive ? own : own.replace(/\d$/, (digit) => (digit === '1' ? '2' : '1'));
   writeFileSync(join(dir, 'run.json'), JSON.stringify({
     pid: process.pid,
     start_identity: identity,
-    run: 1,
-    launch_attempt_id: 'attempt-1',
+    run,
+    launch_attempt_id: launchAttemptId,
     started_at: new Date().toISOString(),
     ...(started ? { started: true } : {}),
   }));
@@ -314,6 +361,17 @@ describe('connections', () => {
     conn.close();
   });
 
+  it('sends one state line while the state does not change', async () => {
+    const { id, dir } = prepare();
+    writeAgentRun(dir, true);
+
+    const conn = connect(id);
+    await waitUntil(() => linesOf(conn, 'state').length > 0);
+    await pause(10);
+    expect(linesOf(conn, 'state')).toHaveLength(1);
+    conn.close();
+  });
+
   it('sends started in the first state line of a new connection to a started agent', async () => {
     const { id, dir } = prepare();
     writeAgentRun(dir, true, true);
@@ -418,6 +476,76 @@ describe('leader files', () => {
     expect(readFileSync(join(stateRoot, status), 'utf8')).toBe('{"state":"working"}\n');
     conn.close();
   });
+
+  it.skipIf(!LINKS)('does not remove a folder of files/out that a gone file reaches through a link in files/in, and refuses that gone', async () => {
+    const { id, stateRoot } = prepare();
+    const base = join(stateRoot, 'workers', WORKER, 'files');
+    mkdirSync(join(base, 'in'), { recursive: true });
+    mkdirSync(join(base, 'out', 'sub'), { recursive: true });
+    symlinkSync('../out', join(base, 'in', 'link'));
+    const conn = connect(id);
+
+    conn.send({ event: 'gone', path: `workers/${WORKER}/files/in/link/sub/x` });
+    await waitUntil(() => storedLines(conn).length === 1);
+    expect(storedLines(conn)[0].rejected).toEqual(expect.any(String));
+    expect(existsSync(join(base, 'out', 'sub'))).toBe(true);
+    conn.close();
+  });
+
+  it.skipIf(!LINKS)('refuses a leader file written through a link in files/in, and writes nothing into files/out', async () => {
+    const { id, stateRoot } = prepare();
+    const base = join(stateRoot, 'workers', WORKER, 'files');
+    mkdirSync(join(base, 'in'), { recursive: true });
+    mkdirSync(join(base, 'out'), { recursive: true });
+    symlinkSync('../out', join(base, 'in', 'link'));
+    const conn = connect(id);
+
+    sendFile(conn, `workers/${WORKER}/files/in/link/x.txt`, Buffer.from('x'));
+    await waitUntil(() => storedLines(conn).length === 1);
+    expect(storedLines(conn)[0].rejected).toEqual(expect.any(String));
+    expect(existsSync(join(base, 'out', 'x.txt'))).toBe(false);
+    conn.close();
+  });
+
+  it.skipIf(!LINKS)('refuses a gone file that reaches a file of files/out through a link in files/in, and keeps that file', async () => {
+    const { id, stateRoot } = prepare();
+    const base = join(stateRoot, 'workers', WORKER, 'files');
+    mkdirSync(join(base, 'in'), { recursive: true });
+    mkdirSync(join(base, 'out'), { recursive: true });
+    writeFileSync(join(base, 'out', 'x.txt'), 'x');
+    symlinkSync('../out', join(base, 'in', 'link'));
+    const conn = connect(id);
+
+    conn.send({ event: 'gone', path: `workers/${WORKER}/files/in/link/x.txt` });
+    await waitUntil(() => storedLines(conn).length === 1);
+    expect(storedLines(conn)[0].rejected).toEqual(expect.any(String));
+    expect(readFileSync(join(base, 'out', 'x.txt'), 'utf8')).toBe('x');
+    conn.close();
+  });
+
+  it.each(['ENOTEMPTY', 'EPERM', 'EBUSY', 'EACCES'])('stores a gone file without a refusal when rmdir fails with %s, and keeps the connection', async (code) => {
+    const { id, stateRoot } = prepare();
+    const inbox = `workers/${WORKER}/files/in/d/x.txt`;
+    const conn = connect(id);
+    sendFile(conn, inbox, Buffer.from('x'));
+    await waitUntil(() => storedLines(conn).length === 1);
+
+    rmdirFault.code = code;
+    try {
+      conn.send({ event: 'gone', path: inbox });
+      await waitUntil(() => storedLines(conn).length === 2);
+    } finally {
+      rmdirFault.code = undefined;
+    }
+    expect(storedLines(conn)[1]).toEqual({ event: 'stored', path: inbox });
+    expect(existsSync(join(stateRoot, inbox))).toBe(false);
+    expect(existsSync(join(stateRoot, 'workers', WORKER, 'files', 'in', 'd'))).toBe(true);
+
+    sendFile(conn, `workers/${WORKER}/files/in/after.txt`, Buffer.from('after'));
+    await waitUntil(() => storedLines(conn).length === 3);
+    expect(storedLines(conn)[2].rejected).toBeUndefined();
+    conn.close();
+  });
 });
 
 /** Whether the file system of a directory finds a name under another letter case, as the default macOS and Windows file systems do. */
@@ -490,7 +618,8 @@ describe('leader file names', () => {
 
 describe('worker files', () => {
   it('sends the files of the worker, and an output file as out, and records the version that is stored', async () => {
-    const { id, stateRoot } = prepare();
+    const { id, dir, stateRoot } = prepare();
+    writeAgentRun(dir, true);
     const status = writeWorkerFile(stateRoot, 'status.json', '{"state":"working"}\n');
     const report = join(stateRoot, 'workers', WORKER, 'files', 'out', 'report.txt');
     mkdirSync(dirname(report), { recursive: true });
@@ -508,6 +637,140 @@ describe('worker files', () => {
     await waitUntil(() => readDelivered(id)[reportPath] !== undefined && readDelivered(id)[statusPath] !== undefined);
     expect(readDelivered(id)[reportPath]).toEqual({ sha256: sha256Of('report') });
     conn.close();
+  });
+
+  it('sends the state of a new launch attempt before the files of its run', async () => {
+    const { id, dir, stateRoot } = prepare();
+    writeAgentRun(dir, true, false, 2, 'attempt-2');
+    const statusPath = `workers/${WORKER}/status.json`;
+    writeWorkerFile(stateRoot, 'status.json', '{"state":"starting","launch_attempt_id":"attempt-2"}\n');
+
+    const conn = connect(id);
+    await waitUntil(() => fileLinesAt(conn, statusPath).length > 0
+      && linesOf(conn, 'state').some((line) => line.launch_attempt_id === 'attempt-2'));
+    const lines = conn.lines();
+    const state = lines.findIndex((line) => line.event === 'state' && line.launch_attempt_id === 'attempt-2');
+    const sent = lines.findIndex((line) => line.event === 'file' && line.path === statusPath);
+    expect(state).toBeGreaterThanOrEqual(0);
+    expect(sent).toBeGreaterThan(state);
+    conn.close();
+  });
+
+  it('names a new launch attempt before its file when run.json changes after the tick has read it', async () => {
+    const { id, dir, stateRoot } = prepare();
+    writeAgentRun(dir, true, false, 1, 'attempt-1');
+    writeFileSync(join(dir, 'outbox', `000000000001-${MESSAGE_ID}.json`), JSON.stringify({
+      seq: 1,
+      id: MESSAGE_ID,
+      op: 'read-config',
+      input: { team_name: TEAM },
+      digest: 'digest-1',
+    }));
+    const statusPath = `workers/${WORKER}/status.json`;
+    const input = new PassThrough();
+    const lines: Line[] = [];
+    let swapped = false;
+    const output = {
+      write(chunk: string): boolean {
+        for (const text of chunk.split('\n').filter((line) => line !== '')) lines.push(JSON.parse(text) as Line);
+        if (!swapped && lines.some((line) => line.event === 'api')) {
+          // The agent starts its second attempt after this tick has read run.json, before its files are scanned.
+          swapped = true;
+          writeAgentRun(dir, true, false, 2, 'attempt-2');
+          writeWorkerFile(stateRoot, 'status.json', '{"state":"starting","launch_attempt_id":"attempt-2"}\n');
+        }
+        return true;
+      },
+    };
+    const done = runHostSync({ grant: GRANT, worker_id: id, input, output, tickMs: TICK_MS, stateMs: STATE_MS });
+    try {
+      await waitUntil(() => lines.some((line) => line.event === 'file' && line.path === statusPath));
+      const state = lines.findIndex((line) => line.event === 'state' && line.launch_attempt_id === 'attempt-2');
+      const sent = lines.findIndex((line) => line.event === 'file' && line.path === statusPath);
+      expect(state).toBeGreaterThanOrEqual(0);
+      expect(sent).toBeGreaterThan(state);
+    } finally {
+      input.end();
+      await done;
+    }
+  });
+
+  it('defers a file while run.json cannot be read, and sends it after the state of the launch attempt it names', async () => {
+    const { id, dir, stateRoot } = prepare();
+    writeAgentRun(dir, true, false, 1, 'attempt-1');
+    writeFileSync(join(dir, 'outbox', `000000000001-${MESSAGE_ID}.json`), JSON.stringify({
+      seq: 1,
+      id: MESSAGE_ID,
+      op: 'read-config',
+      input: { team_name: TEAM },
+      digest: 'digest-1',
+    }));
+    const statusPath = `workers/${WORKER}/status.json`;
+    const reportPath = `workers/${WORKER}/files/out/report.txt`;
+    writeWorkerFile(stateRoot, 'files/out/report.txt', 'report');
+    const runPath = join(dir, 'run.json');
+    const input = new PassThrough();
+    const lines: Line[] = [];
+    let broke = false;
+    const output = {
+      write(chunk: string): boolean {
+        for (const text of chunk.split('\n').filter((line) => line !== '')) lines.push(JSON.parse(text) as Line);
+        if (!broke && lines.some((line) => line.event === 'api')) {
+          // In this tick run.json cannot be read (a read error, not a missing file), and the second attempt has written its status file.
+          broke = true;
+          rmSync(runPath);
+          mkdirSync(runPath);
+          writeWorkerFile(stateRoot, 'status.json', '{"state":"starting","launch_attempt_id":"attempt-2"}\n');
+          // run.json is readable again once this tick ends, before any timer starts the next tick.
+          process.nextTick(() => {
+            rmSync(runPath, { recursive: true });
+            writeAgentRun(dir, true, false, 2, 'attempt-2');
+          });
+        }
+        return true;
+      },
+    };
+    const done = runHostSync({ grant: GRANT, worker_id: id, input, output, tickMs: TICK_MS, stateMs: STATE_MS });
+    try {
+      await waitUntil(() => lines.some((line) => line.event === 'state' && line.launch_attempt_id === 'attempt-2'));
+      await waitUntil(() => lines.some((line) => line.event === 'file' && line.path === statusPath));
+      await waitUntil(() => lines.some((line) => line.event === 'out' && line.path === reportPath));
+      const state = lines.findIndex((line) => line.event === 'state' && line.launch_attempt_id === 'attempt-2');
+      const sent = lines.findIndex((line) => line.event === 'file' && line.path === statusPath);
+      const out = lines.findIndex((line) => line.event === 'out' && line.path === reportPath);
+      expect(sent).toBeGreaterThan(state);
+      expect(out).toBeGreaterThan(state);
+    } finally {
+      input.end();
+      await done;
+    }
+  });
+
+  it('reads the git state once for the files of one tick, and not once per file', async () => {
+    const { id, dir, stateRoot } = prepare();
+    writeAgentRun(dir, true);
+    const names = ['status.json', 'heartbeat.json', 'shutdown-ack.json', 'files/out/a.txt', 'files/out/b.txt'];
+    for (const name of names) writeWorkerFile(stateRoot, name, name);
+    const input = new PassThrough();
+    const reads: number[] = [];
+    const output = {
+      write(chunk: string): boolean {
+        for (const text of chunk.split('\n').filter((line) => line !== '')) {
+          const line = JSON.parse(text) as Line;
+          if (line.event === 'file' || line.event === 'out') reads.push(runState.reads);
+        }
+        return true;
+      },
+    };
+    const done = runHostSync({ grant: GRANT, worker_id: id, input, output, tickMs: TICK_MS, stateMs: STATE_MS });
+    try {
+      await waitUntil(() => reads.length === names.length);
+      // The files go out in one tick, so no git state is read between the first and the last of them.
+      expect(reads[names.length - 1] - reads[0]).toBe(0);
+    } finally {
+      input.end();
+      await done;
+    }
   });
 
   it('waits for the worker lock before it records a stored file, and sends the next line only after the record', async () => {
@@ -734,6 +997,176 @@ describe('verdicts', () => {
     expect(JSON.parse(readFileSync(join(dir, 'sync.json'), 'utf8'))).toMatchObject({ token: 'newer-connection' });
     conn.close();
   });
+
+  it.skipIf(process.platform === 'win32')('clears the commit refusal of a verdict once the verdict is sent, and reports the same refusal again when it recurs', async () => {
+    setCommitIdentity();
+    const { id, dir, stateRoot, worktree } = prepare();
+    initRepo(worktree);
+    writeAgentRun(dir, true);
+    writeHook(worktree, 'pre-commit', 'echo refused >&2\nexit 1\n');
+    writeFileSync(join(worktree, 'a.test.ts'), 'test\n');
+    writeWorkerFile(stateRoot, 'verdict.json', verdict);
+
+    const conn = connect(id);
+    await waitUntil(() => linesOf(conn, 'state').some((line) => typeof line.error === 'string'));
+    const refusal = String(linesOf(conn, 'state').find((line) => typeof line.error === 'string')?.error);
+
+    // The hook is removed: the commit works, the verdict goes out, and no state line before it names the refusal.
+    const removed = conn.lines().length;
+    rmSync(join(worktree, '.git', 'hooks', 'pre-commit'));
+    await waitUntil(() => fileLinesAt(conn, verdictPath).length === 1);
+    const afterRemoval = conn.lines().slice(removed);
+    const sent = afterRemoval.findIndex((line) => line.event === 'file' && line.path === verdictPath);
+    expect(sent).toBeGreaterThanOrEqual(0);
+    expect(afterRemoval.slice(0, sent).filter((line) => line.event === 'state' && line.error !== undefined)).toEqual([]);
+
+    // The hook comes back with new work and a new verdict: the refusal is reported again, with the same text.
+    const again = conn.lines().length;
+    writeHook(worktree, 'pre-commit', 'echo refused >&2\nexit 1\n');
+    writeFileSync(join(worktree, 'b.test.ts'), 'test\n');
+    writeWorkerFile(stateRoot, 'verdict.json', '{"verdict":"reject","note":"second"}\n');
+    await waitUntil(() => conn.lines().slice(again).some((line) => line.event === 'state' && line.error !== undefined));
+    expect(conn.lines().slice(again).find((line) => line.event === 'state' && line.error !== undefined)?.error).toBe(refusal);
+    expect(fileLinesAt(conn, verdictPath)).toHaveLength(1);
+    conn.close();
+  });
+});
+
+describe('host refusals', () => {
+  const verdictPath = `workers/${WORKER}/verdict.json`;
+  const verdict = '{"verdict":"approve"}\n';
+  const oversized = 'x'.repeat(70 * 1024);
+
+  it('names each refusal in its own state line when two verdicts are refused in one tick', async () => {
+    const { id, dir, stateRoot, worktree } = prepare();
+    initRepo(worktree);
+    writeAgentRun(dir, false);
+    writeFileSync(join(worktree, 'a.test.ts'), 'test\n');
+    const other = `workers/${WORKER}/verdict-1-1.json`;
+    writeWorkerFile(stateRoot, 'verdict.json', verdict);
+    writeWorkerFile(stateRoot, 'verdict-1-1.json', verdict);
+
+    const conn = connect(id);
+    await waitUntil(() => errorsOf(conn).some((error) => error.startsWith(`${verdictPath}: `)) && errorsOf(conn).some((error) => error.startsWith(`${other}: `)));
+    expect(fileLinesAt(conn, verdictPath)).toEqual([]);
+    expect(fileLinesAt(conn, other)).toEqual([]);
+    conn.close();
+  });
+
+  it('announces a refusal the host stored before once on a new connection', async () => {
+    const { id, stateRoot } = prepare();
+    const path = `workers/${WORKER}/heartbeat.json`;
+    writeWorkerFile(stateRoot, 'heartbeat.json', oversized);
+    const first = connect(id);
+    await waitUntil(() => readDelivered(id)[path]?.rejected !== undefined);
+    first.close();
+    expect(await first.done).toBe('input_ended');
+
+    const second = connect(id);
+    await waitUntil(() => errorsOf(second).length > 0);
+    expect(new Set(errorsOf(second))).toEqual(new Set([`${path}: larger than 65536 bytes`]));
+    expect(fileLinesAt(second, path)).toEqual([]);
+    second.close();
+  });
+
+  it('announces a stored verdict refusal on a new connection, when the verdict and its head are unchanged', async () => {
+    const { id, dir, stateRoot, worktree } = prepare();
+    const head = initRepo(worktree);
+    writeFileSync(join(dir, 'sync.json'), JSON.stringify({ token: 'older-connection', verdict_heads: { [verdictPath]: head } }));
+    writeFileSync(join(dir, 'delivered.json'), JSON.stringify({
+      [verdictPath]: { sha256: sha256Of(verdict), rejected: 'the verdict is not valid JSON', host_refused: true },
+    }));
+    writeWorkerFile(stateRoot, 'verdict.json', verdict);
+
+    const conn = connect(id);
+    await waitUntil(() => errorsOf(conn).length > 0);
+    expect(new Set(errorsOf(conn))).toEqual(new Set([`${verdictPath}: the verdict is not valid JSON`]));
+    expect(fileLinesAt(conn, verdictPath)).toEqual([]);
+    conn.close();
+  });
+
+  it('does not announce a refusal of the leader', async () => {
+    const { id, dir, stateRoot, worktree } = prepare();
+    const head = initRepo(worktree);
+    writeFileSync(join(dir, 'sync.json'), JSON.stringify({ token: 'older-connection', verdict_heads: { [verdictPath]: head } }));
+    writeFileSync(join(dir, 'delivered.json'), JSON.stringify({
+      [verdictPath]: { sha256: sha256Of(verdict), rejected: 'the verdict is not valid JSON' },
+    }));
+    writeWorkerFile(stateRoot, 'verdict.json', verdict);
+
+    const conn = connect(id);
+    await pause(10);
+    expect(errorsOf(conn)).toEqual([]);
+    expect(fileLinesAt(conn, verdictPath)).toEqual([]);
+    conn.close();
+  });
+
+  it('keeps the refusal of the host when the leader answers a version sent before the refused one', async () => {
+    const { id, stateRoot } = prepare();
+    const path = `workers/${WORKER}/status.json`;
+    const marker = `workers/${WORKER}/files/in/marker.txt`;
+    const small = '{"state":"working"}\n';
+    writeWorkerFile(stateRoot, 'status.json', small);
+
+    const conn = connect(id);
+    await waitUntil(() => fileLinesAt(conn, path).length === 1);
+    writeWorkerFile(stateRoot, 'status.json', oversized);
+    await waitUntil(() => readDelivered(id)[path]?.rejected !== undefined);
+
+    // The answer to the version sent first arrives after the refusal. A line after it shows that the host has handled it.
+    conn.send({ event: 'stored', path, sha256: sha256Of(small) });
+    sendFile(conn, marker, Buffer.from('m'));
+    await waitUntil(() => storedLines(conn).some((line) => line.path === marker));
+    expect(readDelivered(id)[path]).toMatchObject({
+      sha256: sha256Of(oversized),
+      rejected: 'larger than 65536 bytes',
+      host_refused: true,
+    });
+    conn.close();
+  });
+
+  it('drops the refusal of a file once the file is sent, and no state line after the send names it', async () => {
+    const { id, stateRoot } = prepare();
+    const path = `workers/${WORKER}/heartbeat.json`;
+    writeWorkerFile(stateRoot, 'heartbeat.json', oversized);
+    const conn = connect(id);
+    await waitUntil(() => errorsOf(conn).length > 0);
+
+    writeWorkerFile(stateRoot, 'heartbeat.json', '{"beat":2}\n');
+    await waitUntil(() => fileLinesAt(conn, path).length === 1);
+    const sent = conn.lines().findIndex((line) => line.event === 'file' && line.path === path);
+    await waitUntil(() => conn.lines().slice(sent).some((line) => line.event === 'state'));
+    expect(conn.lines().slice(sent).filter((line) => line.event === 'state' && line.error !== undefined)).toEqual([]);
+    conn.close();
+  });
+
+  it('names a refusal stored earlier before any drained state on a new connection of a dead agent', async () => {
+    const { id, stateRoot } = prepare();
+    const path = `workers/${WORKER}/heartbeat.json`;
+    const reason = 'larger than 65536 bytes';
+    writeWorkerFile(stateRoot, 'heartbeat.json', oversized);
+    writeFileSync(join(remoteWorkerDir(id), 'delivered.json'), JSON.stringify({
+      [path]: { sha256: sha256Of(oversized), rejected: reason, host_refused: true },
+    }));
+
+    const conn = connect(id);
+    await waitUntil(() => linesOf(conn, 'state').some((line) => line.drained === true));
+    const states = linesOf(conn, 'state');
+    const firstError = states.findIndex((line) => line.error === `${path}: ${reason}`);
+    const firstDrained = states.findIndex((line) => line.drained === true);
+    expect(firstError).toBeGreaterThanOrEqual(0);
+    expect(firstDrained).toBeGreaterThan(firstError);
+    conn.close();
+  });
+
+  it('sends a drained state on a new connection of a dead agent with no refusal', async () => {
+    const { id } = prepare();
+
+    const conn = connect(id);
+    await waitUntil(() => linesOf(conn, 'state').some((line) => line.alive === false && line.drained === true));
+    expect(errorsOf(conn)).toEqual([]);
+    conn.close();
+  });
 });
 
 describe.skipIf(!REAL_TMUX)('nudge in a real tmux session', () => {
@@ -768,6 +1201,26 @@ function paneText(id: string): string {
 }
 
 describe('agent end', () => {
+  it('sends the last files of an agent that ends before the state that says it ended', async () => {
+    const { id, dir, stateRoot } = prepare();
+    writeAgentRun(dir, true);
+    const conn = connect(id);
+    await waitUntil(() => linesOf(conn, 'state').some((line) => line.alive === true));
+
+    const path = `workers/${WORKER}/heartbeat.json`;
+    writeWorkerFile(stateRoot, 'heartbeat.json', '{"beat":2}\n');
+    writeAgentRun(dir, false);
+    await waitUntil(() => fileLinesAt(conn, path).length === 1);
+    await waitUntil(() => linesOf(conn, 'state').some((line) => line.alive === false));
+
+    const lines = conn.lines();
+    const sent = lines.findIndex((line) => line.event === 'file' && line.path === path);
+    const ended = lines.findIndex((line) => line.event === 'state' && line.alive === false);
+    expect(sent).toBeGreaterThanOrEqual(0);
+    expect(sent).toBeLessThan(ended);
+    conn.close();
+  });
+
   it('checks the files again after the agent ends, before it reports the worker drained', async () => {
     const stamp = 1_700_000_000;
     const { id, dir, stateRoot } = prepare();
@@ -795,6 +1248,28 @@ describe('agent end', () => {
 
     conn.send({ event: 'stored', path, sha256: sha256Of('bbbb') });
     await waitUntil(() => conn.lines().some((line) => line.event === 'state' && line.alive === false && line.drained === true));
+    conn.close();
+  });
+
+  it('keeps the agent alive in the state before a verdict, when the agent ends before the verdict is sent', async () => {
+    const { id, dir, stateRoot, worktree } = prepare();
+    initRepo(worktree);
+    writeAgentRun(dir, true);
+    const conn = connect(id);
+    await waitUntil(() => linesOf(conn, 'state').some((line) => line.alive === true));
+
+    const path = `workers/${WORKER}/verdict.json`;
+    writeWorkerFile(stateRoot, 'verdict.json', '{"verdict":"approve"}\n');
+    writeAgentRun(dir, false);
+    await waitUntil(() => fileLinesAt(conn, path).length === 1);
+    await waitUntil(() => linesOf(conn, 'state').some((line) => line.alive === false));
+
+    const lines = conn.lines();
+    const sent = lines.findIndex((line) => line.event === 'file' && line.path === path);
+    const ended = lines.findIndex((line) => line.event === 'state' && line.alive === false);
+    expect(sent).toBeGreaterThanOrEqual(0);
+    expect(sent).toBeLessThan(ended);
+    expect(lines.slice(0, sent).filter((line) => line.event === 'state').pop()).toMatchObject({ alive: true, drained: false });
     conn.close();
   });
 });

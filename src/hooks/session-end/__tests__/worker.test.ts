@@ -1274,7 +1274,11 @@ describe('SessionEnd durable worker', () => {
     await processSessionEndWorker({ directory, sessionId });
 
     expect(actions.cleanupSessionOwnedTeams).not.toHaveBeenCalled();
-    expect(readFileSync(join(sessionEndJobsDirectory(directory), 'worker-exits.jsonl'), 'utf8')).toContain('"outcome":"team-cleanup-skipped"');
+    const exits = readFileSync(join(sessionEndJobsDirectory(directory), 'worker-exits.jsonl'), 'utf8').trim().split('\n').map((line) => JSON.parse(line) as Record<string, unknown>);
+    expect(exits).toContainEqual(expect.objectContaining({
+      outcome: 'team-cleanup-skipped',
+      advice: 'resume with omc team wake <team>, or remove with omc team shutdown <team>',
+    }));
   });
 
   describe('runner supersession', () => {

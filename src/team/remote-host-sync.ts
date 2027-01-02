@@ -83,6 +83,8 @@ const FILES_IN = 'files/in/';
 const TASK_FILE = /^tasks\/[^/]+\.json$/;
 /** Codes of refusals that a leader file gets as a stored answer with the reason, instead of ending the sync. */
 const REFUSAL_CODES: ReadonlySet<string> = new Set(['bad_request', 'not_a_file', 'already_present', 'name_differs']);
+/** Codes of rmdir refusals that end the cleanup of folders only: the file that left them empty is already gone. */
+const CLEANUP_REFUSAL_CODES: ReadonlySet<string> = new Set(['ENOTEMPTY', 'EPERM', 'EBUSY', 'EACCES']);
 
 /** How a sync ends: a newer connection took over, or the leader closed its input. Any other failure rejects the promise. */
 export type HostSyncEnd = 'superseded' | 'input_ended';
@@ -147,6 +149,8 @@ class HostSync {
   /** The stat of each file the host has settled, so a file is read again only when its time or size changes. */
   private readonly memo = new Map<string, string>();
   private readonly sentApi = new Set<string>();
+  /** The files whose stored refusal this connection has already announced. */
+  private readonly announced = new Set<string>();
   private readonly result: Promise<HostSyncEnd>;
   private resolveResult!: (end: HostSyncEnd) => void;
   private rejectResult!: (error: unknown) => void;
@@ -160,8 +164,13 @@ class HostSync {
   private lastError: string | undefined;
   private lastStateKey: string | undefined;
   private lastStateAt = 0;
+  /** The run and launch attempt of the last state line sent, as runKey names them, and whether that line said the agent lives. */
+  private sentRun: string | undefined;
+  private sentAlive = false;
   private wasAlive = false;
-  /** The state read last. A tick reads it once; a verdict gate or a commit reads it again, and the state line sends this value. */
+  /** Whether this connection has reviewed its files once. Until then no state says drained, so a refusal stored earlier is announced first. */
+  private reviewed = false;
+  /** The state read last. A tick reads it once; a verdict gate, a file gate or a commit reads it again, and the state line sends this value. */
   private latest!: RemoteWorkerState;
 
   constructor(options: HostSyncOptions, deps: HostSyncDeps) {
@@ -282,12 +291,15 @@ class HostSync {
     if (!this.current()) return;
     this.delivered = readDelivered(this.workerId);
     const before = this.refresh();
+    // A new connection, run or launch attempt is named to the leader before its API requests and files, so the leader knows the run of a file before it receives the file.
+    if (this.sentRun !== runKey(before.run, before.launch_attempt_id)) this.emitState();
     // The agent has just ended: every file is read again, so the host does not report the worker drained over a change it skipped.
     if (this.wasAlive && !before.alive) this.memo.clear();
     this.wasAlive = before.alive;
     this.sendApi();
     this.sendGone();
     await this.scanFiles(before.head);
+    this.reviewed = true;
     this.emitState();
   }
 
@@ -297,19 +309,51 @@ class HostSync {
     return this.latest;
   }
 
-  /** Sends the state when it changed, and at least every stateMs. The clock is the host's. */
-  private emitState(): void {
+  /**
+   * Called before a file is sent. The run record of a launch attempt is written before the status files of its run, so when run.json names
+   * another run or attempt than the leader has, the state is read and sent before the file. Otherwise only run.json is read, so git is not read
+   * for each file. Returns false when run.json cannot be read now: the file then waits for the next tick and is not sent with a stale state.
+   */
+  private stateBeforeFile(): boolean {
+    let onDisk: string | undefined;
+    try {
+      onDisk = this.runOnDisk();
+    } catch {
+      return false;
+    }
+    if (onDisk !== undefined && onDisk !== this.sentRun) {
+      this.refresh();
+      this.emitState(true);
+    }
+    return true;
+  }
+
+  /** The run and launch attempt that run.json names, or undefined when the file is missing. A file that cannot be read throws. */
+  private runOnDisk(): string | undefined {
+    const run = readJsonObjectOrNull(join(this.home, 'run.json'), 'worker_state_invalid');
+    return run === null ? undefined : runKey(run.run, run.launch_attempt_id);
+  }
+
+  /**
+   * Sends the state when it changed, and at least every stateMs. The clock is the host's. A state read during the review of the files (review)
+   * does not announce the end of the agent when the state line before it said the agent of the same run and attempt lives: it names the
+   * new head, and the end is announced by the state at the end of the tick, after the files of the tick.
+   */
+  private emitState(review = false): void {
     const state = this.latest;
     // Before the first start the worker has no run, so run 0 and an empty launch attempt name no attempt of the leader.
+    const run = state.run ?? 0;
+    const launchAttemptId = state.launch_attempt_id ?? '';
+    const held = review && this.sentAlive && this.sentRun === runKey(run, launchAttemptId);
     const body = {
-      alive: state.alive,
-      run: state.run ?? 0,
-      launch_attempt_id: state.launch_attempt_id ?? '',
+      alive: held || state.alive,
+      run,
+      launch_attempt_id: launchAttemptId,
       head: state.head ?? '',
       dirty: state.dirty ?? false,
-      drained: state.drained,
+      drained: (held || !this.reviewed) ? false : state.drained,
       ...(state.started === undefined ? {} : { started: state.started }),
-      ...(state.exit === undefined ? {} : { exit: state.exit }),
+      ...(held || state.exit === undefined ? {} : { exit: state.exit }),
       ...(this.lastError === undefined ? {} : { error: this.lastError.slice(0, ERROR_MAX_CHARS) }),
     };
     const key = JSON.stringify(body);
@@ -317,6 +361,8 @@ class HostSync {
     if (key === this.lastStateKey && now - this.lastStateAt < this.stateMs) return;
     this.lastStateKey = key;
     this.lastStateAt = now;
+    this.sentRun = runKey(body.run, body.launch_attempt_id);
+    this.sentAlive = body.alive;
     this.write({ event: 'state', ...body, now: new Date(now).toISOString() });
   }
 
@@ -385,7 +431,10 @@ class HostSync {
     const rejectedVerdict = isVerdictPath(this.worker, rel) && this.delivered[rel]?.rejected !== undefined;
     if (rejectedVerdict) {
       // A rejected verdict is sent again when its head or its bytes change: the leader rejects a verdict it cannot read, and the agent may rewrite it.
-      if (this.heads[rel] === (head ?? '') && fileVersion(path) === this.delivered[rel]?.sha256) return;
+      if (this.heads[rel] === (head ?? '') && fileVersion(path) === this.delivered[rel]?.sha256) {
+        this.announceStoredRefusal(rel);
+        return;
+      }
     } else if (this.memo.get(rel) === key) {
       return;
     }
@@ -399,7 +448,10 @@ class HostSync {
     if (reason !== undefined) {
       const version = fileVersion(path);
       if (version === null) return false;
-      if (this.delivered[rel]?.sha256 === version) return true;
+      if (this.delivered[rel]?.sha256 === version) {
+        this.announceStoredRefusal(rel);
+        return true;
+      }
       await this.rejectHere(rel, version, reason);
       return true;
     }
@@ -414,7 +466,9 @@ class HostSync {
     const version = fileVersion(path);
     if (version === null) return false;
     if (this.isKnown(rel, version, forced)) return true;
+    if (!this.stateBeforeFile()) return false;
     this.pending.set(rel, { sha256: version });
+    this.clearErrorOf(rel);
     this.write({ event: 'out', path: rel, size: stat.size, sha256: version });
     return true;
   }
@@ -426,11 +480,15 @@ class HostSync {
     if (this.isKnown(rel, version, forced)) return true;
     const verdict = isVerdictPath(this.worker, rel);
     if (verdict) {
+      // verdictGate reads the state after the bytes above, and sends it before the verdict.
       const gate = await this.verdictGate(rel, version);
       if (gate !== 'send') return gate === 'settled';
+    } else if (!this.stateBeforeFile()) {
+      return false;
     }
     // The gate has just read the head that the leader gets in the state line before the verdict: a refusal is answered against it.
     this.pending.set(rel, verdict ? { sha256: version, head: this.latest.head ?? '' } : { sha256: version });
+    this.clearErrorOf(rel);
     for (const fields of encodeParts(bytes)) this.write({ event: 'file', path: rel, sha256: version, ...fields });
     return true;
   }
@@ -443,14 +501,16 @@ class HostSync {
     const state = this.refresh();
     if (state.dirty !== true) {
       // The agent may have committed after the head of this tick was read: the leader gets the head before the verdict.
-      this.emitState();
+      this.clearErrorOf(rel);
+      this.emitState(true);
       return 'send';
     }
     const failure = autoCommitWorkerWorktree(this.worktree(), [CLAUDE_HOOK_SETTINGS_PATH], VERDICT_COMMIT_MESSAGE);
     if (failure === undefined) {
       // The commit moved the head and cleaned the worktree, so the state is read again before it is sent.
+      this.clearErrorOf(rel);
       this.refresh();
-      this.emitState();
+      this.emitState(true);
       return 'send';
     }
     const reason = `the worker changes were not committed before the verdict: ${failure}`;
@@ -464,6 +524,11 @@ class HostSync {
 
   private worktree(): string {
     return join(remoteWorkerDir(this.workerId), 'worktree');
+  }
+
+  /** Clears the last error when it is the refusal of this file, once the file goes out. The errors of other files stay. */
+  private clearErrorOf(rel: string): void {
+    if (this.lastError?.startsWith(`${rel}: `)) this.lastError = undefined;
   }
 
   /**
@@ -481,10 +546,32 @@ class HostSync {
     this.delivered[rel] = entry;
   }
 
-  /** Records a refusal made by the host. The state names the file and the reason. */
+  /**
+   * Records a refusal made by the host. The pending version of the file is dropped, so a late answer to it cannot overwrite the refusal.
+   * The state is sent at once, so a refusal that is followed by another one in the same tick is still reported.
+   */
   private async rejectHere(rel: string, sha: string, reason: string): Promise<void> {
-    await this.record(rel, { sha256: sha, rejected: reason }, this.latest.head);
-    this.lastError = `${rel}: ${reason}`;
+    this.pending.delete(rel);
+    await this.record(rel, { sha256: sha, rejected: reason, host_refused: true }, this.latest.head);
+    this.setError(`${rel}: ${reason}`);
+  }
+
+  /**
+   * Announces a refusal the host stored earlier, when this connection skips its file. The connection that stored it may have ended before
+   * its state line, so each connection names it once. The stored entry keeps no launch attempt, so a refusal is named again on each later
+   * connection that skips the file: this is intended, since the leader may have missed it. A refusal of the leader is not announced.
+   */
+  private announceStoredRefusal(rel: string): void {
+    const entry = this.delivered[rel];
+    if (entry === undefined || entry.host_refused !== true || entry.rejected === undefined || this.announced.has(rel)) return;
+    this.announced.add(rel);
+    this.setError(`${rel}: ${entry.rejected}`);
+  }
+
+  /** Sets the last error and sends the state with it. The state is sent with review, so it does not announce the end of the agent before the files of the tick. */
+  private setError(error: string): void {
+    this.lastError = error;
+    this.emitState(true);
   }
 
   private async onFile(line: LeaderLine): Promise<void> {
@@ -507,6 +594,7 @@ class HostSync {
     try {
       const real = resolveInside(this.stateRoot, path);
       refuseOtherNames(this.stateRoot, path);
+      if (linkOnPath(this.stateRoot, path)) throw new RemoteError('bad_request', 'a part of the path is a link, which a write does not follow');
       if (kind === 'startup' && existsSync(real)) throw new RemoteError('already_present', 'the host already has this file');
       if (existsSync(real) && statSync(real).isDirectory()) throw new RemoteError('not_a_file', 'the path is a directory');
       mkdirSync(dirname(real), { recursive: true, mode: DIR_MODE });
@@ -523,6 +611,7 @@ class HostSync {
     try {
       const real = resolveInside(this.stateRoot, path);
       refuseOtherNames(this.stateRoot, path);
+      if (linkOnPath(this.stateRoot, path)) throw new RemoteError('bad_request', 'a part of the path is a link, which a removal does not follow');
       if (existsSync(real) && statSync(real).isDirectory()) throw new RemoteError('not_a_file', 'the path is a directory');
       rmSync(real, { force: true });
       this.removeEmptyFolders(path);
@@ -532,16 +621,28 @@ class HostSync {
     }
   }
 
-  /** Removes the folders under files/in that a gone file leaves empty, from the deepest up. The folder files/in itself stays. */
+  /**
+   * Removes the folders under files/in that a gone file leaves empty, from the deepest up. The folder files/in itself stays. A folder is
+   * removed only when no name from the state root down to it is a link, so the cleanup never reaches another folder through one. A folder
+   * that cannot be removed now ends the cleanup: the file itself is already gone, so its gone line still gets a stored answer.
+   */
   private removeEmptyFolders(path: string): void {
     const base = `workers/${this.worker}/${FILES_IN}`;
     if (!path.startsWith(base)) return;
     const names = path.slice(base.length).split('/');
     for (let depth = names.length - 1; depth >= 1; depth--) {
-      const dir = join(this.stateRoot, base, ...names.slice(0, depth));
+      const rel = `${base}${names.slice(0, depth).join('/')}`;
+      if (linkOnPath(this.stateRoot, rel)) return;
+      const dir = join(this.stateRoot, rel);
       const stat = lstatOrNull(dir);
       if (stat === null || !stat.isDirectory() || readdirSync(dir).length > 0) return;
-      rmdirSync(dir);
+      try {
+        rmdirSync(dir);
+      } catch (error) {
+        const code = (error as NodeJS.ErrnoException).code;
+        if (code !== undefined && CLEANUP_REFUSAL_CODES.has(code)) return;
+        throw error;
+      }
     }
   }
 
@@ -645,6 +746,11 @@ function collectFiles(dir: string, rel: string, out: string[]): void {
   }
 }
 
+/** The run and launch attempt of a state, in the form the host compares them. */
+function runKey(run: unknown, launchAttemptId: unknown): string {
+  return `${String(run ?? 0)}:${String(launchAttemptId ?? '')}`;
+}
+
 function statKey(stat: Stats): string {
   return `${stat.mtimeMs}:${stat.size}`;
 }
@@ -665,6 +771,21 @@ function readOrNull(path: string): Buffer | null {
     if (isMissing(error)) return null;
     throw error;
   }
+}
+
+/**
+ * Whether a name on the way from root down to path is a link. A name that does not exist ends the walk, since no name below it exists either.
+ * A removal never follows a link, so a path with one is refused.
+ */
+function linkOnPath(root: string, path: string): boolean {
+  let dir = root;
+  for (const name of path.split('/')) {
+    dir = join(dir, name);
+    const stat = lstatOrNull(dir);
+    if (stat === null) return false;
+    if (stat.isSymbolicLink()) return true;
+  }
+  return false;
 }
 
 function isMissing(error: unknown): boolean {
@@ -708,9 +829,9 @@ function replyOf(bytes: Buffer): Record<string, unknown> {
 }
 
 /**
- * Throws when a name of the wire path is held only under another letter case, or, on macOS, another Unicode form of its name, which the
- * system finds for that path. The names are checked from the root down, so a folder held under another spelling refuses the files in it.
- * Such a file is neither written over nor removed, because it is not the leader's file.
+ * Throws when a name of the wire path is held under another letter case, which the system finds for that path. On macOS a name held under
+ * another Unicode form is the same file, so it is accepted. The names are checked from the root down, so a folder held under another spelling
+ * refuses the files in it. Such a file is neither written over nor removed, because it is not the leader's file.
  */
 function refuseOtherNames(root: string, path: string): void {
   let dir = root;

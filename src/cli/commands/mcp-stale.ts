@@ -1,9 +1,11 @@
 /**
  * `omc mcp stale` - the open sessions whose MCP server list differs from the list they started with.
  *
- * Read-only: it reads the session rows of `claude agents --json --all`, the records SessionStart writes under
- * mcp-lists (only when OMC_MCP_LIST_RECORD=1) and the config files. It starts and restarts nothing, and it prints server
- * names and hashes only, never env or header values.
+ * Read-only unless --restart is given: it reads the session rows of `claude agents --json --all`, the records SessionStart
+ * writes under mcp-lists (only when OMC_MCP_LIST_RECORD=1) and the config files. It prints server names and hashes only, never
+ * env or header values. --restart closes the idle stale sessions and starts them again with their conversation (see
+ * mcp-stale-restart.ts). Its manual resume command shows the CLAUDE_CONFIG_DIR path and the flags it keeps, never the JSON
+ * given to --settings.
  */
 
 import { execFile } from 'node:child_process';
@@ -18,6 +20,7 @@ import { getClaudeConfigDir } from '../../utils/config-dir.js';
 import { getGlobalOmcStatePath } from '../../../scripts/lib/global-state-root.mjs';
 import { configuredServers, isRecord, type ConfiguredServer } from '../../../scripts/lib/mcp-config.mjs';
 import { mcpFingerprint, type McpFingerprint } from '../../../scripts/lib/mcp-list-record.mjs';
+import { restartStaleSessions, type RestartCandidate, type RestartResult } from '../mcp-stale-restart.js';
 
 const HOST_MAX_BUFFER = 8 * 1024 * 1024;
 const RECORDS_DIR = 'mcp-lists';
@@ -25,6 +28,10 @@ const RECORD_SCHEMA = 1;
 const SESSION_ID = /^[A-Za-z0-9_-]{1,128}$/;
 /** A record written this far before the start of its process, or after it, does not hold the list of that start, except the two cases in evaluateSession. */
 const START_SLACK_MS = 120_000;
+/** Platforms where `--restart` works; the hint to use it is shown only there. */
+const RESTART_PLATFORMS = new Set(['linux', 'darwin']);
+const RESTART_SIGNALS = ['SIGINT', 'SIGTERM', 'SIGHUP'] as const;
+
 /** A user, local or project server takes effect after a restart; a plugin server needs /reload-plugins. */
 const RESTARTABLE_SOURCES = new Set(['user', 'local', 'project']);
 
@@ -50,6 +57,8 @@ export interface McpStaleResult {
 
 export interface McpStaleOptions {
   json?: boolean;
+  restart?: boolean;
+  dryRun?: boolean;
 }
 
 interface HostRead {
@@ -61,6 +70,7 @@ interface HostSession {
   sessionId: string;
   pid: number;
   cwd: string | null;
+  kind: string | null;
   status: string | null;
   startedAt: number | null;
 }
@@ -75,7 +85,11 @@ interface McpListRecord {
   source: string;
   recordedAt: string;
   hostPid: number | null;
+  tmuxPane: string | null;
+  tmuxSocket: string | null;
   configDir: string | null;
+  /** Null when the record has no list of variable names: the names the session started with are unknown. */
+  envNames: string[] | null;
   servers: Map<string, ServerRecord>;
   disabled: Set<string>;
 }
@@ -147,11 +161,23 @@ function liveSessionsOf(rows: unknown[]): HostSession[] {
       sessionId,
       pid,
       cwd: textOf(row.cwd),
+      kind: textOf(row.kind),
       status: textOf(row.status),
       startedAt: timeOf(row.startedAt),
     });
   }
   return sessions;
+}
+
+/** The strings of a JSON array; null when the value is absent or is not an array of strings, which is an unknown list. */
+function stringsOf(value: unknown): string[] | null {
+  if (!Array.isArray(value)) return null;
+  const strings: string[] = [];
+  for (const item of value) {
+    if (typeof item !== 'string') return null;
+    strings.push(item);
+  }
+  return strings;
 }
 
 /** The record SessionStart wrote for a session, or null when there is none or it does not have the expected shape. */
@@ -164,7 +190,16 @@ function readRecord(sessionId: string): McpListRecord | null {
     return null;
   }
   if (!isRecord(parsed) || parsed.schema !== RECORD_SCHEMA) return null;
-  const { cwd, source, recorded_at: recordedAt, host_pid: hostPid, servers, disabled } = parsed;
+  const {
+    cwd,
+    source,
+    recorded_at: recordedAt,
+    host_pid: hostPid,
+    tmux_pane: tmuxPane,
+    tmux_socket: tmuxSocket,
+    servers,
+    disabled,
+  } = parsed;
   if (typeof cwd !== 'string' || typeof source !== 'string' || typeof recordedAt !== 'string') return null;
   let configDir: string | null;
   if (parsed.config_dir === undefined || parsed.config_dir === null) configDir = null;
@@ -184,7 +219,10 @@ function readRecord(sessionId: string): McpListRecord | null {
     source,
     recordedAt,
     hostPid: typeof hostPid === 'number' ? hostPid : null,
+    tmuxPane: typeof tmuxPane === 'string' ? tmuxPane : null,
+    tmuxSocket: typeof tmuxSocket === 'string' ? tmuxSocket : null,
     configDir,
+    envNames: stringsOf(parsed.env_names),
     servers: serverRecords,
     disabled: new Set(disabled.filter((name): name is string => typeof name === 'string')),
   };
@@ -255,8 +293,7 @@ function configuredServersOf(cwd: string, configDir: string, onUnreadable: () =>
   });
 }
 
-function evaluateSession(session: HostSession): McpStaleSession {
-  const record = readRecord(session.sessionId);
+function evaluateSession(session: HostSession, record: McpListRecord | null): McpStaleSession {
   if (record === null) return unknownSession(session, session.cwd);
   // A clear copies the record of its own host process only: a clear record that another process wrote is not this session's list.
   if (record.source === 'clear' && record.hostPid !== session.pid) return unknownSession(session, record.cwd);
@@ -285,12 +322,54 @@ function evaluateSession(session: HostSession): McpStaleSession {
   }
 }
 
+/** An open session with its host row and the record of its start; `view` is what `omc mcp stale` prints. */
+interface OpenSession {
+  session: HostSession;
+  record: McpListRecord | null;
+  view: McpStaleSession;
+}
+
+interface OpenSessions {
+  host: McpStaleHost;
+  entries: OpenSession[];
+}
+
+/** Every session with a live pid, compared with the record of its start. Read-only; off unless OMC_MCP_LIST_RECORD=1. */
+async function collectOpenSessions(env: NodeJS.ProcessEnv): Promise<OpenSessions> {
+  if (env.OMC_MCP_LIST_RECORD !== '1') return { host: 'recording-off', entries: [] };
+  const read = await readHostRows(env);
+  if (read.host !== 'ok') return { host: read.host, entries: [] };
+  const entries = liveSessionsOf(read.rows).map((session): OpenSession => {
+    const record = readRecord(session.sessionId);
+    return { session, record, view: evaluateSession(session, record) };
+  });
+  return { host: 'ok', entries };
+}
+
 /** Every session with a live pid, compared with the record of its start. Read-only; off unless OMC_MCP_LIST_RECORD=1. */
 export async function findStaleSessions(env: NodeJS.ProcessEnv): Promise<McpStaleResult> {
-  if (env.OMC_MCP_LIST_RECORD !== '1') return { host: 'recording-off', sessions: [] };
-  const read = await readHostRows(env);
-  if (read.host !== 'ok') return { host: read.host, sessions: [] };
-  return { host: 'ok', sessions: liveSessionsOf(read.rows).map(evaluateSession) };
+  const open = await collectOpenSessions(env);
+  return { host: open.host, sessions: open.entries.map((entry) => entry.view) };
+}
+
+/** The stale sessions with a record, for the restart. Sessions that share a pane are told apart there, from the host's rows. */
+function restartCandidatesOf(entries: OpenSession[]): RestartCandidate[] {
+  return entries.flatMap(({ session, record, view }): RestartCandidate[] => {
+    if (record === null || view.state !== 'stale') return [];
+    return [{
+      sessionId: session.sessionId,
+      pid: session.pid,
+      cwd: record.cwd,
+      status: session.status,
+      kind: session.kind,
+      restartable: view.restartable,
+      pluginsOnly: view.plugins_only,
+      tmuxPane: record.tmuxPane,
+      tmuxSocket: record.tmuxSocket,
+      configDir: record.configDir,
+      envNames: record.envNames,
+    }];
+  });
 }
 
 function exitCodeOf(host: McpStaleHost, staleCount: number): number {
@@ -310,7 +389,7 @@ function lineOf(session: McpStaleSession): string {
   return `  ${session.session_id.slice(0, 4)}...  ${session.cwd ?? '-'}  ${session.status ?? '-'}  ${changes.join(' ')}${hint}`;
 }
 
-function printHuman(result: McpStaleResult): void {
+function printHuman(result: McpStaleResult, showHint: boolean): void {
   if (result.host === 'recording-off') {
     console.log('MCP list recording is off (set OMC_MCP_LIST_RECORD=1 to record the server list of each session at its start). No session was checked.');
     return;
@@ -330,6 +409,10 @@ function printHuman(result: McpStaleResult): void {
     const noun = stale.length === 1 ? 'session may' : 'sessions may';
     console.log(`${stale.length} open ${noun} have an old MCP server list (compared with their start):`);
     for (const session of stale) console.log(lineOf(session));
+    if (showHint && stale.some((session) => session.restartable) && RESTART_PLATFORMS.has(process.platform)) {
+      console.log('Run omc mcp stale --restart to restart the idle ones with the same conversation.');
+      console.log('If you already reconnected a changed server in /mcp, that session is up to date.');
+    }
   }
   const unknown = result.sessions.filter((session) => session.state === 'unknown').length;
   if (unknown > 0) {
@@ -337,24 +420,101 @@ function printHuman(result: McpStaleResult): void {
   }
 }
 
-/** Prints the stale sessions (or all sessions as JSON) and returns the exit code: 1 when a session is stale, 2 when the host did not answer. */
-export async function runMcpStale(options: McpStaleOptions): Promise<number> {
-  const result = await findStaleSessions(process.env);
-  const staleCount = result.sessions.filter((session) => session.state === 'stale').length;
-  if (options.json) {
-    console.log(JSON.stringify(result, null, 2));
-  } else {
-    printHuman(result);
+/**
+ * Runs a restart that an interrupt stops before the next session: the first SIGINT, SIGTERM or SIGHUP aborts the signal, and
+ * the sessions in progress finish their restart. The first signal removes the listeners of all three, so a second signal of
+ * any of them ends the process as usual.
+ */
+async function withStopOnSignal<T>(run: (signal: AbortSignal) => Promise<T>): Promise<T> {
+  const controller = new AbortController();
+  const stop = (): void => {
+    for (const name of RESTART_SIGNALS) process.removeListener(name, stop);
+    controller.abort();
+    process.stderr.write('omc: stopping: no other session is restarted; the sessions in progress finish their restart\n');
+  };
+  for (const name of RESTART_SIGNALS) process.on(name, stop);
+  try {
+    return await run(controller.signal);
+  } finally {
+    for (const name of RESTART_SIGNALS) process.removeListener(name, stop);
   }
-  return exitCodeOf(result.host, staleCount);
+}
+
+/** The label of a result; a non-empty reason follows it after a colon. The reason names variables, never their values. */
+function labelOf(item: RestartResult): string {
+  const withReason = (label: string): string => (item.reason === '' ? label : `${label}: ${item.reason}`);
+  if (item.outcome === 'restarted') return withReason('restarted');
+  if (item.outcome === 'would-restart') return withReason('would restart');
+  if (item.outcome === 'skipped') return `skipped: ${item.reason}`;
+  return item.reason;
+}
+
+function printRestarts(results: RestartResult[], dryRun: boolean): void {
+  if (results.length === 0) return;
+  console.log(dryRun ? 'Dry run: no key was sent to any pane.' : 'Restart:');
+  for (const item of results) {
+    console.log(`  ${item.session_id.slice(0, 4)}...  ${item.pane ?? '-'}  ${labelOf(item)}`);
+  }
+}
+
+/**
+ * Prints the stale sessions (or all sessions as JSON) and returns the exit code: 1 when a session is stale, 2 when the host
+ * did not answer or --dry-run was given without --restart. With --restart the restart results follow, and the code is 1 when a
+ * restart was not confirmed.
+ */
+export async function runMcpStale(options: McpStaleOptions): Promise<number> {
+  if (options.dryRun && !options.restart) {
+    console.error('--dry-run needs --restart: it lists what --restart would restart and sends no key.');
+    return 2;
+  }
+  const open = await collectOpenSessions(process.env);
+  const result: McpStaleResult = { host: open.host, sessions: open.entries.map((entry) => entry.view) };
+  if (!options.restart) {
+    if (options.json) {
+      console.log(JSON.stringify(result, null, 2));
+    } else {
+      printHuman(result, true);
+    }
+    return exitCodeOf(result.host, result.sessions.filter((session) => session.state === 'stale').length);
+  }
+  const dryRun = options.dryRun === true;
+  const restarts = open.host === 'ok'
+    ? await withStopOnSignal((signal) => restartStaleSessions(restartCandidatesOf(open.entries), { dryRun, env: process.env, signal }))
+    : [];
+  if (options.json) {
+    console.log(JSON.stringify({ ...result, restart: restarts }, null, 2));
+  } else {
+    printHuman(result, false);
+    printRestarts(restarts, dryRun);
+  }
+  if (open.host !== 'ok') return exitCodeOf(open.host, 0);
+  return restarts.some((item) => item.outcome === 'not-restarted' || item.outcome === 'left') ? 1 : 0;
+}
+
+/**
+ * The report after a change to the server list (`omc mcp add`, `share`, `unshare`): the stale sessions, in the lines of
+ * `omc mcp stale`. It prints nothing while the recording is off and when no session is stale. A failure is printed and never
+ * thrown, so it does not change the exit code of the command that printed the report.
+ */
+export async function printOpenSessionsReport(): Promise<void> {
+  try {
+    const result = await findStaleSessions(process.env);
+    if (result.host === 'recording-off') return;
+    if (result.host === 'ok' && !result.sessions.some((session) => session.state === 'stale')) return;
+    printHuman(result, true);
+  } catch (error) {
+    console.error(chalk.yellow(`Open sessions were not checked: ${error instanceof Error ? error.message : String(error)}`));
+  }
 }
 
 /** Registers the stale subcommand on the `omc mcp` group. */
 export function addMcpStaleCommand(mcp: Command): void {
   mcp
     .command('stale')
-    .description('List the open sessions whose MCP server list differs from the list they started with (reads only; needs OMC_MCP_LIST_RECORD=1)')
+    .description('List the open sessions whose MCP server list differs from the list they started with (needs OMC_MCP_LIST_RECORD=1)')
     .option('--json', 'Print every session as JSON, with its state and the names that differ')
+    .option('--restart', 'Restart the idle stale sessions with the same conversation, in their tmux panes')
+    .option('--dry-run', 'With --restart: list what would be restarted and send no key to any pane')
     .action(async (options: McpStaleOptions) => {
       process.exitCode = await runMcpStale(options);
     });

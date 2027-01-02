@@ -141,7 +141,7 @@ import { withProcessIdentityFileLock } from '../process-identity-lock.js';
 import { createTeamInstanceBinding, reserveTeamInstance } from '../team-instance.js';
 import { assertHostRecordedLaunch, recordContainerLaunch } from '../container-launch-record.js';
 import { getOmcRoot } from '../../lib/worktree-paths.js';
-import type { TmuxServerIdentity, WorkerLaunchDescriptor } from '../types.js';
+import type { TmuxServerIdentity, WorkerInfo, WorkerLaunchDescriptor } from '../types.js';
 import {
   buildStartupInboxTrigger,
   getWorkerStartupEvidencePolicy,
@@ -607,6 +607,24 @@ describe('runtime v2 startup inbox dispatch', () => {
         throw new Error(`${label} ended before gate: ${JSON.stringify(result)}`);
       }),
     ]);
+  }
+
+  // Waits for the recovery in real time. The fake clock moves only while the product has an armed timer, and by at most maxFakeMs
+  // in total, so a slow real read cannot end the wait early and the product's own deadlines keep their place in the test.
+  async function settleRecoveryOnFakeClock(recovery: Promise<unknown>, maxRealMs = 20_000, maxFakeMs = 2_000): Promise<void> {
+    let settled = false;
+    const markSettled = (): void => { settled = true; };
+    void recovery.then(markSettled, markSettled);
+    const deadline = performance.now() + maxRealMs;
+    let fakeMs = 0;
+    while (!settled && performance.now() < deadline) {
+      await new Promise<void>(resolve => { realSetTimeout(resolve, 20); });
+      if (!settled && fakeMs < maxFakeMs && vi.getTimerCount() > 0) {
+        await vi.advanceTimersByTimeAsync(250);
+        fakeMs += 250;
+      }
+    }
+    if (!settled) throw new Error(`recovery still pending after ${maxRealMs}ms`);
   }
 
   async function runThroughClaudeFinalStartupRecheck<T>(start: () => Promise<T>): Promise<T> {
@@ -3048,6 +3066,158 @@ describe('runtime v2 startup inbox dispatch', () => {
     expect(cadenceMocks.uninstallCommitCadence).not.toHaveBeenCalled();
   });
 
+  it('stops the commit cadence of a team for a hand-off, and only once', async () => {
+    cwd = await mkdtempFixture('omc-runtime-v2-cadence-hand-off-');
+    execFileSync('git', ['init'], { cwd, stdio: 'pipe' });
+    execFileSync('git', ['config', 'user.email', 'test@example.com'], { cwd, stdio: 'pipe' });
+    execFileSync('git', ['config', 'user.name', 'Test User'], { cwd, stdio: 'pipe' });
+    await writeFile(join(cwd, 'README.md'), 'cadence hand-off test\n', 'utf-8');
+    execFileSync('git', ['add', 'README.md'], { cwd, stdio: 'pipe' });
+    execFileSync('git', ['commit', '-m', 'initial'], { cwd, stdio: 'pipe' });
+    execFileSync('git', ['checkout', '-b', 'feature-auto-merge'], { cwd, stdio: 'pipe' });
+    cadenceMocks.installCommitCadence.mockResolvedValue({ method: 'fallback-poll' });
+
+    const { startTeamV2, stopTeamCadenceForHandOff } = await import('../runtime-v2.js');
+
+    await startTeamV2({
+      teamName: 'dispatch-team',
+      workerCount: 1,
+      agentTypes: ['codex'],
+      tasks: [{ subject: 'Cadence hand-off', description: 'Stop the cadence before a recovery owner exits' }],
+      cwd,
+      autoMerge: true,
+    });
+    const poller = cadenceMocks.startFallbackPoller.mock.results[0]?.value as { stop: ReturnType<typeof vi.fn> };
+    expect(cadenceMocks.uninstallCommitCadence).not.toHaveBeenCalled();
+
+    await stopTeamCadenceForHandOff('dispatch-team');
+    expect(poller.stop).toHaveBeenCalledTimes(1);
+    expect(cadenceMocks.uninstallCommitCadence).toHaveBeenCalledTimes(1);
+    expect(cadenceMocks.uninstallCommitCadence).toHaveBeenCalledWith(expect.objectContaining({
+      teamName: 'dispatch-team',
+      workerName: 'worker-1',
+    }));
+
+    // The entry is gone after the first hand-off, so a second one has nothing left to stop.
+    await stopTeamCadenceForHandOff('dispatch-team');
+    expect(poller.stop).toHaveBeenCalledTimes(1);
+    expect(cadenceMocks.uninstallCommitCadence).toHaveBeenCalledTimes(1);
+  });
+
+  it('removes the hook of a cadence before it waits for a commit that is still running', async () => {
+    await startCadenceTeamForHandOff('omc-runtime-v2-cadence-hook-first-', ['codex']);
+    const { stopTeamCadenceForHandOff } = await import('../runtime-v2.js');
+    const poller = cadenceMocks.startFallbackPoller.mock.results[0]?.value as { stop: ReturnType<typeof vi.fn> };
+    const commit = deferred<void>();
+    poller.stop.mockReturnValue(commit.promise);
+
+    let settled = false;
+    const handOff = stopTeamCadenceForHandOff('dispatch-team').then(() => { settled = true; });
+    await flushRealIo();
+    // The commit has not ended, yet its hook is already removed.
+    expect(cadenceMocks.uninstallCommitCadence).toHaveBeenCalledTimes(1);
+    expect(settled).toBe(false);
+
+    commit.resolve();
+    await handOff;
+  });
+
+  async function startCadenceTeamForHandOff(prefix: string, agentTypes: string[]): Promise<void> {
+    cwd = await mkdtempFixture(prefix);
+    const gitIdentity = {
+      ...process.env,
+      GIT_AUTHOR_NAME: 'Test User',
+      GIT_AUTHOR_EMAIL: 'test@example.com',
+      GIT_COMMITTER_NAME: 'Test User',
+      GIT_COMMITTER_EMAIL: 'test@example.com',
+    };
+    execFileSync('git', ['init'], { cwd, stdio: 'pipe' });
+    await writeFile(join(cwd, 'README.md'), 'cadence hand-off test\n', 'utf-8');
+    execFileSync('git', ['add', 'README.md'], { cwd, stdio: 'pipe' });
+    execFileSync('git', ['commit', '-m', 'initial'], { cwd, stdio: 'pipe', env: gitIdentity });
+    execFileSync('git', ['checkout', '-b', 'feature-auto-merge'], { cwd, stdio: 'pipe' });
+    cadenceMocks.installCommitCadence.mockResolvedValue({ method: 'fallback-poll' });
+
+    const { startTeamV2 } = await import('../runtime-v2.js');
+    await startTeamV2({
+      teamName: 'dispatch-team',
+      workerCount: agentTypes.length,
+      agentTypes,
+      // One task per worker, owned by it: an unowned task would start only one worker.
+      tasks: agentTypes.map((_, index) => ({
+        subject: `Cadence hand-off ${index + 1}`,
+        description: 'Stop the cadence before a recovery owner exits',
+        owner: `worker-${index + 1}`,
+      })),
+      cwd,
+      autoMerge: true,
+    });
+  }
+
+  it('waits for the running commits of all workers together on a hand-off, not one after another', async () => {
+    await startCadenceTeamForHandOff('omc-runtime-v2-cadence-two-commits-', ['codex', 'codex']);
+    const { stopTeamCadenceForHandOff } = await import('../runtime-v2.js');
+    const pollers = cadenceMocks.startFallbackPoller.mock.results.map(
+      (result) => result.value as { stop: ReturnType<typeof vi.fn> },
+    );
+    expect(pollers).toHaveLength(2);
+    const commits = [deferred<void>(), deferred<void>()];
+    pollers.forEach((poller, index) => { poller.stop.mockReturnValue(commits[index]!.promise); });
+
+    let settled = false;
+    const handOff = stopTeamCadenceForHandOff('dispatch-team').then(() => { settled = true; });
+    await flushRealIo();
+    // Both pollers were stopped at once, and neither commit has ended yet: the hand-off waits for both together.
+    for (const poller of pollers) expect(poller.stop).toHaveBeenCalledTimes(1);
+    expect(settled).toBe(false);
+
+    commits[0]!.resolve();
+    await flushRealIo();
+    expect(settled).toBe(false);
+
+    commits[1]!.resolve();
+    await handOff;
+    expect(cadenceMocks.uninstallCommitCadence).toHaveBeenCalledTimes(2);
+  });
+
+  it('does not install the commit cadence again after a hand-off, and installs it once the hand-off is resumed', async () => {
+    await startCadenceTeamForHandOff('omc-runtime-v2-cadence-no-return-', ['codex']);
+    const { stopTeamCadenceForHandOff, reconcileCommittedTeamServices, resumeTeamCadenceAfterHandOff } = await import('../runtime-v2.js');
+    const { readRevisionedTeamConfig } = await import('../monitor.js');
+    await stopTeamCadenceForHandOff('dispatch-team');
+    const stored = await readRevisionedTeamConfig('dispatch-team', cwd);
+    cadenceMocks.installCommitCadence.mockClear();
+    cadenceMocks.startFallbackPoller.mockClear();
+
+    await expect(reconcileCommittedTeamServices(stored!.config, cwd)).resolves.toBe('repair_required');
+    expect(cadenceMocks.installCommitCadence).not.toHaveBeenCalled();
+    expect(cadenceMocks.startFallbackPoller).not.toHaveBeenCalled();
+
+    resumeTeamCadenceAfterHandOff('dispatch-team');
+    await reconcileCommittedTeamServices(stored!.config, cwd);
+    expect(cadenceMocks.installCommitCadence).toHaveBeenCalledWith(expect.objectContaining({
+      teamName: 'dispatch-team',
+      workerName: 'worker-1',
+    }));
+    expect(cadenceMocks.startFallbackPoller).toHaveBeenCalledTimes(1);
+  });
+
+  it('throws when the commit cadence cannot be removed on a hand-off, and keeps the entry for the next stop', async () => {
+    await startCadenceTeamForHandOff('omc-runtime-v2-cadence-uninstall-fails-', ['codex']);
+    const { stopTeamCadenceForHandOff } = await import('../runtime-v2.js');
+    cadenceMocks.uninstallCommitCadence.mockRejectedValueOnce(new Error('hook file is locked'));
+
+    await expect(stopTeamCadenceForHandOff('dispatch-team')).rejects.toThrow('service_teardown_incomplete');
+    expect(cadenceMocks.uninstallCommitCadence).toHaveBeenCalledTimes(1);
+
+    // The entry that failed to come off stays registered, so the next hand-off removes it.
+    await stopTeamCadenceForHandOff('dispatch-team');
+    expect(cadenceMocks.uninstallCommitCadence).toHaveBeenCalledTimes(2);
+    expect(cadenceMocks.uninstallCommitCadence).toHaveBeenLastCalledWith(expect.objectContaining({
+      teamName: 'dispatch-team',
+      workerName: 'worker-1',
+    }));
+  });
 
   it('kills the started team session and rolls back worktrees when manifest persistence fails', async () => {
     cwd = await mkdtempFixture('omc-runtime-v2-post-session-rollback-');
@@ -3883,8 +4053,7 @@ describe('runtime v2 startup inbox dispatch', () => {
       await awaitGateOrRecoveryFailure(probeGate.promise, recoveryPromise, 'before-dispatch probe');
       await vi.advanceTimersByTimeAsync(1_500);
       await awaitGateOrRecoveryFailure(evidenceGate.promise, recoveryPromise, 'before-dispatch evidence');
-      await flushRealIo();
-      await vi.advanceTimersByTimeAsync(250);
+      await settleRecoveryOnFakeClock(recoveryPromise);
       await expect(recoveryPromise).resolves.toMatchObject({ outcome: 'recovered', oldPaneId: '%91', newPaneId: '%2' });
     }
 
@@ -4924,8 +5093,7 @@ describe('runtime v2 startup inbox dispatch', () => {
       await awaitGateOrRecoveryFailure(probeGate.promise, recoveryPromise, 'before-dispatch probe');
       await vi.advanceTimersByTimeAsync(1_500);
       await awaitGateOrRecoveryFailure(evidenceGate.promise, recoveryPromise, 'before-dispatch evidence');
-      await flushRealIo();
-      await vi.advanceTimersByTimeAsync(250);
+      await settleRecoveryOnFakeClock(recoveryPromise);
 
       const result = await recoveryPromise;
       expect(result).toMatchObject({
@@ -5001,8 +5169,7 @@ describe('runtime v2 startup inbox dispatch', () => {
     await awaitGateOrRecoveryFailure(probeGate.promise, recoveryPromise, 'acp recovery probe');
     await vi.advanceTimersByTimeAsync(1_500);
     await awaitGateOrRecoveryFailure(evidenceGate.promise, recoveryPromise, 'acp recovery evidence');
-    await flushRealIo();
-    await vi.advanceTimersByTimeAsync(250);
+    await settleRecoveryOnFakeClock(recoveryPromise);
 
     await expect(recoveryPromise).resolves.toMatchObject({ outcome: 'recovered', committed: true, newPaneId: '%2' });
     const inbox = await readFile(absPath(cwd, TeamPaths.inbox(fixture.teamName, 'worker-1')), 'utf-8');
@@ -5048,8 +5215,7 @@ describe('runtime v2 startup inbox dispatch', () => {
     await awaitGateOrRecoveryFailure(probeGate.promise, recoveryPromise, 'acp retried recovery probe');
     await vi.advanceTimersByTimeAsync(1_500);
     await awaitGateOrRecoveryFailure(evidenceGate.promise, recoveryPromise, 'acp retried recovery evidence');
-    await flushRealIo();
-    await vi.advanceTimersByTimeAsync(250);
+    await settleRecoveryOnFakeClock(recoveryPromise);
 
     await expect(recoveryPromise).resolves.toMatchObject({ outcome: 'recovered', committed: true, newPaneId: '%2' });
     const inbox = await readFile(absPath(cwd, TeamPaths.inbox(fixture.teamName, 'worker-1')), 'utf-8');
@@ -5283,6 +5449,193 @@ describe('runtime v2 startup inbox dispatch', () => {
     expect(mocks.killOwnedWorkerPane).toHaveBeenCalledWith(expect.objectContaining({ paneId: '%2' }));
   });
 
+  // Marks the worker of a seeded owner recovery as not keeping `name`, as a start records a variable it does not keep.
+  async function seedMissingEnvName(teamName: string, name: string): Promise<void> {
+    const configFile = absPath(cwd, TeamPaths.config(teamName));
+    const seeded = JSON.parse(await readFile(configFile, 'utf-8'));
+    seeded.workers[0].launch_env_missing_names = [name];
+    await writeFile(configFile, JSON.stringify(seeded), 'utf-8');
+  }
+
+  // Every file under `dir` whose text holds `value`. A recovery keeps values out of its files, so for a held value this is empty.
+  async function filesHolding(dir: string, value: string): Promise<string[]> {
+    const found: string[] = [];
+    for (const entry of await readdir(dir, { withFileTypes: true })) {
+      const path = join(dir, entry.name);
+      if (entry.isDirectory()) found.push(...(await filesHolding(path, value)));
+      else if (entry.isFile() && (await readFile(path, 'utf-8')).includes(value)) found.push(path);
+    }
+    return found;
+  }
+
+  const MISSING_NAME = 'OMC_TEST_HELD_VALUE';
+  const MISSING_VALUE = 'held-value-5e1d';
+
+  it.skipIf(process.platform === 'win32')('names in a recovered result the variable its new pane does not pass on, and keeps the value out of the files', async () => {
+    cwd = await mkdtempFixture('omc-runtime-v2-owner-env-success-');
+    mocks.autoStartupEvidence = false;
+    const fixture = await seedOwnerRecoveryFixture('codex', 'env-success');
+    await seedMissingEnvName(fixture.teamName, MISSING_NAME);
+    configureOwnerPaneLifecycle();
+    vi.stubEnv(MISSING_NAME, MISSING_VALUE);
+    vi.stubEnv('OMC_TEAM_WORKER_ENV_PASSTHROUGH', undefined);
+    try {
+      const { executeRecoverDeadWorkerV2Owner } = await import('../runtime-v2.js');
+      const result = await executeRecoverDeadWorkerV2Owner({
+        teamName: fixture.teamName,
+        cwd,
+        workerName: 'worker-1',
+        requestId: fixture.requestId,
+        instanceId: fixture.instanceId,
+      });
+
+      expect(result).toMatchObject({ outcome: 'recovered', committed: true, newPaneId: '%2', missing_env_names: [MISSING_NAME] });
+      expect(readRecoveryOutcome(cwd, fixture.requestId)).toMatchObject({ kind: 'final', result: { missing_env_names: [MISSING_NAME] } });
+      expect(await filesHolding(cwd, MISSING_VALUE)).toEqual([]);
+    } finally {
+      vi.unstubAllEnvs();
+    }
+  });
+
+  it.skipIf(process.platform === 'win32')('gives a recovered result an empty missing_env_names when the new pane passes on every name', async () => {
+    cwd = await mkdtempFixture('omc-runtime-v2-owner-env-empty-');
+    mocks.autoStartupEvidence = false;
+    const fixture = await seedOwnerRecoveryFixture('codex', 'env-empty');
+    await seedMissingEnvName(fixture.teamName, MISSING_NAME);
+    configureOwnerPaneLifecycle();
+    vi.stubEnv(MISSING_NAME, MISSING_VALUE);
+    // The passthrough list names the variable, so the tmux panel passes it on.
+    vi.stubEnv('OMC_TEAM_WORKER_ENV_PASSTHROUGH', MISSING_NAME);
+    try {
+      const { executeRecoverDeadWorkerV2Owner } = await import('../runtime-v2.js');
+      const result = await executeRecoverDeadWorkerV2Owner({
+        teamName: fixture.teamName,
+        cwd,
+        workerName: 'worker-1',
+        requestId: fixture.requestId,
+        instanceId: fixture.instanceId,
+      });
+
+      expect(result).toMatchObject({ outcome: 'recovered', committed: true, newPaneId: '%2', missing_env_names: [] });
+      expect(readRecoveryOutcome(cwd, fixture.requestId)).toMatchObject({ kind: 'final', result: { missing_env_names: [] } });
+    } finally {
+      vi.unstubAllEnvs();
+    }
+  });
+
+  it.skipIf(process.platform === 'win32')('keeps the names in the persisted failure of a recovery whose replacement is not ready', async () => {
+    cwd = await mkdtempFixture('omc-runtime-v2-owner-env-failed-');
+    mocks.autoStartupEvidence = false;
+    const fixture = await seedOwnerRecoveryFixture('codex', 'env-failed');
+    await seedMissingEnvName(fixture.teamName, MISSING_NAME);
+    configureOwnerPaneLifecycle();
+    mocks.waitForStartupPaneReady.mockResolvedValue({ ok: false, reason: 'selector_persistent' });
+    vi.stubEnv(MISSING_NAME, MISSING_VALUE);
+    vi.stubEnv('OMC_TEAM_WORKER_ENV_PASSTHROUGH', undefined);
+    try {
+      const { executeRecoverDeadWorkerV2Owner } = await import('../runtime-v2.js');
+      const result = await executeRecoverDeadWorkerV2Owner({
+        teamName: fixture.teamName,
+        cwd,
+        workerName: 'worker-1',
+        requestId: fixture.requestId,
+        instanceId: fixture.instanceId,
+      });
+
+      expect(result).toMatchObject({ outcome: 'failed', committed: false, missing_env_names: [MISSING_NAME] });
+      expect(readRecoveryOutcome(cwd, fixture.requestId)).toMatchObject({
+        kind: 'final',
+        result: { outcome: 'failed', missing_env_names: [MISSING_NAME] },
+      });
+      expect(await filesHolding(cwd, MISSING_VALUE)).toEqual([]);
+    } finally {
+      vi.unstubAllEnvs();
+    }
+  });
+
+  it.skipIf(process.platform === 'win32')('keeps the names when a retry adopts the pane its first attempt started', async () => {
+    vi.useFakeTimers({ toFake: ['Date', 'setTimeout', 'clearTimeout'] });
+    process.env.OMC_TEAM_ENGAGED_PANE_RECHECK_MS = '2000';
+    cwd = await mkdtempFixture('omc-runtime-v2-owner-env-retry-');
+    mocks.autoStartupEvidence = false;
+    const fixture = await seedOwnerRecoveryFixture('codex', 'env-retry');
+    await seedMissingEnvName(fixture.teamName, MISSING_NAME);
+    await seedRetriedOwnedTask(fixture.teamName);
+    configureOwnerPaneLifecycle();
+    vi.stubEnv(MISSING_NAME, MISSING_VALUE);
+    vi.stubEnv('OMC_TEAM_WORKER_ENV_PASSTHROUGH', undefined);
+    const deliveryGate = deferred<void>();
+    const probeGate = deferred<void>();
+    startupDeliveryGate = deliveryGate;
+    configureOwnerEvidenceProbe('none', probeGate, deferred<void>());
+    try {
+      const { executeRecoverDeadWorkerV2Owner } = await import('../runtime-v2.js');
+      const recover = () => executeRecoverDeadWorkerV2Owner({
+        teamName: fixture.teamName,
+        cwd,
+        workerName: 'worker-1',
+        requestId: fixture.requestId,
+        instanceId: fixture.instanceId,
+      });
+      // The first attempt starts the pane and sends the inbox, then gets no startup evidence within its budget: a transient failure.
+      const firstPromise = recover();
+      await awaitGateOrRecoveryFailure(deliveryGate.promise, firstPromise, 'env-retry delivery');
+      await flushRealIo();
+      await vi.advanceTimersByTimeAsync(30_000);
+      await flushRealIo();
+      await awaitGateOrRecoveryFailure(probeGate.promise, firstPromise, 'env-retry probe');
+      await vi.advanceTimersByTimeAsync(2_000);
+      await expect(firstPromise).resolves.toMatchObject({ outcome: 'failed', committed: false, error: 'runtime_owner_unavailable' });
+
+      // The worker takes the task late, under the launch attempt the first try started for it, so the retry adopts that pane.
+      const [startupContext] = mocks.deliverStartupInbox.mock.calls[0] as [{ attempt: { attempt_id: string } }];
+      await seedRetriedOwnedTask(fixture.teamName, {
+        status: 'in_progress',
+        version: 2,
+        claim: {
+          owner: 'worker-1',
+          token: 'env-retry-claim-token',
+          leased_until: '2099-01-01T00:00:00.000Z',
+          launch_attempt_id: startupContext.attempt.attempt_id,
+        },
+      });
+
+      vi.useRealTimers();
+      const replay = await recover();
+
+      expect(replay).toMatchObject({ outcome: 'recovered', committed: true, newPaneId: '%2', missing_env_names: [MISSING_NAME] });
+      expect(readRecoveryOutcome(cwd, fixture.requestId)).toMatchObject({ kind: 'final', result: { missing_env_names: [MISSING_NAME] } });
+    } finally {
+      vi.useRealTimers();
+      vi.unstubAllEnvs();
+    }
+  }, 60_000);
+
+  it('reports the names a new pane does not pass on, none for a remote worker, and none the worker always receives', async () => {
+    const { recoveryMissingEnvNamesFor } = await import('../runtime-v2.js');
+    const worker = { name: 'worker-1', index: 1, role: 'executor', assigned_tasks: [], launch_env_missing_names: [MISSING_NAME] } as WorkerInfo;
+    expect(recoveryMissingEnvNamesFor(worker, {}, {}, 'tmux', undefined)).toEqual([MISSING_NAME]);
+    // The gate environment, or the passthrough list on a tmux pane, carries the name to the new pane. The list does not carry it on Windows.
+    expect(recoveryMissingEnvNamesFor(worker, { [MISSING_NAME]: MISSING_VALUE }, {}, 'tmux', undefined)).toEqual([]);
+    expect(recoveryMissingEnvNamesFor(worker, {}, { OMC_TEAM_WORKER_ENV_PASSTHROUGH: MISSING_NAME, [MISSING_NAME]: MISSING_VALUE }, 'tmux', undefined))
+      .toEqual(process.platform === 'win32' ? [MISSING_NAME] : []);
+    // A remote worker's pane runs on its host, whose environment this process cannot see: no names are recorded.
+    const remote = { ...worker, remote: { host: 'build', workspace: '/srv/app', worker_id: 'remote-worker-1' } } as WorkerInfo;
+    expect(recoveryMissingEnvNamesFor(remote, {}, {}, 'tmux', undefined)).toBeUndefined();
+    // Baseline names and OMC_WORKER_ALERT_LEAD are left out, because the worker always receives the one or recovery derives the other.
+    const baseline = { ...worker, launch_env_missing_names: ['PATH', 'OMC_WORKER_ALERT_LEAD'] } as WorkerInfo;
+    expect(recoveryMissingEnvNamesFor(baseline, {}, {}, 'tmux', undefined)).toEqual([]);
+  });
+
+  it('counts a container worker as passing on only the names its run takes with -e', async () => {
+    const { recoveryMissingEnvNamesFor } = await import('../runtime-v2.js');
+    const worker = { name: 'worker-1', index: 1, role: 'executor', assigned_tasks: [], launch_env_missing_names: [MISSING_NAME] } as WorkerInfo;
+    const gateEnv = { [MISSING_NAME]: MISSING_VALUE };
+    expect(recoveryMissingEnvNamesFor(worker, gateEnv, {}, 'tmux', ['run', '--name', 'container-1', 'image'])).toEqual([MISSING_NAME]);
+    expect(recoveryMissingEnvNamesFor(worker, gateEnv, {}, 'tmux', ['run', '-e', MISSING_NAME, 'image'])).toEqual([]);
+    expect(recoveryMissingEnvNamesFor(worker, gateEnv, {}, 'tmux', ['run', '-e', `${MISSING_NAME}=${MISSING_VALUE}`, 'image'])).toEqual([]);
+  });
+
   it('ends a later recovery at the owner deadline when the not-ready replacement could not be proven gone', async () => {
     cwd = await mkdtempFixture('omc-runtime-v2-owner-idle-unproven-');
     mocks.autoStartupEvidence = false;
@@ -5434,15 +5787,14 @@ describe('runtime v2 startup inbox dispatch', () => {
       instanceId: fixture.instanceId,
     });
 
-    await deliveryGate.promise;
+    await awaitGateOrRecoveryFailure(deliveryGate.promise, recoveryPromise, 'target read delivery');
     await flushRealIo();
     await vi.advanceTimersByTimeAsync(30_000);
     await flushRealIo();
-    await probeGate.promise;
+    await awaitGateOrRecoveryFailure(probeGate.promise, recoveryPromise, 'target read probe');
     await vi.advanceTimersByTimeAsync(1_500);
-    await evidenceGate.promise;
-    await flushRealIo();
-    await vi.advanceTimersByTimeAsync(250);
+    await awaitGateOrRecoveryFailure(evidenceGate.promise, recoveryPromise, 'target read evidence');
+    await settleRecoveryOnFakeClock(recoveryPromise);
 
     await expect(recoveryPromise).resolves.toMatchObject({
       outcome: 'recovered',
@@ -5598,10 +5950,13 @@ describe('runtime v2 startup inbox dispatch', () => {
         absPath(cwd, TeamPaths.config(fixture.teamName)),
         'utf8',
       )) as {
-        active_recovery?: { recovery_id?: string };
+        active_recovery?: { recovery_id?: string; last_failure?: string };
         workers?: Array<{ pane_id?: string; recovery_id?: string }>;
       };
       expect(persistedConfig.active_recovery?.recovery_id).toBe(fixture.recoveryId);
+      expect(persistedConfig.active_recovery?.last_failure).toBe(mode === 'probe-throw'
+        ? 'worker_startup_evidence_missing'
+        : 'worker_startup_evidence_missing_pane_busy');
       expect(persistedConfig.workers?.[0]).toMatchObject({
         pane_id: '%2',
         recovery_id: fixture.recoveryId,
@@ -5658,8 +6013,7 @@ describe('runtime v2 startup inbox dispatch', () => {
     await awaitGateOrRecoveryFailure(probeGate.promise, recovery, 'grok recovery probe');
     await vi.advanceTimersByTimeAsync(1_500);
     await awaitGateOrRecoveryFailure(evidenceGate.promise, recovery, 'grok recovery evidence');
-    await flushRealIo();
-    await vi.advanceTimersByTimeAsync(250);
+    await settleRecoveryOnFakeClock(recovery);
 
     const result = await recovery;
     expect(result).toMatchObject({ outcome: 'recovered', committed: true, oldPaneId: '%91', newPaneId: '%2' });
@@ -5996,8 +6350,7 @@ describe('runtime v2 startup inbox dispatch', () => {
       if (mode === 'current') {
         await vi.advanceTimersByTimeAsync(1_500);
         await awaitGateOrRecoveryFailure(evidenceGate.promise, recoveryPromise, 'checkpoint evidence');
-        await flushRealIo();
-        await vi.advanceTimersByTimeAsync(250);
+        await settleRecoveryOnFakeClock(recoveryPromise);
       } else {
         await vi.advanceTimersByTimeAsync(2_000);
       }

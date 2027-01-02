@@ -213,6 +213,11 @@ vi.mock('../../cli/tmux-utils.js', () => ({
   tmuxSpawn: tmuxUtilsMocks.tmuxSpawn,
 }));
 
+vi.mock('../../hooks/memory-context/index.js', async importOriginal => {
+  const actual = await importOriginal<typeof import('../../hooks/memory-context/index.js')>();
+  return { ...actual, taskMemoryText: vi.fn(actual.taskMemoryText) };
+});
+
 vi.mock('../model-contract.js', async (importOriginal) => ({
   assertSandboxAllowsWorktreeFlow: vi.fn(),
   buildAcpWorkerLaunchDescriptor: (await importOriginal<typeof import('../model-contract.js')>()).buildAcpWorkerLaunchDescriptor,
@@ -316,6 +321,7 @@ vi.mock('../worker-launch-ack.js', async (importOriginal) => ({
 
 import { containerNameFor } from '../container-launch.js';
 import { scaleDown, scaleUp } from '../scaling.js';
+import { taskMemoryText } from '../../hooks/memory-context/index.js';
 import type { TeamConfig, TeamScaleUpAttempt, TeamSleepState } from '../types.js';
 
 const TEAM_INSTANCE_ID = '11111111-1111-4111-8111-111111111111';
@@ -618,14 +624,69 @@ describe('scaleUp duplicate worker guard', () => {
       expect(workerTwo()?.launch_descriptor).not.toHaveProperty('transport');
     });
 
-    it('runs a refused ACP worker natively when its launch needs the worker screen', async () => {
+    it('tells an ACP gemini worker in its overlay to end its turn and wait, not to poll the mailbox', async () => {
       const result = await scaleUp('demo-team', 1, 'gemini', tasks, cwd,
-        { OMC_TEAM_SCALING_ENABLED: '1', OMC_TEAM_SKIP_READY_WAIT: '1', OMC_TEAM_ACP: 'gemini', OMC_SANDBOX_MODE: 'workspace-write' } as NodeJS.ProcessEnv);
+        { OMC_TEAM_SCALING_ENABLED: '1', OMC_TEAM_SKIP_READY_WAIT: '1', OMC_TEAM_ACP: 'gemini' } as NodeJS.ProcessEnv);
 
       expect(result).toMatchObject({ ok: true });
-      const launch = spawnedLaunch();
-      expect(launch.launchArgs).not.toContain('--acp-worker');
-      expect(launch.envVars).not.toHaveProperty('OMC_TEAM_WORKER_TRANSPORT');
+      const overlay = await readFile(join(teamStateRoot(cwd, 'demo-team'), 'workers', 'worker-2', 'AGENTS.md'), 'utf-8');
+      expect(overlay).toContain('Then end your turn without exiting');
+      expect(overlay).not.toContain('every 30 seconds');
+    });
+
+    it('tells a native gemini worker in its overlay to poll the mailbox, not to end its turn', async () => {
+      const result = await scaleUp('demo-team', 1, 'gemini', tasks, cwd,
+        { OMC_TEAM_SCALING_ENABLED: '1', OMC_TEAM_SKIP_READY_WAIT: '1' } as NodeJS.ProcessEnv);
+
+      expect(result).toMatchObject({ ok: true });
+      const overlay = await readFile(join(teamStateRoot(cwd, 'demo-team'), 'workers', 'worker-2', 'AGENTS.md'), 'utf-8');
+      expect(overlay).toContain('every 30 seconds');
+      expect(overlay).not.toContain('Then end your turn without exiting');
+    });
+
+    it('runs refused ACP workers natively and states the reason once per provider', async () => {
+      // Each split gets its own pane id, so the two scaled-up workers do not share one pane.
+      const previousSpawn = tmuxUtilsMocks.tmuxSpawn.getMockImplementation();
+      let splits = 0;
+      tmuxUtilsMocks.tmuxSpawn.mockImplementation((args: string[]) => {
+        if (args[0] === 'split-window') return { status: 0, stdout: `%${20 + splits++}\n`, stderr: '' };
+        return previousSpawn!(args);
+      });
+      const stderr = vi.spyOn(process.stderr, 'write').mockImplementation(() => true);
+      try {
+        const result = await scaleUp('demo-team', 2, 'gemini', tasks, cwd,
+          { OMC_TEAM_SCALING_ENABLED: '1', OMC_TEAM_SKIP_READY_WAIT: '1', OMC_TEAM_ACP: 'gemini', OMC_SANDBOX_MODE: 'workspace-write' } as NodeJS.ProcessEnv);
+
+        expect(result).toMatchObject({ ok: true, newWorkerCount: 3 });
+        const refusals = stderr.mock.calls.map(([chunk]) => String(chunk)).filter((text) => text.startsWith('ACP is not used for'));
+        expect(refusals).toEqual([
+          'ACP is not used for gemini: OMC_SANDBOX_MODE is set; the worker runs in its own screen.\n',
+        ]);
+        const launches = tmuxSessionMocks.spawnOwnedWorkerInPane.mock.calls.map(([, , launch]) => launch as unknown as {
+          launchArgs: string[];
+          envVars: Record<string, string>;
+        });
+        expect(launches).toHaveLength(2);
+        for (const launch of launches) {
+          expect(launch.launchArgs).not.toContain('--acp-worker');
+          expect(launch.envVars).not.toHaveProperty('OMC_TEAM_WORKER_TRANSPORT');
+        }
+      } finally {
+        stderr.mockRestore();
+      }
+    });
+
+    it('states no ACP reason when OMC_TEAM_ACP does not name the provider', async () => {
+      const stderr = vi.spyOn(process.stderr, 'write').mockImplementation(() => true);
+      try {
+        const result = await scaleUp('demo-team', 1, 'gemini', tasks, cwd,
+          { OMC_TEAM_SCALING_ENABLED: '1', OMC_TEAM_SKIP_READY_WAIT: '1', OMC_SANDBOX_MODE: 'workspace-write' } as NodeJS.ProcessEnv);
+
+        expect(result).toMatchObject({ ok: true });
+        expect(stderr.mock.calls.some(([chunk]) => String(chunk).startsWith('ACP is not used'))).toBe(false);
+      } finally {
+        stderr.mockRestore();
+      }
     });
 
     it('refuses an unknown OMC_TEAM_ACP value before any worker is reserved or launched', async () => {
@@ -637,6 +698,25 @@ describe('scaleUp duplicate worker guard', () => {
       expect(tmuxUtilsMocks.tmuxSpawn).not.toHaveBeenCalled();
       expect(config.workers.map((worker) => worker.name)).toEqual(['worker-1']);
     });
+  });
+
+  it('gives the scaled-up worker the memory of its tasks when OMC_MEMORY=1', async () => {
+    config = makeConfig({ state_revision: 4, next_worker_index: 2, worktree_mode: 'disabled' });
+    vi.mocked(taskMemoryText).mockResolvedValueOnce('[MEMORY DECISIONS]\n- Deploy: Deploy only on Thursday');
+    const previousMemory = process.env.OMC_MEMORY;
+    process.env.OMC_MEMORY = '1';
+    try {
+      const result = await scaleUp('demo-team', 1, 'claude', [{ subject: 'Deploy', description: 'Plan the deploy for Friday' }], cwd,
+        { OMC_TEAM_SCALING_ENABLED: '1', OMC_TEAM_SKIP_READY_WAIT: '1' } as NodeJS.ProcessEnv);
+
+      expect(result).toMatchObject({ ok: true });
+      expect(taskMemoryText).toHaveBeenCalledWith(expect.objectContaining({ task: 'Deploy\nPlan the deploy for Friday' }));
+      const overlay = await readFile(join(teamStateRoot(cwd, 'demo-team'), 'workers', 'worker-2', 'AGENTS.md'), 'utf-8');
+      expect(overlay).toContain('## Memory\n[MEMORY DECISIONS]\n- Deploy: Deploy only on Thursday');
+    } finally {
+      if (previousMemory === undefined) delete process.env.OMC_MEMORY;
+      else process.env.OMC_MEMORY = previousMemory;
+    }
   });
 
   it('preserves a task created while scale-up is spawning its worker', async () => {
@@ -2636,6 +2716,34 @@ describe('scaleUp duplicate worker guard', () => {
     expect(result).toEqual({ ok: false, error: 'task_release_failed:3' });
     expect(config.workers.map((worker) => worker.name)).toEqual(['worker-1', 'worker-2']);
     expect(config.active_scale_down).toMatchObject({ phase: 'failed', failure_reason: 'task_release_failed:3' });
+  });
+
+  it('a release whose release record cannot be written names the cause in the error and keeps the worker, with the stored reason unchanged', async () => {
+    config = makeConfig({
+      state_revision: 4,
+      worker_count: 2,
+      workers: [
+        { name: 'worker-1', index: 1, role: 'claude', assigned_tasks: [], pane_id: '%1' },
+        { name: 'worker-2', index: 2, role: 'claude', assigned_tasks: [], pane_id: '%2', worker_cli: 'claude',
+          launch_attempt_id: 'attempt-2', launch_descriptor: FIXTURE_LAUNCH_DESCRIPTOR },
+      ],
+    });
+    stubLiveDrainedWorker();
+    // Only the write of the release record fails; the multi-line message must come back on one line.
+    teamOpsMocks.writeAtomic.mockImplementation(async (path: string, text: string) => {
+      if (/releases[\\/]worker-2-/.test(String(path)) && String(text).includes('"returned_task_ids"')) {
+        throw Object.assign(new Error('ENOSPC: no space left on device,\n write'), { code: 'ENOSPC' });
+      }
+    });
+    try {
+      const result = await scaleDown('demo-team', cwd, { workerNames: ['worker-2'], drainTimeoutMs: 1_000, release: true });
+
+      expect(result).toEqual({ ok: false, error: 'release_record_failed:worker-2: ENOSPC: no space left on device, write' });
+      expect(config.workers.map((worker) => worker.name)).toEqual(['worker-1', 'worker-2']);
+      expect(config.active_scale_down).toMatchObject({ phase: 'failed', failure_reason: 'release_record_failed:worker-2' });
+    } finally {
+      teamOpsMocks.writeAtomic.mockReset();
+    }
   });
 
   it('a release whose return of a later task fails reports the tasks it already returned', async () => {

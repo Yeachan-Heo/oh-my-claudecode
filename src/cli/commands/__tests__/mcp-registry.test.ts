@@ -1,8 +1,11 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { execFileSync } from 'node:child_process';
 import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import { recordMcpList } from '../../../../scripts/lib/mcp-list-record.mjs';
 import { clearSecurityConfigCache } from '../../../lib/security-config.js';
+import { configuredServersFor } from '../mcp-call.js';
 import { buildWindowsCmdLine, jsonArgument, removeMcpServer, runMcpAdd, runMcpSearch } from '../mcp-registry.js';
 
 function stubSearch(status = 200): ReturnType<typeof vi.fn> {
@@ -783,5 +786,78 @@ describe('omc mcp add', () => {
 
     expect(code).toBe(1);
     expect(errorSpy).toHaveBeenCalledWith(expect.stringContaining('Name reserved by the registry'));
+  });
+
+  /** A fake `claude`: its `agents` call prints the rows and leaves a mark; any other call fails. */
+  function setHostRows(rows: Record<string, unknown>[]): void {
+    const rowsFile = join(root, 'agents.json');
+    writeFileSync(rowsFile, JSON.stringify(rows));
+    const script = `#!/bin/sh
+if [ "$1" = "agents" ]; then echo asked >> '${join(root, 'host-asked')}'; cat '${rowsFile}'; exit 0; fi
+exit 1
+`;
+    writeFileSync(join(root, 'bin', 'claude'), script);
+    chmodSync(join(root, 'bin', 'claude'), 0o755);
+  }
+
+  /** Records the server list a session holds at its start, as SessionStart does, in a repository with one user server; returns its directory. */
+  function recordSessionStart(sessionId: string, now: number): string {
+    const projectDir = join(root, 'project');
+    const configDir = join(root, '.claude');
+    mkdirSync(projectDir);
+    mkdirSync(configDir);
+    // A repository makes the project's config readable, as it is for a real session.
+    execFileSync('git', ['init', '-q'], { cwd: projectDir });
+    writeFileSync(join(configDir, 'settings.json'), '{}');
+    const servers = configuredServersFor(projectDir, configDir);
+    recordMcpList({ sessionId, source: 'startup', cwd: projectDir, configDir, servers: () => servers, now });
+    return projectDir;
+  }
+
+  it.skipIf(process.platform === 'win32')('names the open session whose server list the add changed, and still exits 0', async () => {
+    vi.stubEnv('OMC_MCP_LIST_RECORD', '1');
+    const now = Date.now();
+    const sessionId = 'add-open-session';
+    const projectDir = recordSessionStart(sessionId, now);
+    setHostRows([{ sessionId, pid: process.pid, status: 'idle', kind: 'interactive', cwd: projectDir, startedAt: now }]);
+
+    const code = await runMcpAdd('@acme/plain', { yes: true });
+
+    expect(code).toBe(0);
+    expect(printed()).toContain('open session may have an old MCP server list');
+    expect(printed()).toContain('+acme-plain');
+  });
+
+  it.skipIf(process.platform === 'win32')('asks no host and prints nothing about sessions while the list recording is off', async () => {
+    vi.stubEnv('OMC_MCP_LIST_RECORD', '0');
+    const now = Date.now();
+    const sessionId = 'add-recording-off';
+    const projectDir = recordSessionStart(sessionId, now);
+    setHostRows([{ sessionId, pid: process.pid, status: 'idle', kind: 'interactive', cwd: projectDir, startedAt: now }]);
+
+    const code = await runMcpAdd('@acme/plain', { yes: true });
+
+    expect(code).toBe(0);
+    expect(existsSync(join(root, 'host-asked'))).toBe(false);
+    expect(printed()).not.toContain('open session');
+    expect(printed()).toContain('synced Claude and Codex config');
+  });
+
+  it.skipIf(process.platform === 'win32')('exits 0 and prints its own failure when the open-session report fails after a successful add', async () => {
+    vi.stubEnv('OMC_MCP_LIST_RECORD', '1');
+    const now = Date.now();
+    const sessionId = 'add-report-fails';
+    const projectDir = recordSessionStart(sessionId, now);
+    setHostRows([{ sessionId, pid: process.pid, status: 'idle', kind: 'interactive', cwd: projectDir, startedAt: now }]);
+    // The report's header is the first line that mentions an open session: a stdout that fails there is a failure of the report.
+    logSpy.mockImplementation((...args: unknown[]) => {
+      if (String(args[0]).includes('open session')) throw new Error('stdout closed');
+    });
+
+    const code = await runMcpAdd('@acme/plain', { yes: true });
+
+    expect(code).toBe(0);
+    expect(errorSpy).toHaveBeenCalledWith(expect.stringContaining('Open sessions were not checked: stdout closed'));
+    expect(JSON.parse(readFileSync(registryPath(), 'utf8'))).toHaveProperty('acme-plain');
   });
 });

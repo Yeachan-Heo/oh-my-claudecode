@@ -238,13 +238,15 @@ describe('voice_call with the mock provider', () => {
 
   describe('a call that Twilio ends', () => {
     let twilio: VoiceRuntime;
+    let twilioProvider: MockProvider;
 
     beforeEach(() => {
+      twilioProvider = new MockProvider('twilio');
       twilio = createVoiceRuntime({
         config: readCallsConfig(join(root, 'no-calls.json')),
         env: {},
         stateDir: join(root, 'twilio-state'),
-        provider: new MockProvider('twilio'),
+        provider: twilioProvider,
         deliver: deliverToPane,
       });
     });
@@ -286,6 +288,24 @@ describe('voice_call with the mock provider', () => {
       await twilioCall({ action: 'end_call', callId: record.callId, pane: 'w1:p2' });
       expect(delivered).toHaveLength(1);
       expect(delivered[0].text).toContain('failed:turn: the turn took longer than 120 s');
+    });
+
+    it('says the call may still be connected when the hangup fails, and keeps the call open for a retry', async () => {
+      const record = await twilio.manager.initiate({ to: '+48500000000', task: 'umów wizytę', policy: 'none' });
+      const before = twilio.manager.get(record.callId);
+      vi.spyOn(twilioProvider, 'hangup').mockRejectedValueOnce(new Error('twilio request failed with HTTP 500'));
+
+      expect(textOf(await twilioCall({ action: 'end_call', callId: record.callId, pane: 'w1:p2' }))).toContain(
+        `hangup failed: twilio request failed with HTTP 500; call ${record.callId} may still be connected, check get_status and retry end_call`,
+      );
+      expect(twilio.manager.get(record.callId)).toMatchObject({ state: before.state, providerCallId: before.providerCallId });
+      expect(twilio.manager.get(record.callId).hungUp).toBeUndefined();
+      expect(delivered).toHaveLength(0);
+
+      expect(textOf(await twilioCall({ action: 'end_call', callId: record.callId, pane: 'w1:p2' }))).toContain(
+        `Call ${record.callId} completed.`,
+      );
+      expect(twilio.manager.get(record.callId)).toMatchObject({ state: 'completed', hungUp: true });
     });
 
     it('retries a report the pane did not get with the next end_call', async () => {

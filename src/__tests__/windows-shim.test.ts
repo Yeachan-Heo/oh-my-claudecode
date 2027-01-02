@@ -2,7 +2,7 @@ import { spawnSync } from 'node:child_process';
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
 import { createRequire } from 'node:module';
 import { tmpdir } from 'node:os';
-import { dirname, join, resolve } from 'node:path';
+import { delimiter, dirname, join, resolve } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { afterEach, beforeAll, beforeEach, describe, expect, it } from 'vitest';
 
@@ -23,6 +23,7 @@ interface StarterModule {
     options?: { platform?: NodeJS.Platform; comspec?: string },
   ): Invocation;
   binScriptOf(shim: string): string | null;
+  findWindowsCommand(name: string, pathValue?: string): string | null;
 }
 interface SettingsModule {
   installShims(profile: { shimNames: string[] }, env: Record<string, string>, options: { target: string }): string;
@@ -298,6 +299,25 @@ describe('installShims writes claude.cmd in the UTF-8 code page', () => {
     expect(text.split('\r\n').slice(0, 2)).toEqual(['@echo off', 'chcp 65001 >nul']);
     expect(text).toContain(`"${realpathSync.native(target)}"`);
     expect(bytes.indexOf('chcp 65001')).toBeLessThan(bytes.findIndex((byte) => byte > 0x7f));
+  });
+});
+
+describe('findWindowsCommand', () => {
+  it('finds a name that ends in a command extension as it is, and still adds one to a bare name', () => {
+    const folder = join(base, 'tools');
+    write(join(folder, 'tool.cmd'), '@echo off\r\n');
+    write(join(folder, 'Loud.BAT'), '');
+    expect(starter.findWindowsCommand('tool.cmd', folder)).toBe(join(folder, 'tool.cmd'));
+    expect(starter.findWindowsCommand('Loud.BAT', folder)).toBe(join(folder, 'Loud.BAT'));
+    expect(starter.findWindowsCommand('tool', folder)).toBe(join(folder, 'tool.cmd'));
+  });
+
+  it('takes a name as it is in every PATH entry before an entry that only adds an extension to it', () => {
+    const first = join(base, 'first');
+    const second = join(base, 'second');
+    write(join(first, 'tool.cmd.exe'), '');
+    write(join(second, 'tool.cmd'), '');
+    expect(starter.findWindowsCommand('tool.cmd', [first, second].join(delimiter))).toBe(join(second, 'tool.cmd'));
   });
 });
 

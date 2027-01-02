@@ -441,6 +441,10 @@ state_write(mode="ralph", session_id="<current_session_id>", active=true, iterat
 6. If fix loop exceeds `max_fix_loops`: Ralph increments iteration and retries the full pipeline
 7. At `max_iterations` the Stop hook adds 10 and Ralph goes on. It does not end the run or set `failed`. The run ends when the lead runs `/oh-my-claudecode:cancel`, or at the hard limit `security.hardMaxIterations` (default 500, 200 with `OMC_SECURITY=strict`). The hard limit ends Ralph only: the Stop hook can still send the lead back to work for the team until `/oh-my-claudecode:cancel`
 
+## Team verify
+
+With `OMC_RALPH_VERIFY_REUSE=1`, the lead runs `omc check` first; it reuses a pass of the same files. The full suite still runs once for the team.
+
 ## Gotchas
 
 1. **Internal/lifecycle task entries may pollute task-list output** -- If Claude Code reports internal lifecycle entries for spawned teammates, filter them when counting real task progress. The subject of an internal task is often the teammate's name.

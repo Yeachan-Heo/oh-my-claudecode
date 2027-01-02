@@ -925,7 +925,7 @@ const group: GroupFile = {
         {
           kind: 'git-or-github',
           when: 'on',
-          text: 'When a run must end with a push or a pull request, git push --dry-run runs once at its start, and gh auth status too for a pull request. Nothing is pushed; a failed check only prints a warning.',
+          text: 'When a run must end with a push or a pull request, git push --dry-run runs once at its start. For a GitHub remote, gh auth status runs too for a pull request, and omc team with OMC_TEAM_PREFLIGHT=1 runs it even when you ask only for a push. Nothing is pushed; a failed check only prints a warning.',
         },
       ],
     },

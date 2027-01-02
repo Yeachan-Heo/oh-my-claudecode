@@ -3,7 +3,7 @@ import { existsSync, linkSync, mkdirSync, readFileSync, readdirSync, renameSync,
 import { dirname, join } from 'path';
 
 import type { RecoverDeadWorkerV2Error, RecoverDeadWorkerV2Failure, RecoverDeadWorkerV2Result, RecoverDeadWorkerV2Success } from './types.js';
-import { isValidTeamInstanceId } from './types.js';
+import { isValidTeamInstanceId, WORKER_LAUNCH_ENV_NAME_PATTERN } from './types.js';
 import { absPath, TeamPaths } from './state-paths.js';
 import { withProcessIdentityFileLockSync } from './process-identity-lock.js';
 
@@ -397,6 +397,9 @@ function isValidRecoveryResult(value: unknown): value is RecoverDeadWorkerV2Resu
     || typeof result.committed !== 'boolean') return false;
   if ((result.conversation !== undefined && result.conversation !== 'resumed' && result.conversation !== 'fresh')
     || (result.conversation_reason !== undefined && typeof result.conversation_reason !== 'string')) return false;
+  if (result.missing_env_names !== undefined && (!isStringArray(result.missing_env_names)
+    || !result.missing_env_names.every(name => WORKER_LAUNCH_ENV_NAME_PATTERN.test(name)))) return false;
+  if (result.unstored_verdicts !== undefined && !isStringArray(result.unstored_verdicts)) return false;
   if (result.outcome === 'recovered' || result.outcome === 'already_running') {
     if (result.committed !== true || (typeof result.oldPaneId !== 'string' && result.oldPaneId !== null)
       || typeof result.newPaneId !== 'string' || !result.newPaneId.trim()

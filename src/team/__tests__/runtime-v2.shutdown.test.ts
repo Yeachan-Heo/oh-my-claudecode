@@ -1406,6 +1406,54 @@ describe('shutdownTeamV2 detached worktree cleanup', () => {
     expect(persisted.active_recovery).toBeUndefined();
   });
 
+  it('restores active lifecycle when closing a worker throws during normal shutdown', async () => {
+    const teamName = 'shutdown-worker-close-throws';
+    await reserveFixtureInstance(teamName, repoDir);
+    const teamRoot = fixtureTeamRoot(repoDir, teamName);
+    mkdirSync(teamRoot, { recursive: true });
+    const launchAttempt = await prepareAcceptedLaunch(repoDir, teamName, 'worker-1', '%46');
+    const configPath = join(teamRoot, 'config.json');
+    writeFileSync(configPath, JSON.stringify({
+      name: teamName,
+      instance_id: TEAM_INSTANCE_ID,
+      tmux_server_identity: tmuxMocks.tmuxServerIdentity,
+      task: 'demo',
+      agent_type: 'claude',
+      worker_launch_mode: 'interactive',
+      worker_count: 1,
+      max_workers: 20,
+      workers: [{
+        name: 'worker-1',
+        index: 1,
+        role: 'executor',
+        assigned_tasks: [],
+        pane_id: '%46',
+        worker_cli: 'claude',
+        launch_attempt_id: launchAttempt.attempt_id,
+        launch_descriptor: { schema_version: 1, provider: 'claude', model: null, binary: '/bin/echo', args: [] },
+      }],
+      created_at: new Date().toISOString(),
+      tmux_session: `${teamName}:0`,
+      leader_pane_id: '%1',
+      tmux_window_owned: true,
+      hud_pane_id: null,
+      resize_hook_name: null,
+      resize_hook_target: null,
+      lifecycle_state: 'active',
+      state_revision: 4,
+      next_task_id: 1,
+    }, null, 2), 'utf-8');
+    tmuxMocks.getOwnedWorkerLiveness.mockRejectedValue(new Error('liveness probe failed'));
+
+    const { shutdownTeamV2 } = await import('../runtime-v2.js');
+    await expect(shutdownTeamV2(teamName, repoDir, { timeoutMs: 0 })).rejects.toThrow('liveness probe failed');
+
+    const persisted = JSON.parse(readFileSync(configPath, 'utf8'));
+    expect(persisted.lifecycle_state).toBe('active');
+    expect(persisted.shutdown_attempt).toBeUndefined();
+    expect(tmuxMocks.killTeamSession).not.toHaveBeenCalled();
+  });
+
   it('does not roll back a shutdown fence owned by another concurrent invocation', async () => {
     const teamName = 'shutdown-concurrent-owner';
     await reserveFixtureInstance(teamName, repoDir);
@@ -1437,6 +1485,45 @@ describe('shutdownTeamV2 detached worktree cleanup', () => {
     expect(persisted.lifecycle_state).toBe('shutting_down');
     expect(persisted.state_revision).toBe(5);
     expect(persisted.shutdown_attempt.nonce).toBe('force-owner');
+  });
+
+  it.each(['stopped', 'active'] as const)('does not start a shutdown when the team left shutting_down before the lock was taken (%s)', async (finalState) => {
+    const teamName = `shutdown-race-${finalState}`;
+    await reserveFixtureInstance(teamName, repoDir);
+    const teamRoot = fixtureTeamRoot(repoDir, teamName);
+    mkdirSync(join(teamRoot, 'workers', 'worker-1'), { recursive: true });
+    const configPath = join(teamRoot, 'config.json');
+    const now = new Date().toISOString();
+    const base = {
+      name: teamName, instance_id: TEAM_INSTANCE_ID, tmux_server_identity: tmuxMocks.tmuxServerIdentity,
+      task: 'demo', agent_type: 'claude', worker_launch_mode: 'interactive',
+      worker_count: 1, max_workers: 20,
+      workers: [{ name: 'worker-1', index: 1, role: 'executor', assigned_tasks: [], pane_id: '%77' }],
+      created_at: now, tmux_session: `${teamName}:0`, next_task_id: 1,
+    };
+    writeFileSync(configPath, JSON.stringify({
+      ...base, lifecycle_state: 'shutting_down', state_revision: 5,
+      shutdown_attempt: { nonce: 'live-owner', instance_id: TEAM_INSTANCE_ID, pid: process.pid, process_started_at: currentProcessStartIdentity(), state_revision: 5, created_at: now },
+    }));
+    tmuxMocks.killWorkerPanes.mockClear();
+    tmuxMocks.killTeamSession.mockClear();
+    tmuxMocks.killOwnedWorkerPane.mockClear();
+
+    const { shutdownTeamV2 } = await import('../runtime-v2.js');
+    // The caller that read shutting_down starts its shutdown while the lock is held; the owner's new state lands under the same lock.
+    let pending: Promise<unknown> | undefined;
+    await teamInstanceModule.withTeamInstanceLifecycleLock(repoDir, teamName, () => {
+      pending = shutdownTeamV2(teamName, repoDir, { timeoutMs: 25, force: true, instanceId: TEAM_INSTANCE_ID, onlyIfShuttingDown: true });
+      writeFileSync(configPath, JSON.stringify({ ...base, lifecycle_state: finalState, state_revision: 6 }));
+    });
+    await expect(pending).rejects.toThrow('shutdown_not_in_progress');
+
+    expect(tmuxMocks.killWorkerPanes).not.toHaveBeenCalled();
+    expect(tmuxMocks.killTeamSession).not.toHaveBeenCalled();
+    expect(tmuxMocks.killOwnedWorkerPane).not.toHaveBeenCalled();
+    const persisted = JSON.parse(readFileSync(configPath, 'utf8'));
+    expect(persisted.lifecycle_state).toBe(finalState);
+    expect(persisted.state_revision).toBe(6);
   });
 
   it('leaves an active team recoverable when the normal shutdown gate blocks', async () => {
@@ -1624,6 +1711,7 @@ describe('shutdownTeamV2 detached worktree cleanup', () => {
       timeoutMs: 0,
       force: true,
       instanceId: TEAM_INSTANCE_ID,
+      onlyIfShuttingDown: true,
     })).resolves.toEqual({ outcome: 'cleaned' });
 
     expect(existsSync(configPath)).toBe(false);

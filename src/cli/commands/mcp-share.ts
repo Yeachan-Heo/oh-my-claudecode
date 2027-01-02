@@ -39,7 +39,7 @@ import { readPidRecord } from '../../tools/lsp/daemon/server.js';
 import { isProcessAlive } from '../../tools/python-repl/session-lock.js';
 import { getGlobalOmcConfigRoot, getGlobalOmcStatePath } from '../../utils/paths.js';
 import { writeMcpServer } from './mcp-registry.js';
-import { findStaleSessions } from './mcp-stale.js';
+import { printOpenSessionsReport } from './mcp-stale.js';
 
 const BRIDGE_COMMAND = 'omc-mcp-shared';
 const SHARED_FILE = 'shared-mcp.json';
@@ -275,25 +275,6 @@ function askConfirm(question: string): Promise<boolean> {
   });
 }
 
-/** Prints the sessions whose MCP server list differs from the list they started with, or says why none can be compared. */
-async function reportOpenSessions(): Promise<void> {
-  const result = await findStaleSessions(process.env);
-  if (result.host === 'recording-off') {
-    console.log('Open sessions: their MCP server lists cannot be compared, because OMC_MCP_LIST_RECORD=1 is off.');
-    return;
-  }
-  if (result.host !== 'ok') {
-    console.log('Open sessions: Claude Code did not list them, so their MCP server lists were not compared.');
-    return;
-  }
-  const stale = result.sessions.filter((session) => session.state === 'stale');
-  if (stale.length === 0) return;
-  const ids = stale.map((session) => `${session.session_id.slice(0, 4)}...`).join(', ');
-  const verb = stale.length === 1 ? 'keeps' : 'keep';
-  const pronoun = stale.length === 1 ? 'it' : 'them';
-  console.log(`${stale.length} open session(s) ${verb} the MCP server list from before this change (${ids}); restart ${pronoun} to use it.`);
-}
-
 /** The shared-mcp.json state and the entry share takes from a server; throws when the server cannot be shared now. */
 function shareTarget(name: string): { servers: Record<string, SharedRecord>; source: ShareSource } {
   const servers = readSharedServers();
@@ -341,7 +322,7 @@ export async function runMcpShare(name: string, options: McpShareOptions, io: Mc
       if (!bridgeWritten(primary, name)) writeSharedServers(servers);
       throw error;
     }
-    await reportOpenSessions();
+    await printOpenSessionsReport();
     return 0;
   } catch (error) {
     console.error(chalk.red(`Error: ${errorMessage(error)}`));
@@ -429,7 +410,7 @@ export async function runMcpUnshare(name: string): Promise<number> {
     writeSharedServers(withoutServer(servers, name));
     await stopOwners(owners, false);
     console.log(`Unshared ${name}: its original entry is back. Stopped ${owners.length} shared process(es).`);
-    await reportOpenSessions();
+    await printOpenSessionsReport();
     return 0;
   } catch (error) {
     console.error(chalk.red(`Error: ${errorMessage(error)}`));

@@ -61,17 +61,19 @@ export function canonicalTeamCwd(cwd: string): string {
  * subdirectory) yield the same identity; a linked worktree or a directory
  * outside git is its own identity.
  */
-export function teamIdentityCwd(cwd: string): string {
-  return canonicalTeamCwd(resolveSessionStateAnchor(cwd));
+export function teamIdentityCwd(cwd: string, env: NodeJS.ProcessEnv = process.env): string {
+  return canonicalTeamCwd(resolveSessionStateAnchor(cwd, env));
 }
 
 /**
  * The single derivation of a team's state root (the `.omc` directory that holds
  * `state/team/{name}`). Every caller goes through this function; the panels'
- * working directory is never used to pick the root.
+ * working directory is never used to pick the root. `env` is the environment
+ * the root is derived under (`OMC_STATE_DIR`): a caller acting for another
+ * process passes that process's environment.
  */
-export function teamOmcRoot(cwd: string): string {
-  return getOmcRoot(teamIdentityCwd(cwd));
+export function teamOmcRoot(cwd: string, env: NodeJS.ProcessEnv = process.env): string {
+  return getOmcRoot(teamIdentityCwd(cwd, env), env);
 }
 
 function canonicalStoragePath(path: string): string {

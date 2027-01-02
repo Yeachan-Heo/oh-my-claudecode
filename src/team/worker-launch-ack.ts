@@ -198,13 +198,14 @@ interface CanonicalAuthorityInput {
   supervisorSourceSha256?: string;
   binaryAttestation?: WorkerBinaryAttestation;
   attestationRequired?: boolean;
+  envPassthrough?: readonly string[];
 }
 
 // The single source of the authority preimage: the digest and the Windows supervisor's
 // canonical_json are both built here, so the two cannot disagree on any field.
 function canonicalAuthorityJson(input: CanonicalAuthorityInput): string {
   const env = Object.fromEntries(Object.entries(input.providerEnv).sort(([a], [b]) => a.localeCompare(b)));
-  return JSON.stringify({ protocol: WORKER_LAUNCH_AUTHORITY_PROTOCOL, nonce: input.containmentNonce ?? '', supervisor_source_sha256: input.supervisorSourceSha256 ?? '', identity: identityOf(input.identity), provider_argv: [...input.providerArgv], provider_env: env, cwd: resolve(input.cwd), ...(input.binaryAttestation ? { binary_attestation: input.binaryAttestation } : {}), ...(input.attestationRequired ? { attestation_required: true } : {}) });
+  return JSON.stringify({ protocol: WORKER_LAUNCH_AUTHORITY_PROTOCOL, nonce: input.containmentNonce ?? '', supervisor_source_sha256: input.supervisorSourceSha256 ?? '', identity: identityOf(input.identity), provider_argv: [...input.providerArgv], provider_env: env, cwd: resolve(input.cwd), ...(input.binaryAttestation ? { binary_attestation: input.binaryAttestation } : {}), ...(input.attestationRequired ? { attestation_required: true } : {}), ...(input.envPassthrough ? { env_passthrough: [...input.envPassthrough] } : {}) });
 }
 
 function canonicalAuthorityDigest(input: CanonicalAuthorityInput): string {
@@ -303,6 +304,8 @@ export interface WorkerLaunchBootstrapSpec extends WorkerLaunchIdentity {
   transport_cleanup_complete_path: string;
   provider_argv: string[];
   provider_env: Record<string, string>;
+  /** Names, never values, of the launching process's OMC_TEAM_WORKER_ENV_PASSTHROUGH; the bootstrap reads each value from its own environment. */
+  env_passthrough?: string[];
   binary_attestation?: WorkerBinaryAttestation;
   /** Set when the owner had OMC_WORKER_BINARY_ATTEST on at build time: a spawn without binary_attestation is then refused. */
   binary_attestation_required?: true;
@@ -381,6 +384,11 @@ function isExactText(value: unknown): value is string {
 
 function isValidEnvironmentKey(key: string): boolean {
   return /^[A-Za-z_][A-Za-z0-9_]*$/.test(key);
+}
+
+// Echoes a passthrough entry only when it is a bare name; an entry such as NAME=value may carry a value and is never printed.
+function describePassthroughEntry(entry: string): string {
+  return /^[\w.-]+$/.test(entry) ? entry : 'an entry that is not a variable name';
 }
 
 function deleteCaseInsensitiveKeys(target: Record<string, string>, key: string): void {
@@ -464,7 +472,7 @@ export function buildProviderEnvironment(
   // Resolve passthrough environment variables from the source environment
   const passthroughList = envPassthrough ?? parseEnvPassthrough(sourceEnv.OMC_TEAM_WORKER_ENV_PASSTHROUGH);
   for (const key of passthroughList) {
-    if (!isValidEnvironmentKey(key)) throw new Error('worker_launch_env_passthrough_key_invalid');
+    if (!isValidEnvironmentKey(key)) throw new Error(`worker_launch_env_passthrough_key_invalid: ${describePassthroughEntry(key)} in OMC_TEAM_WORKER_ENV_PASSTHROUGH`);
     if (WORKER_LAUNCH_INTERNAL_ENV_KEYS.has(key)) throw new Error('worker_launch_env_passthrough_key_reserved');
     if (platform === 'win32' && WINDOWS_RESERVED_ENV_KEYS.has(key.toUpperCase())) throw new Error('worker_launch_env_passthrough_key_reserved');
     const value = sourceEnv[key];
@@ -953,7 +961,7 @@ export function buildWorkerLaunchBootstrapSpec(
   attempt: WorkerLaunchAttempt,
   providerArgv: string[],
   cwd: string,
-  options: { releaseAfterSpawn?: boolean; providerEnv?: NodeJS.ProcessEnv | Record<string, string>; platform?: NodeJS.Platform; binaryAttestation?: WorkerBinaryAttestation } = {},
+  options: { releaseAfterSpawn?: boolean; providerEnv?: NodeJS.ProcessEnv | Record<string, string>; platform?: NodeJS.Platform; binaryAttestation?: WorkerBinaryAttestation; envPassthrough?: readonly string[] } = {},
 ): WorkerLaunchBootstrapSpec {
   if (!isValidIdentity(attempt)) throw new Error('worker_launch_attempt_identity_invalid');
   if (options.binaryAttestation !== undefined && !isWorkerBinaryAttestation(options.binaryAttestation)) {
@@ -966,6 +974,10 @@ export function buildWorkerLaunchBootstrapSpec(
     buildWindowsBatchProviderLine(providerArgv);
   }
   const providerEnv = normalizeProviderEnvironment(options.providerEnv, options.platform ?? process.platform);
+  const names = options.envPassthrough ?? parseEnvPassthrough(process.env.OMC_TEAM_WORKER_ENV_PASSTHROUGH);
+  // Refuses an invalid or reserved name before anything is launched; no value is read here.
+  buildProviderEnvironment({}, {}, options.platform ?? process.platform, names);
+  const envPassthrough = names.length > 0 ? [...names] : undefined;
   const absoluteCwd = resolve(cwd);
   const containmentNonce = randomUUID();
   const supervisorSourceSha256 = createHash('sha256').update(buildWindowsSupervisorSource(), 'utf8').digest('hex');
@@ -982,13 +994,14 @@ export function buildWorkerLaunchBootstrapSpec(
     transport_cleanup_complete_path: attempt.transportCleanupCompletePath,
     provider_argv: [...providerArgv],
     provider_env: providerEnv,
+    ...(envPassthrough ? { env_passthrough: envPassthrough } : {}),
     ...(options.binaryAttestation ? { binary_attestation: options.binaryAttestation } : {}),
     ...(attestationRequired ? { binary_attestation_required: true as const } : {}),
     cwd: absoluteCwd,
     decision_timeout_ms: resolvePositiveInteger(process.env.OMC_TEAM_START_ACK_DECISION_TIMEOUT_MS, DEFAULT_DECISION_TIMEOUT_MS),
     release_after_spawn: options.releaseAfterSpawn === true,
     containment_nonce: containmentNonce,
-    authority_digest: canonicalAuthorityDigest({ identity: attempt, providerArgv, providerEnv, cwd: absoluteCwd, containmentNonce, supervisorSourceSha256, binaryAttestation: options.binaryAttestation, attestationRequired }),
+    authority_digest: canonicalAuthorityDigest({ identity: attempt, providerArgv, providerEnv, cwd: absoluteCwd, containmentNonce, supervisorSourceSha256, binaryAttestation: options.binaryAttestation, attestationRequired, envPassthrough }),
     supervisor_source_sha256: supervisorSourceSha256,
   };
 }
@@ -1070,6 +1083,7 @@ export async function materializeWorkerLaunchTransport(input: {
   releaseAfterSpawn?: boolean;
   platform?: NodeJS.Platform;
   binaryAttestation?: WorkerBinaryAttestation;
+  envPassthrough?: readonly string[];
   /** Native-Windows delivery resolves a cwd-relative wrapper command. POSIX
    *  delivery launches the runtime CLI with OMC_WORKER_LAUNCH_SPEC_FILE, so
    *  the wrapper relative path is neither computed nor returned. */
@@ -1082,6 +1096,7 @@ export async function materializeWorkerLaunchTransport(input: {
     releaseAfterSpawn: input.releaseAfterSpawn,
     platform: input.platform,
     binaryAttestation: input.binaryAttestation,
+    envPassthrough: input.envPassthrough,
   });
   const windowsDelivery = input.windowsDelivery !== false;
   const owner: WorkerLaunchTransportOwner = {
@@ -2259,6 +2274,8 @@ function isValidBootstrapSpec(
     && isExactText(spec.provider_argv[0])
     && spec.provider_argv.slice(1).every(argument => typeof argument === 'string')
     && isValidProviderEnvironment(spec.provider_env, platform)
+    && (spec.env_passthrough === undefined || (Array.isArray(spec.env_passthrough)
+      && spec.env_passthrough.every(name => typeof name === 'string' && isValidEnvironmentKey(name))))
     && (spec.binary_attestation === undefined || isWorkerBinaryAttestation(spec.binary_attestation))
     && (spec.binary_attestation_required === undefined || spec.binary_attestation_required === true)
     && typeof spec.cwd === 'string'
@@ -2273,7 +2290,7 @@ function isValidBootstrapSpec(
     && spec.supervisor_source_sha256 === createHash('sha256').update(buildWindowsSupervisorSource(), 'utf8').digest('hex')
     && typeof spec.authority_digest === 'string'
     && /^[0-9a-f]{64}$/.test(spec.authority_digest)
-    && spec.authority_digest === canonicalAuthorityDigest({ identity: spec as WorkerLaunchIdentity, providerArgv: spec.provider_argv, providerEnv: spec.provider_env, cwd: spec.cwd, containmentNonce: spec.containment_nonce, supervisorSourceSha256: spec.supervisor_source_sha256, binaryAttestation: spec.binary_attestation, attestationRequired: spec.binary_attestation_required === true });
+    && spec.authority_digest === canonicalAuthorityDigest({ identity: spec as WorkerLaunchIdentity, providerArgv: spec.provider_argv, providerEnv: spec.provider_env, cwd: spec.cwd, containmentNonce: spec.containment_nonce, supervisorSourceSha256: spec.supervisor_source_sha256, binaryAttestation: spec.binary_attestation, attestationRequired: spec.binary_attestation_required === true, envPassthrough: spec.env_passthrough });
 }
 
 async function publishAcknowledgement(spec: WorkerLaunchBootstrapSpec): Promise<boolean> {
@@ -2323,7 +2340,7 @@ function buildBootstrapProviderEnvironment(
   platform: NodeJS.Platform,
 ): NodeJS.ProcessEnv {
   return {
-    ...buildProviderEnvironment(spec.provider_env, sourceEnv, platform),
+    ...buildProviderEnvironment(spec.provider_env, sourceEnv, platform, spec.env_passthrough),
     ...(typeof spec.provider_env.OMC_RECOVERY_GATE_SPEC === 'string'
       || typeof spec.provider_env.OMC_RECOVERY_GATE_SPEC_B64 === 'string'
       ? { [WORKER_LAUNCH_RECOVERY_GATE_CONTAINED_ENV]: '1' }
@@ -2353,6 +2370,7 @@ export function buildWindowsSupervisorInvocation(
     supervisorSourceSha256: spec.supervisor_source_sha256,
     binaryAttestation: spec.binary_attestation,
     attestationRequired: spec.binary_attestation_required === true,
+    envPassthrough: spec.env_passthrough,
   });
   const payload = Buffer.from(JSON.stringify({
     canonical_json,

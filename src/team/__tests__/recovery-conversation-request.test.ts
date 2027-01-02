@@ -328,7 +328,7 @@ describe('recovery conversation request flag', () => {
   });
 });
 
-function failedFinal(conversation: unknown, reason: unknown): RecoveryOutcomeFinal {
+function failedFinal(conversation: unknown, reason: unknown, missingEnvNames?: unknown): RecoveryOutcomeFinal {
   const result = {
     outcome: 'failed',
     committed: false,
@@ -341,6 +341,7 @@ function failedFinal(conversation: unknown, reason: unknown): RecoveryOutcomeFin
     updatedAt: UPDATED_AT,
     ...(conversation === undefined ? {} : { conversation }),
     ...(reason === undefined ? {} : { conversation_reason: reason }),
+    ...(missingEnvNames === undefined ? {} : { missing_env_names: missingEnvNames }),
   } as unknown as RecoverDeadWorkerV2Failure;
   return {
     schema_version: 1,
@@ -370,5 +371,16 @@ describe('recovery result conversation fields', () => {
     ['reason that is not text', 'fresh', 7, false],
   ])('validates a failure result with conversation fields: %s', (_name, conversation, reason, valid) => {
     expect(isMatchingRecoveryFinal(failedFinal(conversation, reason), { requestId: 'request-final' })).toBe(valid);
+  });
+
+  it.each([
+    ['absent, as in results written before the field existed', undefined, true],
+    ['launch variable names', ['OMC_TEST_HELD_VALUE'], true],
+    ['a name that is not a variable name', ['not-a-name'], false],
+    ['a list that holds a value instead of a name', ['held value 3c9e'], false],
+    ['a name that is not text', [7], false],
+    ['a field that is not a list', 'OMC_TEST_HELD_VALUE', false],
+  ])('validates a failure result with missing variable names: %s', (_name, missingEnvNames, valid) => {
+    expect(isMatchingRecoveryFinal(failedFinal(undefined, undefined, missingEnvNames), { requestId: 'request-final' })).toBe(valid);
   });
 });

@@ -1426,6 +1426,8 @@ export async function scaleUpOwned(
         return { ok: false, error };
       };
 
+      // One refusal line per provider for this call: the reason is the same for every worker of the provider.
+      const acpRefusalReported = new Set<string>();
       // Every worker this call adds has the same tasks, so the memory is read once for all of them. Scale-up takes local workers
       // only (a remote agent type is refused above), so each overlay keeps the memory.
       const overlayTasks = tasks.map((t, idx) => ({
@@ -1680,7 +1682,14 @@ export async function scaleUpOwned(
               ? { reasoningEffort: workerReasoningEffort }
               : {}),
           };
-          const workerTransport = resolveWorkerTransport(workerAgentType, env, workCwd).transport;
+          const transportResolution = resolveWorkerTransport(workerAgentType, env, workCwd);
+          const workerTransport = transportResolution.transport;
+          if (transportResolution.reason !== undefined && !acpRefusalReported.has(workerAgentType)) {
+            acpRefusalReported.add(workerAgentType);
+            process.stderr.write(
+              `ACP is not used for ${workerAgentType}: ${transportResolution.reason}; the worker runs in its own screen.\n`,
+            );
+          }
 
           let launchDescriptor;
           if (workerTransport === "acp") {
@@ -3365,10 +3374,12 @@ export async function scaleDownOwned(
             worktree_kept_reason: keptWorktree?.reason ?? null,
             returned_task_ids: returnedTaskIds,
           }, null, 2));
-        } catch {
+        } catch (error) {
+          // The persisted failure_reason keeps the bare code; the cause goes only into the returned error.
           const reason = `release_record_failed:${released.name}`;
           await markScaleDownFailed(reason);
-          return { ok: false, error: reason };
+          const cause = (error instanceof Error ? error.message : String(error)).replace(/\s+/g, " ").trim();
+          return { ok: false, error: `${reason}: ${cause || "unknown error"}` };
         }
         releaseOutcome = { returnedTaskIds, releaseRecordPath };
       }

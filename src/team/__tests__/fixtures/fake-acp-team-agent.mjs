@@ -3,18 +3,24 @@
 // NDJSON JSON-RPC over stdio, and stdout carries only JSON-RPC. No model and
 // no network. A trigger prompt claims and completes the task named in the
 // inbox, then the agent waits for a shutdown request and acks it.
-// Argv: --trace FILE appends one entry per step; other arguments are ignored.
+// Argv: --trace FILE appends one entry per step. --ask-permission asks the host for permission after the task is claimed and before
+// it is completed, and the completion goes ahead only on an allow answer. Other arguments are ignored.
 import { appendFileSync, readFileSync, writeFileSync } from 'node:fs';
 import { createInterface } from 'node:readline';
 import { execFileSync } from 'node:child_process';
 import { setTimeout as sleep } from 'node:timers/promises';
 import { currentStrictProcessStartIdentity } from '../../team-owner-epoch.ts';
+import { inboxCommands } from './team-command.mjs';
 
 const SHUTDOWN_POLL_MS = 100;
 const SESSION_ID = 'fake-acp-team-session';
 
 const traceIndex = process.argv.indexOf('--trace');
 const tracePath = traceIndex >= 0 ? process.argv[traceIndex + 1] : undefined;
+const ASK_PERMISSION = process.argv.includes('--ask-permission');
+// Answers to the requests this agent sent, by JSON-RPC id.
+const pendingAnswers = new Map();
+let nextRequestId = 1000;
 // Lets test cleanup signal this process only while its PID still names it.
 const processStartedAt = currentStrictProcessStartIdentity();
 
@@ -59,16 +65,12 @@ function update(sessionId, text) {
   });
 }
 
-// Mirrors readInbox, claimTask and completeTask of fake-team-provider.mjs.
-function completeInboxTask(inboxPath) {
-  const lines = readFileSync(inboxPath, 'utf8').split('\n').map(line => line.trim());
-  const claimCommand = lines.find(line => /\bteam api claim-task\b/.test(line));
-  const completeCommand = lines.find(line => /\bteam api transition-task-status\b/.test(line) && line.includes('"to":"completed"'));
+function lifecycleCommands(inboxPath) {
+  const commands = inboxCommands(readFileSync(inboxPath, 'utf8').split('\n'));
+  const claimCommand = commands.find(command => /\bteam api claim-task\b/.test(command));
+  const completeCommand = commands.find(command => /\bteam api transition-task-status\b/.test(command) && command.includes('"to":"completed"'));
   if (!claimCommand || !completeCommand) throw new Error('inbox_lifecycle_commands_missing');
-  const { claimToken } = runTeamApi(claimCommand);
-  trace('claim-task');
-  runTeamApi(completeCommand.replace('<claim_token>', claimToken));
-  trace('complete-task');
+  return { claimCommand, completeCommand };
 }
 
 async function awaitShutdownRequest(inboxPath) {
@@ -85,12 +87,45 @@ async function awaitShutdownRequest(inboxPath) {
   }
 }
 
+// Sends session/request_permission and resolves with the host's answer.
+function requestPermission(sessionId) {
+  const id = nextRequestId++;
+  const answered = new Promise(resolve => pendingAnswers.set(id, resolve));
+  send({
+    jsonrpc: '2.0',
+    id,
+    method: 'session/request_permission',
+    params: {
+      sessionId,
+      toolCall: { toolCallId: 'smoke-task', kind: 'execute', title: 'Complete the smoke task' },
+      options: [
+        { optionId: 'allow', name: 'Allow', kind: 'allow_once' },
+        { optionId: 'reject', name: 'Reject', kind: 'reject_once' },
+      ],
+    },
+  });
+  trace('request-permission');
+  return answered;
+}
+
 async function prompt(params) {
   const text = (params.prompt ?? []).map(block => block.text ?? '').join('');
   const trigger = /Read (\S+\/inbox\.md), execute now/.exec(text);
   if (!trigger) return { stopReason: 'end_turn' };
   const inboxPath = expandStateRoot(trigger[1]);
-  completeInboxTask(inboxPath);
+  const { claimCommand, completeCommand } = lifecycleCommands(inboxPath);
+  // The claim comes first: the worker start takes it as its startup evidence, and the question is asked while the task is in progress.
+  const { claimToken } = runTeamApi(claimCommand);
+  trace('claim-task');
+  if (ASK_PERMISSION) {
+    const answer = await requestPermission(params.sessionId);
+    if (answer.result?.outcome?.outcome !== 'selected' || answer.result.outcome.optionId !== 'allow') {
+      throw new Error('permission_not_granted');
+    }
+    trace('permission-granted');
+  }
+  runTeamApi(completeCommand.replaceAll('<claim_token>', claimToken));
+  trace('complete-task');
   update(params.sessionId, 'Task completed.');
   // Start watching only after the task is done, so a shutdown cannot overtake it.
   void awaitShutdownRequest(inboxPath);
@@ -116,9 +151,14 @@ function handleRequest(message) {
   }
 }
 
-// Notifications, such as session/cancel, and responses need no answer here.
+// Answers to requests this agent sent resolve their pending promise. Notifications, such as session/cancel, need no answer here.
 function handleMessage(message) {
   if (message.id !== undefined && message.method) handleRequest(message);
+  else if (pendingAnswers.has(message.id)) {
+    const resolve = pendingAnswers.get(message.id);
+    pendingAnswers.delete(message.id);
+    resolve(message);
+  }
 }
 
 const stdin = createInterface({ input: process.stdin });

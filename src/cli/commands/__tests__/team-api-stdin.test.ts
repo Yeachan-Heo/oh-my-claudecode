@@ -220,6 +220,34 @@ describe('omc team api standard input', () => {
     expect(mailbox.messages[0].body).toBe(body);
   }, SINGLE_RUN_TEST_TIMEOUT_MS);
 
+  it('reads JSON on standard input that starts with a byte order mark as if the mark were absent', async () => {
+    const body = 'JSON after a byte order mark';
+
+    const run = await runTeamApi(
+      ['send-message', '--input', '-', '--json'],
+      { stdin: `\uFEFF${JSON.stringify({ ...SENDER, body })}` },
+    );
+
+    expect(run.status, run.stderr).toBe(0);
+    expect(envelopeOf(run).ok).toBe(true);
+    const mailbox = JSON.parse(readFileSync(mailboxPath('leader-fixed'), 'utf-8')) as { messages: Array<{ body: string }> };
+    expect(mailbox.messages[0].body).toBe(body);
+  }, SINGLE_RUN_TEST_TIMEOUT_MS);
+
+  it('stores text on standard input that starts with a byte order mark without the mark', async () => {
+    const body = 'text after a byte order mark';
+
+    const run = await runTeamApi(
+      ['send-message', '--input', JSON.stringify(SENDER), '--text-stdin', 'body', '--json'],
+      { stdin: `\uFEFF${body}\n` },
+    );
+
+    expect(run.status, run.stderr).toBe(0);
+    expect(envelopeOf(run).ok).toBe(true);
+    const mailbox = JSON.parse(readFileSync(mailboxPath('leader-fixed'), 'utf-8')) as { messages: Array<{ body: string }> };
+    expect(mailbox.messages[0].body).toBe(body);
+  }, SINGLE_RUN_TEST_TIMEOUT_MS);
+
   it('exits 1 with invalid_input and writes no mailbox for JSON on standard input that is malformed or empty', async () => {
     await expectRefusals([
       { name: 'malformed JSON', args: ['send-message', '--input', '-', '--json'], stdin: '{"team_name": ', message: 'Invalid --input JSON' },

@@ -1,5 +1,5 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import { mkdtempSync, readdirSync, realpathSync, rmSync } from 'node:fs';
+import { existsSync, mkdtempSync, readdirSync, realpathSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 
@@ -16,6 +16,7 @@ vi.mock('fs', async (importOriginal) => {
 });
 
 import { buildSensitiveEnvFilePrefix } from '../launch.js';
+import { isNativeWindowsShell, quoteShellArg } from '../tmux-utils.js';
 
 const TEMP_ENV_VARS = ['TMPDIR', 'TMP', 'TEMP'] as const;
 
@@ -54,6 +55,39 @@ describe('secure credential transport failure cleanup', () => {
         'Unable to prepare secure credential transport: disk full',
       );
       expect(readdirSync(transportRoot)).toEqual([]);
+    } finally {
+      writeFileSyncMock.mockReset();
+      if (savedApiKey === undefined) delete process.env.ANTHROPIC_API_KEY;
+      else process.env.ANTHROPIC_API_KEY = savedApiKey;
+    }
+  });
+
+  it('names the env file for the running shell and has the sourcing command remove it', async () => {
+    // The mock would skip the write, and chmod on a missing file would then fail.
+    const { writeFileSync: actualWriteFileSync } = await vi.importActual<typeof import('fs')>('fs');
+    writeFileSyncMock.mockImplementation(actualWriteFileSync);
+    const savedApiKey = process.env.ANTHROPIC_API_KEY;
+    process.env.ANTHROPIC_API_KEY = 'file-name-secret';
+
+    try {
+      const transport = buildSensitiveEnvFilePrefix(['ANTHROPIC_API_KEY']);
+      const [file, dir] = transport.paths;
+      try {
+        expect(existsSync(file)).toBe(true);
+        if (isNativeWindowsShell()) {
+          expect(file.endsWith('env.cmd')).toBe(true);
+          expect(transport.prefix).toContain('del /f /q ');
+          expect(transport.prefix).toContain('rmdir /s /q ');
+        } else {
+          expect(file.endsWith('env.sh')).toBe(true);
+          expect(transport.prefix).toContain(`rm -f ${quoteShellArg(file)}`);
+          expect(transport.prefix).toContain(`rmdir ${quoteShellArg(dir)}`);
+        }
+      } finally {
+        transport.cleanup();
+      }
+      expect(existsSync(file)).toBe(false);
+      expect(existsSync(dir)).toBe(false);
     } finally {
       writeFileSyncMock.mockReset();
       if (savedApiKey === undefined) delete process.env.ANTHROPIC_API_KEY;

@@ -61,7 +61,7 @@ async function traceTimes(): Promise<Record<string, number>> {
   return Object.fromEntries(entries.map(entry => [entry.step, Date.parse(entry.at)]));
 }
 
-function startFake(scenario: string | undefined, selectBy: 'flag' | 'env' = 'flag'): FakeRun {
+function startFake(scenario: string | undefined, selectBy: 'flag' | 'env' = 'flag', extraArgs: string[] = []): FakeRun {
   const env: NodeJS.ProcessEnv = {
     ...process.env,
     PATH: `${join(root, 'bin')}${delimiter}${process.env.PATH ?? ''}`,
@@ -72,7 +72,7 @@ function startFake(scenario: string | undefined, selectBy: 'flag' | 'env' = 'fla
   const scenarioArgs = scenario && selectBy === 'flag' ? ['--scenario', scenario] : [];
   const child = spawn(
     process.execPath,
-    ['--import', TSX_LOADER_URL, FAKE_PROVIDER, '--trace', tracePath, ...scenarioArgs],
+    ['--import', TSX_LOADER_URL, FAKE_PROVIDER, '--trace', tracePath, ...scenarioArgs, ...extraArgs],
     { env, stdio: ['pipe', 'pipe', 'pipe'] },
   );
   let stdout = '';
@@ -116,6 +116,22 @@ async function writeTaskInbox(): Promise<void> {
   ].join('\n'));
 }
 
+async function writeQuestionInbox(): Promise<void> {
+  await writeFile(inboxPath, [
+    '# Worker inbox',
+    `omc team api claim-task --input '{"team_name":"t","task_id":"1","worker":"worker-1"}' --json`,
+    `omc team api send-message --input '{"team_name":"t","from_worker":"worker-1","to_worker":"leader-fixed","kind":"question"}' --text-stdin body --json <<'OMC_TEXT'`,
+    '<question>',
+    'OMC_TEXT',
+    `omc team api send-message --input '{"team_name":"t","from_worker":"worker-1","to_worker":"leader-fixed","kind":"report"}' --text-stdin body --json <<'OMC_TEXT'`,
+    '<message>',
+    'OMC_TEXT',
+    '- Check mailbox: `omc team api mailbox-list --input "{\\"team_name\\":\\"t\\",\\"worker\\":\\"worker-1\\"}" --json`',
+    '- Mark delivered: `omc team api mailbox-mark-delivered --input "{\\"team_name\\":\\"t\\",\\"worker\\":\\"worker-1\\",\\"message_id\\":\\"<id>\\"}" --json`',
+    `omc team api transition-task-status --input '{"team_name":"t","task_id":"1","from":"in_progress","to":"completed","claim_token":"<claim_token>"}' --json`,
+  ].join('\n'));
+}
+
 function sendStartupTrigger(run: FakeRun): void {
   run.send(`Read ${inboxPath}, execute now, report concrete progress.`);
 }
@@ -152,6 +168,8 @@ beforeEach(async () => {
     `printf '%s %s\\n' "$3" "$input" >> '${callsPath}'`,
     'case "$3" in',
     `  claim-task) echo '{"ok":true,"data":{"ok":true,"claimToken":"tok-1"}}' ;;`,
+    // The answer is dated after any question the fake asks.
+    `  mailbox-list) echo '{"ok":true,"data":{"messages":[{"message_id":"m-answer","from_worker":"leader-fixed","created_at":"2999-01-01T00:00:00.000Z"}]}}' ;;`,
     `  *) echo '{"ok":true,"data":{"ok":true}}' ;;`,
     'esac',
   ].join('\n'));
@@ -167,6 +185,19 @@ afterEach(async () => {
 });
 
 // The fake provider is POSIX-only: it matches the inbox by a forward-slash path and runs the team API through /bin/sh.
+interface TracedStart {
+  args: string[];
+  worker?: string;
+}
+
+async function tracedStarts(): Promise<TracedStart[]> {
+  const raw = await readFile(tracePath, 'utf8').catch(() => '');
+  return raw.split('\n').filter(Boolean)
+    .map(line => JSON.parse(line) as { step: string; args?: string[]; worker?: string })
+    .filter(entry => entry.step === 'argv')
+    .map(entry => ({ args: entry.args ?? [], worker: entry.worker }));
+}
+
 describe.skipIf(process.platform === 'win32')('fake team provider scenarios', () => {
   it('default: keeps the banner, the claim lifecycle and the trace step order', async () => {
     const run = startFake(undefined);
@@ -347,6 +378,32 @@ describe.skipIf(process.platform === 'win32')('fake team provider scenarios', ()
     expect(run.child.exitCode).toBeNull();
   });
 
+  it('question: asks the leader, reads the answer once the choice dialog closes, then reports it', async () => {
+    const run = startFake('question');
+    await run.waitForOutput('❯ ');
+    await writeQuestionInbox();
+    sendStartupTrigger(run);
+    await run.waitForOutput('Do you want to proceed?');
+    await writeFile(`${tracePath}.close-dialog`, '');
+    await run.waitForOutput(frame('claude/2.1.325/idle.txt'));
+    run.send('1 new msg(s): check your mailbox.');
+    await run.waitForOutput('\ntask completed\n❯ ');
+    expect(await apiCalls()).toEqual([
+      { operation: 'claim-task', input: { team_name: 't', task_id: '1', worker: 'worker-1' } },
+      { operation: 'send-message', input: expect.objectContaining({ from_worker: 'worker-1', to_worker: 'leader-fixed', kind: 'question' }) },
+      { operation: 'mailbox-list', input: { team_name: 't', worker: 'worker-1' } },
+      { operation: 'mailbox-mark-delivered', input: { team_name: 't', worker: 'worker-1', message_id: 'm-answer' } },
+      { operation: 'send-message', input: expect.objectContaining({ from_worker: 'worker-1', to_worker: 'leader-fixed', kind: 'report' }) },
+      { operation: 'transition-task-status', input: expect.objectContaining({ to: 'completed', claim_token: 'tok-1' }) },
+    ]);
+    await shutDown(run);
+    expect(await traceSteps()).toEqual([
+      'banner', 'idle-prompt', 'await-startup-trigger', 'read-inbox', 'claim-task', 'ask-question', 'choice-dialog',
+      'idle-prompt', 'await-mail-trigger', 'read-answer', 'mark-delivered', 'send-report', 'complete-task',
+      'idle-prompt', 'await-shutdown-request', 'write-shutdown-ack', 'exit',
+    ]);
+  });
+
   it('codex-hooks-review: waits for choice 3 before drawing the codex idle prompt', async () => {
     const run = startFake('codex-hooks-review');
     await run.waitForOutput(frame('codex/unversioned/hooks-review.txt'));
@@ -436,6 +493,70 @@ describe.skipIf(process.platform === 'win32')('fake team provider scenarios', ()
     const run = startFake('recovery-continuation');
     await run.waitForOutput('❯ ');
     await runClaimLifecycle(run, '\ntask completed\n❯ ');
+  });
+
+  it('team-return: claims its task, holds it in progress and records how it was started', async () => {
+    const run = startFake('team-return');
+    await run.waitForOutput('❯ ');
+    await writeTaskInbox();
+    sendStartupTrigger(run);
+    await run.waitForOutput(frame('claude/2.1.325/busy-spinner.txt'));
+    expect(await apiCalls()).toEqual([
+      { operation: 'claim-task', input: { team_name: 't', task_id: '1', worker: 'worker-1' } },
+    ]);
+    expect(await tracedStarts()).toEqual([{ args: ['--trace', tracePath, '--scenario', 'team-return'] }]);
+    expect(await traceSteps()).toContain('holding');
+    await shutDown(run);
+  });
+
+  it('team-return: a resumed start checkpoints the adopted task and never claims it again', async () => {
+    vi.stubEnv('CLAUDE_PLUGIN_ROOT', '');
+    const instruction = renderRecoveryContinuationInstruction({
+      teamName: 't',
+      workerName: 'worker-1',
+      taskId: '7',
+      claimToken: 'adopted-token',
+      taskVersion: 4,
+      sequence: 2,
+      resumePayload: { step: 'tests' },
+    });
+    vi.unstubAllEnvs();
+    const run = startFake('team-return', 'flag', ['--resume', 'session-1']);
+    await run.waitForOutput('❯ ');
+    await writeFile(inboxPath, instruction);
+    sendStartupTrigger(run);
+    await run.waitForOutput(frame('claude/2.1.325/busy-spinner.txt'));
+    expect(await apiCalls()).toEqual([
+      {
+        operation: 'write-task-checkpoint',
+        input: { team_name: 't', task_id: '7', worker: 'worker-1', claim_token: 'adopted-token', task_version: 4, sequence: 3, resume_payload: {} },
+      },
+    ]);
+    expect(await tracedStarts()).toEqual([{ args: ['--trace', tracePath, '--scenario', 'team-return', '--resume', 'session-1'] }]);
+    expect(await traceSteps()).not.toContain('claim-task');
+    await shutDown(run);
+  });
+
+  it('team-return: a resumed start exits with code 1 before its prompt when OMC_FAKE_EXIT_ON_RESUME=1, and a start without --resume still runs', async () => {
+    vi.stubEnv('OMC_FAKE_EXIT_ON_RESUME', '1');
+    const resumed = startFake('team-return', 'flag', ['--resume', 'session-1']);
+    expect(await resumed.exitCode).toBe(1);
+    expect(resumed.output()).not.toContain('❯ ');
+    expect(resumed.output()).toContain('fake-claude failed at exit-on-resume: resume_refused');
+    const fresh = startFake('team-return');
+    await fresh.waitForOutput('❯ ');
+    await writeTaskInbox();
+    sendStartupTrigger(fresh);
+    await fresh.waitForOutput(frame('claude/2.1.325/busy-spinner.txt'));
+    vi.unstubAllEnvs();
+    await shutDown(fresh);
+  });
+
+  it('team-return-done: claims and completes its task, then idles', async () => {
+    const run = startFake('team-return-done');
+    await run.waitForOutput('❯ ');
+    await runClaimLifecycle(run, '\ntask completed\n❯ ');
+    await shutDown(run);
   });
 
   it('selects a scenario from OMC_FAKE_PROVIDER_SCENARIO', async () => {

@@ -3,7 +3,8 @@
 // write .cmd or .bat files. spawn cannot start those without a shell, so commandInvocation picks how each one runs: a shim that
 // names a package bin script runs through node (a JavaScript file, or a file without an extension whose first line is a node
 // shebang, as oxfmt and biome ship), a shim whose line passes only %* to a native .exe other than node.exe runs that .exe as it is
-// (a package bin written as an .exe, as the claude package ships), and any other .cmd or .bat runs through cmd.exe with every argument quoted.
+// (a package bin written as an .exe, as the claude package ships), and any other .cmd or .bat runs through cmd.exe with every argument quoted,
+// unless the caller asks for literal words to go bare (bareWords).
 // A program of any other kind runs as it is.
 import { Buffer } from 'node:buffer';
 import { closeSync, existsSync, readSync } from 'node:fs';
@@ -11,6 +12,8 @@ import { delimiter, dirname, extname, isAbsolute, join, resolve } from 'node:pat
 import { openRegularFile, readRegularFile } from './regular-file.mjs';
 
 const COMMAND_FILE = /\.(?:cmd|bat)$/i;
+const PATH_EXTENSIONS = ['.com', '.exe', '.bat', '.cmd'];
+const HAS_PATH_EXTENSION = /\.(?:com|exe|bat|cmd)$/i;
 const JAVASCRIPT_FILE = /\.(?:c|m)?js$/i;
 // Only the node interpreter itself, with no flags. Another interpreter (ts-node, vite-node) or a flag (env -S node --flag) would be
 // lost on the node route, so such a bin keeps the shim's own route.
@@ -26,6 +29,8 @@ const NODE_EXE = /(^|[\\/])node\.exe$/i;
 // (a registry setting), and a double quote ends the argument. A Windows file name cannot hold a double quote, so a path with one
 // is refused as well. A line break or a NUL is refused too, since it ends the command line. The message names the character only,
 // never the text, since the text may be a prompt.
+// A literal word: cmd.exe reads none of these characters, so with bareWords it goes to cmd.exe without quotes.
+const BARE_WORD = /^[A-Za-z0-9._-]+$/;
 const UNSAFE_FOR_CMD = [
   [/[\r\n]/, 'a line break'],
   [/\0/, 'a NUL character'],
@@ -130,25 +135,35 @@ function quoteForCmd(arg) {
  * How spawn starts a program with its arguments on this platform: `{ file, args, windowsVerbatimArguments }`, to pass to spawn as
  * they are. A shim whose line passes only %* to a native .exe starts that .exe with the arguments unchanged. Throws, before anything starts, when a
  * .cmd or .bat path or argument holds a character cmd.exe would read, which only the cmd.exe route reads.
+ * With bareWords, an argument that matches BARE_WORD goes to cmd.exe without quotes; the program path is always quoted, and any other
+ * argument is quoted as before.
  */
-export function commandInvocation(program, args, { platform = process.platform, comspec = process.env.ComSpec || 'cmd.exe' } = {}) {
+export function commandInvocation(program, args, { platform = process.platform, comspec = process.env.ComSpec || 'cmd.exe', bareWords = false } = {}) {
   if (platform !== 'win32' || !COMMAND_FILE.test(program)) return { file: program, args, windowsVerbatimArguments: false };
   const script = binScriptOf(program);
   if (script !== null) return { file: process.execPath, args: [script, ...args], windowsVerbatimArguments: false };
   const executable = binExecutableOf(program);
   if (executable !== null) return { file: executable, args, windowsVerbatimArguments: false };
-  const line = [program, ...args].map(quoteForCmd).join(' ');
+  const line = [quoteForCmd(program), ...args.map((arg) => (bareWords && BARE_WORD.test(arg) ? arg : quoteForCmd(arg)))].join(' ');
   return { file: comspec, args: ['/d', '/s', '/c', `"${line}"`], windowsVerbatimArguments: true };
 }
 
-// The absolute file a bare command name starts on Windows: the first absolute PATH entry holding name with a PATHEXT extension, in the
-// default PATHEXT order (.com, .exe, .bat, .cmd). A PATH entry may be wrapped in double quotes, as Windows allows. Null when no entry holds it.
+// The absolute file a command name starts on Windows. A name that already ends in .com, .exe, .bat or .cmd is looked for as it is in every
+// PATH entry first; then each PATH entry is tried with each of those extensions added, in that order. A PATH entry may be wrapped in double
+// quotes, as Windows allows. Null when no entry holds it.
 export function findWindowsCommand(name, pathValue = process.env.PATH ?? '') {
-  for (const entry of pathValue.split(delimiter)) {
-    const dir = entry.replace(/^"(.*)"$/, '$1');
-    if (!dir || !isAbsolute(dir)) continue;
-    for (const extension of ['.com', '.exe', '.bat', '.cmd']) {
-      const candidate = join(dir, `${name}${extension}`);
+  const dirs = pathValue
+    .split(delimiter)
+    .map((entry) => entry.replace(/^"(.*)"$/, '$1'))
+    .filter((dir) => dir && isAbsolute(dir));
+  const asIs = HAS_PATH_EXTENSION.test(name) ? firstExisting(dirs, [name]) : null;
+  return asIs ?? firstExisting(dirs, PATH_EXTENSIONS.map((extension) => `${name}${extension}`));
+}
+
+function firstExisting(dirs, files) {
+  for (const dir of dirs) {
+    for (const file of files) {
+      const candidate = join(dir, file);
       if (existsSync(candidate)) return candidate;
     }
   }

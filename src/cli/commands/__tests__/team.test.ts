@@ -200,11 +200,12 @@ describe('teamCommand help output', () => {
     expect(logs.join('\n')).not.toContain('remote-exec');
   });
 
-  it('says a replaced leader cannot sleep, wake or shut down, and does not promise wake when the server is gone', async () => {
+  it('says a replaced leader cannot sleep, wake or shut down, and that wake moves a team whose tmux server is gone', async () => {
     const logs = await captureLog(() => teamCommand(['--help']));
     expect(logs[0]).toContain('cannot sleep, wake or shut down the team any more');
     expect(logs[0]).not.toContain('cannot start');
-    expect(logs[0]).toContain('omc team wake cannot bring the workers back yet');
+    expect(logs[0]).toContain('the next step is omc team wake, which moves the team and returns its workers.');
+    expect(logs[0]).not.toContain('cannot bring the workers back yet');
   });
 
   it('prints team help for --help', async () => {
@@ -1579,18 +1580,31 @@ describe('omc team retry', () => {
     expect(logs).toEqual(['Task 2 is running again on worker-1 (attempt 2).']);
   });
 
-  it('prints the refusal text of a retry that the team refused and exits 1', async () => {
+  it.each<[NodeJS.Platform, string]>([
+    ['linux', `worker-1 is working on task 5. Wait for it or pass --worker <name>. If worker-1 is stopped, run: omc team api recover-worker --input '{"team_name":"retry-team","worker":"worker-1"}' --json`],
+    ['win32', `worker-1 is working on task 5. Wait for it or pass --worker <name>. If worker-1 is stopped, run in bash: omc team api recover-worker --input '{"team_name":"retry-team","worker":"worker-1"}' --json; in PowerShell: [Console]::InputEncoding=$OutputEncoding=[System.Text.UTF8Encoding]::new($false); '{"team_name":"retry-team","worker":"worker-1"}' | omc team api recover-worker --input - --json`],
+  ])('prints the refusal text of a retry that the team refused on %s and exits 1', async (platform, expected) => {
     vi.mocked(retryTeamTask).mockResolvedValueOnce({
       ok: false,
       error: 'worker_busy',
       context: { team: RETRY_TEAM, worker: 'worker-1', task: '5' },
     });
 
-    await teamCommand(['retry', RETRY_TEAM, '2']);
+    // The PowerShell form names omc through the plugin bridge when CLAUDE_PLUGIN_ROOT is set, so it is cleared for the command only.
+    const previousPluginRoot = process.env.CLAUDE_PLUGIN_ROOT;
+    process.env.CLAUDE_PLUGIN_ROOT = '';
+    // The platform is faked for the command only; it is restored even when the command throws.
+    const originalPlatform = Object.getOwnPropertyDescriptor(process, 'platform')!;
+    Object.defineProperty(process, 'platform', { value: platform, configurable: true });
+    try {
+      await teamCommand(['retry', RETRY_TEAM, '2']);
+    } finally {
+      Object.defineProperty(process, 'platform', originalPlatform);
+      if (previousPluginRoot === undefined) delete process.env.CLAUDE_PLUGIN_ROOT;
+      else process.env.CLAUDE_PLUGIN_ROOT = previousPluginRoot;
+    }
 
-    expect(errors).toEqual([
-      `worker-1 is working on task 5. Wait for it or pass --worker <name>. If worker-1 is stopped, run: omc team api recover-worker --input '{"team_name":"retry-team","worker":"worker-1"}' --json`,
-    ]);
+    expect(errors).toEqual([expected]);
     expect(logs).toEqual([]);
     expect(process.exitCode).toBe(1);
   });

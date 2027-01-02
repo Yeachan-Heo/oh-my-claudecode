@@ -42,6 +42,10 @@ import {
   awaitAutoMergeServiceFlush,
   describeAutoMergeService,
   reconcileCommittedTeamServices,
+  resumeTeamCadenceAfterHandOff,
+  runAutoMergeServiceLoop,
+  stopTeamCadenceForHandOff,
+  type AutoMergeServiceInput,
   type AutoMergeServiceStatus,
 } from '../runtime-v2.js';
 import type { TeamConfig, WorkerInfo } from '../types.js';
@@ -112,6 +116,11 @@ describe('merge service after a recovery owner takes it over', () => {
 
   beforeEach(() => {
     vi.clearAllMocks();
+    // clearAllMocks keeps implementations, so each test starts from the plain cadence and drain.
+    cadenceMocks.installCommitCadence.mockResolvedValue({ method: 'hook' });
+    cadenceMocks.startFallbackPoller.mockImplementation(() => ({ stop: vi.fn(async () => undefined) }));
+    cadenceMocks.uninstallCommitCadence.mockResolvedValue(undefined);
+    mergeMocks.drainAndStop.mockResolvedValue({ unmerged: [] });
     monitorMocks.readRevisionedTeamConfig.mockReset();
     // The reconcile reads the team to confirm it is still active.
     monitorMocks.readRevisionedTeamConfig.mockResolvedValue({
@@ -166,4 +175,117 @@ describe('merge service after a recovery owner takes it over', () => {
     await expect(reconcileCommittedTeamServices(teamConfig('owned', dir), dir)).resolves.toBe('synced');
     expect(readStatus(dir, 'owned')).toMatchObject({ pid: DEAD_PID, serviceGeneration: 3, state: 'ready' });
   });
+
+  it('stops the commit cadence before the drain when the shutdown asks for the drain', async () => {
+    const dir = workdir('ordered');
+    const order: string[] = [];
+    cadenceMocks.installCommitCadence.mockResolvedValueOnce({ method: 'fallback-poll' });
+    cadenceMocks.startFallbackPoller.mockImplementationOnce(() => ({
+      stop: vi.fn(async () => { order.push('stop poller'); }),
+    }));
+    mergeMocks.drainAndStop.mockImplementationOnce(async () => {
+      order.push('drain');
+      return { unmerged: [] };
+    });
+    await expect(reconcileCommittedTeamServices(teamConfig('ordered', dir), dir)).resolves.toBe('synced');
+
+    monitorMocks.readRevisionedTeamConfig.mockResolvedValue({
+      config: teamConfig('ordered', dir, { lifecycle_state: 'shutting_down' }),
+      stateRevision: 2,
+    });
+    writeStatus(dir, 'ordered', {
+      pid: process.pid, serviceGeneration: 3, serviceAttemptId: '3:owner', state: 'drain_requested', unmerged: [],
+    });
+    await runAutoMergeServiceLoop(serviceInput('ordered', dir));
+
+    expect(order).toEqual(['stop poller', 'drain']);
+    expect(readStatus(dir, 'ordered')).toMatchObject({ state: 'drained', serviceGeneration: 3 });
+  });
+
+  it('writes the drained receipt and raises a cadence stop that failed, after the drain', async () => {
+    const dir = workdir('stop-fails');
+    cadenceMocks.installCommitCadence.mockResolvedValueOnce({ method: 'fallback-poll' });
+    await expect(reconcileCommittedTeamServices(teamConfig('stop-fails', dir), dir)).resolves.toBe('synced');
+
+    cadenceMocks.uninstallCommitCadence.mockRejectedValueOnce(new Error('hook file is locked'));
+    monitorMocks.readRevisionedTeamConfig.mockResolvedValue({
+      config: teamConfig('stop-fails', dir, { lifecycle_state: 'shutting_down' }),
+      stateRevision: 2,
+    });
+    writeStatus(dir, 'stop-fails', {
+      pid: process.pid, serviceGeneration: 3, serviceAttemptId: '3:owner', state: 'drain_requested', unmerged: [],
+    });
+    await expect(runAutoMergeServiceLoop(serviceInput('stop-fails', dir))).rejects.toThrow('service_teardown_incomplete');
+
+    expect(mergeMocks.drainAndStop).toHaveBeenCalledTimes(1);
+    expect(readStatus(dir, 'stop-fails')).toMatchObject({ state: 'drained', serviceGeneration: 3 });
+  });
+
+  it('does not write back the cadence or install a hook when a hand-off comes during the commit wait of a sync', async () => {
+    const dir = workdir('handed');
+    const worker = (name: string, index: number): WorkerInfo => ({
+      name, index, role: 'executor', worker_cli: 'codex', assigned_tasks: [],
+      worktree_path: `/repo/.omc/team/handed/worktrees/${name}`, launch_descriptor: launch('codex'),
+    });
+    const pollers: Array<{ stop: ReturnType<typeof vi.fn> }> = [];
+    cadenceMocks.startFallbackPoller.mockImplementation(() => {
+      const poller = { stop: vi.fn(async () => undefined) };
+      pollers.push(poller);
+      return poller;
+    });
+    cadenceMocks.installCommitCadence.mockResolvedValue({ method: 'fallback-poll' });
+    await expect(reconcileCommittedTeamServices(
+      teamConfig('handed', dir, { worker_count: 2, workers: [worker('worker-1', 1), worker('worker-2', 2)] }),
+      dir,
+    )).resolves.toBe('synced');
+    expect(pollers).toHaveLength(2);
+
+    // worker-2 leaves the team: its commit is still running when the hand-off comes.
+    let finishCommit!: () => void;
+    pollers[1]!.stop.mockReturnValue(new Promise<void>((resolve) => { finishCommit = resolve; }));
+    const installsBefore = cadenceMocks.installCommitCadence.mock.calls.length;
+    const sync = reconcileCommittedTeamServices(
+      teamConfig('handed', dir, { worker_count: 1, workers: [worker('worker-1', 1)] }),
+      dir,
+    );
+    await waitFor(() => pollers[1]!.stop.mock.calls.length > 0);
+    const handOff = stopTeamCadenceForHandOff('handed');
+    finishCommit();
+    await handOff;
+
+    await expect(sync).resolves.toBe('repair_required');
+    expect(cadenceMocks.installCommitCadence).toHaveBeenCalledTimes(installsBefore);
+    // The hand-off stopped worker-1 once; the entry it removed was not restored, so a second hand-off has nothing to stop.
+    expect(pollers[0]!.stop).toHaveBeenCalledTimes(1);
+    await stopTeamCadenceForHandOff('handed');
+    expect(pollers[0]!.stop).toHaveBeenCalledTimes(1);
+    resumeTeamCadenceAfterHandOff('handed');
+  });
+
+  it('removes the hook that a sync installed when a hand-off came during the install, and starts no poller', async () => {
+    const dir = workdir('handed-install');
+    cadenceMocks.installCommitCadence.mockImplementationOnce(async (): Promise<{ method: 'fallback-poll' }> => {
+      await stopTeamCadenceForHandOff('handed-install');
+      return { method: 'fallback-poll' };
+    });
+
+    await expect(reconcileCommittedTeamServices(teamConfig('handed-install', dir), dir)).resolves.toBe('repair_required');
+
+    expect(cadenceMocks.uninstallCommitCadence).toHaveBeenCalledWith(expect.objectContaining({
+      workerName: 'worker-1', serviceGeneration: 3, attemptId: '3:owner',
+    }));
+    expect(cadenceMocks.startFallbackPoller).not.toHaveBeenCalled();
+    resumeTeamCadenceAfterHandOff('handed-install');
+  });
 });
+
+function serviceInput(teamName: string, dir: string): AutoMergeServiceInput {
+  return {
+    teamName,
+    cwd: dir,
+    instanceId: 'instance-a',
+    workspaceRoot: dir,
+    serviceGeneration: 3,
+    serviceAttemptId: '3:owner',
+  };
+}

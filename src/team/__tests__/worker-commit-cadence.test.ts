@@ -1,16 +1,20 @@
 import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest';
-import { mkdtempSync, rmSync, existsSync, readFileSync, mkdirSync, writeFileSync } from 'fs';
+import { mkdtempSync, rmSync, existsSync, readFileSync, readdirSync, mkdirSync, writeFileSync, realpathSync } from 'fs';
 import { join } from 'path';
 import { readFile as readFileAsync, writeFile as writeFileAsync } from 'node:fs/promises';
 import { tmpdir } from 'os';
+import { spawnSync } from 'child_process';
 import {
   installPostToolUseHook,
   installCommitCadence,
   uninstallCommitCadence,
+  pauseCommitCadence,
+  resumeCommitCadence,
   pauseHookViaSentinel,
   resumeHookViaSentinel,
   isHookPaused,
   startFallbackPoller,
+  type WorkerCadenceContext,
 } from '../worker-commit-cadence.js';
 
 vi.mock('../git-worktree.js', async (importOriginal) => ({
@@ -49,6 +53,47 @@ function mkPollerWorktree(): string {
 function readSettings(worktreePath: string): Record<string, unknown> {
   const p = join(worktreePath, '.claude', 'settings.local.json');
   return JSON.parse(readFileSync(p, 'utf-8')) as Record<string, unknown>;
+}
+
+/** Commands of the installed auto-commit PostToolUse hook entries in settings.local.json. */
+function autoCommitCommands(worktreePath: string): string[] {
+  const hooks = readSettings(worktreePath).hooks as { PostToolUse: Array<{ hooks: Array<{ command: string }> }> };
+  return hooks.PostToolUse
+    .flatMap((group) => group.hooks)
+    .map((hook) => hook.command)
+    .filter((command) => command.includes('auto-commit by worker '));
+}
+
+/**
+ * Environment for real git and hook runs in temp repositories. Inherited GIT_* variables (GIT_DIR, GIT_WORK_TREE, ...) are
+ * dropped so they cannot redirect git away from the temp repository; commit identity comes from GIT_AUTHOR_* and GIT_COMMITTER_* only.
+ */
+function gitEnv(): NodeJS.ProcessEnv {
+  const env: NodeJS.ProcessEnv = {};
+  for (const [key, value] of Object.entries(process.env)) {
+    if (!key.toUpperCase().startsWith('GIT_')) env[key] = value;
+  }
+  return {
+    ...env,
+    GIT_AUTHOR_NAME: 'Test',
+    GIT_AUTHOR_EMAIL: 'test@example.com',
+    GIT_COMMITTER_NAME: 'Test',
+    GIT_COMMITTER_EMAIL: 'test@example.com',
+  };
+}
+
+function runGit(cwd: string, args: string[]): string {
+  const result = spawnSync('git', args, { cwd, env: gitEnv(), encoding: 'utf-8', stdio: 'pipe', windowsHide: true });
+  if (result.status !== 0) throw new Error(`git ${args.join(' ')} failed: ${result.stderr}`);
+  return result.stdout;
+}
+
+/** Runs the installed auto-commit command with the real POSIX shell from the worktree root. */
+function runAutoCommitHook(worktreePath: string): void {
+  const command = autoCommitCommands(worktreePath)[0];
+  if (command === undefined) throw new Error('no auto-commit hook installed');
+  const result = spawnSync('sh', ['-c', command], { cwd: worktreePath, env: gitEnv(), stdio: 'pipe', windowsHide: true });
+  if (result.status !== 0) throw new Error(`auto-commit hook failed: ${result.stderr}`);
 }
 
 // ---------------------------------------------------------------------------
@@ -135,14 +180,12 @@ describe('installPostToolUseHook – settings.json shape', () => {
     expect(command).toContain('git diff --cached --quiet');
   });
 
-  it('does not install hook when sentinel is present', async () => {
-    // Touch the sentinel first
+  it('installs the hook while the sentinel is present, since the hook command skips the commit itself', async () => {
     await pauseHookViaSentinel(worktreePath);
 
-    await installPostToolUseHook(worktreePath, 'writer');
+    await expect(installPostToolUseHook(worktreePath, 'writer')).resolves.toBe('hook');
 
-    // settings.json should not have been created
-    expect(existsSync(join(worktreePath, '.claude', 'settings.local.json'))).toBe(false);
+    expect(autoCommitCommands(worktreePath)).toHaveLength(1);
   });
 
   it('merges into existing settings.json without clobbering other keys', async () => {
@@ -178,6 +221,81 @@ describe('installPostToolUseHook – settings.json shape', () => {
 });
 
 // ---------------------------------------------------------------------------
+// 1b. Hand-off during a pause — the hook is reinstalled and commits resume after resume
+// ---------------------------------------------------------------------------
+
+describe('commit cadence hand-off while .hook-paused is present', () => {
+  let worktreePath: string;
+
+  beforeEach(() => {
+    worktreePath = realpathSync.native(mkdtempSync(join(tmpdir(), 'omc-cadence-handoff-')));
+    runGit(worktreePath, ['init', '-q']);
+    writeFileSync(join(worktreePath, 'README.md'), 'base\n', 'utf-8');
+    runGit(worktreePath, ['add', 'README.md']);
+    runGit(worktreePath, ['commit', '-q', '-m', 'base']);
+  });
+
+  afterEach(() => {
+    rmSync(worktreePath, { recursive: true, force: true });
+  });
+
+  it('reinstalls the hook during a pause, commits nothing while paused, and commits after resume', async () => {
+    const ctx: WorkerCadenceContext = {
+      teamName: 'handoff-team',
+      workerName: 'writer',
+      worktreePath,
+      agentType: 'claude',
+      enabled: true,
+    };
+    await installCommitCadence(ctx);
+    await pauseCommitCadence(ctx);
+    await uninstallCommitCadence(ctx);
+    expect(autoCommitCommands(worktreePath)).toHaveLength(0);
+
+    await expect(installCommitCadence(ctx)).resolves.toEqual({ method: 'hook' });
+    expect(autoCommitCommands(worktreePath)).toHaveLength(1);
+
+    writeFileSync(join(worktreePath, 'paused.txt'), 'written while paused\n', 'utf-8');
+    runAutoCommitHook(worktreePath);
+    expect(runGit(worktreePath, ['rev-list', '--count', 'HEAD']).trim()).toBe('1');
+
+    await resumeCommitCadence(ctx);
+    runAutoCommitHook(worktreePath);
+    expect(runGit(worktreePath, ['rev-list', '--count', 'HEAD']).trim()).toBe('2');
+    expect(runGit(worktreePath, ['show', '--name-only', '--format=', 'HEAD'])).toContain('paused.txt');
+  }, 30_000);
+});
+
+// ---------------------------------------------------------------------------
+// 1c. Real git helpers ignore inherited GIT_* variables
+// ---------------------------------------------------------------------------
+
+describe('real git helpers ignore inherited GIT_* variables', () => {
+  it('commits into the temp repository even when GIT_DIR points at another repository', () => {
+    const foreign = realpathSync.native(mkdtempSync(join(tmpdir(), 'omc-cadence-foreign-')));
+    const repo = realpathSync.native(mkdtempSync(join(tmpdir(), 'omc-cadence-repo-')));
+    const previousGitDir = process.env.GIT_DIR;
+    try {
+      runGit(foreign, ['init', '-q']);
+      process.env.GIT_DIR = join(foreign, '.git');
+
+      runGit(repo, ['init', '-q']);
+      writeFileSync(join(repo, 'file.txt'), 'content\n', 'utf-8');
+      runGit(repo, ['add', 'file.txt']);
+      runGit(repo, ['commit', '-q', '-m', 'temp']);
+
+      expect(runGit(repo, ['rev-list', '--count', 'HEAD']).trim()).toBe('1');
+      expect(readdirSync(join(foreign, '.git', 'refs', 'heads'))).toEqual([]);
+    } finally {
+      if (previousGitDir === undefined) delete process.env.GIT_DIR;
+      else process.env.GIT_DIR = previousGitDir;
+      rmSync(foreign, { recursive: true, force: true });
+      rmSync(repo, { recursive: true, force: true });
+    }
+  });
+});
+
+// ---------------------------------------------------------------------------
 // 2. Sentinel pause / resume — idempotency
 // ---------------------------------------------------------------------------
 
@@ -206,6 +324,16 @@ describe('pauseHookViaSentinel / resumeHookViaSentinel', () => {
     expect(isHookPaused(worktreePath)).toBe(true);
 
     await resumeHookViaSentinel(worktreePath);
+
+    expect(existsSync(join(worktreePath, '.hook-paused'))).toBe(false);
+    expect(isHookPaused(worktreePath)).toBe(false);
+  });
+
+  it('resume removes the sentinel before the call returns, even without await', async () => {
+    await pauseHookViaSentinel(worktreePath);
+    expect(isHookPaused(worktreePath)).toBe(true);
+
+    void resumeHookViaSentinel(worktreePath);
 
     expect(existsSync(join(worktreePath, '.hook-paused'))).toBe(false);
     expect(isHookPaused(worktreePath)).toBe(false);
@@ -361,6 +489,87 @@ describe('startFallbackPoller – .git filter', () => {
     } finally {
       handle.stop();
     }
+  });
+});
+
+// ---------------------------------------------------------------------------
+// Fallback poller — stop() while a commit runs
+// ---------------------------------------------------------------------------
+
+describe('startFallbackPoller – stop() while a commit runs', () => {
+  let worktreePath: string;
+  /** Completion callbacks of the exec calls the poller started and that have not ended yet, in start order. */
+  let held: Array<(err: Error | null) => void> = [];
+
+  beforeEach(async () => {
+    worktreePath = mkPollerWorktree();
+    held = [];
+    const { exec } = await import('child_process');
+    vi.mocked(exec).mockClear();
+    vi.mocked(exec).mockImplementation(((_cmd: string, _opts: unknown, cb?: (err: Error | null) => void) => {
+      if (cb) held.push(cb);
+    }) as unknown as typeof exec);
+  });
+
+  afterEach(async () => {
+    vi.useRealTimers();
+    const { exec } = await import('child_process');
+    // Restore the suite default: every commit ends at once.
+    vi.mocked(exec).mockImplementation(((_cmd: string, _opts: unknown, cb?: (err: null) => void) => {
+      if (typeof cb === 'function') cb(null);
+    }) as unknown as typeof exec);
+    rmSync(worktreePath, { recursive: true, force: true });
+  });
+
+  it('resolves only after the running commit ends, and an edit made meanwhile starts no commit', async () => {
+    const handle = startFallbackPoller(worktreePath, 'writer', worktreePath, { intervalMs: 50 });
+    writeFileSync(join(worktreePath, 'edited.txt'), 'edited');
+    await vi.waitFor(() => expect(held.length).toBeGreaterThan(0), { timeout: 2000 });
+
+    const startedBeforeStop = held.length;
+    let resolved = false;
+    const stopping = Promise.resolve(handle.stop()).then(() => {
+      resolved = true;
+    });
+    writeFileSync(join(worktreePath, 'later.txt'), 'later');
+    await new Promise((resolve) => setTimeout(resolve, 200));
+    expect(resolved).toBe(false);
+    expect(held).toHaveLength(startedBeforeStop);
+
+    held.splice(0).forEach((end) => end(null));
+    await stopping;
+    expect(resolved).toBe(true);
+
+    await new Promise((resolve) => setTimeout(resolve, 200));
+    expect(held).toHaveLength(0);
+  });
+
+  it('resolves without rejecting when the running commit fails', async () => {
+    const handle = startFallbackPoller(worktreePath, 'writer', worktreePath, { intervalMs: 50 });
+    writeFileSync(join(worktreePath, 'edited.txt'), 'edited');
+    await vi.waitFor(() => expect(held.length).toBeGreaterThan(0), { timeout: 2000 });
+
+    const stopping = handle.stop();
+    held.splice(0).forEach((end) => end(new Error('git commit failed')));
+    await expect(stopping).resolves.toBeUndefined();
+  });
+
+  it('stops waiting for a commit that never ends once the wait bound has passed', async () => {
+    const handle = startFallbackPoller(worktreePath, 'writer', worktreePath, { intervalMs: 50 });
+    writeFileSync(join(worktreePath, 'edited.txt'), 'edited');
+    await vi.waitFor(() => expect(held.length).toBeGreaterThan(0), { timeout: 2000 });
+
+    vi.useFakeTimers();
+    let resolved = false;
+    const stopping = Promise.resolve(handle.stop()).then(() => {
+      resolved = true;
+    });
+    await vi.advanceTimersByTimeAsync(1_000);
+    expect(resolved).toBe(false);
+
+    await vi.advanceTimersByTimeAsync(60_000);
+    await stopping;
+    expect(resolved).toBe(true);
   });
 });
 

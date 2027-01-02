@@ -1203,7 +1203,7 @@ function recoveryTransitionDeps(teamName: string, cwd: string, launchAttemptId?:
 }
 
 export async function teamPublishTaskRecoveryCheckpoint(input: PublishTaskRecoveryCheckpointInput, cwd: string) {
-  return publishTaskRecoveryCheckpointImpl(input, cwd, { readTask: async (tn, tid, c) => {
+  return publishTaskRecoveryCheckpointImpl({ ...input, taskId: normalizeTaskId(input.taskId) }, cwd, { readTask: async (tn, tid, c) => {
     const task = await teamReadTask(tn, tid, c); return task ? normalizeTask(task) : null;
   }, withTaskLock: withTaskClaimLock });
 }

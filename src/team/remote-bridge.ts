@@ -388,9 +388,9 @@ class RemoteBridge {
 
   async start(): Promise<number> {
     const worker = await readWorker(this.spec, this.cwd);
-    this.panelAttempt = this.launchAttemptOption || process.env.OMC_WORKER_LAUNCH_ATTEMPT_ID || worker.info.launch_attempt_id || '';
-    this.localRepo = getGitTopLevel(worker.repo) ?? worker.repo;
     const previous = await readRemoteLink(this.spec.team, this.spec.worker, this.cwd);
+    this.panelAttempt = this.launchAttemptOption || process.env.OMC_WORKER_LAUNCH_ATTEMPT_ID || worker.info.launch_attempt_id || previous?.launch_attempt_id || '';
+    this.localRepo = getGitTopLevel(worker.repo) ?? worker.repo;
     const sameAttempt = previous?.launch_attempt_id === this.panelAttempt;
     // A verdict held by an earlier panel stays held, whatever its attempt: the host sends the same bytes under the same path, and they are
     // judged against the head each was held at.
@@ -1105,9 +1105,9 @@ class RemoteBridge {
     this.answerFile(path, rejected);
   }
 
-  /** Answers a host file: a refusal is logged once, and the answer goes back with the version the file had, when the host sent one. */
+  /** Answers a host file: a refusal is logged once, and the answer goes back with the version the file had, when the host sent one. A gone has no version. */
   private answerFile(path: string, rejected: string | undefined, sha256?: string): void {
-    if (rejected !== undefined) this.log(`${path} was not stored: ${rejected}`);
+    if (rejected !== undefined) this.log(`${path} was not ${sha256 === undefined ? 'removed' : 'stored'}: ${rejected}`);
     this.write({ event: 'stored', path, ...(sha256 === undefined ? {} : { sha256 }), ...(rejected === undefined ? {} : { rejected }) });
     if (rejected === undefined) this.progress();
   }

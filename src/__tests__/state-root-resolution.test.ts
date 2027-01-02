@@ -861,6 +861,16 @@ describe('team state anchored at the repository root', () => {
     expect(teamOmcRoot(sub)).toBe(teamOmcRoot(repo));
   });
 
+  it('derives the OMC_STATE_DIR root from the environment passed in, not from process.env', () => {
+    const stateDir = join(tempDir, 'central-passed');
+    const env: NodeJS.ProcessEnv = { ...process.env, OMC_STATE_DIR: stateDir };
+    expect(process.env.OMC_STATE_DIR).toBeUndefined();
+    clearWorktreeCache();
+    expect(teamOmcRoot(repo, env).startsWith(stateDir)).toBe(true);
+    expect(teamOmcRoot(sub, env)).toBe(teamOmcRoot(repo, env));
+    expect(teamOmcRoot(repo).startsWith(stateDir)).toBe(false);
+  });
+
   it('state-root.cjs inline fallback resolves a subdirectory, the root and a linked worktree as the TypeScript root does', () => {
     const extraEnv = {};
     const program = `require(${JSON.stringify(STATE_ROOT_CJS)}).resolveOmcStateRoot(process.argv[1]).then((r) => console.log(r), (e) => { console.error(e.message); process.exit(3); });`;

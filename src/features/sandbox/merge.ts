@@ -5,12 +5,12 @@
  * of the source's HEAD and the main HEAD for any other worktree. It is read from plumbing output as bytes, so no textconv,
  * prefix setting or text encoding alters it, and it is applied with `git apply --3way`. Every refusal runs before the main
  * tree is written: a merge, rebase or cherry-pick in progress, unmerged entries, unsaved or untracked files that overlap the
- * change, a symbolic link above a changed path, ignored files the source tracks, a path that is not valid UTF-8, and a binary
- * conflict. The merged result is left unstaged.
+ * change, a changed path that names a tracked file under another letter case, a symbolic link above a changed path,
+ * ignored files the source tracks, a path that is not valid UTF-8, and a binary conflict. The merged result is left unstaged.
  */
 
 import { execFileSync } from 'child_process';
-import { existsSync, lstatSync, mkdtempSync, rmSync, writeFileSync } from 'fs';
+import { existsSync, lstatSync, mkdtempSync, readdirSync, rmSync, writeFileSync } from 'fs';
 import { tmpdir } from 'os';
 import { posix, resolve, join } from 'path';
 import {
@@ -218,9 +218,8 @@ function diffFromBase(checkout: string, base: string): Diff {
   // `add` skips ignored paths, so a path the checkout tracks that the base lacks and its .gitignore covers is refused by
   // name here, before the temporary index is built. It covers a file committed with `add -f` and a file only staged.
   const inBase = new Set(gitText(checkout, ['ls-tree', '-r', '-z', '--name-only', base]).split('\0'));
-  const tracked = gitText(checkout, ['ls-files', '-z'])
-    .split('\0')
-    .filter((path) => path && !inBase.has(path) && !isNeverMerged(path));
+  const indexNames = new Set(gitText(checkout, ['ls-files', '-z']).split('\0'));
+  const tracked = [...indexNames].filter((path) => path && !inBase.has(path) && !isNeverMerged(path));
   const ignored = ignoredPaths(checkout, tracked);
   if (ignored.length > 0) {
     throw new SandboxError(
@@ -262,12 +261,149 @@ function diffFromBase(checkout: string, base: string): Diff {
       }
       files.push(path);
     }
+    // On a case-insensitive file system a case-only rename changes no content, so the temporary index may see no change.
+    // Such a name is refused here, before any write. The check covers the whole index, but a pair the index already holds
+    // does not block a merge that takes no path in it.
+    const touched = [...new Set([...tracked, ...files])];
+    const indexList = [...indexNames];
+    const recased = ignoresLetterCase(checkout, indexList)
+      ? letterCaseChanges(indexList, inBase, touched, (folder) => namesOnDisk(join(checkout, folder)))
+      : [];
+    if (recased.length > 0) {
+      throw new SandboxError(
+        'merge_unsupported_change',
+        `${checkout} renames by letter case only in the source: ${recased.join(', ')}; nothing was written. ` +
+          'Undo the rename in the source, merge, then run git mv in the main tree.',
+      );
+    }
     if (files.length === 0) return { files, patch: Buffer.alloc(0) };
     const patch = gitBytes(checkout, ['diff', ...PATCH_FLAGS, base], { env });
     return { files, patch };
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }
+}
+
+/** The key a file system that ignores letter case compares a name by: Unicode composed, then lower-cased. */
+function caseKey(name: string): string {
+  return name.normalize('NFC').toLowerCase();
+}
+
+function addToGroup(groups: Map<string, string[]>, key: string, name: string): void {
+  const group = groups.get(key);
+  if (group) group.push(name);
+  else groups.set(key, [name]);
+}
+
+/** Swaps the case of each character of `text`; a character whose swap changes its length is kept as it is. */
+function swapLetterCase(text: string): string {
+  return [...text]
+    .map((char) => {
+      const swapped = char === char.toLowerCase() ? char.toUpperCase() : char.toLowerCase();
+      return swapped.length === char.length ? swapped : char;
+    })
+    .join('');
+}
+
+/**
+ * Whether the file system of `checkout` ignores letter case. Judged on the first tracked file that exists and has a letter
+ * to swap: its name with the case swapped is the same file there, and another file, or none, on one that keeps case.
+ */
+function ignoresLetterCase(checkout: string, indexNames: readonly string[]): boolean {
+  for (const path of indexNames) {
+    const file = join(checkout, path);
+    if (!existsSync(file)) continue;
+    const slash = path.lastIndexOf('/');
+    const name = path.slice(slash + 1);
+    const swapped = swapLetterCase(name);
+    if (swapped === name) continue;
+    return sameFile(file, join(checkout, path.slice(0, slash + 1), swapped));
+  }
+  return false;
+}
+
+/** The names one folder holds on disk. A folder that is not on disk holds none. */
+function namesOnDisk(folder: string): string[] {
+  try {
+    return readdirSync(folder);
+  } catch {
+    // Missing, or not a folder: there is no name on disk to compare with.
+    return [];
+  }
+}
+
+/**
+ * The letter-case changes of a merge on a file system that ignores letter case, where one file holds both names: a merge
+ * would write them into that file. Each is named as `old -> new`. `indexNames` is the checkout's index, `inBase` the names
+ * of the base, `touched` the paths the merge takes, and `namesIn(folder)` the names a folder holds on disk.
+ *
+ * A name the change adds is compared with a base name the index no longer has. Every indexed path is compared, component by
+ * component, with the names its folders hold on disk, so a rename git does not see is still found. A prefix the index holds
+ * under two spellings (a folder or a name that already differed by case before the merge, such as Docs and docs) is a pair:
+ * its mismatches are skipped unless a touched path lies in it. Two Unicode forms of one name are not a letter change.
+ */
+export function letterCaseChanges(
+  indexNames: readonly string[],
+  inBase: ReadonlySet<string>,
+  touched: readonly string[],
+  namesIn: (folder: string) => readonly string[],
+): string[] {
+  const changes: string[] = [];
+  const paths = indexNames.filter((path) => path !== '' && !isNeverMerged(path));
+  const names = new Set(indexNames);
+  const removed = new Map<string, string[]>();
+  for (const path of inBase) {
+    if (path && !names.has(path) && !isNeverMerged(path)) addToGroup(removed, caseKey(path), path);
+  }
+  for (const path of paths) {
+    if (inBase.has(path)) continue;
+    for (const old of removed.get(caseKey(path)) ?? []) {
+      if (old.normalize('NFC') !== path.normalize('NFC')) changes.push(`${old} -> ${path}`);
+    }
+  }
+  // Each prefix of an indexed path, keyed by `caseKey`; a key with two spellings in the index is a pair.
+  const spellings = new Map<string, Set<string>>();
+  for (const path of paths) {
+    const parts = path.split('/');
+    for (let i = 0; i < parts.length; i++) {
+      const prefix = parts.slice(0, i + 1).join('/');
+      const key = caseKey(prefix);
+      const set = spellings.get(key) ?? new Set<string>();
+      set.add(prefix.normalize('NFC'));
+      spellings.set(key, set);
+    }
+  }
+  const pairs = new Set([...spellings].filter(([, set]) => set.size > 1).map(([key]) => key));
+  const inTouched = new Set<string>();
+  for (const path of touched) {
+    const parts = path.split('/');
+    for (let i = 0; i < parts.length; i++) {
+      const key = caseKey(parts.slice(0, i + 1).join('/'));
+      if (pairs.has(key)) inTouched.add(key);
+    }
+  }
+  const listings = new Map<string, Map<string, string[]>>();
+  for (const path of paths) {
+    const parts = path.split('/');
+    for (let i = 0; i < parts.length; i++) {
+      const key = caseKey(parts.slice(0, i + 1).join('/'));
+      if (pairs.has(key) && !inTouched.has(key)) continue;
+      const folder = parts.slice(0, i).join('/');
+      let listing = listings.get(folder);
+      if (listing === undefined) {
+        listing = new Map<string, string[]>();
+        for (const entry of namesIn(folder)) addToGroup(listing, caseKey(entry), entry);
+        listings.set(folder, listing);
+      }
+      const name = parts[i];
+      for (const disk of listing.get(caseKey(name)) ?? []) {
+        if (disk.normalize('NFC') === name.normalize('NFC')) continue;
+        const onDisk = [...parts.slice(0, i), disk, ...parts.slice(i + 1)].join('/');
+        changes.push(`${path} -> ${onDisk}`);
+      }
+    }
+  }
+  return changes;
 }
 
 /** Whether `bytes` is valid UTF-8: decoding and encoding it again returns the same bytes. */
@@ -457,6 +593,17 @@ function linkAbove(main: string, file: string, tracked: ReadonlySet<string>): st
     return tracked.has(dir) ? undefined : dir;
   }
   return undefined;
+}
+
+/** Whether `a` and `b` are one file on disk, by device and inode. A file system without inodes never matches. */
+function sameFile(a: string, b: string): boolean {
+  try {
+    const first = lstatSync(a);
+    const second = lstatSync(b);
+    return first.ino !== 0 && first.dev === second.dev && first.ino === second.ino;
+  } catch {
+    return false;
+  }
 }
 
 function writeUndoRecord(main: string, plan: MergePlan): void {

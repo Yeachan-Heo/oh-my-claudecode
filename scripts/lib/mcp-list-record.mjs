@@ -2,9 +2,9 @@
 /**
  * The MCP server list a session started with (ESM).
  *
- * SessionStart writes {OMC state}/mcp-lists/<session>.json: one fingerprint per server, never its values. A later check
- * compares the fingerprints of a live session with the servers configured now. Nothing is written unless
- * OMC_MCP_LIST_RECORD=1. A compact keeps the record as it is. A resume, fork or clear copies the record of the same host
+ * SessionStart writes {OMC state}/mcp-lists/<session>.json: one fingerprint per server and the names of the environment
+ * variables, never any values. A later check compares the fingerprints of a live session with the servers configured now.
+ * Nothing is written unless OMC_MCP_LIST_RECORD=1. A compact keeps the record as it is. A resume, fork or clear copies the record of the same host
  * process (hostPid, its start identity and the working directory): the servers that process is connected to are the ones
  * it started with. A process with no such record writes the current list. A clear also needs the same tmux pane and socket.
  */
@@ -184,7 +184,8 @@ function removeOldRecords(keepSessionId, nowMs) {
  * completely. It is called only when nothing is carried over. `knownHostStart` is the start identity of the host process when the
  * caller has read it already (null: unknown); the probe does not run then and `identityTimeoutMs` is not used. Otherwise
  * `identityTimeoutMs` bounds the start identity probe of the host process. A resume, fork or clear with an earlier record of the same host process copies servers, disabled and recorded_at from
- * it and does not call `servers`; otherwise a resume or fork writes the current list. Throws on an unknown source, on a `servers`
+ * it and does not call `servers`; otherwise a resume or fork writes the current list. `env_names` is read from this process
+ * in every case. Throws on an unknown source, on a `servers`
  * that is not a function, on a value it returns that is neither a Map nor null, and on I/O errors.
  */
 export function recordMcpList({
@@ -242,6 +243,7 @@ export function recordMcpList({
     config_dir: configDir,
     servers: body.servers,
     disabled: body.disabled,
+    env_names: Object.keys(process.env).sort(),
   };
   atomicWriteFileSync(join(recordsDir(), `${sessionId}.json`), `${JSON.stringify(record, null, 2)}\n`);
   removeOldRecords(sessionId, now);

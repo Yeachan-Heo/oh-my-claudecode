@@ -67,6 +67,8 @@ describe('teamCommand release', () => {
     vi.stubEnv('CLAUDE_SESSION_ID', '');
     vi.stubEnv('CLAUDECODE_SESSION_ID', '');
     vi.stubEnv('CLAUDE_CODE_SESSION_ID', '');
+    // The plugin root changes the PowerShell form when omc is not on PATH, so it is cleared too.
+    vi.stubEnv('CLAUDE_PLUGIN_ROOT', '');
     releaseMocks.readTeamConfig.mockReset();
     releaseMocks.scaleDown.mockReset();
     releaseMocks.getWorkerProviderLiveness.mockReset();
@@ -113,6 +115,33 @@ describe('teamCommand release', () => {
     ].join('\n'));
   });
 
+  it.each([
+    ['win32', 'codex', `in bash: omc team api send-message --input '{"team_name":"demo","from_worker":"leader-fixed","to_worker":"worker-1","body":"Claim task 3 and do it."}' --json; in PowerShell: [Console]::InputEncoding=$OutputEncoding=[System.Text.UTF8Encoding]::new($false); '{"team_name":"demo","from_worker":"leader-fixed","to_worker":"worker-1","body":"Claim task 3 and do it."}' | omc team api send-message --input - --json`],
+    ['win32', 'claude', `in bash: omc team api send-message --input '{"team_name":"demo","from_worker":"leader-fixed","to_worker":"worker-1","body":"Claim task 3 and do it."}' --json; in PowerShell: [Console]::InputEncoding=$OutputEncoding=[System.Text.UTF8Encoding]::new($false); '{"team_name":"demo","from_worker":"leader-fixed","to_worker":"worker-1","body":"Claim task 3 and do it."}' | omc team api send-message --input - --json`],
+    ['linux', 'codex', `omc team api send-message --input '{"team_name":"demo","from_worker":"leader-fixed","to_worker":"worker-1","body":"Claim task 3 and do it."}' --json`],
+  ])('gives the send command in both shells on win32 and in bash elsewhere, on %s for a %s worker', async (platform, agentType, command) => {
+    const realPlatform = Object.getOwnPropertyDescriptor(process, 'platform');
+    Object.defineProperty(process, 'platform', { value: platform });
+    try {
+      releaseMocks.readTeamConfig
+        .mockResolvedValueOnce(teamConfig(['worker-1', 'worker-2']))
+        .mockResolvedValueOnce({ ...teamConfig(['worker-1']), workers: [{ name: 'worker-1', index: 1, worker_cli: agentType }] });
+      releaseMocks.scaleDown.mockResolvedValueOnce(releaseResult({ newWorkerCount: 1, returnedTaskIds: ['3'] }));
+      releaseMocks.getWorkerProviderLiveness.mockResolvedValueOnce('alive');
+
+      await teamCommand(['release', 'demo', 'worker-2']);
+
+      expect(printed()).toBe([
+        'Released worker-2. The other workers keep running.',
+        'Task 3 has no worker now. Give it to worker-1 with:',
+        `  ${command}`,
+        `Record: ${RECORD}`,
+      ].join('\n'));
+    } finally {
+      if (realPlatform) Object.defineProperty(process, 'platform', realPlatform);
+    }
+  });
+
   it('says no running worker can take the returned task when no remaining worker is alive', async () => {
     releaseMocks.readTeamConfig
       .mockResolvedValueOnce(teamConfig(['worker-1', 'worker-2']))
@@ -157,7 +186,7 @@ describe('teamCommand release', () => {
         worker: 'worker-2',
         path: '/repo/.omc/team/demo/worktrees/worker-2',
         branch: 'omc-team/demo/worker-2',
-        reason: 'worktree_dirty',
+        reason: 'worktree_unmerged',
       }],
     }));
 
@@ -166,10 +195,58 @@ describe('teamCommand release', () => {
     expect(process.exitCode ?? 0).toBe(0);
     expect(printed()).toBe([
       'Released worker-2. The other workers keep running.',
-      'Kept its worktree with unsaved work: /repo/.omc/team/demo/worktrees/worker-2 (worktree_dirty)',
+      'Kept its worktree with unsaved work: /repo/.omc/team/demo/worktrees/worker-2 (worktree_unmerged)',
       'Its branch omc-team/demo/worker-2 holds that work. Merge it by hand.',
       `Record: ${RECORD}`,
     ].join('\n'));
+  });
+
+  it('says the unsaved changes of a dirty kept worktree are only in its folder, and does not send them to the branch', async () => {
+    releaseMocks.readTeamConfig.mockResolvedValueOnce(teamConfig(['worker-1', 'worker-2']));
+    releaseMocks.scaleDown.mockResolvedValueOnce(releaseResult({
+      newWorkerCount: 1,
+      keptWorktrees: [{
+        worker: 'worker-2',
+        path: '/repo/.omc/team/demo/worktrees/worker-2',
+        branch: 'omc-team/demo/worker-2',
+        reason: 'worktree_dirty',
+      }],
+    }));
+
+    await teamCommand(['release', 'demo', 'worker-2']);
+
+    expect(printed()).toBe([
+      'Released worker-2. The other workers keep running.',
+      'Kept its worktree with unsaved work: /repo/.omc/team/demo/worktrees/worker-2 (worktree_dirty)',
+      'Its unsaved changes are only in that folder. Commit them there or copy them out.',
+      `Record: ${RECORD}`,
+    ].join('\n'));
+    expect(printed()).not.toContain('holds that work');
+  });
+
+  it('keeps terminal controls in a kept worktree path and in a refusal out of the raw output', async () => {
+    releaseMocks.readTeamConfig.mockResolvedValueOnce(teamConfig(['worker-1', 'worker-2']));
+    releaseMocks.scaleDown.mockResolvedValueOnce(releaseResult({
+      newWorkerCount: 1,
+      keptWorktrees: [{
+        worker: 'worker-2',
+        path: '/repo/\u001b[2J/worktrees/worker-2',
+        reason: 'worktree_dirty',
+      }],
+    }));
+
+    await teamCommand(['release', 'demo', 'worker-2']);
+
+    expect(printed()).not.toContain('\u001b');
+    expect(printed()).toContain('/repo/\\x1b[2J/worktrees/worker-2');
+
+    releaseMocks.readTeamConfig.mockResolvedValueOnce(teamConfig(['worker-1', 'worker-2']));
+    releaseMocks.scaleDown.mockResolvedValueOnce({ ok: false, error: 'release_unfinished:worker-2\u001b[2J' });
+
+    await teamCommand(['release', 'demo', 'worker-1']);
+
+    expect(refusals().join('\n')).not.toContain('\u001b');
+    expect(refusals().join('\n')).toContain('Release of worker-2\\x1b[2J is unfinished.');
   });
 
   it('names the stale worker when an unfinished earlier release blocks this one', async () => {

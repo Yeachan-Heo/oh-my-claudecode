@@ -155,6 +155,13 @@ const HEX_SHA = /^[0-9a-f]+$/;
 
 const liveServiceOwners = new Map<string, { generation: number; attemptId: string }>();
 
+/** The quiesce and resume hooks of the orchestrators this process runs; see quiesceMergeOrchestrators and resumeMergeOrchestrators. */
+interface QuiesceHooks {
+  quiesce: () => Promise<void>;
+  resume: () => void;
+}
+const quiescers = new Set<QuiesceHooks>();
+
 interface WorkerEntry {
   workerName: string;
   workerBranch: string;
@@ -202,7 +209,7 @@ interface WorkerTips {
   leaderSha: string;
 }
 
-type PendingReason = 'worker-base-unknown' | 'rebase-in-progress' | 'merge-conflict' | 'leader-blocked' | 'drain-timeout';
+type PendingReason = 'worker-base-unknown' | 'rebase-in-progress' | 'merge-conflict' | 'leader-blocked' | 'drain-timeout' | 'service-stopping';
 
 const DEFAULT_POLL_INTERVAL_MS = 1000;
 const DEFAULT_DRAIN_TIMEOUT_MS = 10000;
@@ -810,6 +817,10 @@ export async function startMergeOrchestrator(
   let stopped = false;
   let polling = false;
   let paused = false;
+  // Set by quiesce: no merge transition starts, while the running one keeps every step it has, unlike `stopped`.
+  let quiescing = false;
+  // The workers a fan-out rebase did not reach because quiesce stopped it. resume finishes them under the mutex.
+  let fanOutOwed: { triggeringWorker: string; workerNames: ReadonlySet<string> } | undefined;
 
   // Notices of the previous owner for workers that have not registered here yet. Registration saves the state, so they
   // must stay in it until their own worker takes them over.
@@ -1514,10 +1525,16 @@ export async function startMergeOrchestrator(
     return 'unknown';
   }
 
-  async function fanOutRebase(triggeringWorker: string): Promise<void> {
+  async function fanOutRebase(triggeringWorker: string, owedWorkers?: ReadonlySet<string>): Promise<void> {
+    const reached = new Set<string>();
     for (const other of workers.values()) {
       if (stopped || !ownsService()) return;
-      if (other.workerName === triggeringWorker) continue;
+      if (quiescing) {
+        fanOutOwed = { triggeringWorker, workerNames: new Set(Array.from(workers.keys()).filter((name) => !reached.has(name))) };
+        return;
+      }
+      reached.add(other.workerName);
+      if (other.workerName === triggeringWorker || (owedWorkers && !owedWorkers.has(other.workerName))) continue;
       const wtPath = other.workerWorktreePath;
       const foreign = untrustedWorktreeGit(config.repoRoot, wtPath);
       if (foreign) {
@@ -1562,6 +1579,11 @@ export async function startMergeOrchestrator(
           if (!stateDir) {
             // git refused to start the rebase (e.g. dirty worktree): no conflict to report.
             const stderr = String((err as { stderr?: unknown }).stderr ?? '').trim();
+            // The sentinel goes before the event write, as on success: a quiesce bound passing during that write must not leave it behind.
+            if (pausedHere && canProcess(other)) {
+              await resumeHookViaSentinel(wtPath);
+              pausedHere = false;
+            }
             await logEvent({
               type: 'rebase_start_failed',
               worker: other.workerName,
@@ -1610,6 +1632,11 @@ export async function startMergeOrchestrator(
         }
         observeTip(other, rebased.workerSha);
         other.lastCheckedLeaderSha = undefined;
+        // The sentinel goes before the event write: a quiesce bound that passes during that write must not leave it behind.
+        if (pausedHere && canProcess(other)) {
+          await resumeHookViaSentinel(wtPath);
+          pausedHere = false;
+        }
         await logEvent({ type: 'rebase_succeeded', worker: other.workerName });
       } catch {
         // A ref, worktree, or sentinel check failed. Continue with the other workers.
@@ -1661,6 +1688,7 @@ export async function startMergeOrchestrator(
 
   async function processWorkerLocked(entry: WorkerEntry, deadline?: number): Promise<PendingReason | undefined> {
     return mutex(async () => {
+      if (quiescing) return 'service-stopping';
       if (!canProcess(entry, deadline)) return 'drain-timeout';
       // The worker can rewrite its .git file; host git in its worktree would then read a foreign repository's config and hooks.
       const foreign = untrustedWorktreeGit(config.repoRoot, entry.workerWorktreePath);
@@ -1910,11 +1938,11 @@ export async function startMergeOrchestrator(
   }
 
   async function runPollOnce(): Promise<void> {
-    if (stopped || paused || polling || !ownsService()) return;
+    if (stopped || paused || quiescing || polling || !ownsService()) return;
     polling = true;
     try {
       for (const entry of workers.values()) {
-        if (stopped || !ownsService()) break;
+        if (stopped || quiescing || !ownsService()) break;
         // Cap per-worker exponential backoff so failures never starve a worker.
         const skipModulo = Math.min(30, Math.pow(2, entry.consecutiveFailures));
         if (pollTickCount % skipModulo === 0) await processWorker(entry);
@@ -1930,21 +1958,48 @@ export async function startMergeOrchestrator(
   // Applies across the merger worktree and every worker worktree because they
   // share the common git dir (#3224). Taken after the last throw point before the
   // handle is returned, so a failed start cannot leak it; stop() releases it.
-  const harnessLease = configureHarnessMergeAttributes(config.repoRoot);
+  let harnessLease = configureHarnessMergeAttributes(config.repoRoot);
   let pollTickCount = 0;
   // The timer is referenced on purpose: the poll loop keeps the process alive
   // until drainAndStop clears it, or until a superseding owner takes the service.
-  const interval = setInterval(() => {
-    if (!ownsService()) {
-      clearInterval(interval);
-      return;
-    }
-    pollTickCount += 1;
-    void runPollOnce().catch(() => {
-      // Errors bubble up here as a defence; per-worker failures already
-      // emit events and bump consecutiveFailures inside pollOnce().
-    });
-  }, pollIntervalMs);
+  let interval: ReturnType<typeof setInterval> | undefined;
+  const startPolling = (): void => {
+    interval = setInterval(() => {
+      if (!ownsService()) {
+        clearInterval(interval);
+        return;
+      }
+      pollTickCount += 1;
+      void runPollOnce().catch(() => {
+        // Errors bubble up here as a defence; per-worker failures already
+        // emit events and bump consecutiveFailures inside pollOnce().
+      });
+    }, pollIntervalMs);
+  };
+  startPolling();
+
+  // Stops new merge transitions and waits for the running one, including its fan-out and inbox messages. `stopped` stays
+  // unset: the running fan-out then still removes the sentinels it paused. The caller bounds the wait. Once the wait is over
+  // the start lease is released too; resume takes a new one.
+  async function quiesce(): Promise<void> {
+    quiescing = true;
+    clearInterval(interval);
+    await mutex(async () => undefined);
+    removeHarnessMergeAttributes(config.repoRoot, harnessLease);
+  }
+  // Undoes quiesce in this process: the handle the team still holds merges again, so the services can resume without a new one.
+  function resume(): void {
+    if (stopped || !quiescing) return;
+    // The lease comes first: when git refuses it, quiescing stays set and the next resume tries again.
+    harnessLease = configureHarnessMergeAttributes(config.repoRoot);
+    quiescing = false;
+    startPolling();
+    const owed = fanOutOwed;
+    fanOutOwed = undefined;
+    if (owed) void mutex(() => fanOutRebase(owed.triggeringWorker, owed.workerNames)).catch(() => undefined);
+  }
+  const quiesceHooks: QuiesceHooks = { quiesce, resume };
+  quiescers.add(quiesceHooks);
 
   // ----- Public handle -----
   return {
@@ -2011,6 +2066,7 @@ export async function startMergeOrchestrator(
     async drainAndStop(options: { handOff?: boolean } = {}): Promise<{ unmerged: Array<{ workerName: string; reason: string }> }> {
       stopped = true;
       clearInterval(interval);
+      quiescers.delete(quiesceHooks);
       if (!ownsService()) return { unmerged: [] };
 
       const deadline = Date.now() + drainTimeoutMs;
@@ -2031,7 +2087,8 @@ export async function startMergeOrchestrator(
               timer.unref?.();
             }),
           ]);
-          if (reason && isCurrentWorker(entry)) unmerged.push({ workerName: entry.workerName, reason });
+          // A quiesce holds back the merges of the drain. Its branches stay unmerged; shutdown names them from git state.
+          if (reason && reason !== 'service-stopping' && isCurrentWorker(entry)) unmerged.push({ workerName: entry.workerName, reason });
         } finally {
           clearTimeout(timer);
         }
@@ -2090,6 +2147,40 @@ export async function startMergeOrchestrator(
       };
     },
   };
+}
+
+/**
+ * Stops the merge transitions of every orchestrator this process runs and waits, for at most `timeoutMs`, until the running
+ * ones end. Resolves true when all have ended, false when the bound passed first; the running ones then keep going.
+ */
+export async function quiesceMergeOrchestrators(timeoutMs: number): Promise<boolean> {
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  const bound = new Promise<false>((resolve) => {
+    timer = setTimeout(() => resolve(false), timeoutMs);
+  });
+  const all = Promise.all(Array.from(quiescers, (hooks) => hooks.quiesce())).then(() => true);
+  try {
+    return await Promise.race([all, bound]);
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+/**
+ * Lets the orchestrators this process quiesced merge again. Call it only after quiesceMergeOrchestrators resolved true.
+ * Every orchestrator is resumed even when one throws. The first error is rethrown at the end, and the ones that threw stay
+ * quiesced, so a later call resumes only them: a resumed orchestrator ignores the call.
+ */
+export function resumeMergeOrchestrators(): void {
+  let failure: { error: unknown } | undefined;
+  for (const hooks of quiescers) {
+    try {
+      hooks.resume();
+    } catch (error) {
+      if (!failure) failure = { error };
+    }
+  }
+  if (failure) throw failure.error;
 }
 
 // ---------------------------------------------------------------------------
