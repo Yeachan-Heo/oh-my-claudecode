@@ -533,7 +533,9 @@ describe('environmentMismatchOf', () => {
     if (!parsed.ok) throw new Error(parsed.reason);
 
     expect(parsed.env.abc).toBe('=x');
-    expect(environmentMismatchOf(parsed, start)).toBe('the session has a variable that its start did not record');
+    expect(environmentMismatchOf(parsed, { ...start, envNames: [...start.envNames, 'LESS'] })).toBe(
+      'the session has a variable that its start did not record',
+    );
   });
 
   it('refuses a name the launcher does not carry over, when the start did not record it', () => {

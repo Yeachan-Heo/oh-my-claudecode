@@ -576,6 +576,9 @@ describe('worker-bootstrap', () => {
       setPlatform('win32');
       const codex = renderWorkerMessageProtocol({ teamName: 'test-team', workerName: 'worker-1', agentType: 'codex' });
       expect(codex).toContain('double each apostrophe of free text inside the single quotes');
+      expect(codex).toContain('the free text is the value of a JSON string');
+      expect(codex).toContain(String.raw`write a backslash as \\, a double quote as \", and a new line as \n`);
+      expect(codex).toContain('and also the curly quotes ’ and ‘');
       expect(codex).toContain('omc reads the JSON from standard input through --input -');
       expect(codex).toContain('do not put double quotes around an argument of omc');
       expect(codex).not.toContain(SENTENCE);

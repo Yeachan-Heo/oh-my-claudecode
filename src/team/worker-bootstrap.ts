@@ -264,7 +264,7 @@ export function renderWorkerMessageProtocol(params: { teamName: string; workerNa
   const answerPollCommand = renderTeamApiJsonCommand(agentType, 'mailbox-list', answerPollInput, formatOmcCliInvocation(`team api mailbox-list --input '${JSON.stringify(answerPollInput)}' --json`));
   const ruleLines = workerCommandShell(agentType) === 'bash'
     ? ["Put free text and code only between the OMC_TEXT lines, exactly as it is; do not escape it. Keep 'OMC_TEXT' quoted, and never write a line that is only OMC_TEXT inside the text."]
-    : ['In a PowerShell command, double each apostrophe of free text inside the single quotes. Keep the pipe shown: omc reads the JSON from standard input through --input -. Do not pass the JSON as an argument, and do not put double quotes around an argument of omc.'];
+    : [String.raw`In a PowerShell command, the free text is the value of a JSON string: write a backslash as \\, a double quote as \", and a new line as \n. Double each apostrophe of free text inside the single quotes, and also the curly quotes ’ and ‘. Keep the pipe shown: omc reads the JSON from standard input through --input -. Do not pass the JSON as an argument, and do not put double quotes around an argument of omc.`];
   // A prompt-mode worker that never gets an answer fails its task with the question as the error, so the task does not stay in progress.
   const failCommand = renderTeamApiTextCommand(agentType, {
     operation: 'transition-task-status',

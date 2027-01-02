@@ -16,6 +16,8 @@ function newRepo(): string {
   const dir = realpathSync.native(mkdtempSync(join(tmpdir(), 'omc-merge-case-')));
   created.push(dir);
   initRepo(dir);
+  // Merged files are compared byte for byte, whatever core.autocrlf the machine sets.
+  git(dir, ['config', 'core.autocrlf', 'false']);
   return dir;
 }
 
