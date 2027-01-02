@@ -335,7 +335,7 @@ async function collect(io: SetupIo): Promise<Answers> {
   const livekitUrl = livekitUrlFromEnv ?? (current.livekitUrl || (await askUntil(io, 'LiveKit server address (wss://...)', websocketProblem)));
 
   const secrets: Record<string, string> = {
-    ...(await livekitPairOf(io, fromEnvironment, livekitUrl, stored)),
+    ...(await livekitPairOf(io, fromEnvironment, livekitUrl, current.livekitUrl, stored)),
     OPENAI_API_KEY: await secretValue(io, fromEnvironment, 'OPENAI_API_KEY', 'OpenAI API key', 'OPENAI_API_KEY'),
     FISH_API_KEY: await secretValue(io, fromEnvironment, 'FISH_API_KEY', 'Fish Audio API key', 'OMC_FISH_API_KEY'),
     [SIP_PASSWORD]: stored[SIP_PASSWORD] || newSipPassword(),
@@ -395,15 +395,38 @@ async function secretValue(
 }
 
 /**
- * The LiveKit pair of this run, for secrets.env. A Cloud address takes it as secretValue does. The own server takes its pair
- * from livekit/keys.json, so nothing is asked: a Cloud pair already stored stays as it is.
+ * A LiveKit key for this run, from the environment, else typed in hidden. secrets.env is not read: its value is not the answer.
+ * An empty answer is a refusal.
+ */
+async function askedLivekitKey(io: SetupIo, fromEnvironment: string[], name: string, label: string): Promise<string> {
+  const fromEnv = process.env[name]?.trim();
+  if (fromEnv) {
+    fromEnvironment.push(name);
+    return fromEnv;
+  }
+  const value = (await io.ask(label, { secret: true })).trim();
+  if (value === '') refuse(`${label} is needed.`);
+  return value;
+}
+
+/**
+ * The LiveKit pair of this run, for secrets.env. A Cloud address takes it as secretValue does, except after a move from the own
+ * server: the pair stored then is the own one, so the Cloud pair is asked for. The own server takes its pair from
+ * livekit/keys.json, so nothing is asked: a Cloud pair already stored stays as it is.
  */
 async function livekitPairOf(
   io: SetupIo,
   fromEnvironment: string[],
   livekitUrl: string,
+  previousUrl: string,
   stored: Record<string, string>,
 ): Promise<Record<string, string>> {
+  if (!isOwnLivekitUrl(livekitUrl) && isOwnLivekitUrl(previousUrl)) {
+    return {
+      LIVEKIT_API_KEY: await askedLivekitKey(io, fromEnvironment, 'LIVEKIT_API_KEY', 'LiveKit API key'),
+      LIVEKIT_API_SECRET: await askedLivekitKey(io, fromEnvironment, 'LIVEKIT_API_SECRET', 'LiveKit API secret'),
+    };
+  }
   if (!isOwnLivekitUrl(livekitUrl)) {
     return {
       LIVEKIT_API_KEY: await secretValue(io, fromEnvironment, 'LIVEKIT_API_KEY', 'LiveKit API key', 'LIVEKIT_API_KEY'),

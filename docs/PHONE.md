@@ -77,7 +77,7 @@ it, so you do not start it again for each call.
 
 The settings are the `phone` object of `calls.json`, in `.omc/voice/` of the Claude config directory (`CLAUDE_CONFIG_DIR`, by
 default `~/.claude`), outside the phone folder. Change them there. Setup asks only for what is missing and keeps the saved
-settings. The exception is a value taken from the environment (see the table above): it replaces the saved key or LiveKit address.
+settings. The exception is a value taken from the environment (see the table above): it replaces the saved key or LiveKit address. After a move of the LiveKit address from your own server to LiveKit Cloud, setup asks for the Cloud key and secret, even when `secrets.env` already holds a pair (that pair is the own server's), unless the environment sets them.
 The voice process reads them as follows:
 
 - The voice settings, the owner number and `storeText` apply to the next call. `omc phone call` writes them to the phone
@@ -412,9 +412,9 @@ things lie outside it: the `phone` object of `calls.json`, and the transcript of
 | Service unit | `~/.config/systemd/user/omc-phone.service` (Linux) | Written by `omc phone service install`, removed by `omc phone service uninstall` and by `omc phone remove`. It holds no keys. |
 | Transcript of the session | `projects/` in the Claude config directory, in the folder named after `session/` | The words of both sides of each call, whatever `storeText` says. |
 
-**Keys.** The keys lie in `secrets.env`, in a file that your own account can read. The session is refused reading that file:
+**Keys.** The keys lie in `secrets.env` and, for your own LiveKit, in `livekit/keys.json`, in files that your own account can read. The session is refused reading that file:
 its permissions deny reading it, and the gate refuses a command that runs a program and names it. That guards against a mistake, not against
-someone who wants to get around it. The gate does not name `livekit/keys.json`, where the own LiveKit keys lie (mode 0600), so it does not refuse a command that reads that file.
+someone who wants to get around it. The gate refuses a command that runs a program and names `livekit/keys.json`, where the own LiveKit keys lie (mode 0600), as it does `secrets.env`. The session's permissions deny reading `secrets.env` only, so they do not deny reading `livekit/keys.json`.
 
 **Text of calls.** Setup asks whether to save the text of calls. By default the text is not saved: an empty answer, or a missing
 `storeText` key in the `phone` object of `calls.json`, means no. Answer yes, or set `"storeText": true` in that object, to save it;

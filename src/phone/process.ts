@@ -662,11 +662,16 @@ export function otherSupervisorRunning(): boolean {
 const CALL_PID_FILES = ['call', 'incoming-call'] as const;
 
 /**
- * True while a bridge file names a process that can be signalled: a call is in progress. A pid of another user (EPERM)
- * is not a call, as in bridge.py.
+ * True while a bridge file in `bridgeDir` names a process that can be signalled: a call is in progress. A pid of another user
+ * (EPERM) is not a call, as in bridge.py. The session driver asks the same question of the bridge folder it runs with.
  */
+export function callActiveIn(bridgeDir: string): boolean {
+  return CALL_PID_FILES.some((name) => callPidAlive(join(bridgeDir, name)));
+}
+
+/** True while a call is in progress on the phone's bridge folder. */
 export function callActive(): boolean {
-  return CALL_PID_FILES.some((name) => callPidAlive(join(phonePaths().bridgeDir, name)));
+  return callActiveIn(phonePaths().bridgeDir);
 }
 
 /** True when the file holds a pid that can be signalled. A missing or unreadable file is no call. */

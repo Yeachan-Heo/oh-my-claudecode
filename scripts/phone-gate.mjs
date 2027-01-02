@@ -3,7 +3,7 @@
 /**
  * Hook entry of a phone session. The settings file that src/phone/session-settings.ts writes runs it:
  *
- *   node phone-gate.mjs irreversible        PreToolUse: asks the owner by phone about an irreversible action (ASKED_KINDS); refuses a call it cannot read, one that names the secrets file (OMC_PHONE_SECRETS_FILE), or one with two kinds of action
+ *   node phone-gate.mjs irreversible        PreToolUse: asks the owner by phone about an irreversible action (ASKED_KINDS); refuses a call it cannot read, one that names a key file (the secrets file, and livekit/keys.json beside it; OMC_PHONE_SECRETS_FILE), or one with two kinds of action
  *   node phone-gate.mjs incoming            PostToolUse: tells the session that a call is coming, once
  *
  * It reads one JSON object from stdin and prints one hook output object, the shape scripts/coordinator-gate.mjs prints.
@@ -11,7 +11,7 @@
  */
 import { Buffer } from 'node:buffer';
 import { existsSync, realpathSync, unlinkSync } from 'node:fs';
-import { join } from 'node:path';
+import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
 const REFUSAL =
@@ -23,7 +23,7 @@ const INCOMING = 'A phone call is about to come in. Leave the work in the backgr
 const SHELLS = new Set(['sh', 'bash', 'zsh', 'dash', 'ksh']);
 // The programs that only store, show, send or apply the text they get: a text given to them is read for its `$(...)` and backticks alone.
 const TEXT_ONLY = new Set(['omc-phone-bridge', 'cat', 'tee', 'git', 'gh', 'grep', 'rg', 'sed', 'awk', 'jq', 'head', 'tail', 'wc', 'sort', 'uniq', 'tr', 'cut', 'diff', 'less', 'curl', 'patch']);
-// The interpreters: the code after -c, -e or --eval, and the text they read (a here-document, a here-string or a pipe), is checked for the secrets file only.
+// The interpreters: the code after -c, -e or --eval, and the text they read (a here-document, a here-string or a pipe), is checked for the key files only.
 const INTERPRETERS = new Set(['nodejs', 'tsx', 'bun', 'deno']);
 const isInterpreter = (program) => INTERPRETERS.has(program) || /^(python|node|ruby|perl)(\d[\d.]*)?$/.test(program);
 const MAX_DEPTH = 4;
@@ -58,10 +58,13 @@ const FIND_EXEC = new Set(['-exec', '-execdir', '-ok', '-okdir']);
 // grep and its kin: their first operand is the pattern, unless -e or -f gives it.
 const GREP_PROGRAMS = new Set(['grep', 'egrep', 'fgrep', 'rg', 'ack']);
 const GREP_VALUE_FLAGS = new Set(['-A', '-B', '-C', '-d', '-D', '-m', '-t', '-g', '--glob', '--type', '--max-count', '--include', '--exclude', '--exclude-dir', '--label', '--context']);
-// The secrets file: its path, its name, or a path that ends in its name.
+// The key files of the phone folder, by their path in that folder: the secrets file, and the own LiveKit keys beside it.
+// A word names one by its full path, by its path in the folder, or by a longer path that ends in that; a text names it in code,
+// not inside a longer name (secrets.env.example, mysecrets.env, mylivekit/keys.json).
 const SECRETS_NAME = 'secrets.env';
-// The name in a text (code, not a longer name such as secrets.env.example or mysecrets.env).
 const SECRETS_NAME_IN_TEXT = /(^|[^\w.-])secrets\.env(?![\w-]|\.\w)/;
+const KEYS_NAME = 'livekit/keys.json';
+const KEYS_NAME_IN_TEXT = /(^|[^\w.-])livekit\/keys\.json(?![\w-]|\.\w)/;
 const PYTHON_REPL = /(^|__)python_repl$/;
 // A here-document leaves a reference in its place: `<<` + HEREDOC_MARK + its index in the list of the text's here-documents.
 const HEREDOC_MARK = '\uE000';
@@ -485,9 +488,17 @@ function fileWordsOf(program, rest) {
   return [program, ...rest.filter((_, i) => i !== pattern)];
 }
 
-// A word that names the secrets file (its path, its name, or a path that ends in the name); a text (code, or a body) that names it.
-const opensSecrets = (word, file) => word === file || word === SECRETS_NAME || word.endsWith(`/${SECRETS_NAME}`);
-const namesSecrets = (text, file) => text.includes(file) || SECRETS_NAME_IN_TEXT.test(text);
+// The key files the gate guards, for the secrets file given by OMC_PHONE_SECRETS_FILE: the secrets file, and livekit/keys.json in its folder. None without it.
+const keyFilesOf = (secretsFile) =>
+  secretsFile
+    ? [
+        { path: secretsFile, name: SECRETS_NAME, inText: SECRETS_NAME_IN_TEXT },
+        { path: join(dirname(secretsFile), KEYS_NAME), name: KEYS_NAME, inText: KEYS_NAME_IN_TEXT },
+      ]
+    : [];
+// Whether a word, or a text, names a key file.
+const opensKeyFile = (word, keyFiles) => keyFiles.some((key) => word === key.path || word === key.name || word.endsWith(`/${key.name}`));
+const namesKeyFile = (text, keyFiles) => keyFiles.some((key) => text.includes(key.path) || key.inText.test(text));
 // The destructive statements of a text that a client runs: SQL, and the mongo calls that delete or drop, in mongosh and mongo.
 const destructive = (program, text) => DESTRUCTIVE_SQL.test(text) || (/^mongo(sh)?$/.test(program) && MONGO_DELETE.test(text));
 // The code an interpreter runs: the word after its -c, -e or --eval, or ''.
@@ -507,15 +518,15 @@ function classifyRunText(text, depth, state) {
   else classifyText(text, depth + 1, { ...state, dynamic: true });
 }
 
-// One simple command: the secrets file (its words, its redirection targets, the code of an interpreter), then what the command does.
+// One simple command: the key files (its words, its redirection targets, the code of an interpreter), then what the command does.
 // A shell runs its -c text; a wrapper or a remote command runs its text or its argv. Text that is run is read in full. The kinds found go to `state.kinds`.
 function classifyCommand({ argv, files }, depth, state) {
   const command = commandOf(argv);
-  const file = state.secretsFile;
-  if (file && [...(command ? fileWordsOf(command.program, command.rest) : []), ...files].some((word) => opensSecrets(word, file))) note(state.kinds, 'secrets');
+  const keyFiles = keyFilesOf(state.secretsFile);
+  if ([...(command ? fileWordsOf(command.program, command.rest) : []), ...files].some((word) => opensKeyFile(word, keyFiles))) note(state.kinds, 'secrets');
   if (!command) return;
   const { program, rest } = command;
-  if (file && isInterpreter(program) && namesSecrets(codeOf(rest), file)) note(state.kinds, 'secrets');
+  if (isInterpreter(program) && namesKeyFile(codeOf(rest), keyFiles)) note(state.kinds, 'secrets');
   if (SHELLS.has(program)) {
     const flag = rest.findIndex((arg) => hasShortFlag(arg, 'c'));
     if (flag >= 0 && rest[flag + 1] !== undefined) classifyRunText(rest[flag + 1], depth, state);
@@ -761,7 +772,7 @@ const printedBy = (commands) =>
 
 // A pipeline. Each command reads what the earlier ones passed on (echo output, here-document bodies) and its own here-documents. A program on
 // the text-only list reads only the `$(...)` and backticks of an unquoted body (all of it in a text that another program runs); an interpreter
-// reads its code for the secrets file only; any other program, known or not, reads the whole text. A process substitution's output is its taker's input.
+// reads its code for the key files only; any other program, known or not, reads the whole text. A process substitution's output is its taker's input.
 function classifyPipeline(pipeline, depth, state) {
   let unread = ''; // what the commands passed on, and no program has read yet
   let mongo = false; // whether a text read so far holds a mongo call that deletes or drops
@@ -776,14 +787,14 @@ function classifyPipeline(pipeline, depth, state) {
         classifyText(doc.body, depth + 1, state);
         input += `${printedBy((splitCommands(doc.body) ?? splitLoose(doc.body)).flat())}\n`;
       } else if (plain || reader) {
-          if (reader && state.secretsFile && namesSecrets(doc.body, state.secretsFile)) note(state.kinds, 'secrets');
+          if (reader && namesKeyFile(doc.body, keyFilesOf(state.secretsFile))) note(state.kinds, 'secrets');
         for (const inner of doc.quoted ? [] : substitutions(doc.body, false)) classifyText(inner, depth + 1, state);
       } else {
         input += `${doc.body}\n`;
       }
     }
     if (reader) {
-      if (state.secretsFile && namesSecrets(input, state.secretsFile)) note(state.kinds, 'secrets');
+      if (namesKeyFile(input, keyFilesOf(state.secretsFile))) note(state.kinds, 'secrets');
       unread = '';
     } else if (!plain) {
       if (MONGO_DELETE.test(input)) mongo = true;
@@ -823,7 +834,7 @@ function commandTexts(toolName, toolInput) {
   return null;
 }
 
-// The code of a call that runs python, node or python_repl: text for the secrets file, not a shell. [] for a tool that runs none.
+// The code of a call that runs python, node or python_repl: text for the key files, not a shell. [] for a tool that runs none.
 function codeTexts(toolName, toolInput) {
   const input = toolInput ?? {};
   if (PYTHON_REPL.test(toolName)) return [textOf(input.code)];
@@ -845,7 +856,8 @@ function verdictOf(kinds) {
  * PowerShell) and the bash code of a sandbox call are read in full: every simple command, the bodies of `bash -c`, `eval`,
  * substitutions and here-documents. A command that cannot be parsed counts only when it names a listed program; an inner command that a
  * shell or a remote host runs and that cannot be read is 'unreadable'. With `secretsFile`,
- * a call that opens that file (or names it in python, node or python_repl code) is 'secrets'. Every part of the call is read, so a refusal
+ * a call that opens a key file of its folder (the secrets file, or livekit/keys.json beside it), or names one in python, node or
+ * python_repl code, is 'secrets'. Every part of the call is read, so a refusal
  * anywhere in it outranks the kinds, and a call with two kinds is 'several'.
  */
 export function classifyIrreversible({ toolName, toolInput } = {}, secretsFile = null) {
@@ -853,7 +865,8 @@ export function classifyIrreversible({ toolName, toolInput } = {}, secretsFile =
   const texts = commandTexts(name, toolInput);
   const codes = codeTexts(name, toolInput);
   const kinds = new Set();
-  if (secretsFile && codes.some((code) => namesSecrets(code, secretsFile))) kinds.add('secrets');
+  const keyFiles = keyFilesOf(secretsFile);
+  if (codes.some((code) => namesKeyFile(code, keyFiles))) kinds.add('secrets');
   if (texts === null) note(kinds, name.startsWith('mcp__') ? mcpKind(name) : null);
   for (const text of texts ?? []) classifyText(text, 0, { docs: [], dynamic: false, secretsFile, kinds });
   return verdictOf(kinds);

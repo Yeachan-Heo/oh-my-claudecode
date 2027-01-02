@@ -503,6 +503,21 @@ describe('callActive', () => {
     expect(callActive()).toBe(true);
   });
 
+  it('is true while the bridge incoming-call file names a live process', () => {
+    const child = sleeper();
+    mkdirSync(phonePaths().bridgeDir, { recursive: true, mode: 0o700 });
+    writeFileSync(join(phonePaths().bridgeDir, 'incoming-call'), String(child.pid));
+
+    expect(callActive()).toBe(true);
+  });
+
+  it('is false when the incoming-call file names a process that is gone', async () => {
+    mkdirSync(phonePaths().bridgeDir, { recursive: true, mode: 0o700 });
+    writeFileSync(join(phonePaths().bridgeDir, 'incoming-call'), String(await deadPid()));
+
+    expect(callActive()).toBe(false);
+  });
+
   it('is false when the named process is gone or there is no call file', async () => {
     mkdirSync(phonePaths().bridgeDir, { recursive: true, mode: 0o700 });
     expect(callActive()).toBe(false);
@@ -1092,6 +1107,16 @@ describe.runIf(process.platform === 'linux')('voice leftovers of a dead supervis
 
     expect(existsSync(join(inbox, 'call'))).toBe(false);
     expect(readFileSync(join(inbox, 'turn-2'), 'utf8')).toBe('');
+  });
+
+  it('clears the incoming-call mark a finished call left', async () => {
+    const inbox = phonePaths().bridgeDir;
+    mkdirSync(inbox, { recursive: true, mode: 0o700 });
+    writeFileSync(join(inbox, 'incoming-call'), String(await deadPid()));
+
+    await clearVoiceLeftovers();
+
+    expect(existsSync(join(inbox, 'incoming-call'))).toBe(false);
   });
 
   it('refuses a unit that runs another CLI, and spawns nothing', async () => {

@@ -574,6 +574,55 @@ describe('phone setup', () => {
     expect(readSecrets()).toMatchObject({ LIVEKIT_API_KEY: 'lk-cloud-key-0001', LIVEKIT_API_SECRET: 'lk-cloud-secret-0001' });
   });
 
+  it('asks for the LiveKit Cloud pair when the address moves from the own server, and does not take the own pair from secrets.env', async () => {
+    delete process.env.LIVEKIT_API_KEY;
+    delete process.env.LIVEKIT_API_SECRET;
+    process.env.LIVEKIT_URL = 'wss://project.livekit.cloud';
+    writePhoneConfig({ livekitUrl: 'ws://127.0.0.1:7880' });
+    writeSecrets({ LIVEKIT_API_KEY: 'lk-own-key-0001', LIVEKIT_API_SECRET: 'lk-own-secret-0001' });
+    trust();
+    const io = new FakeIo(answersWithWorkDir([ACCOUNT_SID, 'lk-cloud-key-0001', 'lk-cloud-secret-0001', OWNER, 'pl-PL', 'voice-test-0001', 'WORK_DIR', 'yes']));
+
+    expect(await runSetup(io, fakeDriver())).toBe(0);
+    expect(io.asked).toContain('LiveKit API key');
+    expect(io.asked).toContain('LiveKit API secret');
+    expect(io.trunkEnvs[0]).toMatchObject({ LIVEKIT_API_KEY: 'lk-cloud-key-0001', LIVEKIT_API_SECRET: 'lk-cloud-secret-0001' });
+    expect(readSecrets()).toMatchObject({ LIVEKIT_API_KEY: 'lk-cloud-key-0001', LIVEKIT_API_SECRET: 'lk-cloud-secret-0001' });
+    expect(JSON.stringify(io.trunkEnvs)).not.toContain('lk-own-key-0001');
+  });
+
+  it('keeps the own pair in secrets.env when no Cloud pair is given after the address moves, and changes nothing', async () => {
+    delete process.env.LIVEKIT_API_KEY;
+    delete process.env.LIVEKIT_API_SECRET;
+    process.env.LIVEKIT_URL = 'wss://project.livekit.cloud';
+    writePhoneConfig({ livekitUrl: 'ws://127.0.0.1:7880' });
+    writeSecrets({ LIVEKIT_API_KEY: 'lk-own-key-0001', LIVEKIT_API_SECRET: 'lk-own-secret-0001' });
+    trust();
+    const io = new FakeIo(answersWithWorkDir([ACCOUNT_SID, '']));
+
+    expect(await runSetup(io, fakeDriver())).toBe(1);
+    expect(io.printed.join('\n')).toContain('LiveKit API key is needed.');
+    expect(readSecrets()).toEqual({ LIVEKIT_API_KEY: 'lk-own-key-0001', LIVEKIT_API_SECRET: 'lk-own-secret-0001' });
+    expect(io.trunkEnvs).toHaveLength(0);
+  });
+
+  it('keeps the Cloud pair in secrets.env when the address moves from Cloud to the own server, and gives the trunk the own pair', async () => {
+    delete process.env.LIVEKIT_API_KEY;
+    delete process.env.LIVEKIT_API_SECRET;
+    process.env.LIVEKIT_URL = 'ws://127.0.0.1:7880';
+    mkdirSync(livekitDir(), { recursive: true, mode: 0o700 });
+    writeFileSync(join(livekitDir(), 'keys.json'), JSON.stringify({ apiKey: 'own-api-key-0001', apiSecret: 'own-api-secret-0001' }), { mode: 0o600 });
+    writePhoneConfig({ livekitUrl: 'wss://project.livekit.cloud' });
+    writeSecrets({ LIVEKIT_API_KEY: 'lk-cloud-key-0001', LIVEKIT_API_SECRET: 'lk-cloud-secret-0001' });
+    trust();
+    const io = new FakeIo(answersWithWorkDir(FIRST_RUN_ANSWERS));
+
+    expect(await runSetup(io, fakeDriver())).toBe(0);
+    expect(io.asked).not.toContain('LiveKit API key');
+    expect(io.trunkEnvs[0]).toMatchObject({ LIVEKIT_API_KEY: 'own-api-key-0001', LIVEKIT_API_SECRET: 'own-api-secret-0001' });
+    expect(readSecrets()).toMatchObject({ LIVEKIT_API_KEY: 'lk-cloud-key-0001', LIVEKIT_API_SECRET: 'lk-cloud-secret-0001' });
+  });
+
   it('refuses an own server that is not installed, before any question about LiveKit keys', async () => {
     process.env.LIVEKIT_URL = 'ws://127.0.0.1:7880';
     trust();
