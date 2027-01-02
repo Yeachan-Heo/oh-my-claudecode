@@ -1201,7 +1201,10 @@ function laterRestateOf(root: WikiRoot, filename: string, targetId: string): str
   return undefined;
 }
 
-/** Undo of a restate: the earlier state goes onto the page as it is now, so a later text update does not block it. */
+/**
+ * Undo of a restate: the earlier state goes onto the page as it is now, so a later text update does not block it. When the page that
+ * earlier state superseded is gone, the page comes back active: restate refuses such a state too, so refusing would leave no way back.
+ */
 function undoRestate(
   root: WikiRoot,
   target: WikiLifecycleReceipt,
@@ -1216,16 +1219,17 @@ function undoRestate(
   const page = loadPage(root, before.filename);
   const later = laterRestateOf(root, page.filename, target.requestId);
   if (later !== undefined) throw new Error(`${page.filename} was restated by ${later} after ${target.requestId}; undo refused`);
+  const restored: PageState = state.by !== undefined && readPage(root, state.by) === null ? { kind: 'active' } : state;
   const current = canonical(pageStateOf(page));
   // An undo that stopped after it wrote the page has the state before the request and an undo as its last write. A repeat with
   // another request id finishes it: the page is not written again; only the back links and the receipt are.
-  const done = current === canonical(state) && lastOpOf(root, page.filename) === 'undo';
+  const done = current === canonical(restored) && lastOpOf(root, page.filename) === 'undo';
   if (!done) {
     if (current !== canonical(request.state)) throw new Error(`${page.filename} changed since ${target.requestId}; undo refused`);
-    if (state.kind === 'active') assertNotBlacklistedInWiki(root, [serializePage(page)]);
-    writePageUnsafe(root, withState(page, state, now, before.frontmatter.lifecycle_reason), { op: 'undo', requestId: undoRequestId, at: now });
+    if (restored.kind === 'active') assertNotBlacklistedInWiki(root, [serializePage(page)]);
+    writePageUnsafe(root, withState(page, restored, now, before.frontmatter.lifecycle_reason), { op: 'undo', requestId: undoRequestId, at: now });
   }
-  moveBacklink(root, page.filename, request.state.by, state.by, undoRequestId, now, 'undo');
+  moveBacklink(root, page.filename, request.state.by, restored.by, undoRequestId, now, 'undo');
   writeReceipt(root, { ...target, undoneBy: undoRequestId });
 }
 

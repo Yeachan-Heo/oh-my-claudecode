@@ -13,7 +13,7 @@ import { listClaims, readClaim, runClaimWrite, writeClaimUnsafe } from '../claim
 import { attachEvidence } from '../wiki-evidence.js';
 import { searchClaims } from '../claims-query.js';
 import { queryWiki } from '../query.js';
-import { deletePageUnsafe, listPages, parseFrontmatter, readIndex, readPage, resolvePageReference, writePage, writePageUnsafe } from '../storage.js';
+import { deletePage, deletePageUnsafe, listPages, parseFrontmatter, readIndex, readPage, resolvePageReference, writePage, writePageUnsafe } from '../storage.js';
 import { appendSnapshotUnsafe, readHistoryRows, readSnapshotBytes, sha256Hex } from '../history.js';
 import { ingestKnowledge } from '../ingest.js';
 import { listPageVersions, readPastPage } from '../past-time.js';
@@ -2916,6 +2916,28 @@ describe('wiki lifecycle operations (OMC_WIKI_HISTORY=1)', () => {
       })).toThrow(/a\.md was restated by req-restate-stale-2 after req-restate-stale-1; undo refused/);
       expect(sha256Hex(fs.readFileSync(wikiPath('a.md')))).toBe(before);
       expect(JSON.parse(fs.readFileSync(wikiPath('.receipts/req-restate-stale-1.json'), 'utf-8')).undoneBy).toBeUndefined();
+    });
+
+    it('undoes a restate whose earlier state named a page that is gone, and brings the page back active with no replacement named', () => {
+      seed('a.md', 'Alpha', 'One.');
+      seed('x.md', 'Ex', 'Two.');
+      seed('y.md', 'Why', 'Three.');
+      runWikiLifecycle(tempDir, {
+        action: 'restate', page: 'a.md', state: { kind: 'superseded', by: 'x.md' }, expectedRevision: 1, requestId: 'req-restate-gone-x', reason: 'replaced',
+      });
+      runWikiLifecycle(tempDir, {
+        action: 'restate', page: 'a.md', state: { kind: 'superseded', by: 'y.md' }, expectedRevision: 2, requestId: 'req-restate-gone-y', reason: 'replaced again',
+      });
+      // The page the earlier state named is removed: undoing the last restate must not name it again.
+      deletePage(tempDir, 'x.md');
+
+      runWikiLifecycle(tempDir, { action: 'undo', target: 'req-restate-gone-y', requestId: 'req-undo-gone-y', reason: 'y was wrong' });
+
+      expect(readPage(tempDir, 'a.md')?.frontmatter.lifecycle).toBeUndefined();
+      expect(readPage(tempDir, 'a.md')?.frontmatter.superseded_by).toBeUndefined();
+      expect(readPage(tempDir, 'y.md')?.frontmatter.supersedes).toBeUndefined();
+      expect(fs.existsSync(wikiPath('x.md'))).toBe(false);
+      expect(JSON.parse(fs.readFileSync(wikiPath('.receipts/req-restate-gone-y.json'), 'utf-8')).undoneBy).toBe('req-undo-gone-y');
     });
 
     it('finishes a restate that an interruption stopped before its receipt, when the page was edited by hand before the repeat', () => {
