@@ -87,8 +87,9 @@ STATUS_STATE = {"busy": "working", "waiting": "blocked", "idle": "idle"}
 # Known background states that are not running: no command goes to them. Any other state that is not working,
 # blocked or done is unknown.
 NOT_RUNNING_STATES = ("idle", "failed", "stopped")
-# A GitHub remote in the output of `git remote -v`: the host is github.com over https or over ssh.
-GITHUB_REMOTE = re.compile(r"[@/]github\.com[:/]")
+GITHUB_HOST = "github.com"
+# The address of each remote in the output of `git remote -v`: one line for fetch and one for push.
+REMOTE_ADDRESS = re.compile(r"^\S+\s+(\S+)\s+\((?:fetch|push)\)\s*$", re.MULTILINE)
 # The reason a command cannot go to a session, said to the owner.
 REASON_KEYS = {
     "busy": "state_reason_busy",
@@ -361,11 +362,31 @@ def _session_directories(sessions: list[dict]) -> list[str]:
     return directories[:MAX_REPOS]
 
 
-async def _repo_of(directory: str) -> str | None:
-    """The GitHub repository `owner/name` of a directory, or None when it has no GitHub remote (or is no git repository).
+def _remote_host(address: str) -> str | None:
+    """The host of a remote address: https://host/path, ssh://user@host:port/path or user@host:path. None for a local path."""
+    if "://" in address:
+        authority = address.split("://", 1)[1].split("/", 1)[0]
+    elif ":" in address and "/" not in address.split(":", 1)[0]:
+        authority = address.split(":", 1)[0]
+    else:
+        return None
+    host = authority.rpartition("@")[2].split(":", 1)[0].lower()
+    return host or None
 
-    Only a directory with a GitHub remote is asked of gh, and then a failed gh call is raised: the caller keeps the last
-    good data. Without git or gh, ToolMissing is raised.
+
+async def _gh_repo(directory: str) -> str | None:
+    """The repository `owner/name` gh finds for the directory, or None when its answer is not one."""
+    text = await _run("gh", "repo", "view", "--json", "nameWithOwner", "--jq", ".nameWithOwner", cwd=directory)
+    name = text.strip()
+    return name if name.count("/") == 1 else None
+
+
+async def _repo_of(directory: str) -> str | None:
+    """The repository `owner/name` of a directory, or None when it is no git repository or has no remote.
+
+    gh is asked only for a directory with a remote. When one of its remotes is on github.com, a failed gh call is raised:
+    the caller keeps the last good data. On any other host gh does not know the repository, so its failure skips the
+    directory. Without git or gh, ToolMissing is raised.
     """
     if not os.path.isdir(directory):
         return None
@@ -373,11 +394,17 @@ async def _repo_of(directory: str) -> str | None:
         remotes = await _run("git", "remote", "-v", cwd=directory)
     except CommandExited:
         return None
-    if GITHUB_REMOTE.search(remotes) is None:
+    addresses = REMOTE_ADDRESS.findall(remotes)
+    if not addresses:
         return None
-    text = await _run("gh", "repo", "view", "--json", "nameWithOwner", "--jq", ".nameWithOwner", cwd=directory)
-    name = text.strip()
-    return name if name.count("/") == 1 else None
+    if any(_remote_host(address) == GITHUB_HOST for address in addresses):
+        return await _gh_repo(directory)
+    try:
+        return await _gh_repo(directory)
+    except ToolMissing:
+        raise
+    except RuntimeError:
+        return None
 
 
 async def _read_prs(sessions: list[dict]) -> list[dict]:

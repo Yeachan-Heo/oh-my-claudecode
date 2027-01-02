@@ -154,6 +154,7 @@ class LangTest(unittest.TestCase):
             "state_reason_busy",
             "state_reason_waiting",
             "state_reason_not_background",
+            "state_reason_not_running",
             "state_reason_unknown",
             "pin_ask",
             "pin_wrong",

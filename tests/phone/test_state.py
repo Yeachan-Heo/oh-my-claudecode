@@ -1130,18 +1130,62 @@ class RepoTest(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(st._pr.data, [])
         self.assertFalse(any(c[:3] == ("gh", "repo", "view") for c in commands.calls))
 
-    async def test_directory_without_a_github_remote_is_skipped_without_asking_gh(self):
+    async def test_directory_without_any_remote_is_skipped_without_asking_gh(self):
         dirs = self._dirs(1)
         commands = FakeCommands(
             [_row("s1", name="n", cwd=dirs[0], state="done")],
             pr=_gh_answer("moj", [], "2000-01-01T00:00:00Z"),
-            remotes="origin\thttps://example.com/moj/projekt.git (fetch)\n",
+            remotes="",
         )
         st = State(FakeLang())
         await _read_pr(st, commands)
         self.assertFalse(st._pr.failed)
         self.assertEqual(st._pr.data, [])
         self.assertFalse(any(c[:3] == ("gh", "repo", "view") for c in commands.calls))
+
+    async def test_enterprise_remote_is_asked_and_its_repository_is_read(self):
+        dirs = self._dirs(1)
+        commands = FakeCommands(
+            [_row("s1", name="n", cwd=dirs[0], state="done")],
+            pr=_gh_answer("moj", [], "2000-01-01T00:00:00Z"),
+            repo="moj/projekt",
+            remotes="origin\thttps://ghe.firma.pl/moj/projekt.git (fetch)\n",
+        )
+        st = State(FakeLang())
+        await _read_pr(st, commands)
+        self.assertFalse(st._pr.failed)
+        self.assertEqual([d["repo"] for d in st._pr.data], ["moj/projekt"])
+        asked = [cwd for argv, cwd in zip(commands.calls, commands.cwds) if argv[:3] == ("gh", "repo", "view")]
+        self.assertEqual(asked, [dirs[0]])
+
+    async def test_gitlab_remote_is_asked_and_its_failure_skips_the_directory(self):
+        dirs = self._dirs(1)
+        commands = FakeCommands(
+            [_row("s1", name="n", cwd=dirs[0], state="done")],
+            pr=_gh_answer("moj", [], "2000-01-01T00:00:00Z"),
+            repo=None,
+            remotes="origin\thttps://gitlab.com/moj/projekt.git (fetch)\n",
+        )
+        st = State(FakeLang())
+        await _read_pr(st, commands)
+        self.assertFalse(st._pr.failed)
+        self.assertEqual(st._pr.data, [])
+        asked = [cwd for argv, cwd in zip(commands.calls, commands.cwds) if argv[:3] == ("gh", "repo", "view")]
+        self.assertEqual(asked, [dirs[0]])
+        self.assertFalse(any(c[:3] == ("gh", "api", "graphql") for c in commands.calls))
+
+    async def test_host_comes_from_the_remote_address_not_from_its_path(self):
+        dirs = self._dirs(1)
+        commands = FakeCommands(
+            [_row("s1", name="n", cwd=dirs[0], state="done")],
+            pr=_gh_answer("moj", [], "2000-01-01T00:00:00Z"),
+            repo=None,
+            remotes="origin\thttps://example.org/github.com/moj/projekt.git (fetch)\n",
+        )
+        st = State(FakeLang())
+        await _read_pr(st, commands)
+        self.assertFalse(st._pr.failed)
+        self.assertEqual(st._pr.data, [])
 
     async def test_ssh_github_remote_is_a_github_repository(self):
         commands = FakeCommands(
@@ -1165,6 +1209,25 @@ class RepoTest(unittest.IsolatedAsyncioTestCase):
         st = State(FakeLang())
         await _read_pr(st, FakeCommands(missing=("claude",)))
         self.assertIn("<state_section_nodata section=<state_pr_section> status=<state_read_error>>", st.text())
+
+
+class SentenceSpacingTest(unittest.IsolatedAsyncioTestCase):
+    """The sentence on whether a command can be sent follows the state word with one space, in both packs."""
+
+    async def test_sentence_about_the_state_follows_it_with_a_space(self):
+        cases = (
+            ("pl-PL", "done", "pracować Polecenie można wysłać."),
+            ("en-US", "done", "may be working A command can be sent."),
+            ("pl-PL", "blocked", "zablokowana Polecenia nie można wysłać: sesja czeka na odpowiedź przy komputerze."),
+            ("en-US", "blocked", "blocked A command cannot be sent: the session waits for an answer at the computer."),
+            ("pl-PL", "stopped", "stopped Polecenia nie można wysłać: sesja nie działa, więc nie przyjmuje poleceń."),
+            ("en-US", "stopped", "stopped A command cannot be sent: the session is not running, so it takes no commands."),
+        )
+        for code, state, expected in cases:
+            with self.subTest(language=code, state=state):
+                st = State(lang_mod.load(code))
+                await _read_sessions(st, FakeCommands([_row("t1", name="praca", state=state, since_s=None)]))
+                self.assertIn(expected, st.text())
 
 
 @unittest.skipUnless(shutil.which("node"), "node runs redact.cjs")
