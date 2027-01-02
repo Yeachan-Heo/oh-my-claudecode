@@ -83,4 +83,11 @@ describe("commitDeliveredStartBlocks", () => {
     commitDeliveredStartBlocks([block], ['<a path="/x">\nfull'], "unrelated context");
     expect(commit).not.toHaveBeenCalled();
   });
+
+  it("does not commit a block whose text was cut after its first line", () => {
+    const commit = vi.fn();
+    const block = { id: "a", full: '<a path="/x">\nfull', short: '<a path="/x">s', commit };
+    commitDeliveredStartBlocks([block], ['<a path="/x">\nfull'], '<a path="/x">\nfu');
+    expect(commit).not.toHaveBeenCalled();
+  });
 });

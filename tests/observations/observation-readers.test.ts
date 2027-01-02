@@ -12,6 +12,7 @@ import { resolveOmcStateRoot } from '../../scripts/lib/state-root.mjs';
 const REPO = join(dirname(fileURLToPath(import.meta.url)), '..', '..');
 const SESSION_START = join(REPO, 'scripts', 'session-start.mjs');
 const MEMORY_BRIDGE = join(REPO, 'scripts', 'memory-bridge-pretool.mjs');
+const PRE_TOOL_USE = join(REPO, 'scripts', 'pre-tool-enforcer.mjs');
 const GIT_IDENTITY = {
   GIT_AUTHOR_NAME: 'OMC Test',
   GIT_AUTHOR_EMAIL: 'omc-test@example.invalid',
@@ -192,6 +193,44 @@ describe('observation readers on a linked worktree', () => {
       storeObservations(worktreeRoot, [{ session: 'session w', ts: Date.now() - MINUTE, title: 'noted in the worktree', files: worktreeFile }]);
 
       const context = hookContext(MEMORY_BRIDGE, payload(worktree), { OMC_OBSERVATIONS: '1' });
+
+      expect(context).toContain('noted in the worktree');
+      expect(context).toContain(memIdOf(worktreeRoot, 'noted in the worktree'));
+    });
+  });
+
+  describe('pre-tool hook (pre-tool-enforcer.mjs)', () => {
+    const payload = (cwd: string) => ({
+      hook_event_name: 'PreToolUse',
+      tool_name: 'Read',
+      tool_input: { file_path: worktreeFile },
+      cwd,
+      session_id: 'pre-tool-session',
+    });
+
+    it('adds the timeline of the memory location under OMC_MEMORY=1, with the mem id', () => {
+      storeObservations(memoryRoot, [{ session: 'session a', ts: Date.now() - MINUTE, title: 'noted in the project store', files: worktreeFile }]);
+
+      const context = hookContext(PRE_TOOL_USE, payload(worktree), { OMC_OBSERVATIONS: '1', OMC_READ_GATE_HISTORY: '1', OMC_MEMORY: '1' });
+
+      expect(context).toContain('noted in the project store');
+      expect(context).toContain(memIdOf(memoryRoot, 'noted in the project store'));
+    });
+
+    it('does not add the observations of the worktree state root under OMC_MEMORY=1', () => {
+      storeObservations(memoryRoot, [{ session: 'session a', ts: Date.now() - MINUTE, title: 'noted in the project store', files: worktreeFile }]);
+      storeObservations(worktreeRoot, [{ session: 'session w', ts: Date.now() - MINUTE, title: 'noted only in the worktree', files: worktreeFile }]);
+
+      const context = hookContext(PRE_TOOL_USE, payload(worktree), { OMC_OBSERVATIONS: '1', OMC_READ_GATE_HISTORY: '1', OMC_MEMORY: '1' });
+
+      expect(context).toContain('noted in the project store');
+      expect(context).not.toContain('noted only in the worktree');
+    });
+
+    it('adds the timeline of the worktree state root without OMC_MEMORY=1, as before', () => {
+      storeObservations(worktreeRoot, [{ session: 'session w', ts: Date.now() - MINUTE, title: 'noted in the worktree', files: worktreeFile }]);
+
+      const context = hookContext(PRE_TOOL_USE, payload(worktree), { OMC_OBSERVATIONS: '1', OMC_READ_GATE_HISTORY: '1' });
 
       expect(context).toContain('noted in the worktree');
       expect(context).toContain(memIdOf(worktreeRoot, 'noted in the worktree'));

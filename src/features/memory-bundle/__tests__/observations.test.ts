@@ -1,7 +1,9 @@
 /**
  * Sub-step g: observations and summaries of the events database travel with the bundle and the snapshots.
  */
-import { readFileSync, readdirSync, rmSync, writeFileSync } from 'node:fs';
+import { execFileSync } from 'node:child_process';
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { memoryExportCommand, memoryImportCommand, memoryLintCommand } from '../../../cli/commands/memory-bundle.js';
@@ -12,6 +14,7 @@ import { setOffRecord } from '../../../../scripts/lib/off-record-gate.mjs';
 import {
   closeEvents,
   deleteSessionSummary,
+  eventsDbPath,
   insertObservation,
   insertSummary,
   observationRows,
@@ -301,6 +304,91 @@ describe('observations in the memory bundle and the snapshots', () => {
       expect(observationRows(after, 10)).toHaveLength(2);
     } finally {
       closeEvents(after);
+    }
+  });
+});
+
+/** A repository with one commit, and a linked worktree of it, both under `base`. */
+function linkedWorktreeOf(base: string): { main: string; linked: string } {
+  const main = join(base, 'main');
+  const linked = join(base, 'linked');
+  const identity = { ...process.env, GIT_AUTHOR_NAME: 'test', GIT_AUTHOR_EMAIL: 'test@example.com', GIT_COMMITTER_NAME: 'test', GIT_COMMITTER_EMAIL: 'test@example.com' };
+  execFileSync('git', ['init', '-q', main]);
+  execFileSync('git', ['-C', main, 'commit', '-q', '--allow-empty', '-m', 'init'], { env: identity });
+  execFileSync('git', ['-C', main, 'worktree', 'add', '-q', '-b', 'linked', linked]);
+  return { main, linked };
+}
+
+/** Adds one observation to the events database of a project, in the .omc of its checkout (getOmcRoot). */
+function seedObservation(root: string, title: string): void {
+  const db = openTestEvents(root);
+  try {
+    insertObservation(db, 'session-1', Date.UTC(2026, 11, 3), { type: 'change', title, narrative: `${title}.`, files: '', concepts: '' });
+  } finally {
+    closeEvents(db);
+  }
+}
+
+describe('observations of a linked worktree under OMC_MEMORY=1', () => {
+  let base: string;
+
+  beforeEach(() => {
+    base = realpathSync.native(mkdtempSync(join(tmpdir(), 'omc-obs-linked-')));
+    mkdirSync(join(base, 'home'));
+    vi.stubEnv('OMC_MEMORY', '1');
+    vi.stubEnv('OMC_STATE_DIR', '');
+    vi.stubEnv('HOME', join(base, 'home'));
+    vi.stubEnv('USERPROFILE', join(base, 'home'));
+    vi.spyOn(console, 'log').mockImplementation(() => {});
+    vi.spyOn(console, 'error').mockImplementation(() => {});
+  });
+
+  afterEach(() => {
+    vi.unstubAllEnvs();
+    vi.restoreAllMocks();
+    rmSync(base, { recursive: true, force: true });
+  });
+
+  it('exports the observations of the main worktree from a linked worktree, and not the rows of the linked worktree', async () => {
+    const { main, linked } = linkedWorktreeOf(base);
+    seedObservation(main, 'Seen in main');
+    seedObservation(linked, 'Only in linked');
+    const bundle = join(base, 'bundle');
+    expect(await memoryExportCommand({ project: linked, out: bundle })).toBe(0);
+
+    const exported = observationTexts(bundle).join('\n');
+    expect(exported).toContain('Seen in main');
+    expect(exported).not.toContain('Only in linked');
+  });
+
+  it('imports observations into the database of the main worktree, and the undo of the import removes them', async () => {
+    const { main, linked } = linkedWorktreeOf(base);
+    seedObservation(main, 'Seen in main');
+    const source = join(base, 'source');
+    execFileSync('git', ['init', '-q', source]);
+    seedObservation(source, 'Imported from source');
+    const bundle = join(base, 'bundle');
+    expect(await memoryExportCommand({ project: source, out: bundle })).toBe(0);
+
+    const env = { OMC_MEMORY_BACKUP: '1' } as NodeJS.ProcessEnv;
+    expect(await memoryBackupRunCommand({ project: linked, env, now: new Date(Date.UTC(2026, 11, 18)) })).toBe(0);
+    const snapshot = readdirSync(join(getOmcRoot(main), 'backups', 'memory')).find((name) => !name.startsWith('pre-restore'))!;
+
+    expect(await memoryImportCommand(bundle, { project: linked })).toBe(0);
+    const imported = openTestEvents(main);
+    try {
+      expect(observationRows(imported, 10).map((row) => row.title)).toEqual(expect.arrayContaining(['Seen in main', 'Imported from source']));
+    } finally {
+      closeEvents(imported);
+    }
+    expect(existsSync(eventsDbPath(getOmcRoot(linked)))).toBe(false);
+
+    expect(await memoryRestoreCommand(snapshot.replace(/\.ndjson$/, ''), { project: linked, env, now: new Date(Date.UTC(2026, 11, 19)) })).toBe(0);
+    const restored = openTestEvents(main);
+    try {
+      expect(observationRows(restored, 10).map((row) => row.title)).toEqual(['Seen in main']);
+    } finally {
+      closeEvents(restored);
     }
   });
 });

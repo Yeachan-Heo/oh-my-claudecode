@@ -327,9 +327,10 @@ export function projectMemoryRootOf(projectRoot: string): string {
 }
 
 /**
- * The .omc that holds the snapshots, the import journals and the sync state of `projectRoot`. Under OMC_MEMORY=1 it is the .omc of its memory
- * location (resolveMemoryLocation), so a linked worktree keeps them in its main worktree and they outlive `git worktree remove`; otherwise
- * getOmcRoot. Throws `Memory location refused: ...` as projectMemoryRootOf does. The events database does not use it: it stays in getOmcRoot.
+ * The .omc that holds the snapshots, the import journals, the sync state and the events database of `projectRoot`. Under OMC_MEMORY=1 it is
+ * the .omc of its memory location (resolveMemoryLocation), so a linked worktree keeps them in its main worktree and they outlive
+ * `git worktree remove`; the observer writes the observations to the same database. Otherwise getOmcRoot. Throws
+ * `Memory location refused: ...` as projectMemoryRootOf does.
  */
 export function memoryOmcRootOf(projectRoot: string): string {
   if (!memorySwitch('memory', process.env)) return getOmcRoot(projectRoot);
@@ -448,7 +449,7 @@ export async function collectElements(projectRoot: string, options: CollectOptio
     ...(options.includeClaims === true ? listClaims(projectRoot).map(claimElement) : []),
     ...skillElements(projectRoot, skipped, options.unreadable),
     ...(notepad ? [notepad] : []),
-    ...(options.events === false ? [] : observationElements(getOmcRoot(projectRoot))),
+    ...(options.events === false ? [] : observationElements(memoryOmcRootOf(projectRoot))),
   ];
   return options.masked === false ? elements : elements.map(maskElement);
 }

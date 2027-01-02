@@ -32,7 +32,6 @@ import { type HistoryRow, historyDirFor, readHistoryRows, revisionAfterRows, sha
 import type { WikiPage, WikiPageFrontmatter } from '../../hooks/wiki/types.js';
 import { type BlacklistTarget, assertNoBlacklistedField, assertNotBlacklistedInWiki } from '../../lib/memory-guard/blacklist.js';
 import { checkoutIdentity } from '../../lib/memory-location.js';
-import { getOmcRoot } from '../../lib/worktree-paths.js';
 import {
   closeEvents,
   insertObservation,
@@ -892,8 +891,7 @@ export async function importMemoryBundle(options: ImportOptions): Promise<Import
 
   const root = rootIndexData(files);
   const bundleId = typeof root?.bundle_id === 'string' ? root.bundle_id : '';
-  // The events database stays in the state root, where its writers keep it. The journal and the conflict copies are in the memory's .omc.
-  const stateRoot = getOmcRoot(projectRoot);
+  // The journal, the conflict copies and the events database are in the memory's .omc, where the observer writes the observations.
   const memoryOmc = memoryOmcRootOf(projectRoot);
   const warnings: string[] = [];
   const failed: BundleElement[] = [];
@@ -926,7 +924,7 @@ export async function importMemoryBundle(options: ImportOptions): Promise<Import
   for (const [key, value] of importWikiElements(projectRoot, byKind(['wiki']), dryRun, kept, warnings)) outcome.set(key, value);
   for (const [key, value] of importClaimElements(projectRoot, byKind(['claim']), dryRun, kept, warnings)) outcome.set(key, value);
   for (const [key, value] of importFileElements(projectRoot, byKind(['skill', 'notepad']), dryRun, kept, warnings, failed)) outcome.set(key, value);
-  for (const [key, value] of importEventElements(stateRoot, byKind(['observation', 'summary']), dryRun, warnings)) outcome.set(key, value);
+  for (const [key, value] of importEventElements(memoryOmc, byKind(['observation', 'summary']), dryRun, warnings)) outcome.set(key, value);
   // A kept element is not replaced. Its bundle version goes to the conflicts folder, as the sync keeps it, and the warning names it.
   for (const { label } of kept) warnings.push(`${label} was not replaced: it holds a secret or a private block that the bundle changes; the bundle's version is in state/memory-sync/conflicts/`);
   if (!dryRun && kept.length > 0) {
