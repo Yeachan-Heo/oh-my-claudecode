@@ -235,6 +235,21 @@ describe('observations in the memory bundle and the snapshots', () => {
     expect(after[0]).toContain('the cache is shared');
   });
 
+  it('leaves out the observations and summaries of a session whose off-record marker cannot be read', async () => {
+    const jev = tempDir('omc-obs-unreadable-jev-');
+    vi.stubEnv('OMC_JEV_LOG_DIR', jev);
+    // A file where the marker folder belongs: the marker cannot be read, so the session counts as off-record.
+    writeFileSync(join(jev, 'off-record'), '');
+    const src = tempDir('omc-obs-unreadable-src-');
+    seedEvents(src);
+    const bundle = join(tempDir('omc-obs-unreadable-out-'), 'B');
+
+    expect(await memoryExportCommand({ project: src, out: bundle })).toBe(0);
+    const exported = observationTexts(bundle).join('\n');
+    expect(exported).not.toContain('Found a flaky test');
+    expect(exported).not.toContain('retries hide failures');
+  });
+
   it('does not let the rows of an off-record session use up the row limit of the export', async () => {
     const jev = tempDir('omc-obs-limit-jev-');
     vi.stubEnv('OMC_JEV_LOG_DIR', jev);

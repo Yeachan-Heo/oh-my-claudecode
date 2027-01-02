@@ -1,4 +1,4 @@
-import { chmodSync, existsSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
@@ -67,7 +67,20 @@ describe('observation corpora (knowledge agent)', () => {
   afterEach(() => {
     rmSync(root, { recursive: true, force: true });
     vi.restoreAllMocks();
+    vi.unstubAllEnvs();
   });
+
+  // The Jev log folder holds the off-record markers; each test points it at a folder of its own.
+  const jevFolder = () => join(realpathSync.native(root), 'jev');
+
+  function seedRow(session: string, title: string) {
+    const db = openEvents(omcRoot)!;
+    try {
+      insertObservation(db, session, 4000, { type: 'decision', title, narrative: 'x', files: 'x', concepts: 'x' });
+    } finally {
+      closeEvents(db);
+    }
+  }
 
   it('writes a corpus file that keeps only the rows of the filters', () => {
     const result = buildCorpus({ omcRoot, eventsRoot: omcRoot, name: 'auth', filters: { query: 'auth', types: ['decision'], limit: 50 } });
@@ -214,5 +227,60 @@ describe('observation corpora (knowledge agent)', () => {
 
   it('rejects a corpus name that is not a plain slug', () => {
     expect(() => buildCorpus({ omcRoot, eventsRoot: omcRoot, name: '../escape', filters: {} })).toThrow(TypeError);
+  });
+
+  it('does not send the observations of a session switched off-record after the corpus was built', async () => {
+    const jev = jevFolder();
+    vi.stubEnv('OMC_JEV_LOG_DIR', jev);
+    seedRow('s-later', 'later off title');
+    buildCorpus({ omcRoot, eventsRoot: omcRoot, name: 'auth', filters: { limit: 50 } });
+    setOffRecord({ sessionId: 's-later', offRecord: true }, { OMC_OFF_RECORD: '1', OMC_JEV_LOG_DIR: jev });
+    const runModel = vi.fn(async () => reply('primed'));
+
+    await primeCorpus({ omcRoot, name: 'auth', runModel, sessionId: '11111111-2222-4333-8444-555555555555' });
+
+    const prompt = runModel.mock.calls[0][0].prompt;
+    expect(prompt).toContain('auth uses jwt');
+    expect(prompt).not.toContain('later off title');
+  });
+
+  it('does not send the observations of a session whose off-record marker cannot be read', async () => {
+    const jev = jevFolder();
+    mkdirSync(jev, { recursive: true });
+    vi.stubEnv('OMC_JEV_LOG_DIR', jev);
+    seedRow('s-unreadable', 'unreadable marker title');
+    buildCorpus({ omcRoot, eventsRoot: omcRoot, name: 'auth', filters: { limit: 50 } });
+    // A file where the marker folder belongs: the marker cannot be read, so the session counts as off-record.
+    writeFileSync(join(jev, 'off-record'), '');
+    const runModel = vi.fn(async () => reply('primed'));
+
+    await primeCorpus({ omcRoot, name: 'auth', runModel, sessionId: '11111111-2222-4333-8444-555555555555' });
+
+    const prompt = runModel.mock.calls[0][0].prompt;
+    expect(prompt).toContain('auth uses jwt');
+    expect(prompt).not.toContain('unreadable marker title');
+  });
+
+  it('primes again before a question when a session of the corpus was switched off-record since priming', async () => {
+    const jev = jevFolder();
+    vi.stubEnv('OMC_JEV_LOG_DIR', jev);
+    seedRow('s-later', 'later off title');
+    buildCorpus({ omcRoot, eventsRoot: omcRoot, name: 'auth', filters: { limit: 50 } });
+    await primeCorpus({ omcRoot, name: 'auth', runModel: async () => reply('ok'), sessionId: '11111111-2222-4333-8444-555555555555' });
+    setOffRecord({ sessionId: 's-later', offRecord: true }, { OMC_OFF_RECORD: '1', OMC_JEV_LOG_DIR: jev });
+    const runModel = vi.fn(async () => reply('because of tokens'));
+
+    const result = await queryCorpus({ omcRoot, name: 'auth', question: 'why jwt?', runModel });
+
+    // The session primed before the switch holds the row, and a resumed session sends its transcript again: the corpus is primed anew first.
+    expect(result.reprimed).toBe(true);
+    expect(result.answer).toBe('because of tokens');
+    expect(runModel).toHaveBeenCalledTimes(2);
+    const prime = runModel.mock.calls[0][0];
+    const question = runModel.mock.calls[1][0];
+    expect(prime.prompt).toContain('auth uses jwt');
+    expect(prime.prompt).not.toContain('later off title');
+    const primedId = prime.args[prime.args.indexOf('--session-id') + 1];
+    expect(question.args).toEqual(expect.arrayContaining(['--resume', primedId]));
   });
 });
