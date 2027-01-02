@@ -473,6 +473,43 @@ describe("whatsapp reconnect (fake timers)", () => {
     expect(fake.sockets[3].ended).toBe(1);
   });
 
+  it("keeps the listener running after ten replacements in a row, with each pause at most one minute", async () => {
+    const fake = fakeBaileys();
+    const logs: string[] = [];
+    const received: InboundMessage[] = [];
+    const controller = new AbortController();
+    const run = runWhatsAppInbound({
+      settings: { authDir: join(dir, "wa-replaced-ten"), homeChannel: undefined },
+      onMessage: (message) => {
+        received.push(message);
+      },
+      signal: controller.signal,
+      log: (message) => logs.push(message),
+      loadModule: async () => fake.module,
+    });
+    await settle();
+    for (let socket = 0; socket < 10; socket++) {
+      fake.sockets[socket].emit("connection.update", closeWith(440));
+      await settle();
+      await vi.advanceTimersByTimeAsync(whatsAppReconnectDelay(socket));
+      await settle();
+    }
+    expect(fake.sockets).toHaveLength(11);
+    fake.sockets[10].emit("messages.upsert", {
+      type: "notify",
+      messages: [{ key: { remoteJid: "15550001@s.whatsapp.net", fromMe: false, id: "after-ten" }, message: { conversation: "still here" } }],
+    });
+    expect(received.map((message) => message.messageId)).toEqual(["after-ten"]);
+    const pauses = logs
+      .filter((line) => line.includes("reconnecting in"))
+      .map((line) => Number(/reconnecting in (\d+) s/.exec(line)?.[1]));
+    expect(pauses).toHaveLength(10);
+    expect(Math.max(...pauses)).toBe(60);
+    expect(logs.filter((line) => line.startsWith("ERROR:"))).toEqual([]);
+    controller.abort();
+    await run;
+  });
+
   it("opens the next socket at once only for the first restart request of a series", async () => {
     const fake = fakeBaileys();
     const controller = new AbortController();
