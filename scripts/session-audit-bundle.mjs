@@ -37,6 +37,7 @@ const require = createRequire(import.meta.url);
 const { mask, maskSpecific } = require('./provider/lib/redact.cjs');
 const { controlToken } = require('./provider/lib/advisor-verdict.cjs');
 const { verifyPath, credentialPatterns, redactPatterns } = require('./provider/lib/advisor-input.cjs');
+const { SHARED_INPUT } = require('./provider/lib/secret-file-name.cjs');
 const { runClaudeChild } = require('./provider/lib/claude-child.cjs');
 
 // Limits of the bundle in characters (the total stays under 120 000 characters).
@@ -190,7 +191,6 @@ function isInsideDirectory(cwd, relPath, dir) {
 
 // Whether a path is refused as a credential path. Existing paths use the shared verifyPath() rules; deleted diff
 // paths fall back to the same name and credential patterns so a removed credential file cannot leak its old contents.
-const AUDIT_KEY_NAME_PATTERN = /^\.env(\.|$)|\.pem$|^id_rsa(\.|$)/;
 function credentialPatternMatch(raw) {
   return credentialPatterns(process.env).some((re) => {
     const flags = re.flags.includes('i') ? re.flags : `${re.flags}i`;
@@ -255,7 +255,7 @@ function auditPathRefusal(raw, base, { allowPlans = false, excludeDirs = [], anc
   const parts = rel.split('/');
   const folded = parts.map((part) => part.toLowerCase().replace(/[. ]+$/, ''));
   if (folded[0] !== '.omc' || folded[1] !== 'plans') return verdict.refusal;
-  if (AUDIT_KEY_NAME_PATTERN.test(folded[folded.length - 1]) || credentialPatternMatch(rel)) return verdict.refusal;
+  if (SHARED_INPUT.test(folded[folded.length - 1]) || credentialPatternMatch(rel)) return verdict.refusal;
   return null;
 }
 
@@ -266,7 +266,7 @@ function auditAncestorRefusal(path) {
   if (folded.includes('.git') || folded.includes('.claude') || folded.includes('.omc')) {
     return 'component .git, .claude or .omc (shared repository state and session configuration)';
   }
-  return AUDIT_KEY_NAME_PATTERN.test(folded[folded.length - 1] ?? '') ? 'key file (.env*, *.pem, id_rsa*)' : null;
+  return SHARED_INPUT.test(folded[folded.length - 1] ?? '') ? 'key file (.env*, *.pem, id_rsa*)' : null;
 }
 
 function isCredentialAuditPath(raw, cwd, options = {}) {
@@ -279,7 +279,7 @@ function isCredentialAuditPath(raw, cwd, options = {}) {
   const anchor = canonicalPathOf(resolve(options.anchorRoot ?? cwd));
   if (!isInsideDirectory(anchor, full, anchor) && auditAncestorRefusal(full)) return true;
   const name = basename(raw).toLowerCase().replace(/[. ]+$/, '');
-  if (AUDIT_KEY_NAME_PATTERN.test(name)) return true;
+  if (SHARED_INPUT.test(name)) return true;
   return credentialPatternMatch(raw);
 }
 
