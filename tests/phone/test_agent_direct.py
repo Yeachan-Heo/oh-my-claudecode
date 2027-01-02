@@ -1,0 +1,580 @@
+"""Voice process with a direct model: the session state, consent, commands and the outcome loop.
+
+The agent mode is checked too: it keeps its own tools and starts none of these parts.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import json
+import os
+import re
+import sys
+import tempfile
+import unittest
+from pathlib import Path
+from types import SimpleNamespace
+from unittest import mock
+
+sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "..", "scripts", "phone"))
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+
+import agent  # noqa: E402
+import bridge  # noqa: E402
+import commands  # noqa: E402
+import config  # noqa: E402
+import consent  # noqa: E402
+import lang  # noqa: E402
+import send  # noqa: E402
+import state as state_mod  # noqa: E402
+from fakes import FakeAgentSession, FakeHandle, FakeState, make_config, make_context  # noqa: E402
+from livekit.agents import StopResponse  # noqa: E402
+from livekit.agents import llm as lk_llm  # noqa: E402
+
+PACK = lang.load("pl-PL")
+
+
+class _Clock:
+    """One clock for consent and commands, so the times in the tests are exact."""
+
+    def __init__(self) -> None:
+        self.now = 1000.0
+
+    def __call__(self) -> float:
+        return self.now
+
+
+def _texts(items) -> list[str]:
+    return [getattr(i, "text_content", None) or "" for i in items]
+
+
+class DirectCase(unittest.IsolatedAsyncioTestCase):
+    def setUp(self) -> None:
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.base = os.path.realpath(self.tmp.name)
+        self.root = Path(self.base) / "commands"
+        self.clock = _Clock()
+        self.session = FakeAgentSession()
+        self.state = FakeState()
+        start = mock.patch.object(send, "start", return_value=mock.MagicMock(**{"poll.return_value": None}))
+        self.send_start = start.start()
+        self.addCleanup(start.stop)
+        self.direct = self._direct(self.state)
+
+    def _direct(self, state: FakeState) -> agent._Direct:
+        consent_ = consent.Consent("pl-PL", clock=self.clock)
+        commands_ = commands.Commands("pl-PL", self.root, consent_, clock=self.clock)
+        return agent._Direct(state=state, consent=consent_, commands=commands_)
+
+    def _assistant(self) -> agent.Assistant:
+        return agent.Assistant(make_context(), PACK, self.direct)
+
+    def _run(self) -> SimpleNamespace:
+        return SimpleNamespace(session=self.session)
+
+    async def _owner(self, assistant, text: str, started: float | None = None, turn_ctx=None):
+        """The owner's turn ends: the hook runs with the session attached, as in LiveKit."""
+        turn_ctx = turn_ctx if turn_ctx is not None else lk_llm.ChatContext.empty()
+        metrics = {} if started is None else {"started_speaking_at": started}
+        message = SimpleNamespace(text_content=text, metrics=metrics)
+        with mock.patch.object(agent.Assistant, "session", new_callable=mock.PropertyMock, return_value=self.session):
+            await assistant.on_user_turn_completed(turn_ctx, message)
+        return turn_ctx
+
+    def _folders(self) -> list[str]:
+        return os.listdir(self.root) if self.root.is_dir() else []
+
+    def _question_spoken_for(self, name: str = "praca", text: str = "Poluzuj rozmowę.") -> None:
+        """A command whose question has been read: the consent window is open from now on."""
+        start = self.direct.commands.request("t1", name, text, working=False)
+        self.assertTrue(start.asked)
+        self.direct.consent.question_spoken()
+
+
+class AgentModeTest(DirectCase):
+    async def test_agent_mode_keeps_only_end_call(self):
+        assistant = agent.Assistant(make_context(), PACK)
+        self.assertEqual([t.id for t in assistant.tools], ["end_call"])
+
+    async def test_agent_mode_turn_has_no_snapshot(self):
+        assistant = agent.Assistant(make_context(), PACK)
+        turn_ctx = await self._owner(assistant, "jak tam")
+        self.assertEqual(_texts(turn_ctx.items), [])
+
+    def test_agent_mode_starts_no_direct_parts(self):
+        self.assertIsNone(agent._direct_parts(make_config(model="agent"), PACK))
+
+    def test_direct_mode_builds_its_parts(self):
+        with mock.patch.dict(os.environ, {config.RUNTIME_ENV: os.path.join(self.base, "runtime.json")}):
+            parts = agent._direct_parts(make_config(model="direct"), PACK)
+        self.assertIsInstance(parts, agent._Direct)
+        self.assertIsInstance(parts.state, state_mod.State)
+        self.assertIsInstance(parts.consent, consent.Consent)
+        self.assertIsInstance(parts.commands, commands.Commands)
+
+
+class DirectToolsTest(DirectCase):
+    def test_direct_mode_adds_the_two_tools(self):
+        assistant = self._assistant()
+        self.assertEqual(
+            {t.id for t in assistant.tools},
+            {"end_call", "session_status", "prepare_command"},
+        )
+
+
+class TurnHookTest(DirectCase):
+    async def test_snapshot_goes_into_this_turn_only(self):
+        assistant = self._assistant()
+        turn_ctx = await self._owner(assistant, "jak tam")
+        self.assertTrue(any("SNAPSHOT" in t for t in _texts(turn_ctx.items)))
+        self.assertFalse(any("SNAPSHOT" in t for t in _texts(assistant.chat_ctx.items)))
+
+    async def test_consent_yes_sends_and_confirms_without_a_model_turn(self):
+        assistant = self._assistant()
+        self._question_spoken_for()
+        with self.assertRaises(StopResponse):
+            await self._owner(assistant, "tak", started=1001.0)
+        self.assertEqual(self.session.said, [PACK.text("send_started", name="praca")])
+        self.send_start.assert_called_once()
+        history = _texts(assistant.chat_ctx.items)
+        self.assertIn("tak", history)
+        self.assertIn(agent.NOTE_SENT, history)
+        self.assertFalse(any("SNAPSHOT" in t for t in history))
+
+    async def test_refusal_sends_nothing_and_notes_only_this_turn(self):
+        assistant = self._assistant()
+        self._question_spoken_for()
+        turn_ctx = await self._owner(assistant, "nie, zmień", started=1001.0)
+        self.assertTrue(any(agent.NOTE_NOT_SENT in t for t in _texts(turn_ctx.items)))
+        self.assertEqual(self.session.said, [])
+        self.send_start.assert_not_called()
+        self.assertEqual(self._folders(), [])
+        self.assertFalse(self.direct.consent.pending())
+
+    async def test_answer_that_started_before_the_question_ended_is_not_consent(self):
+        assistant = self._assistant()
+        self.direct.commands.request("t1", "praca", "Poluzuj.", working=False)
+        # The question is not read yet when the owner starts speaking: the answer does not count.
+        turn_ctx = await self._owner(assistant, "tak", started=999.5)
+        self.send_start.assert_not_called()
+        self.assertTrue(any(agent.NOTE_NOT_SENT in t for t in _texts(turn_ctx.items)))
+
+    async def test_answer_without_a_start_time_is_not_consent(self):
+        assistant = self._assistant()
+        self._question_spoken_for()
+        await self._owner(assistant, "tak", started=None)
+        self.send_start.assert_not_called()
+        self.assertEqual(self._folders(), [])
+
+
+class PrepareCommandTest(DirectCase):
+    async def test_empty_text_asks_what_to_write(self):
+        assistant = self._assistant()
+        for text in ("", "  ", "..."):
+            with self.subTest(text=text):
+                result = await assistant.prepare_command(self._run(), "praca", text)
+                self.assertEqual(result, PACK.text("empty_command"))
+        self.assertEqual(self.session.said, [])
+        self.assertEqual(self._folders(), [])
+
+    async def test_ambiguous_name_asks_and_sends_nothing(self):
+        self.state = FakeState({"t1": "praca, pierwsza", "t2": "praca, druga"})
+        self.direct = self._direct(self.state)
+        result = await self._assistant().prepare_command(self._run(), "praca", "Poluzuj.")
+        self.assertEqual(result, PACK.text("ambiguous_session", names="praca, pierwsza, praca, druga"))
+        self.assertEqual(self.session.said, [])
+        self.assertEqual(self._folders(), [])
+
+    async def test_no_session_at_all_says_so(self):
+        self.state = FakeState({})
+        self.direct = self._direct(self.state)
+        result = await self._assistant().prepare_command(self._run(), "praca", "Poluzuj.")
+        self.assertEqual(result, PACK.text("no_session"))
+
+    async def test_unknown_state_is_said_and_nothing_is_sent(self):
+        self.state = FakeState(unknown=("t1",))
+        self.direct = self._direct(self.state)
+        assistant = self._assistant()
+        with self.assertRaises(StopResponse):
+            await assistant.prepare_command(self._run(), "praca", "Poluzuj.")
+        self.assertEqual(self.session.said, [PACK.text("state_unreadable")])
+        self.assertEqual(self._folders(), [])
+        self.assertFalse(self.direct.consent.pending())
+
+    async def test_busy_session_gets_no_command(self):
+        self.state = FakeState(busy=("t1",))
+        self.direct = self._direct(self.state)
+        result = await self._assistant().prepare_command(self._run(), "praca", "Poluzuj.")
+        self.assertEqual(result, PACK.text("send_busy", name="praca"))
+        self.assertEqual(self._folders(), [])
+
+    async def test_question_is_read_then_the_consent_window_opens(self):
+        assistant = self._assistant()
+        with self.assertRaises(StopResponse):
+            await assistant.prepare_command(self._run(), "praca", "Poluzuj rozmowę.")
+        expected = PACK.text(
+            "consent_question",
+            kind=PACK.text("consent_kind_message"),
+            description=PACK.text("command_description", name="praca"),
+        )
+        self.assertEqual(self.session.said, [expected])
+        self.assertTrue(self.direct.consent.pending())
+
+    async def test_question_cut_off_drops_the_command(self):
+        self.session.say = mock.Mock(return_value=FakeHandle(self.session.said, "pytanie", interrupted=True))
+        result = await self._assistant().prepare_command(self._run(), "praca", "Poluzuj.")
+        self.assertEqual(result, PACK.text("question_not_heard"))
+        self.assertFalse(self.direct.consent.pending())
+        self.assertEqual(self._folders(), [])
+
+    async def test_question_waits_until_the_owner_stops_speaking(self):
+        self.session.user_state = "speaking"
+        assistant = self._assistant()
+        with mock.patch.object(agent, "SILENCE_STEP_S", 0.01):
+            task = asyncio.create_task(assistant.prepare_command(self._run(), "praca", "Poluzuj."))
+            await asyncio.sleep(0.05)
+            self.assertEqual(self.session.said, [])
+            self.session.user_state = "listening"
+            with self.assertRaises(StopResponse):
+                await asyncio.wait_for(task, 1)
+        self.assertEqual(len(self.session.said), 1)
+
+
+class SessionStatusTest(DirectCase):
+    async def test_checking_is_said_once_per_turn(self):
+        assistant = self._assistant()
+        with mock.patch.object(agent, "screen", mock.AsyncMock(return_value="ekran")):
+            first = await assistant.session_status(self._run(), "praca")
+            second = await assistant.session_status(self._run(), "praca")
+            self.assertEqual((first, second), ("ekran", "ekran"))
+            self.assertEqual(self.session.said, [PACK.text("state_checking")])
+            await self._owner(assistant, "a co z tą sesją?")
+            await assistant.session_status(self._run(), "praca")
+        self.assertEqual(self.session.said, [PACK.text("state_checking"), PACK.text("state_checking")])
+
+    async def test_screen_is_off_so_the_owner_hears_it_could_not_be_read(self):
+        # screen() is off by default: nothing is read and the sentence for the owner is said.
+        result = await self._assistant().session_status(self._run(), "praca")
+        self.assertEqual(result, PACK.text("screen_unreadable"))
+
+    async def test_unknown_name_asks_and_checks_nothing(self):
+        result = await self._assistant().session_status(self._run(), "nieznana")
+        self.assertEqual(result, PACK.text("ambiguous_session", names="praca"))
+        self.assertEqual(self.session.said, [])
+
+
+class OutcomeLoopTest(DirectCase):
+    def setUp(self) -> None:
+        super().setUp()
+        for name, value in (("POLL_EVERY_S", 0.01), ("RESULT_SILENCE_S", 0.01), ("SILENCE_STEP_S", 0.01)):
+            patch = mock.patch.object(agent, name, value)
+            patch.start()
+            self.addCleanup(patch.stop)
+
+    def _finished(self, result: str) -> str:
+        """A command sent and answered by its session: the sender wrote result.json. Returns its folder name."""
+        self._question_spoken_for()
+        self.clock.now = 1001.0
+        decision = self.direct.consent.answer("tak", 1000.5)
+        self.direct.commands.decided(decision)
+        (folder,) = self._folders()
+        (self.root / folder / send.RESULT_FILE).write_text(json.dumps({"result": result}), encoding="utf-8")
+        return folder
+
+    async def _loop(self, ready: asyncio.Event, closed: asyncio.Event) -> asyncio.Task:
+        return asyncio.create_task(agent._commands_loop(self.session, closed, self.direct, PACK, ready))
+
+    async def test_outcome_is_said_once_and_then_marked_as_said(self):
+        self._finished("Zrobione.")
+        ready, closed = asyncio.Event(), asyncio.Event()
+        ready.set()
+        task = await self._loop(ready, closed)
+        await asyncio.sleep(0.1)
+        closed.set()
+        await asyncio.wait_for(task, 1)
+        self.assertEqual(self.session.said, [PACK.text("send_result", name="praca", result="Zrobione.")])
+        self.assertEqual(self.direct.commands.collect(), [])
+
+    async def test_outcome_waits_for_the_greeting_or_second_turn(self):
+        self._finished("Zrobione.")
+        ready, closed = asyncio.Event(), asyncio.Event()
+        task = await self._loop(ready, closed)
+        await asyncio.sleep(0.05)
+        self.assertEqual(self.session.said, [])
+        ready.set()
+        await asyncio.sleep(0.1)
+        closed.set()
+        await asyncio.wait_for(task, 1)
+        self.assertEqual(len(self.session.said), 1)
+
+    async def test_outcome_that_cannot_be_spoken_stays_for_the_next_call(self):
+        self._finished("Zrobione.")
+        self.session.say = mock.Mock(side_effect=lambda text, **_: FakeHandle(self.session.said, text, interrupted=True))
+        ready, closed = asyncio.Event(), asyncio.Event()
+        ready.set()
+        task = await self._loop(ready, closed)
+        await asyncio.sleep(0.1)
+        closed.set()
+        await asyncio.wait_for(task, 1)
+        self.assertEqual(
+            self.direct.commands.collect(),
+            [(self._folders()[0], PACK.text("send_result", name="praca", result="Zrobione."))],
+        )
+
+    async def test_question_unanswered_in_time_is_refused(self):
+        self._question_spoken_for()
+        self.clock.now += consent.LIMIT_S + 1
+        ready, closed = asyncio.Event(), asyncio.Event()
+        task = await self._loop(ready, closed)
+        await asyncio.sleep(0.05)
+        closed.set()
+        await asyncio.wait_for(task, 1)
+        self.assertFalse(self.direct.consent.pending())
+        self.assertEqual(self._folders(), [])
+        self.send_start.assert_not_called()
+
+    async def test_hangup_before_consent_is_said_in_the_next_call(self):
+        self.direct.commands.request("t1", "praca", "Poluzuj.", working=False)
+        (folder,) = self._folders()
+        ready, closed = asyncio.Event(), asyncio.Event()
+        closed.set()
+        task = await self._loop(ready, closed)
+        await asyncio.wait_for(task, 1)
+        self.assertFalse(self.direct.consent.pending())
+        self.send_start.assert_not_called()
+        next_call = commands.Commands(
+            "pl-PL", self.root, consent.Consent("pl-PL", clock=self.clock), clock=self.clock
+        )
+        self.assertEqual(next_call.collect(), [(folder, PACK.text("send_hangup", name="praca"))])
+
+
+class StartedSpeakingTest(unittest.TestCase):
+    def test_epoch_seconds_from_the_metrics(self):
+        self.assertEqual(agent._started_speaking_at(SimpleNamespace(metrics={"started_speaking_at": 5})), 5.0)
+
+    def test_missing_or_bool_value_never_counts_as_consent(self):
+        self.assertEqual(agent._started_speaking_at(SimpleNamespace(text_content="tak")), float("-inf"))
+        self.assertEqual(agent._started_speaking_at(SimpleNamespace(metrics={"started_speaking_at": True})), float("-inf"))
+
+
+class OutgoingDirectTest(unittest.IsolatedAsyncioTestCase):
+    def setUp(self) -> None:
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        env = mock.patch.dict(
+            os.environ,
+            {bridge.BRIDGE_DIR_ENV: self.tmp.name, config.RUNTIME_ENV: os.path.join(self.tmp.name, "runtime.json")},
+        )
+        env.start()
+        self.addCleanup(env.stop)
+        self.session = FakeAgentSession()
+        session_patch = mock.patch.object(agent, "_session", return_value=self.session)
+        session_patch.start()
+        self.addCleanup(session_patch.stop)
+        warm_up = mock.patch.object(agent.models, "warm_up")
+        warm_up.start()
+        self.addCleanup(warm_up.stop)
+        self.state = FakeState()
+        consent_ = consent.Consent("pl-PL")
+        parts = mock.patch.object(
+            agent,
+            "_direct_parts",
+            return_value=agent._Direct(
+                state=self.state,
+                consent=consent_,
+                commands=commands.Commands("pl-PL", Path(self.tmp.name) / "commands", consent_),
+            ),
+        )
+        self.parts = parts.start()
+        self.addCleanup(parts.stop)
+
+    async def test_direct_call_starts_the_state_and_stops_it_when_the_session_closes(self):
+        ctx = make_context({"call": True})
+        await agent._outgoing(ctx, make_config(model="direct"))
+        self.assertEqual(self.session.said, [lang.load("pl-PL").text("greeting")])
+        self.state.start.assert_awaited_once()
+        self.session.emit("close")
+        await asyncio.sleep(0.05)
+        self.state.stop.assert_awaited_once()
+
+
+class PermissionTest(DirectCase):
+    """The session's permission question (bridge.py), asked with the call's consent: the answer, the silence, the
+    interruption, the hang-up, two questions in turn, and what the owner hears meanwhile."""
+
+    def setUp(self) -> None:
+        super().setUp()
+        env = mock.patch.dict(os.environ, {bridge.BRIDGE_DIR_ENV: self.tmp.name})
+        env.start()
+        self.addCleanup(env.stop)
+        for name, value in (("POLL_EVERY_S", 0.01), ("RESULT_SILENCE_S", 0.01), ("SILENCE_STEP_S", 0.01)):
+            patch = mock.patch.object(agent, name, value)
+            patch.start()
+            self.addCleanup(patch.stop)
+        self.closed = asyncio.Event()
+
+    def _question(self, request: str = "req-1", kind: str = "message") -> None:
+        """Writes the question as the supervisor writes it for the voice process."""
+        question = {"id": request, "kind": kind, "description": "Sending the message."}
+        (Path(self.tmp.name) / bridge.PERMISSION_QUESTION).write_text(json.dumps(question), encoding="utf-8")
+
+    def _answer_path(self) -> Path:
+        return Path(self.tmp.name) / bridge.PERMISSION_ANSWER
+
+    def _answered(self) -> dict:
+        return json.loads(self._answer_path().read_text(encoding="utf-8"))
+
+    def _supervisor_clears(self) -> None:
+        """What the supervisor does after it has read the answer: both files go."""
+        for name in (bridge.PERMISSION_QUESTION, bridge.PERMISSION_ANSWER):
+            (Path(self.tmp.name) / name).unlink(missing_ok=True)
+
+    async def _until(self, condition) -> None:
+        for _ in range(500):
+            if condition():
+                return
+            await asyncio.sleep(0.01)
+        self.fail("the condition was not reached")
+
+    def _loop(self, direct: agent._Direct | None) -> asyncio.Task:
+        return asyncio.create_task(agent._permission_loop(self.session, self.closed, self.direct.consent, direct))
+
+    async def _end(self, task: asyncio.Task) -> None:
+        self.closed.set()
+        await asyncio.wait_for(task, 1)
+
+    def _question_text(self, kind: str = "message") -> str:
+        return PACK.text(
+            "consent_question", kind=PACK.text(f"consent_kind_{kind}"), description="Sending the message."
+        )
+
+    async def test_a_yes_decides_the_question_and_is_not_a_turn_for_the_session(self):
+        self._question()
+        task = self._loop(None)
+        await self._until(self.direct.consent.pending)
+        assistant = agent.Assistant(make_context(), PACK, None, self.direct.consent)
+        with self.assertRaises(StopResponse):
+            await self._owner(assistant, "tak", started=1001.0)
+        self.assertEqual(self.session.said, [self._question_text()])
+        self.assertEqual(self._answered(), {"id": "req-1", "allowed": True, "reason": "yes"})
+        await self._end(task)
+
+    async def test_a_refusal_is_written_and_is_not_a_turn_for_the_session(self):
+        self._question()
+        task = self._loop(None)
+        await self._until(self.direct.consent.pending)
+        assistant = agent.Assistant(make_context(), PACK, None, self.direct.consent)
+        with self.assertRaises(StopResponse):
+            await self._owner(assistant, "nie", started=1001.0)
+        self.assertEqual(self._answered(), {"id": "req-1", "allowed": False, "reason": "refused"})
+        await self._end(task)
+
+    async def test_silence_after_the_question_is_a_refusal(self):
+        self._question()
+        task = self._loop(None)
+        await self._until(self.direct.consent.pending)
+        self.clock.now += consent.LIMIT_S + 1
+        await self._until(self._answer_path().exists)
+        self.assertEqual(self._answered(), {"id": "req-1", "allowed": False, "reason": "timeout"})
+        await self._end(task)
+
+    async def test_an_interrupted_question_is_a_refusal(self):
+        self.session.say = mock.Mock(return_value=FakeHandle(self.session.said, "pytanie", interrupted=True))
+        self._question()
+        task = self._loop(None)
+        await self._until(self._answer_path().exists)
+        self.assertEqual(self._answered(), {"id": "req-1", "allowed": False, "reason": "interrupted"})
+        self.assertFalse(self.direct.consent.pending())
+        await self._end(task)
+
+    async def test_a_call_ending_while_the_question_waits_is_a_refusal(self):
+        self._question()
+        task = self._loop(None)
+        await self._until(self.direct.consent.pending)
+        await self._end(task)
+        self.assertEqual(self._answered(), {"id": "req-1", "allowed": False, "reason": "hangup"})
+
+    async def test_two_questions_are_asked_one_after_the_other(self):
+        self._question("req-1")
+        task = self._loop(None)
+        await self._until(self.direct.consent.pending)
+        assistant = agent.Assistant(make_context(), PACK, None, self.direct.consent)
+        with self.assertRaises(StopResponse):
+            await self._owner(assistant, "tak", started=1001.0)
+        self.assertEqual(self._answered(), {"id": "req-1", "allowed": True, "reason": "yes"})
+        self._supervisor_clears()
+        self.clock.now = 1005.0
+        self._question("req-2", kind="delete")
+        await self._until(lambda: len(self.session.said) == 2 and self.direct.consent.pending())
+        with self.assertRaises(StopResponse):
+            await self._owner(assistant, "nie", started=1006.0)
+        self.assertEqual(self._answered(), {"id": "req-2", "allowed": False, "reason": "refused"})
+        self.assertEqual(self.session.said[1], self._question_text("delete"))
+        await self._end(task)
+
+    async def test_a_plain_utterance_after_the_decision_is_a_turn_again(self):
+        self._question()
+        task = self._loop(self.direct)
+        await self._until(self.direct.consent.pending)
+        assistant = self._assistant()
+        with self.assertRaises(StopResponse):
+            await self._owner(assistant, "tak", started=1001.0)
+        turn_ctx = await self._owner(assistant, "a co z sesją?")
+        self.assertTrue(any("SNAPSHOT" in t for t in _texts(turn_ctx.items)))
+        await self._end(task)
+
+    async def test_a_command_question_open_keeps_the_permission_question_waiting(self):
+        self.direct.commands.request("t1", "praca", "Poluzuj.", working=False)
+        self._question()
+        task = self._loop(self.direct)
+        await asyncio.sleep(0.05)
+        self.assertEqual(self.session.said, [])
+        self.assertFalse(self._answer_path().exists())
+        await self._end(task)
+
+    async def test_nothing_is_said_outside_a_turn_while_the_permission_question_waits(self):
+        self._question()
+        (Path(self.tmp.name) / "later-1").write_text("Gotowe.", encoding="utf-8")
+        task = asyncio.create_task(agent._speak_outside_turn(self.session, self.closed, PACK))
+        await asyncio.sleep(0.05)
+        self.assertEqual(self.session.said, [])
+        self._supervisor_clears()
+        await self._until(lambda: self.session.said == ["Gotowe."])
+        await self._end(task)
+
+
+class PackKeysTest(unittest.TestCase):
+    """Every sentence key the voice process uses is in both language packs, with the same dynamic families."""
+
+    def test_every_key_the_voice_process_uses_is_in_both_packs(self):
+        phone = Path(__file__).resolve().parents[2] / "scripts" / "phone"
+        used: set[str] = set(commands._STATE_KEYS.values()) | set(state_mod.STATE_KEYS.values())
+        used |= set(state_mod.ORDINAL_KEYS)
+        used |= set(re.findall(r'"(state_[a-z0-9_]+)"', (phone / "state.py").read_text(encoding="utf-8")))
+        families: set[str] = set()
+        for source_path in phone.glob("*.py"):
+            source = source_path.read_text(encoding="utf-8")
+            used |= set(re.findall(r'\btext\(\s*"([a-z][a-z0-9_]*)"', source))
+            families |= set(re.findall(r'\btext\(\s*f"([a-z][a-z0-9_]*_)\{', source))
+        used |= {f"consent_kind_{kind}" for kind in consent.KINDS}
+        packs = {
+            path.stem: set(json.loads(path.read_text(encoding="utf-8"))["texts"])
+            for path in sorted((phone / "lang").glob("*.json"))
+        }
+        self.assertEqual(sorted(packs), ["en", "pl"])
+        for code, keys in packs.items():
+            with self.subTest(pack=code):
+                self.assertEqual(sorted(used - keys), [])
+                for prefix in families:
+                    self.assertTrue(any(key.startswith(prefix) for key in keys), prefix)
+        for prefix in families:
+            with self.subTest(family=prefix):
+                self.assertEqual(
+                    {key for key in packs["pl"] if key.startswith(prefix)},
+                    {key for key in packs["en"] if key.startswith(prefix)},
+                )
+
+
+if __name__ == "__main__":
+    unittest.main()
