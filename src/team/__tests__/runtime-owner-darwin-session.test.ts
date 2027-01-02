@@ -10,8 +10,10 @@ import { join } from 'node:path';
 import {
   inspectServiceOwnerGroup, isServiceOwnerGroupConfirmedStopped, terminateServiceOwnerProcessGroup,
 } from '../runtime-owner-process-tree.js';
+import { endVerifiedDarwinHooks } from '../runtime-owner-darwin-fenced-hooks.js';
 import { RESIDENT_RUNTIME_INSTANCE_ENV_KEY } from '../scale-up-descendants.js';
 import { strictProcessStartIdentityForPlatform } from '../team-owner-epoch.js';
+import { startOwnerWithMovingHook } from './helpers/moving-hook.js';
 
 const native = vi.hoisted(() => ({
   isMac: process.platform === 'darwin',
@@ -246,6 +248,36 @@ describe.skipIf(process.platform !== 'linux' && process.platform !== 'darwin')('
     native.hasSession = false;
     expect(inspectServiceOwnerGroup(pid, startedAt, startedAt)).toEqual({ status: 'unknown' });
   });
+
+  it('ends a hook that moves out of the team paths while its owner and Git are ended', async () => {
+    const root = tempDir('omc-darwin-moving-hook-');
+    const env = markedEnv('darwin-moving-hook');
+    delete env.GIT_PREFIX;
+    const { owner: child, helperPid, hasMoved } = startOwnerWithMovingHook(root, tempDir('omc-darwin-moving-outside-'), env);
+    owner = child;
+    await vi.waitFor(() => expect(helperPid()).toBeGreaterThan(0), { timeout: 10_000 });
+    hookPid = helperPid();
+    asDarwin();
+    const startedAt = strictProcessStartIdentityForPlatform(child.pid!, 'darwin')!;
+    await expect(terminateServiceOwnerProcessGroup(child.pid!, startedAt, startedAt, 10_000, [root], 'darwin-moving-hook')).resolves.toBe('terminated');
+    await vi.waitFor(() => expect(isAlive(hookPid), `moved: ${hasMoved()}`).toBe(false), { timeout: 5_000 });
+  }, 30_000);
+
+  it('does not end a hook found before if it has a terminal below it or is an agent by now', async () => {
+    const root = tempDir('omc-darwin-verified-hook-');
+    const env = markedEnv('darwin-verified-hook');
+    const { server } = await spawnTerminalServer(root, env, false);
+    symlinkSync(process.execPath, join(root, 'gpg-agent'));
+    const agent = (await spawnReady(join(root, 'gpg-agent'), ['-e', READY_SLEEP], root, env)).pid!;
+    asDarwin();
+    const member = (pid: number) => ({
+      pid, session: pid, startTicks: 0, hookMarker: `${RESIDENT_RUNTIME_INSTANCE_ENV_KEY}=darwin-verified-hook`, startedByGit: true,
+      startIdentity: strictProcessStartIdentityForPlatform(pid, 'darwin')!,
+    });
+    expect(endVerifiedDarwinHooks([member(server)])).toBe('unknown');
+    expect(endVerifiedDarwinHooks([member(agent)])).toBe('none');
+    for (const pid of [server, agent]) expect(isAlive(pid)).toBe(true);
+  }, 30_000);
 
   it('finds and ends a marked hook that left the owner session with setsid()', async () => {
     const root = tempDir('omc-darwin-fenced-hook-');

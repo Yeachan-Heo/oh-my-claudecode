@@ -418,11 +418,18 @@ export function inspectDarwinFencedHooks(context: DarwinFencedHookContext, exclu
           settled.add(entry.pid);
           continue;
         }
+        let startedByGit: boolean;
+        try {
+          startedByGit = isMarkedHook(environment, context.marker) || hasMarkedGitAbove(entry, listing.entries, context.marker, native);
+        } catch {
+          return { status: 'unknown' };
+        }
         members.push({
           pid: entry.pid,
           session: entry.pid,
           startTicks: 0,
           hookMarker: context.marker,
+          startedByGit,
           startIdentity: formatDarwinStart(rechecked),
         });
         continue;
@@ -459,6 +466,29 @@ export function inspectDarwinFencedHooks(context: DarwinFencedHookContext, exclu
     if (!exited) return { status: 'stopped' };
   }
   return { status: 'unknown' };
+}
+
+/** As endVerifiedHooks() on Linux: ends the hooks of the owner that an earlier scan found, also where a scan no longer knows them. */
+export function endVerifiedDarwinHooks(members: readonly OwnerGroupMember[]): 'killed' | 'none' | 'unknown' {
+  const native = darwinProcessReader();
+  if (!native) return 'unknown';
+  try {
+    const left = members.filter(({ pid, startIdentity }) => {
+      const started = native.processStartTime(pid);
+      if (started === null || (validStart(started) && formatDarwinStart(started) !== startIdentity)) return false;
+      const command = readDarwinCommand(pid);
+      return command !== null && !isAgent(command);
+    });
+    if (left.length === 0) return 'none';
+    const listing = readDarwinProcessListing();
+    if (!listing) return 'unknown';
+    const ancestors = terminalAncestorPids(listing.entries);
+    const live = left.filter(({ pid }) => !/^[ZX]/.test(listing.entries.get(pid)?.stat ?? 'X'));
+    if (live.some(({ pid }) => ancestors.has(pid) || hasTerminalOrTerminalAncestor(listing.entries.get(pid)!, listing.entries))) return 'unknown';
+    return killOwnerDarwinFencedHooks(live);
+  } catch {
+    return 'unknown';
+  }
 }
 
 /** Kill fenced hooks that left the owner's session after re-reading their start time and marker right before the signal. */

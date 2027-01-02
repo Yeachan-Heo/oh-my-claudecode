@@ -3,7 +3,10 @@ import { join } from 'node:path';
 import { describe, expect, it, vi } from 'vitest';
 
 import { requestOwnerShutdown } from '../runtime-owner-shutdown.js';
-import { inspectServiceOwnerGroup, isServiceOwnerGroupConfirmedStopped, terminateServiceOwnerProcessGroup } from '../runtime-owner-process-tree.js';
+import { WINDOWS_AGENT_ROW } from '../git-agents.js';
+import {
+  inspectServiceOwnerGroup, isServiceOwnerGroupConfirmedStopped, terminateServiceOwnerProcessGroup, windowsOwnerTreeTerminationScript,
+} from '../runtime-owner-process-tree.js';
 import { readWindowsOwnerTree } from '../runtime-owner-process-tree-windows.js';
 import { createTeamInstanceBinding } from '../team-instance.js';
 import { publishOwnerEpoch } from '../team-owner-epoch.js';
@@ -429,6 +432,28 @@ describe('Windows owner tree classification and recovery', () => {
       }
     },
   );
+
+  it.skipIf(process.platform === 'win32')('does not end the shared agents below a Windows owner', async () => {
+    const original = Object.getOwnPropertyDescriptor(process, 'platform');
+    const agents = [
+      '2147483644|2147483646|3000|3000|gpg-agent.exe|gpg-agent --homedir C:\\team-repo\\.gnupg --daemon',
+      '2147483643|2147483644|3000|3000|scdaemon.exe|scdaemon --multi-server',
+      '2147483642|2147483646|||git.exe|git fsmonitor--daemon run --detach',
+    ];
+    const restorePowerShell = installFakeWindowsPowerShell([
+      '1|0|1|1|System|', '2147483647|1|1000|1000|owner.exe|', '2147483646|2147483647|2000|2000|git.exe|git merge',
+      '2147483645|2147483646|3000|3000|sh.exe|sh C:\\team-repo\\.git\\hooks\\post-merge', ...agents,
+    ].join('\n') + '\n', { afterTermination: ['1|0|1|1|System|', ...agents, ''].join('\n'), expectedTargetCount: 3 });
+    Object.defineProperty(process, 'platform', { value: 'win32', configurable: true });
+    try {
+      await expect(terminateServiceOwnerProcessGroup(2_147_483_647, 'win32:1000', 'win32:1000', 10_000, ['C:\\team-repo'])).resolves.toBe('terminated');
+    } finally {
+      restorePowerShell();
+      if (original) Object.defineProperty(process, 'platform', original);
+    }
+    // The script looks for more children itself and has to leave out the same ones.
+    expect(windowsOwnerTreeTerminationScript([{ pid: 2_147_483_647, startTicks: '1000' }], Date.now())).toContain(`if (${WINDOWS_AGENT_ROW}) { continue }`);
+  });
 
   it.skipIf(process.platform === 'win32') (
     'refuses local cleanup with the tied Windows orphan pid without terminating it',

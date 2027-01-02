@@ -9,9 +9,11 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, describe, expect, it } from 'vitest';
 
+import { endVerifiedHooks } from '../runtime-owner-fenced-hooks.js';
 import { inspectServiceOwnerGroup, terminateServiceOwnerProcessGroup } from '../runtime-owner-process-tree.js';
 import { RESIDENT_RUNTIME_INSTANCE_ENV_KEY, readLinuxBootId, readLinuxProcStat } from '../scale-up-descendants.js';
 import { currentProcessStartIdentity, currentStrictProcessStartIdentity } from '../team-owner-epoch.js';
+import { startOwnerWithMovingHook } from './helpers/moving-hook.js';
 
 /** Test files run at the same time: with a shared ID, one would find and end the hooks of the other. */
 const INSTANCE_ID = `outside-instance-${randomUUID()}`;
@@ -223,6 +225,50 @@ while True:
     await expect(terminate(10_000)).resolves.toBe('terminated');
     expect(readLinuxProcStat(ownerPid)?.state ?? 'X').toMatch(/^[ZX]$/);
   }, 30_000);
+
+  it('ends a hook that moves out of the team paths while its owner and Git are ended', async () => {
+    const root = tempDir('omc-moving-hook-');
+    const env: NodeJS.ProcessEnv = { ...process.env, [RESIDENT_RUNTIME_INSTANCE_ENV_KEY]: INSTANCE_ID };
+    delete env.GIT_PREFIX;
+    const { owner: child, helperPid, hasMoved } = startOwnerWithMovingHook(root, tempDir('omc-moving-hook-outside-'), env);
+    pids.push(child.pid!);
+    await expect.poll(helperPid, { timeout: 10_000 }).toBeGreaterThan(0);
+    const helper = helperPid();
+    pids.push(helper);
+    const ticks = readLinuxProcStat(child.pid!)!.startTicks;
+    const identity = [child.pid!, `linux:${ticks}`, `linux:${readLinuxBootId()}:${ticks}`] as const;
+    await expect(terminateServiceOwnerProcessGroup(...identity, 10_000, [root], INSTANCE_ID)).resolves.toBe('terminated');
+    expect(readLinuxProcStat(helper)?.state ?? 'X', `moved: ${hasMoved()}`).toMatch(/^[ZX]$/);
+  }, 30_000);
+
+  it('does not end a hook found before if it has a terminal below it or is an agent by now', async () => {
+    const root = tempDir('omc-verified-hook-');
+    const terminalFile = join(root, 'terminal.pid');
+    const env = { ...process.env, [RESIDENT_RUNTIME_INSTANCE_ENV_KEY]: INSTANCE_ID };
+    const start = async (command: string, args: string[]) => {
+      const child = spawn(command, args, { cwd: root, env, detached: true, stdio: 'ignore' });
+      pids.push(child.pid!);
+      const { startTicks } = readLinuxProcStat(child.pid!)!;
+      return { pid: child.pid!, session: child.pid!, startTicks, hookMarker: `${RESIDENT_RUNTIME_INSTANCE_ENV_KEY}=${INSTANCE_ID}`, startedByGit: true };
+    };
+    const above = await start(process.execPath, ['-e', `
+      require('node:child_process').spawn('script', ['-qec', 'echo $$ > ${terminalFile}; exec sleep 60', '/dev/null'], { stdio: 'ignore' });
+      setInterval(() => {}, 1000);
+    `]);
+    symlinkSync(process.execPath, join(root, 'gpg-agent'));
+    const agent = await start(join(root, 'gpg-agent'), ['-e', 'setInterval(() => {}, 1000)']);
+    await expect.poll(() => {
+      try {
+        return readLinuxProcStat(Number(readFileSync(terminalFile, 'utf8').trim()))?.tty ?? 0;
+      } catch {
+        return 0;
+      }
+    }, { timeout: 10_000 }).not.toBe(0);
+    pids.push(Number(readFileSync(terminalFile, 'utf8').trim()));
+    expect(endVerifiedHooks([above])).toBe('unknown');
+    expect(endVerifiedHooks([agent])).toBe('none');
+    for (const { pid } of [above, agent]) expect(readLinuxProcStat(pid)?.state).toMatch(/^[^ZX]$/);
+  }, 20_000);
 
   /** Starts a marked process in a session of its own, with a child. */
   async function startWithChild(program: string, root: string, env: NodeJS.ProcessEnv, childHas: 'no environment' | 'its environment', detached = false): Promise<[number, number]> {

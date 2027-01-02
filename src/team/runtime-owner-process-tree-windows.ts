@@ -4,7 +4,7 @@ import { join } from 'node:path';
 import { promisify } from 'node:util';
 
 import { readWindowsProcessTableSync } from '../platform/windows-process-table.js';
-import { isWindowsAgent } from './git-agents.js';
+import { WINDOWS_AGENT_ROW, isWindowsAgent } from './git-agents.js';
 import { uniquePids } from './scale-up-descendants.js';
 import { teamOmcRoot } from './state-paths.js';
 import { isValidStrictProcessStartIdentity } from './team-owner-epoch.js';
@@ -264,7 +264,8 @@ export function readWindowsOwnerTree(
   }
   const byParent = new Map<number, Array<{ pid: number; startTicks: string | null }>>();
   for (const [childPid, entry] of table) {
-    if (entry.ppid === childPid) continue;
+    // A shared agent is never part of the tree: it serves other repositories too.
+    if (entry.ppid === childPid || isWindowsAgent(entry.name, entry.commandLine)) continue;
     const list = byParent.get(entry.ppid);
     const row = { pid: childPid, startTicks: entry.startTicks };
     if (list) list.push(row);
@@ -452,6 +453,7 @@ export function windowsOwnerTreeTerminationScript(
     '  foreach ($row in Get-CimInstance Win32_Process) {',
     '    $parent = [int]$row.ParentProcessId; $id = [int]$row.ProcessId',
     '    if ($owned.ContainsKey($id) -or -not $owned.ContainsKey($parent)) { continue }',
+    `    if (${WINDOWS_AGENT_ROW}) { continue }`,
     '    try {',
     '      $p = [System.Diagnostics.Process]::GetProcessById($id)',
     '      if ($p.HasExited) { continue }',

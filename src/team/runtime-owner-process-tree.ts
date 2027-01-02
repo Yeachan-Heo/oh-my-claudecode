@@ -13,6 +13,7 @@ import {
   classifyFencedOwnerHook,
   linuxFencedHookContextFor,
   killOwnerFencedHooks,
+  endVerifiedHooks,
 } from './runtime-owner-fenced-hooks.js';
 import { currentProcessStartIdentity, isProcessIdentityDead, isValidProcessStartIdentity, isValidStrictProcessStartIdentity, observeProcessIdentity } from './team-owner-epoch.js';
 import {
@@ -20,6 +21,7 @@ import {
   type DarwinFencedHookContext,
   inspectDarwinFencedHooks,
   killOwnerDarwinFencedHooks,
+  endVerifiedDarwinHooks,
 } from './runtime-owner-darwin-fenced-hooks.js';
 import {
   ownerTeamTreePaths,
@@ -208,13 +210,20 @@ function inspectLinuxFencedHooksOnly(
 }
 
 /**
- * Whether a process that left the owner's session may be its hook but cannot be judged now. Git can be the only trace of such a
- * hook, so ending the owner with its Git process would leave nothing that tells the hook from an unrelated process.
+ * The owner's processes, or 'unresolved' while one that left its session may be its hook but cannot be judged now. Git can be the only trace
+ * of such a hook, so ending the owner with its Git process would leave nothing that tells the hook from an unrelated process.
  */
-function hasUnresolvedHook(ownerPid: number, fencedHooks: FencedOwnerHookContext): boolean {
+function resolveOwnerHooks(ownerPid: number, fencedHooks: FencedOwnerHookContext): OwnerGroupMember[] | 'unresolved' {
   const scanState = { ownUnreadable: false };
-  scanLinuxOwnerGroup(ownerPid, new Set(), scanState, fencedHooks);
-  return scanState.ownUnreadable;
+  const found = scanLinuxOwnerGroup(ownerPid, new Set(), scanState, fencedHooks);
+  if (scanState.ownUnreadable) return 'unresolved';
+  return found?.status === 'alive' ? found.members : [];
+}
+
+/** The same on macOS, with only the hooks that left the session. */
+function resolveDarwinOwnerHooks(ownerPid: number, fencedHooks: DarwinFencedHookContext): OwnerGroupMember[] | 'unresolved' {
+  const found = inspectDarwinFencedHooks(fencedHooks, ownerPid);
+  return found.status === 'unknown' ? 'unresolved' : found.status === 'alive' ? found.members : [];
 }
 
 /** The session of a macOS process, null when it has exited. Throws when the native addon cannot tell. */
@@ -609,14 +618,24 @@ export async function terminateServiceOwnerProcessGroup(
   if (initial.status === 'unknown') return 'unknown';
   const deadline = Date.now() + deadlineMs;
   let result: ServiceOwnerGroupTermination = 'already-dead';
+  // The hooks of Git that left the session. Once Git has ended, one of them can move to where a scan no longer knows it.
+  const ownHooks = new Map<number, OwnerGroupMember>();
+  const remember = (members: readonly OwnerGroupMember[]): void => {
+    for (const member of members) if (member.hookMarker !== undefined && member.startedByGit) ownHooks.set(member.pid, member);
+  };
+  remember(initial.members);
   // Without a live process in the owner's group or session, ending the other hooks removes no trace of an unresolved one.
   if (!initial.pidReused && (initial.leaderAlive || initial.members.some(member => member.hookMarker === undefined))) {
     const linuxHooks = process.platform === 'linux'
       ? linuxFencedHookContextFor(processStartedAt, serviceOwnerStartedAt, teamPaths, instanceId) : undefined;
     const darwinHooks = process.platform === 'darwin'
       ? darwinFencedHookContextFor(processStartedAt, serviceOwnerStartedAt, teamPaths, instanceId) : undefined;
-    while ((linuxHooks && hasUnresolvedHook(pid, linuxHooks))
-      || (darwinHooks && inspectDarwinFencedHooks(darwinHooks, pid).status === 'unknown')) {
+    for (;;) {
+      const found = linuxHooks ? resolveOwnerHooks(pid, linuxHooks) : darwinHooks ? resolveDarwinOwnerHooks(pid, darwinHooks) : [];
+      if (found !== 'unresolved') {
+        remember(found);
+        break;
+      }
       if (Date.now() >= deadline) return 'unknown';
       await new Promise(resolve => setTimeout(resolve, 50));
     }
@@ -644,10 +663,18 @@ export async function terminateServiceOwnerProcessGroup(
   }
   while (true) {
     const current = inspectServiceOwnerTree(pid, processStartedAt, serviceOwnerStartedAt, teamPaths, instanceId);
-    if (current.status === 'stopped') return result;
     if (current.status === 'unknown') return 'unknown';
+    if (current.status === 'stopped') {
+      const left = Array.from(ownHooks.values());
+      const hooks = process.platform === 'darwin' ? endVerifiedDarwinHooks(left) : endVerifiedHooks(left);
+      if (hooks === 'none') return result;
+      if (hooks === 'unknown') return 'unknown';
+      result = 'terminated';
+    } else remember(current.members);
     if (Date.now() >= deadline) return 'deadline-exceeded';
-    if (process.platform === 'linux') {
+    if (current.status === 'stopped') {
+      // The next pass checks that they have ended.
+    } else if (process.platform === 'linux') {
       const sessionPids = current.members.filter(member => member.hookMarker === undefined).map(member => member.pid);
       const hookMembers = current.members.filter(member => member.hookMarker !== undefined);
       if (!current.pidReused && killOwnerSessionMembers(pid, sessionPids)) result = 'terminated';

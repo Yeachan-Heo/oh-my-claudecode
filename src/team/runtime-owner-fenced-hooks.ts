@@ -1,6 +1,6 @@
 // Git hooks of a detached owner that left its process group and session: how a Linux scan recognizes them by marker, team
 // path and start time, and how they are ended. runtime-owner-process-tree.ts decides from this whether an owner is gone.
-import { readFileSync, readlinkSync } from 'node:fs';
+import { readFileSync, readdirSync, readlinkSync } from 'node:fs';
 import { basename } from 'node:path';
 
 import { isAgent } from './git-agents.js';
@@ -395,6 +395,39 @@ export function linuxFencedHookContextFor(
   const ownerStartTicks = strictMatch ? Number(strictMatch[2]) : startMatch ? Number(startMatch[1]) : undefined;
   if (ownerStartTicks === undefined || !Number.isSafeInteger(ownerStartTicks) || ownerStartTicks < 1) return undefined;
   return { marker: `${RESIDENT_RUNTIME_INSTANCE_ENV_KEY}=${instanceId}`, ownerStartTicks, teamRoots };
+}
+
+/**
+ * Ends the hooks of the owner that an earlier scan found and that still run, also where a scan no longer knows them: one that lost its Git can
+ * move out of the team paths. One that has a terminal by now, or is above one, is not ended, as in a scan, and one that became an agent is not a hook.
+ */
+export function endVerifiedHooks(members: readonly OwnerGroupMember[]): 'killed' | 'none' | 'unknown' {
+  const left = members.filter(({ pid, startTicks }) => {
+    if (recheckHookProcess(pid, startTicks) === 'exited') return false;
+    try {
+      return !isAgent(readFileSync(linuxProcPath(pid, 'cmdline'), 'utf8').split('\0'));
+    } catch {
+      return true;
+    }
+  });
+  if (left.length === 0) return 'none';
+  const terminals: number[] = [];
+  try {
+    for (const entry of readdirSync('/proc')) {
+      if (!/^\d+$/.test(entry)) continue;
+      try {
+        const stat = readLinuxProcStat(Number(entry));
+        if (stat && stat.tty !== 0 && stat.state !== 'Z' && stat.state !== 'X') terminals.push(Number(entry));
+      } catch {
+        // Another user can hide it.
+      }
+    }
+  } catch {
+    return 'unknown';
+  }
+  const ancestors = terminalAncestorPids(terminals);
+  if (ancestors === 'unknown' || left.some(({ pid }) => ancestors.has(pid) || terminals.includes(pid))) return 'unknown';
+  return killOwnerFencedHooks(left);
 }
 
 /** Kill fenced hooks that left the owner's session after re-reading their identity right before the signal. */

@@ -6,13 +6,20 @@ const AGENT_NAMES: ReadonlySet<string> = new Set([
 ]);
 const GIT_AGENT_COMMANDS: ReadonlySet<string> = new Set(['credential-cache--daemon', 'fsmonitor--daemon']);
 
-/** The same for a row of the Windows process table, which has the command as one text. Names have no case there, and an unquoted path can have spaces. */
+// For a row of the Windows process table, which has the command as one text. Names have no case there, and an unquoted path can have spaces.
+// PowerShell reads the same patterns.
+const WINDOWS_AGENT_NAME = `^(?:${Array.from(AGENT_NAMES).join('|')})(?:\\.exe)?$`;
+const WINDOWS_GIT_NAME = '^git(?:\\.exe)?$';
+const WINDOWS_GIT_AGENT_COMMAND = `^\\s*(?:"[^"]*"|[^"]*?\\bgit\\.exe(?=\\s)|\\S+)\\s+"?(?:${Array.from(GIT_AGENT_COMMANDS).join('|')})(?![\\w-])`;
+
+/** Whether a row of the Windows process table is such an agent. */
 export function isWindowsAgent(name: string, commandLine: string): boolean {
-  const program = name.toLowerCase().replace(/\.exe$/, '');
-  if (AGENT_NAMES.has(program)) return true;
-  const command = /^\s*(?:"[^"]*"|[^"]*?\bgit\.exe(?=\s)|\S+)\s+"?([\w-]+)/i.exec(commandLine)?.[1];
-  return program === 'git' && GIT_AGENT_COMMANDS.has(command ?? '');
+  const matches = (pattern: string, text: string): boolean => new RegExp(pattern, 'i').test(text);
+  return matches(WINDOWS_AGENT_NAME, name) || (matches(WINDOWS_GIT_NAME, name) && matches(WINDOWS_GIT_AGENT_COMMAND, commandLine));
 }
+
+/** The same as a PowerShell condition on a `$row` of Win32_Process. */
+export const WINDOWS_AGENT_ROW = `[string]$row.Name -match '${WINDOWS_AGENT_NAME}' -or ([string]$row.Name -match '${WINDOWS_GIT_NAME}' -and [string]$row.CommandLine -match '${WINDOWS_GIT_AGENT_COMMAND}')`;
 
 export function isAgent(command: string[]): boolean {
   const name = basename(command[0] ?? '');
