@@ -76,6 +76,32 @@ describe('a held worker that writes its branch anew', () => {
     expect(await rewrite({}, { ...call('enableSlow();'), [path]: OWN }, commits)).toBe(result);
   }, 60_000);
 
+  const OWN_LINES = OWN.trim().split('\n');
+  it.each<[string, string[][], 'held' | 'merged', string[]?]>([
+    ['took the call out and wrote its own before', [['enableSlow();'], [], ['ownIndependent();'], ['ownIndependent();', ...OWN_LINES]], 'merged'],
+    ['took the call out before', [['enableSlow();'], [], OWN_LINES], 'merged'],
+    ['took the call out with the lines above it', [[...OWN_LINES, 'enableSlow();'], OWN_LINES, ['ownIndependent();', ...OWN_LINES]], 'merged', [...OWN_LINES, 'enableSlow();']],
+    ['brought its lines back in two parts', [['enableSlow();'], [], ['ownIndependent();', ...OWN_LINES.slice(0, 4)], ['ownIndependent();', ...OWN_LINES]], 'merged'],
+    ['kept the call', [['enableSlow();'], ['enableSlow();', ...OWN_LINES]], 'held'],
+    ['edited the call before', [['enableSlow();'], ['enableSlower();'], ['enableSlower();', ...OWN_LINES]], 'held'],
+    ['edited the call from the start', [['enableSlower();'], ['enableSlower();', ...OWN_LINES]], 'held'],
+    ['edited the call with the lines', [['first own line'], ['enableSlower();', ...OWN_LINES]], 'held'],
+    ['brought the call back with the lines', [['first own line'], ['enableSlow();', ...OWN_LINES]], 'held'],
+    ['brought the call back after the lines', [OWN_LINES, ['enableSlower();', ...OWN_LINES]], 'held'],
+    ['took the call out, wrote its own and brought the call back with the lines', [['enableSlow();'], [], ['ownIndependent();'], ['enableSlow();', 'ownIndependent();', ...OWN_LINES]], 'held'],
+    ['took the call out and brought it back with the lines', [['enableSlow();'], [], ['enableSlow();', ...OWN_LINES]], 'held'],
+  ])('whose own lines in the file of the call come back last, and that %s', async (_name, commits, result, kept = ['enableSlow();', ...OWN_LINES]) => {
+    expect(await rewrite({}, call(...kept), commits.map((lines) => call(...lines)))).toBe(result);
+  }, 60_000);
+
+  it('whose own removal of lines in the file of the call comes back last, after it took the call out', async () => {
+    const old = OWN_LINES.map((line) => `old ${line}`);
+    const file = (...lines: string[]): Files => ({ 'data.txt': list(...lines) });
+    expect(await rewrite(file(...old), file('enableSlow();'), [
+      file('enableSlow();', ...old), file(...old), file('ownIndependent();', ...old), file('ownIndependent();'),
+    ], file('enableFast();', ...old))).toBe('merged');
+  }, 60_000);
+
   it('whose own removal of a file comes back last, after it took the call out', async () => {
     expect(await rewrite({ 'old.txt': OWN }, { ...call('enableSlow();'), 'old.txt': null }, [call('enableSlow();'), call(), call('enableSlower();'), { 'old.txt': null }])).toBe('merged');
   }, 60_000);

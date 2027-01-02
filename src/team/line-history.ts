@@ -112,8 +112,15 @@ const CONDITION = ['', '', ''].reduce((inner) => `(?:[^()"'\`]|${QUOTED}${inner 
  * division. A sign that also ends a comment or a tag, or begins a path, counts only with spaces around it.
  */
 const VALUE_START = `(?:^|[(=,:!&|?{};[%^]|(?<!\\+)\\+|(?<!-)-|(?:^|[\\s(=])(?:[*<>~]+|\\/)\\s|=>|\\b(?:await|case|default|delete|do|else|extends|in|instanceof|new|of|return|throw|typeof|void|yield)|\\b(?:if|for|while|with)\\s*\\(${CONDITION}\\))\\s*`;
-/** A text in quotes, or a regular expression. */
-const TEXT = new RegExp(`${QUOTED}|(?<=${VALUE_START})\\/(?![*/])(?:[^/\\\\[]|\\\\.|\\[(?:[^\\]\\\\]|\\\\.)*\\])+\\/`, 'u');
+/** A regular expression with its slashes. */
+const PATTERN = '\\/(?![*/])(?:[^/\\\\[]|\\\\.|\\[(?:[^\\]\\\\]|\\\\.)*\\])+\\/';
+/** What a regular expression has after it where its value is used, such as `.test(`. Nothing like it follows a comment, a tag or a path. */
+const USED = '(?=[a-z]*\\s*(?:(?:\\?\\.|\\.)\\s*[\\p{L}_$][\\p{L}\\p{N}_$]*\\s*(?:\\?\\.)?[([.;,)&|]|\\[))';
+/**
+ * A text in quotes, or a regular expression. One that is used can also come right after a sign that ends a comment or a tag, or begins a path, if
+ * a value comes before the sign. The slash is looked for first: looking back from each place in a long run of spaces takes seconds.
+ */
+const TEXT = new RegExp(`${QUOTED}|(?=\\/)(?:(?<=${VALUE_START})${PATTERN}|(?<=[\\p{L}\\p{N}_$)\\]"'\`]\\s*(?:\\*{1,2}|<{1,2}|>{1,3}|\\/\\s)\\s*(?:~\\s*)*|~\\s*)${PATTERN}${USED})`, 'u');
 /** A closed block comment, which code can follow, or a comment up to the end of the line. The `//` of a URL is not one. */
 const COMMENT = /\/\*.*?\*\/\s*|\s*(?:(?<!\p{L}:)\/\/|\/\*).*$|(?:^|\s+)#.*$/u;
 const TEXT_OR_COMMENT = new RegExp(`(${TEXT.source})|${COMMENT.source}`, 'gu');
