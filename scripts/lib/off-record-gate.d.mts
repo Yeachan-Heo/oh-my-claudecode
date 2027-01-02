@@ -35,6 +35,9 @@ export function setOffRecord(
   env?: Record<string, string | undefined>,
 ): boolean;
 
+/** Whether an off-record session refuses the tool, by its name without the `mcp__<server>__` prefix. */
+export function isOffRecordEgressTool(name: string): boolean;
+
 /** Whether an event of this session must send nothing. */
 export function isOffRecordEgress(
   input: { sessionId: string | undefined; prompt?: unknown },
