@@ -2338,6 +2338,12 @@ describe('recovery onto a Codex folder trust dialog', () => {
       recoveryId,
     });
     expect(paneMocks.spawnOwnedWorkerInPane).toHaveBeenCalledTimes(1);
+    // The replacement pane that showed the dialog is closed, and the task stays with its owner.
+    expect(paneMocks.killOwnedWorkerPane).toHaveBeenCalledWith(expect.objectContaining({ paneId: '%2' }));
+    expect(JSON.parse(readFileSync(absPath(cwd, TeamPaths.taskFile(teamName, '1')), 'utf8'))).toMatchObject({
+      owner: 'worker-1',
+      status: 'pending',
+    });
     expect(JSON.parse(readFileSync(configPath, 'utf8')).active_recovery).toBeUndefined();
   });
 });
