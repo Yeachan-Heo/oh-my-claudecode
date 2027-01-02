@@ -30,7 +30,7 @@ The token is never written to a log.
   `omc memory publish obsidian` also hold an item back when the secret store cannot be read, when its title holds a secret, and, with
   `OMC_PUBLIC_BOUNDARY=1`, when the public boundary rules refuse it or cannot be read.
 - A drain refuses an item in one of two ways:
-  - Temporary: the current session is off-record, the secret store cannot be read, or the public boundary rules cannot be read or checked.
+  - Temporary: the current session is off-record, the off-record marker of a source cannot be read, the secret store cannot be read, or the public boundary rules cannot be read or checked.
     The sink stops for this run, its entries stay in the queue and nothing is deleted. The next drain sends them once the cause is gone.
   - Permanent: a source of the item is off-record, its title holds a secret, or a public boundary rule matches it. The sink skips that
     item and logs the reason. Once no sink still names the item, it leaves the queue. A skipped Notion entry whose queue file names a page

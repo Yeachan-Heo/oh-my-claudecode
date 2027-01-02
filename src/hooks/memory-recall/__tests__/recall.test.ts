@@ -2791,6 +2791,8 @@ describe('background answer records only what the block shows', () => {
       startedAt: '2026-12-31T00:00:00.000Z', settledAt: '2026-12-31T00:00:01.000Z', items,
     };
     await fsp.mkdir(path.dirname(recallHandlePath(root, SESSION)), { recursive: true });
+    // Delivery leaves out an item whose page is gone, so each item of the handle has its page on disk.
+    for (const name of ['first', 'second', 'third']) writePage(root, wikiPage(`${name}.md`, name, long));
     await fsp.writeFile(recallHandlePath(root, SESSION), JSON.stringify(handle));
     const block = deliverRecallAnswer(root, SESSION);
     expect(block).toContain('wiki:first');
@@ -2802,6 +2804,7 @@ describe('background answer records only what the block shows', () => {
     const savedMemory = process.env.OMC_MEMORY;
     process.env.OMC_MEMORY = '1';
     try {
+      writePage(root, deployPage());
       const RECORDED = 'Deploy notes in full.';
       const CHANGED = 'Deploy notes, revised.';
       // The worker settles the current text of the item; the state holds the text shown earlier.
@@ -2825,6 +2828,35 @@ describe('background answer records only what the block shows', () => {
       if (savedMemory === undefined) delete process.env.OMC_MEMORY;
       else process.env.OMC_MEMORY = savedMemory;
     }
+  });
+
+  it('delivers a claim of the handle only while its claim file exists', async () => {
+    const claimsDir = path.join(getWikiDir(root), 'claims');
+    await fsp.mkdir(claimsDir, { recursive: true });
+    const KEPT = '66666666-6666-4666-8666-666666666666';
+    const REMOVED = '77777777-7777-4777-8777-777777777777';
+    const kept: Claim = {
+      frontmatter: {
+        format: 1, id: KEPT, revision: 1, lifecycle: 'active', subject: 'deploy.md', claim_kind: 'fact',
+        assertion_origin: 'source', evidence: ['e1'], recorded_at: '2026-12-01T00:00:00.000Z', updated_at: '2026-12-01T00:00:00.000Z',
+      },
+      text: 'Deploy is on Thursday.',
+    };
+    await fsp.writeFile(path.join(claimsDir, `${KEPT}.md`), serializeClaim(kept));
+    const handle: RecallHandle = {
+      runId: 'run-claim', pid: null, procStart: null,
+      startedAt: '2026-12-31T00:00:00.000Z', settledAt: '2026-12-31T00:00:01.000Z',
+      items: [
+        { id: `claim:${KEPT}`, sha256: 'x', preview: kept.text, text: kept.text },
+        { id: `claim:${REMOVED}`, sha256: 'y', preview: 'Deploy is on Friday.', text: 'Deploy is on Friday.' },
+      ],
+    };
+    await fsp.mkdir(path.dirname(recallHandlePath(root, SESSION)), { recursive: true });
+    await fsp.writeFile(recallHandlePath(root, SESSION), JSON.stringify(handle));
+    const block = deliverRecallAnswer(root, SESSION);
+    expect(block).toContain(`claim:${KEPT}`);
+    expect(block).not.toContain(`claim:${REMOVED}`);
+    expect(Object.keys(readState(root, SESSION).injected)).toEqual([`claim:${KEPT}`]);
   });
 });
 
