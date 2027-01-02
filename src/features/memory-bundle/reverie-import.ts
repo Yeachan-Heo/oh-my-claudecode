@@ -561,7 +561,7 @@ function planImport({
       const sourceChanged = !exported && sourceFrom?.source_digest !== meta.sourceDigest;
       const state = journalFor(current.filename);
       // The row holds what the export wrote and the page does not, and the page was not edited: neither side is written, so it is reported.
-      if (exported && !edited && (current.content.trim() !== page.content.trim() || current.frontmatter.title !== page.frontmatter.title)) {
+      if (exported && !edited && (current.content.trim() !== page.content.replace(/\r\n/g, '\n').trim() || current.frontmatter.title !== page.frontmatter.title)) {
         items.push({ ...draft, action: 'conflict', reason: 'the row holds what an export wrote and the page does not; neither is changed', current, file: current.filename });
         return;
       }

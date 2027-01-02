@@ -1122,6 +1122,7 @@ describe('reverie export', () => {
     const original = join(dir, 'reverie.db');
     const first = join(dir, 'first.db');
     createOriginal(original);
+    await importOnce(original);
     const projectDir = scratchDir('omc-reverie-export-registered-');
     execFileSync('git', ['init', '-q'], { cwd: projectDir, windowsHide: true });
     writePage(projectDir, omcPage('notes.md', 'Notes', 'Notes text'));

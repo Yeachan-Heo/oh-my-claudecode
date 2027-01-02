@@ -172,6 +172,8 @@ export function findTextCopies(project: string, text: SearchedText, search: Text
     }
     searchStore(store, store.scope === 'computer' ? [project] : projects, needles, result, options);
   }
+  // A project searched both from a subfolder and from its checkout root lists the same place twice.
+  result.unchecked = [...new Map(result.unchecked.map((place): [string, UncheckedPlace] => [`${place.storeId}\n${place.path}\n${place.reason}`, place])).values()];
   return result;
 }
 
@@ -227,18 +229,19 @@ function entryTextOf(project: string, id: string, scope: PurgeScope): SearchedTe
 /**
  * The folders whose project stores are searched. A project entry: this checkout and the checkouts of its storage that the registry lists,
  * its worktrees included. A library entry: this checkout and the checkouts of every registered project. A checkout that no longer exists
- * is left out, as the purge leaves it out. The home directory is in no project: a library entry of it has no project stores to search.
+ * is left out, as the purge leaves it out. The home directory is not a project: as this checkout it is left out, but the registered
+ * checkouts are searched all the same.
  */
 function foldersOf(project: string, scope: PurgeScope): { projects: string[]; problem: string | null } {
-  if (scope === 'global' && noProjectOf(project)?.kind === 'home') return { projects: [], problem: null };
+  const own: string[] = scope === 'global' && noProjectOf(project)?.kind === 'home' ? [] : [project];
   try {
     const entries = scope === 'project' ? storageOf(project) : listProjects();
     const checkouts = entries
       .flatMap(entry => entry.paths.map(checkout => checkout.path))
       .filter(path => existsSync(path) && !sameCanonicalPath(path, project));
-    return { projects: [project, ...new Set(checkouts)], problem: null };
+    return { projects: [...own, ...new Set(checkouts)], problem: null };
   } catch (error) {
-    return { projects: [project], problem: errorMessage(error) };
+    return { projects: own, problem: errorMessage(error) };
   }
 }
 

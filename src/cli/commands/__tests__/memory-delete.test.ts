@@ -785,6 +785,26 @@ describe('memory delete: copies in other stores', () => {
     expect(logged()).not.toContain('a summary or a reworded text is not found');
     expect(readFileSync(notes, 'utf8')).toBe(before);
   });
+
+  it('with --global from the home directory, names a copy in a registered project and exits 1', async () => {
+    const home = join(base, 'home');
+    mkdirSync(home, { recursive: true });
+    const text = 'Home keeps the shared port rule.';
+    const id = createEntry(globalWikiOf(home), { title: 'Home rule', body: text }).id;
+    const checkout = join(base, 'registered-copy');
+    mkdirSync(checkout, { recursive: true });
+    registerProject(checkout);
+    const notes = getNotepadPath(checkout);
+    mkdirSync(dirname(notes), { recursive: true });
+    writeFileSync(notes, `${text}\n`);
+
+    expect(await memoryDeleteCommand(id, { project: home, yes: true, global: true })).toBe(1);
+
+    expect(readEntry(globalWikiOf(home), id)).toBeNull();
+    expect(readFileSync(notes, 'utf8')).toContain(text);
+    expect(logged()).toContain('Copies in other stores, not changed by this command:');
+    expect(logged()).toContain(`notepad: copy of the whole text in ${notes}`);
+  });
 });
 
 describe('registerMemoryDeleteCommand', () => {

@@ -144,7 +144,7 @@ const STORE_SEARCH_LIMIT =
   'a summary or a reworded text is not found, and a worktree the registry does not know was not searched.';
 
 function describeStoreCopy(copy: StoreCopy): string {
-  const kind = copy.match === 'exact' ? 'copy of the whole text' : 'possible copy: a line of the text';
+  const kind = copy.match === 'exact' ? 'copy of the whole text' : 'possible copy: a line of the text, or the whole of a short text';
   return `${terminalText(copy.storeId)}: ${kind} in ${terminalText(copy.path)}`;
 }
 
