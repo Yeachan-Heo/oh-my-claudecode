@@ -6,6 +6,7 @@ import { dirname, join, resolve } from 'path';
 import { fileURLToPath } from 'url';
 import { extractAudio, extractFrame, speechEnv, writeContactSheet } from '../media-frames.js';
 import { setGitShowToplevelProbeForTests } from '../../lib/worktree-paths.js';
+import { setOffRecord } from '../../../scripts/lib/off-record-gate.mjs';
 import { mediaReadTool } from '../media-tools.js';
 import { buildOptInTools } from '../opt-in-tools.js';
 import { CLI_END } from '../tool-output.js';
@@ -197,6 +198,7 @@ describe('media_read', () => {
       else process.env[name] = value;
     }
     vi.unstubAllGlobals();
+    vi.unstubAllEnvs();
     for (const sheet of sheets.splice(0)) rmSync(sheet, { force: true });
     rmSync(dir, { recursive: true, force: true });
   });
@@ -277,6 +279,24 @@ describe('media_read', () => {
     expect(fetchMock).toHaveBeenCalledTimes(0);
     expect(text).toContain('OMC_MEDIA_REMOTE');
     expect(text).not.toContain('never sent');
+  });
+
+  it.each([{}, { OMC_MEDIA_ASK_REMOTE: '1' }])('sends no request in an off-record session and names no switch that would send one (%j)', async (switches) => {
+    startFfmpeg(WITH_AUDIO);
+    Object.assign(process.env, { OMC_VOICE_STT_URL: REMOTE_URL, ...switches });
+    vi.stubEnv('OMC_OFF_RECORD', '1');
+    vi.stubEnv('OMC_JEV_LOG_DIR', join(dir, 'jev'));
+    vi.stubEnv('CLAUDE_CODE_SESSION_ID', 'media-read-off-record');
+    setOffRecord({ sessionId: 'media-read-off-record', offRecord: true });
+    const fetchMock = vi.fn(async () => new Response(JSON.stringify({ text: 'never sent' })));
+    vi.stubGlobal('fetch', fetchMock);
+    const result = await mediaReadTool.handler({ path: join(dir, 'a.mp4') });
+    const text = result.content[0].text;
+    expect(result.isError).toBeUndefined();
+    expect(existsSync(sheetOf(text))).toBe(true);
+    expect(fetchMock).not.toHaveBeenCalled();
+    expect(text).toContain('Speech was not transcribed');
+    expect(text).not.toContain('OMC_MEDIA_REMOTE');
   });
 
   it('sends the audio to the remote recognizer once with OMC_MEDIA_REMOTE=1', async () => {

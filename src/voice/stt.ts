@@ -23,6 +23,8 @@ export interface TranscribeOptions {
   env?: NodeJS.ProcessEnv;
   /** The folders whose project config can set disableExternalLLM. By default the directory of the session, that of the process and CLAUDE_PROJECT_DIR. */
   projectDirs?: Array<string | undefined>;
+  /** The recording belongs to an off-record session: it is not sent to a remote OMC_VOICE_STT_URL. The caller knows the session. */
+  offRecord?: boolean;
   lang?: string;
   timeoutMs?: number;
 }
@@ -95,6 +97,9 @@ export async function transcribe(audioPath: string, options: TranscribeOptions =
     if (!isLoopbackJevEndpoint(url) && externalLlmDisabledIn((options.projectDirs ?? [writeOrigin(), process.cwd(), env.CLAUDE_PROJECT_DIR]).flatMap(configFolders), env)) {
       const message = "disableExternalLLM is set, so the recording is not sent to OMC_VOICE_STT_URL";
       throw Object.assign(new Error(message), { code: EXTERNAL_DISABLED_CODE });
+    }
+    if (options.offRecord && !isLoopbackJevEndpoint(url)) {
+      throw new Error("this session is off-record, so the recording is not sent to OMC_VOICE_STT_URL");
     }
     const lang = options.lang ?? (env.OMC_VOICE_LANG?.trim() || "en");
     return { text: dropSilence(await postAudio(url, audioPath, env, lang, timeoutMs)) };

@@ -10,6 +10,7 @@ import { chmodSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSyn
 import { tmpdir } from 'os';
 import { dirname, join, resolve } from 'path';
 import { fileURLToPath, pathToFileURL } from 'url';
+import { setOffRecord } from '../../scripts/lib/off-record-gate.mjs';
 import { buildOptInTools } from '../../src/tools/opt-in-tools.js';
 import { extractFrame } from '../../src/tools/media-frames.js';
 import { mediaFrameTool } from '../../src/tools/media-tools.js';
@@ -71,11 +72,11 @@ function fakeRecognizer(name: string, text: string, exit = 0): void {
   fake(name, `echo call >> "${callsFile(name)}"\n${PARSE_OUT}\nprintf '%s' '${text}' > "$out/$stem.txt"\nexit ${exit}`);
 }
 
-function runHook(prompt: string, env: Record<string, string> = {}, cwd = paths.project, processCwd = cwd) {
+function runHook(prompt: string, env: Record<string, string> = {}, cwd = paths.project, processCwd = cwd, session: Record<string, string> = { session_id: 'media-test' }) {
   const started = Date.now();
   const result = spawnSync(process.execPath, [HOOK], {
     cwd: processCwd,
-    input: JSON.stringify({ hook_event_name: 'UserPromptSubmit', session_id: 'media-test', cwd, prompt }),
+    input: JSON.stringify({ hook_event_name: 'UserPromptSubmit', ...session, cwd, prompt }),
     encoding: 'utf8',
     timeout: 30_000,
     env: {
@@ -408,6 +409,37 @@ describe('media understanding hook: video speech', () => {
         expect(context).toContain('disableExternalLLM is set, so the recording is not sent');
       }
     }
+    expect(requests()).toBe(0);
+  });
+
+  it('sends no request in an off-record session, and the local recognizer still runs', () => {
+    fakeFfmpeg(WITH_AUDIO);
+    const env = { OMC_MEDIA_VIDEO_SPEECH: '1', OMC_VOICE_STT_URL: REMOTE, OMC_OFF_RECORD: '1', OMC_JEV_LOG_DIR: join(paths.dir, 'jev'), ...remoteStub('never sent') };
+    setOffRecord({ sessionId: 'media-test', offRecord: true }, env);
+    for (const file of [paths.audio, paths.video]) {
+      const context = contextOf(runHook(`mira ${file}`, env).stdout);
+      expect(context).toContain('this session is off-record, so the recording is not sent');
+      expect(contextOf(runHook(`mira ${file}`, { ...env, OMC_MEDIA_ASK_REMOTE: '1' }).stdout)).not.toContain('OMC_MEDIA_REMOTE');
+    }
+    fakeRecognizer('whisper', 'ala ma kota');
+    expect(contextOf(runHook(`mira ${paths.audio}`, env).stdout)).toContain('ala ma kota');
+    expect(requests()).toBe(0);
+  });
+
+  it('sends no request for the prompt that switches the session off, before any marker stands', () => {
+    const env = { OMC_VOICE_STT_URL: REMOTE, OMC_OFF_RECORD: '1', OMC_JEV_LOG_DIR: join(paths.dir, 'jev'), ...remoteStub('never sent') };
+    const context = contextOf(runHook(`omc: off-record\nprzeczytaj ${paths.audio}`, env).stdout);
+    expect(context).toContain('this session is off-record, so the recording is not sent');
+    const tagged = runHook(`omc: off-record <private>note</private>\nprzeczytaj ${paths.audio}`, { ...env, OMC_PRIVATE_TAGS: '1' });
+    expect(contextOf(tagged.stdout)).toContain('this session is off-record, so the recording is not sent');
+    expect(requests()).toBe(0);
+  });
+
+  it('reads the session from sessionId too', () => {
+    const env = { OMC_VOICE_STT_URL: REMOTE, OMC_OFF_RECORD: '1', OMC_JEV_LOG_DIR: join(paths.dir, 'jev'), ...remoteStub('never sent') };
+    setOffRecord({ sessionId: 'media-test', offRecord: true }, env);
+    const result = runHook(`przeczytaj ${paths.audio}`, env, paths.project, paths.project, { session_id: '', sessionId: 'media-test' });
+    expect(contextOf(result.stdout)).toContain('this session is off-record, so the recording is not sent');
     expect(requests()).toBe(0);
   });
 
