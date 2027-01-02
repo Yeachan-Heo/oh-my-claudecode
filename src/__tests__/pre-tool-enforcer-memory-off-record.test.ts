@@ -228,5 +228,8 @@ describe('pre-tool-enforcer: without OMC_MEMORY the memory tools keep their old 
   ])('media_read with %s', (_name, env, refused) => {
     const speech = { ...offRecordOnlyEnv(), OMC_VOICE_STT_URL: 'https://stt.example.com/v1', CLAUDE_CODE_SESSION_ID: 'an-earlier-session', ...env };
     expect(decisionOf(runHook(toolCall('media_read', { path: 'a.mp4' }), speech)) === 'deny').toBe(refused);
+    // Another session is on record, also when the environment names the marked one.
+    const other = { ...toolCall('media_read', { path: 'a.mp4' }), session_id: OTHER_SESSION };
+    expect(decisionOf(runHook(other, { ...speech, CLAUDE_CODE_SESSION_ID: SESSION }))).not.toBe('deny');
   }, HOOK_TIMEOUT_MS);
 });
