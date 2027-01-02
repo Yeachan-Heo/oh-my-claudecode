@@ -6,11 +6,12 @@ import { UNIT_MARKER } from '../../features/service/units.js';
 import { getRuntimePackageVersion } from '../../lib/version.js';
 import { readPhoneConfig, writePhoneConfig } from '../config.js';
 import type { IncomingCallDeps } from '../incoming-call.js';
+import { callsConfigPath } from '../../voice/calls/config.js';
 import { livekitDir, type LivekitIo } from '../livekit.js';
 import type { MissedCallReceiverProcess, NumberSettings, TwilioNumbers } from '../missed-call.js';
 import { phonePaths } from '../paths.js';
 import { callActive, phoneUnitPath, systemctlUser } from '../process.js';
-import { ensurePythonEnv, type CommandResult, type RunCommand } from '../python-env.js';
+import { ensurePythonEnv, writeRuntimeFile, type CommandResult, type RunCommand } from '../python-env.js';
 import { removePhone } from '../remove.js';
 import { writeSecrets } from '../secrets.js';
 import type { SessionDriver } from '../session-driver.js';
@@ -460,6 +461,76 @@ describe('omc phone remove with the incoming calls on', () => {
     expect(incomingCalls).toEqual([]);
     expect(events).toEqual(['trunks']);
     expect(io.asked).toEqual([]);
+  });
+});
+
+/** Edits calls.json in place: its top level and its phone object, as a hand edit or an older install leaves them. */
+function editCallsFile(edit: (top: { accountId?: string; phone: Record<string, unknown> }) => void): void {
+  const file = callsConfigPath();
+  const top = JSON.parse(readFileSync(file, 'utf8')) as { accountId?: string; phone: Record<string, unknown> };
+  edit(top);
+  writeFileSync(file, JSON.stringify(top));
+}
+
+describe('omc phone remove and the Twilio account of the phone', () => {
+  const OTHER_ACCOUNT_SID = `AC${'b'.repeat(32)}`;
+
+  it('keeps every link when calls.json names no account of the phone and the top level names another', async () => {
+    await installedPhone({ trunk: true });
+    editCallsFile((top) => {
+      delete top.phone.accountId;
+      top.accountId = OTHER_ACCOUNT_SID;
+    });
+
+    const { code, io } = await removeNow();
+
+    expect(code).toBe(1);
+    expect(io.text).toContain('does not name the Twilio account of the phone');
+    expect(events).toEqual([]);
+    expect(io.removals).toEqual([]);
+    expect(incomingCalls).toEqual([]);
+    expect(existsSync(phonePaths().root)).toBe(true);
+    expect(readPhoneConfig().trunkId).toBe(TRUNK_ID);
+  });
+
+  it('takes the account from the runtime file when calls.json names none, and never the top level', async () => {
+    await installedPhone({ incomingCall: true, trunk: true });
+    editCallsFile((top) => {
+      delete top.phone.accountId;
+      top.accountId = OTHER_ACCOUNT_SID;
+    });
+    writeRuntimeFile({ ...readPhoneConfig(), accountId: ACCOUNT_SID });
+
+    const { code } = await removeNow();
+
+    expect(code).toBe(0);
+    expect(incomingCalls.map((call) => call.accountSid)).toEqual([ACCOUNT_SID]);
+    expect(existsSync(phonePaths().root)).toBe(false);
+  });
+
+  it('refuses when the runtime file names another account than calls.json, and changes nothing', async () => {
+    await installedPhone({ trunk: true });
+    writeRuntimeFile({ ...readPhoneConfig(), accountId: OTHER_ACCOUNT_SID });
+
+    const { code, io } = await removeNow();
+
+    expect(code).toBe(1);
+    expect(io.text).toContain('name different Twilio accounts');
+    expect(events).toEqual([]);
+    expect(io.removals).toEqual([]);
+    expect(existsSync(phonePaths().root)).toBe(true);
+  });
+
+  it('uses the account of the phone, not the top level, for the incoming calls', async () => {
+    await installedPhone({ incomingCall: true, trunk: true });
+    editCallsFile((top) => {
+      top.accountId = OTHER_ACCOUNT_SID;
+    });
+
+    const { code } = await removeNow();
+
+    expect(code).toBe(0);
+    expect(incomingCalls.map((call) => call.accountSid)).toEqual([ACCOUNT_SID]);
   });
 });
 

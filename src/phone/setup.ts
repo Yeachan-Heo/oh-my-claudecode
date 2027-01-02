@@ -30,6 +30,7 @@ import {
   ensurePythonEnv,
   findPython,
   runProgram,
+  shellQuote,
   writeBridgeLauncher,
   writeRuntimeFile,
   type RunCommand,
@@ -443,7 +444,7 @@ async function checkSessionTrust(io: SetupIo, sessionDir: string): Promise<void>
   let verdict = checkTrust(sessionDir, process.env);
   if (verdict.verdict === 'untrusted') {
     io.print('The session folder is not trusted yet. Run this, accept the trust question, quit Claude Code, and come back:');
-    io.print(`  cd ${sessionDir} && claude`);
+    io.print(`  cd ${shellQuote(sessionDir)} && claude`);
     await io.ask('Press Enter when done');
     verdict = checkTrust(sessionDir, process.env);
     if (verdict.verdict === 'untrusted') refuse('The session folder is still not trusted. Accept the trust question and run setup again.');

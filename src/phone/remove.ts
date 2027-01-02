@@ -67,6 +67,18 @@ export async function removePhone({
     return fail(io, `${messageOf(error)} Fix calls.json by hand, then run omc phone remove again.`);
   }
 
+  // Setup writes the account of the phone to calls.json (phone.accountId) and to the runtime file before it creates the trunk.
+  // A failed first install rolls calls.json back and keeps the runtime file, which then is the only record of the account.
+  const runtimeAccountId = runtimeAccountIdOf();
+  if (config.accountId !== '' && runtimeAccountId !== undefined && runtimeAccountId !== config.accountId) {
+    return fail(io, ACCOUNTS_DIFFER);
+  }
+  const accountId = config.accountId !== '' ? config.accountId : runtimeAccountId;
+  const trunks = config.trunkId !== undefined || existsSync(phonePaths().runtimeFile);
+  if (accountId === undefined && (trunks || config.missedCall || config.incomingCall)) return fail(io, ACCOUNT_UNKNOWN);
+  // Every Twilio step below acts in the account of the phone, never in the top level of calls.json.
+  config = { ...config, accountId: accountId ?? '' };
+
   if (callActive()) io.print('A call is in progress. Waiting for it to end.');
   // The service goes first; a failed stop ends remove before any change in Twilio or on disk.
   let serviceRemoved = false;
@@ -111,8 +123,7 @@ export async function removePhone({
   }
 
   // Setup writes runtime.json before it creates the trunk, and names the trunk in calls.json only after that. A run that
-  // stopped in between has a trunk that only the runtime file shows. The account of the phone is the one it was made in.
-  const trunks = config.trunkId !== undefined || existsSync(phonePaths().runtimeFile);
+  // stopped in between has a trunk that only the runtime file shows.
   // Setup refuses while the files of an unfinished install stay, and calls.json has no trunk id to retry with. So when
   // its trunks cannot be removed, its files go only after the operator agrees, and the operator deletes those trunks by hand.
   let trunksLeft = false;
@@ -157,6 +168,24 @@ export async function removePhone({
   removed.push('the files are deleted');
   io.print(`The phone is removed: ${removed.join(', ')}.`);
   return 0;
+}
+
+const ACCOUNT_UNKNOWN =
+  'calls.json does not name the Twilio account of the phone (phone.accountId), and the runtime file does not name one either. Nothing is changed; the settings are kept. Set phone.accountId to the account the phone was set up in, then run omc phone remove again.';
+
+const ACCOUNTS_DIFFER =
+  'calls.json phone.accountId and the runtime file name different Twilio accounts. Nothing is changed; the settings are kept. Check which account the phone was set up in, set phone.accountId to it, then run omc phone remove again.';
+
+/** The Twilio account the runtime file names, or undefined when the file is missing, unreadable or names none. */
+function runtimeAccountIdOf(): string | undefined {
+  const file = phonePaths().runtimeFile;
+  if (!existsSync(file)) return undefined;
+  try {
+    const parsed = JSON.parse(readFileSync(file, 'utf8')) as { accountId?: unknown };
+    return typeof parsed.accountId === 'string' && parsed.accountId !== '' ? parsed.accountId : undefined;
+  } catch {
+    return undefined;
+  }
 }
 
 /**

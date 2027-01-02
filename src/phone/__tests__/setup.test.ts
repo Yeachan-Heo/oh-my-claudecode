@@ -1,4 +1,4 @@
-import { spawn, type ChildProcess } from 'node:child_process';
+import { execFileSync, spawn, type ChildProcess } from 'node:child_process';
 import {
   existsSync,
   lstatSync,
@@ -337,9 +337,24 @@ describe('phone setup', () => {
     const io = new FakeIo(answersWithWorkDir([...FIRST_RUN_ANSWERS, '']));
     expect(await runSetup(io, fakeDriver())).toBe(1);
     expect(io.asked.some((question) => question.startsWith('Press Enter'))).toBe(true);
-    expect(io.printed).toContain(`  cd ${join(root, 'state', 'phone', 'session')} && claude`);
+    expect(io.printed).toContain(`  cd '${join(root, 'state', 'phone', 'session')}' && claude`);
     expect(phoneHasNothingWritten()).toBe(true);
     expect(io.trunkEnvs).toHaveLength(0);
+  });
+
+  it('prints a trust command that the shell runs in a session folder with a space and an apostrophe', async () => {
+    if (process.platform === 'win32') return;
+    const home = join(root, "phone's home");
+    process.env.OMC_HOME = home;
+    const sessionDir = join(home, 'state', 'phone', 'session');
+    // Existing before setup: the rollback keeps a folder that was there, so the shell can run the command after setup refuses.
+    mkdirSync(sessionDir, { recursive: true, mode: 0o700 });
+    const io = new FakeIo(answersWithWorkDir([...FIRST_RUN_ANSWERS, '']));
+    expect(await runSetup(io, fakeDriver())).toBe(1);
+    const line = io.printed.find((printed) => printed.startsWith('  cd '));
+    expect(line).toMatch(/^ {2}cd '.*' && claude$/);
+    const command = (line ?? '').trim().replace(/ && claude$/, '');
+    expect(execFileSync('/bin/sh', ['-c', `${command} && pwd`], { encoding: 'utf8' }).trim()).toBe(sessionDir);
   });
 
   it('a refused trunk rolls back every file and leaves no secret behind', async () => {

@@ -88,6 +88,23 @@ The voice process reads them as follows:
 - The port, the LiveKit address and the keys in `secrets.env`: the voice process reads them when it starts. After a change,
   run `omc phone stop`, then `omc phone start`.
 
+**SIP password.** Setup makes the password of the SIP trunk the first time and keeps it in `secrets.env` as
+`OMC_PHONE_SIP_PASSWORD`. Running setup again keeps that password. To get a new one, remove the `OMC_PHONE_SIP_PASSWORD`
+line from `secrets.env` and run `omc phone setup`: setup makes a new password, gives it to the Twilio credential and creates
+the LiveKit trunk again with it. Setup restarts the voice process if it runs.
+
+**Twilio edge and destination country.** Setup does not ask for these two settings. Put them in the `phone` object of
+`calls.json`, then run `omc phone setup`, which makes the trunks again with them:
+
+- `twilioEdge`, for example `frankfurt`: a Twilio SIP edge. Setup puts it into the domain of the Twilio trunk that LiveKit
+  dials, so `omc-phone-....pstn.twilio.com` becomes `omc-phone-....pstn.frankfurt.twilio.com`. Without it, OMC names no edge and
+  the domain is the one Twilio gives the trunk. OMC does not check the name against the edges of Twilio.
+- `destinationCountry`, a two-letter ISO 3166-1 code, for example `PL`: setup sends it to LiveKit with the outbound trunk, for the
+  LiveKit Cloud route. Without it, the field is not sent.
+
+Twilio's Geo permissions still apply. When Twilio refuses the trunk with HTTP 403, setup asks you to check the destination
+country in Geo permissions.
+
 The voice process keeps the version of OMC it started with. After an update of OMC, run `omc phone stop`, then
 `omc phone start`; the new version runs from then on. `stop` ends a call in progress first.
 

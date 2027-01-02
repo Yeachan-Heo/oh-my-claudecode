@@ -1,7 +1,8 @@
 /**
  * Phone settings: the `phone` object of calls.json. The voice-call reader ignores that object, so these settings never
- * change a classic, realtime, fast or stream call. Five keys fall back to the top level of calls.json when the `phone`
- * object does not name them. Provider secrets are never stored here.
+ * change a classic, realtime, fast or stream call. Four keys fall back to the top level of calls.json when the `phone`
+ * object does not name them. The Twilio account is read from the `phone` object only: the trunk and the number belong to it,
+ * and the top level can name another account. Provider secrets are never stored here.
  */
 import { existsSync, readFileSync } from 'node:fs';
 import { isAbsolute } from 'node:path';
@@ -13,7 +14,7 @@ export const PHONE_MODELS = ['openai', 'claude-api', 'claude-p', 'agent'] as con
 export type PhoneModel = (typeof PHONE_MODELS)[number];
 
 export interface PhoneConfig {
-  /** Twilio Account SID. Empty until setup writes it. */
+  /** Twilio Account SID, read from the phone object only. Empty until setup writes it. */
   accountId: string;
   /** Caller ID of outgoing calls, E.164. Empty until setup writes it. */
   from: string;
@@ -186,7 +187,7 @@ function parsePhone(top: Raw): PhoneConfig {
     throw new Error('calls.json phone.missedCallPort must differ from phone.port');
   }
   return {
-    accountId: textOf(inherited('accountId')) ?? '',
+    accountId: textOf(own('accountId')) ?? '',
     from: e164Of(inherited('from')) ?? '',
     ownerNumber: ownerNumberOfSource(inherited('ownerNumber')) ?? '',
     fishVoiceId: textOf(inherited('fishVoiceId')) ?? '',
