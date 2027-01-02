@@ -267,6 +267,48 @@ describe('memory share', () => {
     expect(logs).toContain(`Marked ${path} as no longer in force.`);
     expect(logs[logs.length - 1]).toBe(`Nothing is committed. Add the file to the repository with: git -C "${dir}" add "${path}"`);
   });
+
+  it('refuses to mark a copy that holds a git conflict marker, and keeps its bytes', async () => {
+    process.env.OMC_WIKI_HISTORY = '1';
+    const dir = project('conflict-copy');
+    const ref = seed(dir);
+    expect(await cli(['share', ref.id, '--project', dir])).toBe(0);
+    const [file] = sharedFiles(dir);
+    const path = sharedPath(dir, file);
+    const conflict = `<<<<<<< HEAD\n${BODY}\n=======\nReservations keep port 9090.\n>>>>>>> topic`;
+    const conflicted = readFileSync(path, 'utf-8').replace(BODY, conflict);
+    expect(conflicted).toContain('<<<<<<< HEAD');
+    writeFileSync(path, conflicted);
+    const revision = readEntry(dir, ref.id)?.revision ?? 1;
+    runWikiLifecycle(dir, { action: 'withdraw', page: ref.id, expectedRevision: revision, requestId: 'withdraw-conflict-copy', reason: 'test' });
+    logs = [];
+
+    expect(await cli(['share', ref.id, '--project', dir])).toBe(1);
+
+    expect(errors.join('\n')).toContain(`team entries refused: ${path} is not marked withdrawn`);
+    expect(readFileSync(path, 'utf-8')).toBe(conflicted);
+  });
+
+  it('refuses a title change while the earlier copy holds a git conflict marker, and changes nothing', async () => {
+    const dir = project('conflict-renamed');
+    const ref = seed(dir);
+    expect(await cli(['share', ref.id, '--project', dir])).toBe(0);
+    const [oldFile] = sharedFiles(dir);
+    const oldPath = sharedPath(dir, oldFile);
+    const conflict = `<<<<<<< HEAD\n${BODY}\n=======\nReservations keep port 9090.\n>>>>>>> topic`;
+    const conflicted = readFileSync(oldPath, 'utf-8').replace(BODY, conflict);
+    expect(conflicted).toContain('<<<<<<< HEAD');
+    writeFileSync(oldPath, conflicted);
+    writeFileSync(ref.path, readFileSync(ref.path, 'utf-8').replace('title: "Port rule"', 'title: "Port gate"'));
+    logs = [];
+
+    expect(await cli(['share', ref.id, '--project', dir])).toBe(1);
+
+    expect(errors.join('\n')).toContain(`team entries refused: ${oldPath} has a git conflict marker`);
+    expect(sharedFiles(dir)).toEqual([oldFile]);
+    expect(readFileSync(oldPath, 'utf-8')).toBe(conflicted);
+    expect(logs.join('\n')).not.toContain('Removed the earlier copy');
+  });
 });
 
 /** Runs git in the folder and returns its result. No identity is needed: the tests never commit. */

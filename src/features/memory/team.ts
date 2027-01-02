@@ -81,7 +81,7 @@ interface SharedFile {
   path: string;
   page: WikiPage | null;
   tag: string | null;
-  /** True when a line starts a git conflict marker. Such a file is never rewritten: its text belongs to the merge. */
+  /** True when a line starts a git conflict marker. Such a file is never rewritten or removed: its text belongs to the merge. */
   conflicted: boolean;
 }
 
@@ -303,7 +303,8 @@ function shareInactive(root: string, entry: EntryRecord): ShareResult {
  * values, private blocks and secret shapes. The copy is then checked against the memory blacklist. Under the wiki lock the entry
  * must still be the file that was read; the copy takes the tag of the entry's own copy, or a new one, and the name of its masked
  * title. Own copies under any other name are removed once the new one is written, and the copies of the other superseded or
- * withdrawn entries are marked. Superseded, withdrawn and unknown lifecycles get no new copy. Nothing is committed.
+ * withdrawn entries are marked. An own copy that holds a git conflict marker refuses the share before anything is written. Superseded,
+ * withdrawn and unknown lifecycles get no new copy. Nothing is committed.
  */
 export function shareEntry(project: string, id: string): ShareResult {
   const root = rootOf(project);
@@ -329,6 +330,10 @@ export function shareEntry(project: string, id: string): ShareResult {
     const keys = ensureTeamKeysUnsafe(root);
     const files = sharedFilesIn(dir);
     const linked = linkedFiles(files, keys, entry.id);
+    const conflicted = linked.find(copy => copy.conflicted);
+    if (conflicted !== undefined) {
+      throw new Error(`team entries refused: ${conflicted.path} has a git conflict marker; resolve it, then share again`);
+    }
     const tag = linked[0]?.tag ?? teamTagOf(keys[0], entry.id);
     const filename = copyNameOf(title, tag);
     const path = join(dir, filename);

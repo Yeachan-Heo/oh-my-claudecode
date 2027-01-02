@@ -155,13 +155,8 @@ function probeGitRoot(directory) {
 
 // The project identifier of a repository outside a workspace: what `getProjectIdentifier` gives with OMC_DISABLE_MULTIREPO=1, the id under
 // which the decision trail writer and the verification ledger keep the project's own state. Mirrors the non-workspace branch of
-// src/lib/worktree-paths.ts (hash of the origin URL, or of the primary root; the name of the primary root).
-export function repositoryIdentifierOf(directory) {
-  return repositoryIdentifierOfRoot(gitTopOf(directory) ?? resolve(directory));
-}
-
-// The identifier of a git root as getProjectIdentifier gives it: the name of the primary root, and the hash of the origin URL or,
-// without one, of the primary root. `root` is the git top level the state paths are built from (getGitTopLevel), as the caller gives it.
+// src/lib/worktree-paths.ts: the name of the primary root, and the hash of the origin URL or, without one, of the primary root.
+// `root` is the git top level the state paths are built from (getGitTopLevel), as the caller gives it; outside git, the directory itself.
 export function repositoryIdentifierOfRoot(root) {
   const primaryRoot = primaryGitRoot(root);
   const origin = gitOutputOf(root, ['remote', 'get-url', 'origin'])?.trim();
