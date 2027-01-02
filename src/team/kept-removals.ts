@@ -1,5 +1,5 @@
 import { blobHunksOf } from './line-history.js';
-import { JOINED_HISTORY, changedPaths, entryAt, git, renamesSince } from './undone-change.js';
+import { JOINED_HISTORY, SYMLINK_MODE, changedPaths, entryAt, git, renamesSince } from './undone-change.js';
 
 /** What a held worker had when it was recorded, and in each of its commits after it rewrote its branch, the last one first. */
 function statesOf(repoRoot: string, tip: string): string[] {
@@ -26,22 +26,25 @@ function lacked(repoRoot: string, from: string, to: string): Set<number> {
  * held for it. A worker that removed the whole file did not keep the removal of a line in it.
  */
 export function keepsRemovalOf(repoRoot: string, commit: string, tip: string, bases: string[], leaderSha: string): boolean {
-  const changes = Array.from(changedPaths(repoRoot, `${commit}^`, commit)).filter(([, { from }]) => from.mode.startsWith('100'));
-  if (changes.length === 0 || bases.length === 0) return false;
+  const changes = Array.from(changedPaths(repoRoot, `${commit}^`, commit));
+  const files = changes.filter(([, { from }]) => from.mode.startsWith('100'));
+  const links = changes.filter(([, { from, to }]) => from.mode === SYMLINK_MODE && to.mode === '000000');
+  if ((files.length === 0 && links.length === 0) || bases.length === 0) return false;
   const states = statesOf(repoRoot, tip);
   let renames: Map<string, Set<string>> | undefined;
-  return changes.some(([path, { from, to }]) => {
+  const renamed = (path: string): Set<string> | undefined => (renames ??= renamesSince(repoRoot, `${commit}^`, tip)).get(path);
+  const keepsFile = files.some(([path, { from, to }]) => {
     const others = [leaderSha, ...bases].map((sha) => entryAt(repoRoot, sha, path));
     if (others.some((entry) => !entry?.mode.startsWith('100'))) return false;
     if (!to.mode.startsWith('100')) {
       return states.every((state) => entryAt(repoRoot, state, path) === undefined)
         // A worker that has the file under a new name did not keep its removal.
-        && (renames ??= renamesSince(repoRoot, `${commit}^`, tip)).get(path) === undefined;
+        && renamed(path) === undefined;
     }
     const left = lacked(repoRoot, from.sha, to.sha);
     for (const entry of others) for (const line of lacked(repoRoot, from.sha, entry!.sha)) left.delete(line);
     if (left.size === 0) return false;
-    const names = [path, ...((renames ??= renamesSince(repoRoot, `${commit}^`, tip)).get(path) ?? [])];
+    const names = [path, ...(renamed(path) ?? [])];
     const seen = new Set<string>();
     for (const state of states) {
       const entry = names.map((name) => entryAt(repoRoot, state, name)).find((found) => found?.mode.startsWith('100'));
@@ -54,4 +57,12 @@ export function keepsRemovalOf(repoRoot: string, commit: string, tip: string, ba
     }
     return true;
   });
+  const keepsLink = links.some(([path]) => {
+    const others = [leaderSha, ...bases].map((sha) => entryAt(repoRoot, sha, path));
+    if (others.some((entry) => entry?.mode !== SYMLINK_MODE)) return false;
+    return states.every((state) => entryAt(repoRoot, state, path) === undefined)
+      // A worker that has the link under a new name did not keep its removal.
+      && renamed(path) === undefined;
+  });
+  return keepsFile || keepsLink;
 }
