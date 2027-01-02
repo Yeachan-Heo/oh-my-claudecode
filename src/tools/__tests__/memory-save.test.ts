@@ -3,11 +3,14 @@ import { execFileSync } from 'child_process';
 import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, symlinkSync, writeFileSync } from 'fs';
 import { tmpdir } from 'os';
 import { dirname, join } from 'path';
+import { type Approvable, approvableOf } from '../../features/memory/approvable.js';
 import { approvalStorePath, approveEntry, isApproved, isGlobalApproved } from '../../features/memory/approvals.js';
 import { recordUserRequest } from '../../features/memory/confirmation.js';
 import { createEntry, listEntries, readEntry } from '../../features/memory/entries.js';
 import { globalWikiOf } from '../../features/memory/global.js';
 import { findSimilar, type SimilarEntry } from '../../features/memory/similar.js';
+import { getMemoryPath } from '../../hooks/project-memory/storage.js';
+import type { CustomNote, UserDirective } from '../../hooks/project-memory/types.js';
 import { HISTORY_DIR, historyDirFor, readHistoryRows, sha256Hex } from '../../hooks/wiki/history.js';
 import { lintWiki } from '../../hooks/wiki/lint.js';
 import { getWikiDir, isPageFilename, readPage, SCHEMA_FILE, type WikiRoot } from '../../hooks/wiki/storage.js';
@@ -29,6 +32,8 @@ const doubles = vi.hoisted(() => ({
   onConsume: null as (() => void) | null,
   /** The sources the judgment reports as unreadable, as findSimilar adds them to its collector. */
   unavailable: [] as Array<'project-memory' | 'approvals' | 'notepad'>,
+  /** When set, findSimilar is the real judgment: the rules, notes and notepad of the project are read from their files. */
+  real: false,
 }));
 
 vi.mock('../../features/memory/write-gate.js', () => ({
@@ -53,7 +58,8 @@ vi.mock('../../../scripts/lib/native-memory-dir.mjs', async importOriginal => ({
   nativeMemoryDir: () => doubles.noteDir,
 }));
 
-vi.mock('../../features/memory/similar.js', async () => {
+vi.mock('../../features/memory/similar.js', async importOriginal => {
+  const actual = await importOriginal<typeof import('../../features/memory/similar.js')>();
   const entries = await import('../../features/memory/entries.js');
   const fs = await import('fs');
   const path = await import('path');
@@ -64,9 +70,10 @@ vi.mock('../../features/memory/similar.js', async () => {
     findSimilar: (
       project: WikiRoot,
       draft: { title: string; content: string },
-      _env?: NodeJS.ProcessEnv,
+      env?: NodeJS.ProcessEnv,
       unavailable?: Set<'project-memory' | 'approvals' | 'notepad'>,
     ) => {
+      if (doubles.real) return actual.findSimilar(project, draft, env, unavailable);
       for (const name of doubles.unavailable) unavailable?.add(name);
       const judged = doubles.judged;
       if (judged !== null) {
@@ -1398,6 +1405,107 @@ describe('memory_save with the rules, notes and notepad of the project', () => {
     const shown = await call({ title: 'Payment fees', content: '2 percent late fee', preview: true });
 
     expect(shown.body?.preview?.unavailable).toEqual(['project-memory']);
+  });
+});
+
+describe('memory_save against an approved rule or note of the project', () => {
+  const RULE = 'Deploy only on Fridays';
+  const NOTE_TEXT = 'Cancelling less than 48 hours before arrival costs half the berth fee.';
+  const STAMP = Date.UTC(2027, 0, 10);
+  const directive: UserDirective = { timestamp: STAMP, directive: RULE, context: '', source: 'explicit', priority: 'normal' };
+  const manualNote: CustomNote = { timestamp: STAMP, source: 'manual', category: 'pattern', content: NOTE_TEXT };
+  // New decisions that contradict the rule and the note, worded close to the entry they would replace.
+  const TUESDAYS = { title: 'Deploy only on Tuesdays', content: 'Deploy only on Tuesdays.', decided_at: '2027-01-15' };
+  const FULL_FEE = {
+    title: 'Cancellation fee for berth bookings',
+    content: 'Cancelling less than 48 hours before arrival costs the full berth fee.',
+    decided_at: '2027-01-15',
+  };
+
+  beforeEach(() => {
+    doubles.real = true;
+  });
+
+  afterEach(() => {
+    doubles.real = false;
+  });
+
+  /** Writes the project memory file of the project with the rules and notes it keeps. */
+  function writeMemory(memory: { userDirectives?: UserDirective[]; customNotes?: CustomNote[] }): void {
+    const file = getMemoryPath(project);
+    mkdirSync(dirname(file), { recursive: true });
+    writeFileSync(file, JSON.stringify({ version: '1.0.0', lastScanned: STAMP, projectRoot: project, ...memory }));
+  }
+
+  /** Gives this computer's approval to the text of a rule or a note, as the review of the memory gives it. */
+  function approve(item: Approvable): void {
+    approveEntry(project, item.entryId, item.sha256);
+  }
+
+  it('a new decision against an approved rule stops the save and names the rule with its command; keep_both saves beside it', async () => {
+    writeMemory({ userDirectives: [directive] });
+    approve(approvableOf({ kind: 'directive', directive }));
+
+    const blocked = await call(TUESDAYS);
+    expect(blocked.body?.status).toBe('needs_choice');
+    const shown = blocked.body?.preview?.similar[0];
+    expect(blocked.body?.preview?.similar).toHaveLength(1);
+    expect(shown).toMatchObject({
+      source: 'directive',
+      title: RULE,
+      change: expect.stringMatching(/^project_memory_remove_directive id=/),
+      replaceable: false,
+    });
+
+    const refused = await call({ ...TUESDAYS, replaces: shown?.id ?? '' });
+    expect(refused.isError).toBe(true);
+    expect(refused.text).toContain(`project_memory_remove_directive id=${shown?.id ?? ''}`);
+
+    const kept = await call({ ...TUESDAYS, keep_both: true });
+    expect(kept.body).toMatchObject({ status: 'saved', replaces: null });
+    expect(readFileSync(getMemoryPath(project), 'utf-8')).toContain(RULE);
+  });
+
+  it('a new decision against an approved manual note stops the save and names the note with its command; keep_both saves beside it', async () => {
+    writeMemory({ customNotes: [manualNote] });
+    approve(approvableOf({ kind: 'note', note: manualNote }));
+
+    const blocked = await call(FULL_FEE);
+    expect(blocked.body?.status).toBe('needs_choice');
+    const shown = blocked.body?.preview?.similar[0];
+    expect(blocked.body?.preview?.similar).toHaveLength(1);
+    expect(shown).toMatchObject({ source: 'note', change: 'project_memory_write', replaceable: false });
+
+    const refused = await call({ ...FULL_FEE, replaces: shown?.id ?? '' });
+    expect(refused.isError).toBe(true);
+    expect(refused.text).toContain('project_memory_write');
+
+    const kept = await call({ ...FULL_FEE, keep_both: true });
+    expect(kept.body).toMatchObject({ status: 'saved', replaces: null });
+    expect(readFileSync(getMemoryPath(project), 'utf-8')).toContain(NOTE_TEXT);
+  });
+
+  it('without this computer approving the rule, the rule is not shown and the decision is saved', async () => {
+    writeMemory({ userDirectives: [directive] });
+
+    const shown = await call({ ...TUESDAYS, preview: true });
+    expect(shown.body?.preview?.similar).toEqual([]);
+
+    const outcome = await call(TUESDAYS);
+    expect(outcome.body?.status).toBe('saved');
+    expect(outcome.text).not.toContain(RULE);
+    expect(outcome.text).not.toContain('project_memory_remove_directive');
+  });
+
+  it('without this computer approving the manual note, the note is not shown and the decision is saved', async () => {
+    writeMemory({ customNotes: [manualNote] });
+
+    const shown = await call({ ...FULL_FEE, preview: true });
+    expect(shown.body?.preview?.similar).toEqual([]);
+
+    const outcome = await call(FULL_FEE);
+    expect(outcome.body?.status).toBe('saved');
+    expect(outcome.text).not.toContain('costs half the berth fee');
   });
 });
 
