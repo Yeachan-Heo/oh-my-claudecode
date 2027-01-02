@@ -20,6 +20,14 @@ const HOOK_SCRIPT_NAME = 'provider-state-hook.mjs';
 const BACKUP_SUFFIX = '.omc-backup';
 const CHANGED_DURING_INSTALL = 'hooks.json changed while installing; run the command again.';
 
+/** The file no longer holds the bytes a plan read or wrote, so the change is refused. */
+class HookFileChangedError extends Error {
+  constructor() {
+    super(CHANGED_DURING_INSTALL);
+    this.name = 'HookFileChangedError';
+  }
+}
+
 /**
  * Plan adding one entry per event to a hooks file. An entry is ours when its command, or a command in its `hooks` list,
  * contains `scriptPath`. An existing entry of ours is replaced in place, and any extra ones are dropped; otherwise the
@@ -78,26 +86,23 @@ export function planHookRemoval(input: { path: string; scriptPath: string }): Ho
  */
 export function writeHookFile(edit: HookFileEdit): void {
   if (!edit.changed) return;
-  if (!sameBytes(readHookFile(edit.path), edit.before)) throw new Error(CHANGED_DURING_INSTALL);
+  if (!sameBytes(readHookFile(edit.path), edit.before)) throw new HookFileChangedError();
   if (edit.before !== null) {
     const backup = `${edit.path}${BACKUP_SUFFIX}`;
     if (!existsSync(backup)) atomicWriteFileSync(backup, edit.before);
   }
-  writeUserFile(edit.path, edit.after, {
-    beforeRename: () => {
-      if (!sameBytes(readHookFile(edit.path), edit.before)) throw new Error(CHANGED_DURING_INSTALL);
-    },
-  });
+  writeUserFileIfUnchanged(edit.path, edit.after, edit.before);
 }
 
 /**
  * Put back the bytes a planned edit read, or remove the file when it was absent. Does nothing for an unchanged plan and
- * when the file no longer holds the bytes the plan wrote, so a later change by someone else is kept. Returns true only
- * when it put the bytes back.
+ * when the file no longer holds the bytes the plan wrote, checked before the write and again just before the rename, so a
+ * later change by someone else is kept. Returns true only when it put the bytes back.
  */
 export function restoreHookFile(edit: HookFileEdit): boolean {
   if (!edit.changed) return false;
-  if (!sameBytes(readHookFile(edit.path), Buffer.from(edit.after, 'utf8'))) return false;
+  const written = Buffer.from(edit.after, 'utf8');
+  if (!sameBytes(readHookFile(edit.path), written)) return false;
   if (edit.before === null) {
     try {
       unlinkSync(userFileWriteTarget(edit.path));
@@ -106,7 +111,12 @@ export function restoreHookFile(edit: HookFileEdit): boolean {
     }
     return true;
   }
-  writeUserFile(edit.path, edit.before);
+  try {
+    writeUserFileIfUnchanged(edit.path, edit.before, written);
+  } catch (error) {
+    if (error instanceof HookFileChangedError) return false;
+    throw error;
+  }
   return true;
 }
 
@@ -213,4 +223,13 @@ function writeUserFile(path: string, content: string | Buffer, hooks?: AtomicWri
   const mode = existsSync(target) ? statSync(target).mode & 0o777 : null;
   atomicWriteFileSync(target, content, hooks);
   if (mode !== null) chmodSync(target, mode);
+}
+
+/** Write a file only while it still holds `expected`, checked again just before the rename. */
+function writeUserFileIfUnchanged(path: string, content: string | Buffer, expected: Buffer | null): void {
+  writeUserFile(path, content, {
+    beforeRename: () => {
+      if (!sameBytes(readHookFile(path), expected)) throw new HookFileChangedError();
+    },
+  });
 }

@@ -2227,7 +2227,7 @@ export async function startMergeOrchestrator(
             // best-effort
           }
         }
-        const message = `## Teardown audit: unmerged worker branches at shutdown\n\n${unmerged.map((u) => `- ${u.workerName}: ${u.reason}`).join('\n')}`;
+        const message = `## Teardown audit: unmerged worker branches at shutdown\n\n${unmerged.map((u) => `- ${u.workerName} (branch ${getBranchName(config.teamName, u.workerName)}): ${u.reason}`).join('\n')}`;
         if (ownsService()) {
           await appendToLeaderInbox(config.teamName, message, config.cwd).catch(() => undefined);
         }

@@ -1,7 +1,8 @@
 #!/usr/bin/env node
 /**
  * Build script for the shared MCP server bundle.
- * Bundles src/mcp/shared/entry.ts into bridge/mcp-shared.cjs (bridge/ is not committed).
+ * Bundles src/mcp/shared/entry.ts into bridge/mcp-shared.cjs. bridge/ is gitignored, but `plugin:shipping:stage`
+ * (scripts/plugin-shipping-surface.mjs) force-adds the runtime closure, which includes this bin, into the release commit.
  * The preamble mirrors scripts/build-lsp-daemon.mjs so native packages resolve the same way.
  */
 

@@ -134,6 +134,7 @@ import {
   type OrchestratorConfig,
 } from '../merge-orchestrator.js';
 import { sanitizeName } from '../tmux-session.js';
+import { leaderInboxPath } from '../leader-inbox.js';
 import { atomicWriteJson } from '../fs-utils.js';
 import { configureHarnessMergeAttributes, removeHarnessMergeAttributes } from '../merge-coordinator.js';
 
@@ -1341,6 +1342,11 @@ describe('drainAndStop', () => {
       const auditContent = readFileSync(auditPath, 'utf-8');
       expect(auditContent).toContain('"type":"unmerged_at_shutdown"');
       expect(auditContent).toContain('"worker":"alice"');
+
+      // The leader inbox names the branch the unmerged work is on.
+      const inbox = readFileSync(leaderInboxPath(cfg.teamName, cfg.cwd), 'utf-8');
+      expect(inbox).toContain('## Teardown audit');
+      expect(inbox).toContain(`- alice (branch ${branchName}): `);
     } finally {
       rmSync(repoRoot, { recursive: true, force: true });
     }

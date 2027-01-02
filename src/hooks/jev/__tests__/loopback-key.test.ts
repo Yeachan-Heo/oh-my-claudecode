@@ -3,10 +3,10 @@
  * one. localhost is a remote address: it needs the key and receives it. The default endpoint with no key sends nothing.
  */
 import { mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises';
-import { existsSync } from 'node:fs';
+import { existsSync, realpathSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { afterEach, beforeEach, describe, expect, it } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { breakerSettings } from '../../../../scripts/lib/jev-breaker.mjs';
 import { isLoopbackJevEndpoint } from '../../../../scripts/lib/jev-endpoint.mjs';
 import { JEV_MODEL, queryJev } from '../client.js';
@@ -26,6 +26,14 @@ const ENV_KEYS = [
   'OMC_JEV_MAX_RPM',
   'OMC_JEV_BREAKER_DIR',
 ] as const;
+
+// The checkout root is the git top level the hooks read. A test sets it; otherwise the real lookup runs.
+const checkout = vi.hoisted(() => ({ root: undefined as string | undefined }));
+
+vi.mock('../../../lib/worktree-paths.js', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('../../../lib/worktree-paths.js')>();
+  return { ...actual, getGitTopLevel: (cwd?: string) => checkout.root ?? actual.getGitTopLevel(cwd) };
+});
 
 const LOOPBACK = 'http://127.0.0.1:9/v1/systemone';
 const LOOPBACK_V6 = 'http://[::1]:9/v1/systemone';
@@ -179,6 +187,40 @@ describe('the external LLM switch in the configuration', () => {
     const config = parseJevConfig(keyed({ XDG_CONFIG_HOME: xdg, CLAUDE_PROJECT_DIR: project, OMC_JEV_ENDPOINT: LOOPBACK }));
     expect(config.endpointProfileReason).toBeNull();
     expect(isJevEnabled(config)).toBe(true);
+  });
+});
+
+describe('the external LLM ban of the checkout root, read from a subdirectory', () => {
+  let sub = '';
+
+  beforeEach(async () => {
+    const root = join(dir, 'checkout');
+    sub = join(root, 'packages', 'app');
+    await mkdir(join(root, '.claude'), { recursive: true });
+    await mkdir(sub, { recursive: true });
+    await writeFile(join(root, '.claude', 'omc.jsonc'), '{"security":{"disableExternalLLM":true}}');
+    checkout.root = realpathSync.native(root);
+    sub = realpathSync.native(sub);
+    vi.spyOn(process, 'cwd').mockReturnValue(sub);
+  });
+
+  afterEach(() => {
+    checkout.root = undefined;
+    vi.restoreAllMocks();
+  });
+
+  it.each([REMOTE, LOCALHOST])('drops the key and refuses %s, though the process runs in a subdirectory of the root', (endpoint) => {
+    expect(process.cwd()).toBe(sub);
+    const config = parseJevConfig({
+      OMC_JEV: 'context-pruning:active',
+      OMC_JEV_LOG_DIR: 'jev-log-unused',
+      XDG_CONFIG_HOME: join(dir, 'xdg'),
+      TYPESAFE_API_KEY: 'test-key',
+      OMC_JEV_ENDPOINT: endpoint,
+    });
+    expect(config.apiKey).toBeNull();
+    expect(config.endpointProfileReason).toBe('external_llm_disabled');
+    expect(isJevEnabled(config)).toBe(false);
   });
 });
 
