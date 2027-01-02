@@ -9,7 +9,11 @@ const list = (...entries: string[]): string => `first line of the file\n${entrie
 describe('dropped leader calls that the worker split over two adjacent lines', () => {
   useDroppedCommitFixture();
 
-  it('holds a worker that replaced an inherited call with one split over two lines', async () => {
+  it.each([
+    ['holds a worker that replaced an inherited call with one split over two lines', ['enableSlow', '();'], true],
+    ['holds it with a call through an element', ['handlers["slow"]', '(1);'], true],
+    ['merges one that replaced it with a text in brackets on a line of its own', ['- use the other mode', '(slow)'], false],
+  ])('%s', async (_name, lines, held) => {
     const cwd = fixture.workers[0]!.worktreePath;
     commit(config.repoRoot, 'data.txt', list());
     git(cwd, 'reset', '--hard', config.leaderBranch);
@@ -18,20 +22,20 @@ describe('dropped leader calls that the worker split over two adjacent lines', (
     commit(config.repoRoot, 'data.txt', list('enableFast();'));
     git(cwd, 'merge', '--ff-only', config.leaderBranch);
     commit(config.repoRoot, 'data.txt', list());
-    commit(cwd, 'data.txt', list('enableSlow', '();'));
+    commit(cwd, 'data.txt', list(...lines));
     try {
       git(cwd, 'merge', '--no-commit', '--no-ff', config.leaderBranch);
     } catch {
       // A conflict: the worker keeps its split call below.
     }
-    writeFileSync(join(cwd, 'data.txt'), list('enableSlow', '();'));
+    writeFileSync(join(cwd, 'data.txt'), list(...lines));
     git(cwd, 'add', '-A', '.');
     git(cwd, 'commit', '-m', 'Merge the leader');
     commit(cwd, 'newer.txt', 'newer work\n');
     git(config.repoRoot, 'reset', '--hard', base);
     await poll(handle);
 
-    expect(leaderFiles()).not.toContain('newer.txt');
-    expect((await handle.drainAndStop()).unmerged).toHaveLength(1);
+    expect(leaderFiles().includes('newer.txt')).toBe(!held);
+    expect((await handle.drainAndStop()).unmerged).toHaveLength(held ? 1 : 0);
   }, 60_000);
 });

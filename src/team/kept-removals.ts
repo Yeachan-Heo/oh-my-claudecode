@@ -28,7 +28,8 @@ function lacked(repoRoot: string, from: string, to: string): Set<number> {
 export function keepsRemovalOf(repoRoot: string, commit: string, tip: string, bases: string[], leaderSha: string): boolean {
   const changes = Array.from(changedPaths(repoRoot, `${commit}^`, commit));
   const files = changes.filter(([, { from }]) => from.mode.startsWith('100'));
-  const links = changes.filter(([, { from, to }]) => from.mode === SYMLINK_MODE && to.mode === '000000');
+  // Symlinks and submodules have no lines: only the whole entry can be removed.
+  const links = changes.filter(([, { from, to }]) => (from.mode === SYMLINK_MODE || from.mode === '160000') && to.mode === '000000');
   if ((files.length === 0 && links.length === 0) || bases.length === 0) return false;
   const states = statesOf(repoRoot, tip);
   let renames: Map<string, Set<string>> | undefined;
@@ -57,11 +58,11 @@ export function keepsRemovalOf(repoRoot: string, commit: string, tip: string, ba
     }
     return true;
   });
-  const keepsLink = links.some(([path]) => {
+  const keepsLink = links.some(([path, { from }]) => {
     const others = [leaderSha, ...bases].map((sha) => entryAt(repoRoot, sha, path));
-    if (others.some((entry) => entry?.mode !== SYMLINK_MODE)) return false;
+    if (others.some((entry) => entry?.mode !== from.mode)) return false;
     return states.every((state) => entryAt(repoRoot, state, path) === undefined)
-      // A worker that has the link under a new name did not keep its removal.
+      // A worker that has the entry under a new name did not keep its removal.
       && renamed(path) === undefined;
   });
   return keepsFile || keepsLink;
