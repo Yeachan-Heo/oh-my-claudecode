@@ -5,7 +5,7 @@ export const guide: GuideFile = {
     'project-memory': {
       does: 'You save decisions and notes for this project, and Claude finds them in later sessions. Approved pages give Claude their text; other matching pages give only their titles. A record keeps the changes Claude Code makes to its own memory, so you can undo one.',
       when: 'Last month you chose a database for a good reason. Today Claude suggests another one, because it does not know that.',
-      after: 'Turning it on sets OMC_MEMORY=1, which also turns on the search index, note recall, search, the change record and the omc: off-record command. Decisions are saved in .omc/wiki in the project folder. Summaries stay off. To turn it off, run omc features disable memory and start a new session. The files stay on your disk.',
+      after: 'OMC_MEMORY=1 turns on the search index, note recall, search, wiki history and omc: off-record. This set adds the change record. Decisions go to .omc/wiki. To turn it off, run omc features bundle disable project-memory; it keeps off-record on unless the plan says how to turn that off too. The files stay on your disk.',
       youNeed: 'OMC installed as a Claude Code plugin, and a project folder; your home folder does not count as one. No extra model or online service is needed.',
     },
     'memory-copies': {

@@ -1535,6 +1535,19 @@ describe('memory_entry edit changes the mirror of an entry', () => {
     expect(textOf(await memoryEntryTool.handler({ action: 'show', id, workingDirectory: dir }))).not.toContain('mirror:');
   });
 
+  it('removes the mirror of an entry moved from a note, and keeps the note it was moved from', async () => {
+    const id = createEntry(dir, { title: 'Cache TTL', body: 'Use 30 seconds.', decidedOn: '2026-03-04', movedFromNote: 'note:5' }).id;
+
+    const added = await memoryEntryTool.handler({ action: 'edit', id, mirrors: file, expected_revision: 1, reason: 'mirror the spec', workingDirectory: dir });
+    expect(added.isError).toBeUndefined();
+    expect(readEntry(dir, id)?.sources).toEqual([`mirror:${file}`, 'moved-note:note:5']);
+
+    const removed = await memoryEntryTool.handler({ action: 'edit', id, mirrors: '', expected_revision: 2, reason: 'the spec is no longer mirrored', workingDirectory: dir });
+    expect(removed.isError).toBeUndefined();
+    expect(readEntry(dir, id)).toMatchObject({ movedFromNote: 'note:5', sources: ['moved-note:note:5'] });
+    expect(textOf(await memoryEntryTool.handler({ action: 'show', id, workingDirectory: dir }))).not.toContain('mirror:');
+  });
+
   it('refuses a file outside the project and a file that is not there, and changes nothing', async () => {
     const id = seedEntry(dir);
     const before = readEntry(dir, id);

@@ -9,7 +9,8 @@
  * `unavailable` and does not stop the save. An identical active entry of the target store is not written again: the call returns it
  * with `unchanged: true`.
  * linked_ids with link_kind and evidence link the saved entry to active entries of its store, once the entry is written; a link is refused
- * before anything is judged when an id is not an active entry, the kind is not a relation name, or the evidence is not in the text.
+ * before anything is judged when an id is not an active entry, the kind is not a relation name, or the evidence is not in the text. The
+ * relation table is checked before the entry is written, so a link it refuses writes nothing.
  * Similar entries are judged before the wiki lock is taken, because the lock does not nest; the replacement then checks the revision,
  * the file hash and that the entry is still active under the lock, and a change makes the call return stale_preview with a new
  * preview and write nothing.
@@ -46,8 +47,14 @@ import { memoryWriteRefusal } from '../features/memory/write-gate.js';
 import { parseOnlyTools } from '../mcp/disable-tools.js';
 import { NO_PROJECT_REASON, type NoProject, noProjectOf } from '../lib/memory-location.js';
 import { localDay } from '../hooks/wiki/lifecycle.js';
-import { linkPage, relationNameOf } from '../hooks/wiki/relations.js';
-import { getWikiDir, projectOfWiki, type WikiRoot } from '../hooks/wiki/storage.js';
+import {
+  activeRelationSchema,
+  linkPage,
+  relationNameOf,
+  relationTableRefusal,
+  unreadableRelationsReason,
+} from '../hooks/wiki/relations.js';
+import { getWikiDir, projectOfWiki, readPage, resolvePageFilename, type WikiRoot } from '../hooks/wiki/storage.js';
 import { resolveWikiRoot } from './wiki-root.js';
 import { ToolDefinition } from './types.js';
 
@@ -149,11 +156,12 @@ interface LinkRequest {
   ids: string[];
 }
 
-/** What one link of a saved entry did: added is false when the relation was already stored. */
+/** What one link of a saved entry did: added is false when the relation was already stored, and error names why it was not stored. */
 interface LinkOutcome {
   to: string;
   rel: string;
   added: boolean;
+  error?: string;
 }
 
 type SaveResult =
@@ -494,13 +502,43 @@ function linkRequestOf(place: Place, args: MemorySaveArgs): LinkRequest | null {
   return { kind, evidence, ids };
 }
 
-/** Stores the links of a save on its entry, one per linked id. A link that is already stored is not added again. */
+/**
+ * The refusal reason of a link the relation table does not allow, as linkPage checks it: the entry has the domain tag of the relation and
+ * the target the range tag. A name the table lacks has no tags. Null when the link is allowed.
+ */
+function linkTableRefusal(root: WikiRoot, kind: string, tags: readonly string[], target: string): string | null {
+  return relationTableRefusal(activeRelationSchema(root), kind, tags, () => readEntry(root, target)?.tags ?? []);
+}
+
+/**
+ * Checks the links of a save as linkPage checks them, before the entry is written, so a refused link writes nothing. The relation table is
+ * checked with the tags the entry is written with. A replacement under the title of the page it replaces is an edit of that page, which
+ * keeps a relations line this version does not read; linkPage refuses such a page, so the save is refused first.
+ */
+function checkLinksBeforeWrite(root: WikiRoot, title: string, links: LinkRequest, tags: readonly string[], replaced: Found | null): void {
+  if (replaced?.entry.source === 'wiki' && resolvePageFilename(root, title) === replaced.entry.id) {
+    const page = readPage(root, replaced.entry.id);
+    const unreadable = page === null ? undefined : unreadableRelationsReason(page);
+    if (unreadable !== undefined) throw new Error(unreadable);
+  }
+  for (const to of links.ids) {
+    const refusal = linkTableRefusal(root, links.kind, tags, to);
+    if (refusal !== null) throw new Error(`relation refused: ${refusal}`);
+  }
+}
+
+/**
+ * Stores the links of a save on its entry, one per linked id. A link that is already stored is not added again. The entry is written
+ * already, so a link that fails here is reported on its outcome and does not fail the call.
+ */
 function linkEntry(root: WikiRoot, id: string, request: LinkRequest): LinkOutcome[] {
-  return request.ids.map(to => ({
-    to,
-    rel: request.kind,
-    added: linkPage(root, { page: id, rel: request.kind, to, evidence: request.evidence }).added,
-  }));
+  return request.ids.map(to => {
+    try {
+      return { to, rel: request.kind, added: linkPage(root, { page: id, rel: request.kind, to, evidence: request.evidence }).added };
+    } catch (error) {
+      return { to, rel: request.kind, added: false, error: errorText(error) };
+    }
+  });
 }
 
 function save(place: Place, args: MemorySaveArgs, mirror: string | undefined, links: LinkRequest | null): SaveResult {
@@ -564,12 +602,14 @@ function save(place: Place, args: MemorySaveArgs, mirror: string | undefined, li
   // A replacement keeps the tags and sources of the entry it replaces, as a correct does: the type and the other tags the call leaves out.
   const replacedEntry = replaced?.entry.source === 'wiki' ? readEntry(replaced.root, replaced.entry.id) : null;
   const kept = replacedEntry?.tags ?? [];
+  const tags = tagsOf(args.tags, typeFor(args.type, hasEpisode(args)), kept);
+  if (links !== null) checkLinksBeforeWrite(place.target, args.title, links, tags, replaced);
   const input: EntryInput & { decidedOn: string } = {
     title: args.title,
     body: args.content,
     about: args.about,
     evidence: args.evidence,
-    tags: tagsOf(args.tags, typeFor(args.type, hasEpisode(args)), kept),
+    tags,
     aliases: args.aliases,
     sources: sourcesFor(replacedEntry?.sources ?? [], args.source, mirror),
     confidence: args.confidence,
@@ -627,7 +667,7 @@ export const memorySaveTool: ToolDefinition<typeof memorySaveShape> = {
     + 'When the entry changed since the preview, the result is stale_preview with a new preview and nothing is written. '
     + 'Without scope the entry goes to this project, or to the global library when the server runs only the memory tools. '
     + 'A directory in no project (the home directory, a filesystem root, or a folder outside git) saves to the global library, and the result gives the reason; scope project is refused in the home directory and a filesystem root. '
-    + 'linked_ids with link_kind (a relation name) and evidence (a quote from the text) link the saved entry to active entries of the same store; a refused link refuses the call before any preview. '
+    + 'linked_ids with link_kind (a relation name) and evidence (a quote from the text) link the saved entry to active entries of the same store; a refused link refuses the call, and nothing is written. '
     + 'Optional fields: type (one tag type:<value>), tags, aliases, source, confidence, movedFromNote, mirrors (an absolute file of the project that the entry mirrors; the save is refused unless that file is there now), and the four episode_ parts, which replace content. '
     + 'scope "global" saves to the global library, which holds for every project.',
   schema: memorySaveShape,

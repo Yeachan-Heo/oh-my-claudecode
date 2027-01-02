@@ -1,11 +1,13 @@
-import { execFileSync } from 'node:child_process';
+import { execFileSync, spawnSync } from 'node:child_process';
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
-import { join } from 'node:path';
+import { dirname, join } from 'node:path';
+import { fileURLToPath } from 'node:url';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { acquireLease } from '../../scripts/lib/auto-memory-store.mjs';
 import { closeStore } from '../../scripts/lib/fts-store.mjs';
 import { memoryOmcRoot } from '../../scripts/lib/memory-root.mjs';
+import { resolveOmcStateRoot } from '../../scripts/lib/state-root.mjs';
 import { parseObserverOutput, runObserver } from '../../scripts/lib/observer.mjs';
 import {
   appendEvent,
@@ -721,6 +723,56 @@ describe('observer run', () => {
       }
     });
 
+    it('keeps a folder outside git apart from the queue its folders share, so no folder reads another folder\'s events', async () => {
+      // Folders outside git fall back to one state root: its queue and its old rows hold the events of every such folder, with no folder on them.
+      const sharedState = join(root, 'shared-state');
+      const shared = join(sharedState, 'non-git');
+      process.env.OMC_STATE_DIR = sharedState;
+      const env = { ...MEMORY, OMC_STATE_DIR: sharedState };
+      const folderA = realpathSync.native(mkdtempSync(join(tmpdir(), 'omc-folder-a-')));
+      const folderB = realpathSync.native(mkdtempSync(join(tmpdir(), 'omc-folder-b-')));
+      try {
+        seedQueue(shared, 'a1', 2);
+        const old = openEvents(shared)!;
+        try {
+          old.prepare(OLD_OBSERVATION).run('a1', 100, 'decision', 'Old A', 'n', 'src/a.ts', 'auth');
+          old.prepare(OLD_SUMMARY).run('a1', 100, '', 'a-learned', '', '');
+        } finally {
+          closeEvents(old);
+        }
+        // Folder B queues its own events in its memory location, where its observer reads them.
+        seedQueue((await memoryOmcRoot(folderB))!, 'b1', 2);
+        const runModel = vi.fn(async () => answer(`${observationXml(2)}<summary><learned>b-learned</learned></summary>`));
+
+        const result = await runObserver({ omcRoot: shared, directory: folderB, env, runModel, isOff: noOff });
+
+        expect(result).toMatchObject({ status: 'done', batches: 1, summaries: 1 });
+        expect(runModel).toHaveBeenCalledTimes(1);
+        const store = openEvents((await memoryOmcRoot(folderB))!, { create: false })!;
+        try {
+          expect(sessionSummaryRows(store, { sessions: ['b1'] })[0].batches.map((batch: { learned: string }) => batch.learned)).toEqual(['b-learned']);
+          expect(sessionSummaryRows(store, { sessions: ['a1'] })).toEqual([]);
+          expect(observationRows(store, 1000).filter((row) => row.session === 'a1')).toEqual([]);
+        } finally {
+          closeEvents(store);
+        }
+        // The shared queue is left as it was: its events are pending and its old row is not copied.
+        const queue = openEvents(shared, { create: false })!;
+        try {
+          expect(pendingEvents(queue, 'a1', 50)).toHaveLength(2);
+          expect(observationRows(queue, 50).filter((row) => row.session === 'a1')).toHaveLength(1);
+        } finally {
+          closeEvents(queue);
+        }
+        // Folder A has no queue of its own, and the shared one is not read into its memory either.
+        expect(await runObserver({ omcRoot: shared, directory: folderA, env, runModel, isOff: noOff })).toMatchObject({ status: 'idle' });
+        expect(runModel).toHaveBeenCalledTimes(1);
+      } finally {
+        rmSync(folderA, { recursive: true, force: true });
+        rmSync(folderB, { recursive: true, force: true });
+      }
+    });
+
     it('copies the batches of an old worktree once, and a second import writes nothing', async () => {
       const queue = openEvents(queueRoot)!;
       try {
@@ -830,5 +882,118 @@ describe('observer run', () => {
       expect(await storedObservationTitles('s1')).toEqual(['Old one', 'Old two']);
       expect((await storedBatches('s1')).map((batch) => batch.learned)).toEqual(['first']);
     });
+  });
+});
+
+describe('observation queue of two folders outside git', () => {
+  const HOOK = join(dirname(fileURLToPath(import.meta.url)), '..', '..', 'scripts', 'observation-capture.mjs');
+  const noOff = async () => false;
+  const observerEnv = { OMC_OBSERVATIONS: '1', OMC_MEMORY: '1' };
+  let base: string;
+  let sharedState: string;
+  let folderA: string;
+  let folderB: string;
+  let savedStateDir: string | undefined;
+
+  // Both folders sit outside git and share one state root (OMC_STATE_DIR), the case the memory location must keep apart.
+  beforeEach(() => {
+    base = realpathSync.native(mkdtempSync(join(tmpdir(), 'omc-two-folders-')));
+    sharedState = join(base, 'state');
+    folderA = join(base, 'folder-a');
+    folderB = join(base, 'folder-b');
+    mkdirSync(folderA);
+    mkdirSync(folderB);
+    savedStateDir = process.env.OMC_STATE_DIR;
+    process.env.OMC_STATE_DIR = sharedState;
+  });
+
+  afterEach(() => {
+    if (savedStateDir === undefined) delete process.env.OMC_STATE_DIR;
+    else process.env.OMC_STATE_DIR = savedStateDir;
+    rmSync(base, { recursive: true, force: true });
+    vi.restoreAllMocks();
+  });
+
+  // The environment of one hook run: the test's own switches only, so the developer's OMC_* variables do not leak in.
+  function hookEnv(memory: boolean): NodeJS.ProcessEnv {
+    const env: NodeJS.ProcessEnv = { ...process.env };
+    for (const name of Object.keys(env)) {
+      if (name.startsWith('OMC_')) delete env[name];
+    }
+    delete env.CLAUDE_PLUGIN_ROOT;
+    return {
+      ...env,
+      OMC_OBSERVATIONS: '1',
+      OMC_STATE_DIR: sharedState,
+      OMC_JEV_LOG_DIR: join(base, 'jev'),
+      CLAUDE_CONFIG_DIR: join(base, 'claude'),
+      ...(memory ? { OMC_MEMORY: '1' } : {}),
+    };
+  }
+
+  // One PostToolUse payload through the real capture hook, run in `cwd`.
+  function runHook(cwd: string, session: string, env: NodeJS.ProcessEnv) {
+    const payload = { session_id: session, cwd, tool_name: 'Bash', tool_input: { command: 'ls' }, tool_response: { stdout: 'ok', stderr: '', exit_code: 0 } };
+    const result = spawnSync(process.execPath, [HOOK], { input: JSON.stringify(payload), env, cwd, encoding: 'utf8' });
+    expect(result.status).toBe(0);
+  }
+
+  function pendingIn(omc: string, session: string): number {
+    const db = openEvents(omc, { create: false });
+    if (!db) return 0;
+    try {
+      return pendingEvents(db, session, 50).length;
+    } finally {
+      closeEvents(db);
+    }
+  }
+
+  function titlesIn(omc: string, session: string): string[] {
+    const db = openEvents(omc, { create: false });
+    if (!db) return [];
+    try {
+      return observationRows(db, 1000).filter((row) => row.session === session).map((row) => row.title).sort();
+    } finally {
+      closeEvents(db);
+    }
+  }
+
+  it('under OMC_MEMORY=1 the hook event of a folder is observed by that folder only', async () => {
+    const memoryA = (await memoryOmcRoot(folderA))!;
+    const memoryB = (await memoryOmcRoot(folderB))!;
+    runHook(folderA, 'a1', hookEnv(true));
+
+    // The event is queued in folder A's own location, not in the queue the two folders share.
+    expect(pendingIn(memoryA, 'a1')).toBe(1);
+    expect(pendingIn(join(sharedState, 'non-git'), 'a1')).toBe(0);
+    const queueA = openEvents(memoryA, { create: false })!;
+    try {
+      markSessionEnded(queueA, 'a1');
+    } finally {
+      closeEvents(queueA);
+    }
+
+    const runModel = vi.fn(async () => answer(observationXml(1)));
+    const resultA = await runObserver({ omcRoot: await resolveOmcStateRoot(folderA), directory: folderA, env: observerEnv, runModel, isOff: noOff });
+
+    expect(resultA).toMatchObject({ status: 'done', observations: 1 });
+    expect(runModel).toHaveBeenCalledTimes(1);
+    expect(pendingIn(memoryA, 'a1')).toBe(0);
+    expect(titlesIn(memoryA, 'a1')).toEqual(['Choice 0']);
+
+    // Folder B has no queue of its own, so its observer reads nothing and folder A's observation stays in folder A.
+    const resultB = await runObserver({ omcRoot: await resolveOmcStateRoot(folderB), directory: folderB, env: observerEnv, runModel, isOff: noOff });
+
+    expect(resultB).toMatchObject({ status: 'idle' });
+    expect(runModel).toHaveBeenCalledTimes(1);
+    expect(pendingIn(memoryB, 'a1')).toBe(0);
+    expect(titlesIn(memoryB, 'a1')).toEqual([]);
+  });
+
+  it('without OMC_MEMORY=1 the hook event goes to the shared queue, as before', () => {
+    runHook(folderA, 'a1', hookEnv(false));
+
+    expect(pendingIn(join(sharedState, 'non-git'), 'a1')).toBe(1);
+    expect(existsSync(join(folderA, '.omc'))).toBe(false);
   });
 });

@@ -8,7 +8,7 @@ import { dirname, join } from 'node:path';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { memoryBackupListCommand, memoryBackupRunCommand, memoryBackupStatusCommand, memoryRestoreCommand } from '../../../cli/commands/memory-backup.js';
 import { encodeBackup, parseBackup } from '../../backup/format.js';
-import { collectMemorySet, listMemoryBackups, memoryBackupStatus, restoreMemoryBackup, runMemoryBackup, runMemoryBackupIfDue, snapshotDir, snapshotName, snapshotRootOf } from '../backup.js';
+import { collectMemorySet, isBackedUp, listMemoryBackups, memoryBackupStatus, restoreMemoryBackup, runMemoryBackup, runMemoryBackupIfDue, snapshotDir, snapshotName, snapshotRootOf } from '../backup.js';
 import { loadProjectMemory } from '../../../hooks/project-memory/storage.js';
 import { getNotepadPath } from '../../../hooks/notepad/index.js';
 import { getWikiDir, writePage } from '../../../hooks/wiki/storage.js';
@@ -241,6 +241,15 @@ describe('omc memory backup', () => {
     writeText(join(project, '.omc', 'skills', 'big.md'), 'changed\n');
     expect(await memoryRestoreCommand(newestSnapshotName(), { project, env, now: at(5) })).toBe(0);
     expect(readFileSync(join(project, '.omc', 'skills', 'big.md'), 'utf8')).toBe(big);
+  });
+
+  it('restores a small skill file of bytes that are not UTF-8 exactly', async () => {
+    const bytes = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0xff, 0xfe, 0x00, 0x80, 0xc3, 0x28]);
+    writeText(join(project, '.omc', 'skills', 'logo.png'), bytes);
+    expect(await memoryBackupRunCommand({ project, env, now: at(0) })).toBe(0);
+    writeText(join(project, '.omc', 'skills', 'logo.png'), 'changed\n');
+    expect(await memoryRestoreCommand(newestSnapshotName(), { project, env, now: at(5) })).toBe(0);
+    expect(readFileSync(join(project, '.omc', 'skills', 'logo.png'))).toEqual(bytes);
   });
 
   it('keeps a damaged events database in the snapshot and restores its bytes', async () => {
@@ -692,6 +701,28 @@ describe('omc memory backup of a linked worktree under OMC_MEMORY=1', () => {
 
     expect(await restoreMemoryBackup({ projectRoot: main, name, now: new Date(T0 + 2 * HOUR), wholeSet: true })).toMatchObject({ scope: 'shared', skipped: 1 });
     expect(observationTitlesIn(eventsDbPath(getOmcRoot(main)))).toEqual(['project observation']);
+  });
+
+  it('takes the events database a restore in a linked worktree writes into the pre-restore snapshot, and restores the snapshot over it', async () => {
+    const { main, linked } = linkedWorktreeOf(base);
+    writeObservation(getOmcRoot(main), 'project observation', T0);
+    writeText(eventsDbPath(getOmcRoot(linked)), 'linked events before restore\n');
+    const name = snapshotName(new Date(T0));
+    const dir = join(getOmcRoot(main), 'backups', 'memory');
+    mkdirSync(dir, { recursive: true });
+    writeFileSync(join(dir, `${name}.ndjson`), encodeBackup(
+      { createdAt: new Date(T0).toISOString(), omcVersion: '0.0.0', projectId: getProjectIdentifier(main), checkout: checkoutIdentity(linked) },
+      [
+        { path: 'manifest.json', mode: 0o600, data: Buffer.from('{"areas":["observations"]}\n') },
+        { path: 'observations/events.db', mode: 0o600, data: Buffer.from('restored events\n') },
+      ],
+    ).text);
+
+    const result = await restoreMemoryBackup({ projectRoot: linked, name, now: new Date(T0 + HOUR) });
+
+    expect(readFileSync(eventsDbPath(getOmcRoot(linked)), 'utf8')).toBe('restored events\n');
+    const preRestore = parseBackup(readFileSync(join(dir, `${result.preRestore}.ndjson`), 'utf8'));
+    expect(preRestore.files.find((file) => file.path === 'observations/events.db')?.data.toString('utf8')).toBe('linked events before restore\n');
   });
 
   it('locates the events database of the project for the registry, where the observer writes it', () => {
@@ -1492,10 +1523,13 @@ describe('omc memory backup of every store the registry takes', () => {
   beforeEach(() => {
     project = realpathSync.native(tempDir('omc-backup-every-store-'));
     omc = getOmcRoot(project);
+    vi.stubEnv('OMC_MEMORY', '1');
+    vi.stubEnv('OMC_STATE_DIR', '');
     writePage(project, wikiPage('alpha.md', 'alpha v1\n'));
   });
 
   afterEach(() => {
+    vi.unstubAllEnvs();
     copy.vanishing = '';
   });
 
@@ -1616,6 +1650,71 @@ describe('omc memory backup of every store the registry takes', () => {
     expect(listMemoryBackups(project).map((snapshot) => [snapshot.name, snapshot.bad])).toEqual([[good.name, false]]);
     expect(readFileSync(goodPath, 'utf8')).toBe(goodText);
     await expect(restoreMemoryBackup({ projectRoot: project, name: good.name, now: at(3) })).resolves.toMatchObject({ scope: 'all' });
+  });
+});
+
+describe('omc memory backup without OMC_MEMORY takes the areas it took before the switch', () => {
+  let project: string;
+  let omc: string;
+  const at = (hours: number) => new Date(T0 + hours * HOUR);
+
+  beforeEach(() => {
+    project = realpathSync.native(tempDir('omc-backup-no-switch-'));
+    omc = getOmcRoot(project);
+    vi.stubEnv('OMC_MEMORY', '');
+    vi.stubEnv('OMC_STATE_DIR', '');
+    writePage(project, wikiPage('alpha.md', 'alpha v1\n'));
+    writeText(join(getWikiDir(project), 'claims', 'c1.md'), 'claim v1\n');
+    writeText(join(omc, 'sessions', 's1.json'), '{"session":"s1"}\n');
+    writeText(join(omc, 'state', 'session-summary-s1.json'), '{"summary":"s1"}\n');
+    writeText(join(project, '.omc', 'skills', 'review.md'), 'skill v1\n');
+  });
+
+  afterEach(() => {
+    vi.unstubAllEnvs();
+  });
+
+  it('leaves the claims, the session summaries and the global library out of a snapshot', () => {
+    const snap = runMemoryBackup({ projectRoot: project, now: at(0) });
+    const paths = parseBackup(readFileSync(join(snapshotDir(omc), `${snap.name}.ndjson`), 'utf8')).files.map((file) => file.path);
+
+    expect(paths).toContain('wiki/alpha.md');
+    expect(paths).toContain('skills/review.md');
+    expect(paths).not.toContain('wiki/claims/c1.md');
+    expect(paths).not.toContain('sessions/s1.json');
+    expect(paths).not.toContain('state/session-summary-s1.json');
+    expect(isBackedUp('wiki-claims')).toBe(false);
+    expect(isBackedUp('session-summaries')).toBe(false);
+    expect(isBackedUp('global-library')).toBe(false);
+  });
+
+  it('takes the claims, the session summaries and the global library with OMC_MEMORY=1', () => {
+    vi.stubEnv('OMC_MEMORY', '1');
+    const snap = runMemoryBackup({ projectRoot: project, now: at(0) });
+    const paths = parseBackup(readFileSync(join(snapshotDir(omc), `${snap.name}.ndjson`), 'utf8')).files.map((file) => file.path);
+
+    expect(paths).toContain('wiki/claims/c1.md');
+    expect(paths).toContain('sessions/s1.json');
+    expect(paths).toContain('state/session-summary-s1.json');
+    expect(isBackedUp('global-library')).toBe(true);
+  });
+
+  it('restores the claims and the session summaries of a snapshot taken with OMC_MEMORY=1, and keeps in the pre-restore snapshot the claims it replaces', async () => {
+    vi.stubEnv('OMC_MEMORY', '1');
+    const snap = runMemoryBackup({ projectRoot: project, now: at(0) });
+    vi.stubEnv('OMC_MEMORY', '');
+    writeText(join(getWikiDir(project), 'claims', 'c1.md'), 'claim v2\n');
+    writeText(join(getWikiDir(project), 'claims', 'c2.md'), 'claim written later\n');
+
+    const result = await restoreMemoryBackup({ projectRoot: project, name: snap.name, now: at(1) });
+
+    expect(result).toMatchObject({ scope: 'all', skipped: 0 });
+    expect(readFileSync(join(getWikiDir(project), 'claims', 'c1.md'), 'utf8')).toBe('claim v1\n');
+    expect(existsSync(join(getWikiDir(project), 'claims', 'c2.md'))).toBe(false);
+    expect(readFileSync(join(omc, 'sessions', 's1.json'), 'utf8')).toBe('{"session":"s1"}\n');
+    const preRestore = parseBackup(readFileSync(join(snapshotDir(omc), `${result.preRestore}.ndjson`), 'utf8')).files;
+    expect(preRestore.find((file) => file.path === 'wiki/claims/c1.md')?.data.toString('utf8')).toBe('claim v2\n');
+    expect(preRestore.find((file) => file.path === 'wiki/claims/c2.md')?.data.toString('utf8')).toBe('claim written later\n');
   });
 });
 

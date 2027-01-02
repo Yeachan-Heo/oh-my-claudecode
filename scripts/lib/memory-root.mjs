@@ -116,6 +116,30 @@ export async function memoryOmcRoot(directory) {
   return memoryProjectOmcRoot(project.root);
 }
 
+// The state root that every folder outside git falls back to (resolveOmcStateRoot in state-root.mjs). Its event queue holds the events of all
+// those folders, and no row of it names the folder it came from.
+function isSharedStateRoot(omcRoot, env) {
+  const shared = env.OMC_STATE_DIR ? join(env.OMC_STATE_DIR, 'non-git') : join(homedir(), '.omc');
+  return resolve(omcRoot) === resolve(shared);
+}
+
+/**
+ * The .omc directory that holds the observation queue (the events database) of a directory. Without OMC_MEMORY=1 it is `omcRoot`. Under
+ * OMC_MEMORY=1 it is the memory location of the directory when `omcRoot` is the state root shared by all folders outside git and the memory
+ * location is another directory; otherwise `omcRoot`. A refused memory location gives null: nothing is queued there.
+ *
+ * @param {string} directory - Directory the hook or the observer runs for
+ * @param {string} omcRoot - The .omc state root of the directory (resolveOmcStateRoot)
+ * @param {NodeJS.ProcessEnv} [env] - Environment the switches are read from
+ * @returns {Promise<string | null>} Absolute path of the .omc directory of the queue, or null
+ */
+export async function observationQueueRoot(directory, omcRoot, env = process.env) {
+  if (!memorySwitch('memory', env)) return omcRoot;
+  const memoryRoot = await memoryOmcRoot(directory);
+  if (memoryRoot === null) return null;
+  return memoryRoot !== omcRoot && isSharedStateRoot(omcRoot, env) ? memoryRoot : omcRoot;
+}
+
 /**
  * The egress object of a memory call made from `cwd` for the memory root `root`. Every send of the call goes through it (memory-egress.mjs).
  * Its directories are the working directory, its git top level, its session anchor, the root, and under OMC_MEMORY=1 the memory project

@@ -18,7 +18,7 @@ import { getClaudeConfigDir, getOmcConfigDir, getUpdateCheckCachePath } from './
 import { advisoryMarkClaimed, claimAdvisoryMark, clearMainSessionMarks } from './lib/advisory-marks.mjs';
 import { emitUpdateTelemetry, flushUpdateTelemetry } from './lib/update-telemetry.mjs';
 import { resolveOmcStateRoot } from './lib/state-root.mjs';
-import { memoryOmcRoot, memoryProjectRootOf } from './lib/memory-root.mjs';
+import { memoryOmcRoot, memoryProjectRootOf, observationQueueRoot } from './lib/memory-root.mjs';
 import { getGlobalOmcStatePath } from './lib/global-state-root.mjs';
 import { keepOmcOutOfGitOnCreate } from './lib/omc-git-exclude.mjs';
 import { commitDeliveredStartBlocks, fitStartBlocks } from './lib/start-blocks.mjs';
@@ -2868,9 +2868,10 @@ async function observationIndexMessage(eventsRoot, directory) {
 
 // Observation state of a session at SessionStart (OMC_OBSERVATIONS=1 only). After a compaction the host drops the index block that the
 // memory bridge added, so the bridge adds it again on the next memory call. A resumed session is live again: its end marker is removed,
-// so the observer does not close it early.
-function observationSessionStart(omcRoot, source, sessionId) {
-  if (!observationsOn(process.env) || !sessionId) return;
+// so the observer does not close it early. `omcRoot` holds the bridge record (the state root); `queueRoot` is the event queue
+// (observationQueueRoot). A null queue means the memory location is refused: nothing is read or changed then.
+function observationSessionStart(omcRoot, queueRoot, source, sessionId) {
+  if (!observationsOn(process.env) || !sessionId || queueRoot === null) return;
   if (source === 'compact') {
     clearBridgeContext({ omcRoot, sessionId });
     return;
@@ -2878,7 +2879,7 @@ function observationSessionStart(omcRoot, source, sessionId) {
   if (source !== 'resume') return;
   let db = null;
   try {
-    db = openEvents(omcRoot, { create: false });
+    db = openEvents(queueRoot, { create: false });
     if (db) unmarkSessionEnded(db, sessionId);
   } catch {
     // Without the removal the observer treats the session as ended and processes its partial batch: session start goes on.
@@ -3156,7 +3157,8 @@ async function main() {
       // The observation state of a session outside a workspace lives under the root the hooks resolve for its cwd.
       if (observationsOn(process.env) && noWorkspaceSessionId) {
         try {
-          observationSessionStart(await resolveOmcStateRoot(rawDirectory), data.source, noWorkspaceSessionId);
+          const noWorkspaceStateRoot = await resolveOmcStateRoot(rawDirectory);
+          observationSessionStart(noWorkspaceStateRoot, await observationQueueRoot(rawDirectory, noWorkspaceStateRoot), data.source, noWorkspaceSessionId);
         } catch { /* best-effort: session start goes on */ }
       }
       await recordMemoryHistoryAtStart(rawDirectory, noWorkspaceSessionId);
@@ -3263,13 +3265,16 @@ async function main() {
     } catch {
       // Recovery records are advisory: never break session start on a write error.
     }
-    observationSessionStart(omcRoot, data.source, sessionId);
+    // The event queue of this directory: under OMC_MEMORY=1 the memory location of a folder outside git, null when that location is refused.
+    // Null skips the session record and the observer start.
+    const observationQueue = observationsOn(process.env) ? await observationQueueRoot(directory, omcRoot) : null;
+    observationSessionStart(omcRoot, observationQueue, data.source, sessionId);
     await recordMemoryHistoryAtStart(directory, sessionId);
     // Only a main session starts it: after /clear or compaction, or in a subagent or worker, nothing starts. An off-record session sends
     // nothing out, and the rebuild sends transcripts to a model.
     if ((data.source === 'startup' || data.source === 'resume') && isTopLevelSession(data) && !offRecord) await startAutoMemoryInBackground(directory, sessionId, autoStore);
     // The observer takes the queue of the sessions before this one; the current session is still running.
-    startObserverInBackground({ directory, exclude: sessionId ?? '' });
+    if (observationQueue !== null) startObserverInBackground({ directory, exclude: sessionId ?? '' });
     // Memory jobs: a snapshot when the newest one is due (OMC_MEMORY_BACKUP=1) and the watch-root import (OMC_MEMORY_WATCH_ROOTS).
     // The snapshots live beside the memory (memoryOmc), where the CLI writes them; a refused memory location starts none.
     startMemoryBackupInBackground({ projectRoot: directory, memoryOmc });

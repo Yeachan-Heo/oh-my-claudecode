@@ -17,7 +17,8 @@
  * removes that row. A row is removed only while its line or database row still holds the text the list showed; the copies in the
  * Claude Code record and in the replan hints, ultragoal decisions and wishes are listed but never removed. A team file with no tag
  * is named as left in place, since it is not a copy of the entry. A row chosen with --copy is removed before the entry, so a row that cannot be removed
- * stops the run with the entry still in memory.
+ * stops the run with the entry still in memory. A copy whose chosen rows are removed is listed as still there while a line of its text is
+ * left in its place, and the line is named with its place.
  */
 import { basename, resolve, sep } from 'node:path';
 import { createInterface } from 'node:readline/promises';
@@ -39,7 +40,10 @@ import {
 } from '../../features/memory/purge.js';
 import {
   type CopyMatch,
+  entryTextOf,
   findEntryCopies,
+  type LeftText,
+  leftTextIn,
   type StoreCopy,
   type StoreCopyList,
   storeSearchEnabled,
@@ -204,13 +208,17 @@ const KEPT_STORES: ReadonlyMap<string, string> = new Map([
 /** The most characters of a row's text that a list shows. */
 const PREVIEW_CHARS = 80;
 
+/** A text as a list shows it: on one line, and cut to PREVIEW_CHARS. */
+function previewOf(text: string): string {
+  const flat = text.replace(/\s+/g, ' ').trim();
+  return flat.length > PREVIEW_CHARS ? `${flat.slice(0, PREVIEW_CHARS)}...` : flat;
+}
+
 /** One row of a copy, with its key, where it is, and a short preview of its text. */
 function describeRow(copy: StoreCopy, row: CopyRow): string {
   const place =
     row.kind === 'line' ? `line ${row.line}` : `table ${terminalText(row.table)} row ${row.rowid} column ${terminalText(row.column)}`;
-  const flat = row.text.replace(/\s+/g, ' ').trim();
-  const preview = flat.length > PREVIEW_CHARS ? `${flat.slice(0, PREVIEW_CHARS)}...` : flat;
-  return `[${copyRowKey(copy.path, row)}] ${terminalText(copy.storeId)}: ${COPY_KIND[copy.match]} at ${place} in ${terminalText(copy.path)}: "${terminalText(preview)}"`;
+  return `[${copyRowKey(copy.path, row)}] ${terminalText(copy.storeId)}: ${COPY_KIND[copy.match]} at ${place} in ${terminalText(copy.path)}: "${terminalText(previewOf(row.text))}"`;
 }
 
 /** A chosen row as the command names it: its store, its place and its file or database. */
@@ -402,6 +410,8 @@ export async function memoryDeleteCommand(
   const storeCopies: StoreCopyList = holds
     ? findEntryCopies(project, id, scope, plan.items.map(item => item.path))
     : { copies: [], unchecked: [] };
+  // The text as the list read it. The entry is gone after the removal, so the check of what is left needs it now.
+  const searched = holds && storeSearchEnabled() ? entryTextOf(project, id, scope) : null;
   printPlan(plan, copies, storeCopies, alsoBackups);
   if (holds && otherHolds) {
     console.log(
@@ -522,9 +532,25 @@ export async function memoryDeleteCommand(
   }
   // A team file with no tag is not a copy of any entry: it stays, and is named here so it is not taken for one.
   if (plan.scope === 'project') printUntaggedTeamFiles(plan.root);
-  // A copy stays listed while one of its rows is left, or when it has no row this command can remove.
+  // A copy stays listed while one of its rows is left, when it has no row this command can remove, or while a line of its text is left
+  // in its place: a short line counts, so a copy is not taken for gone while a line of it is still there.
   const gone = new Set(rowsRemoved.map(choice => copyRowKey(choice.path, choice.row)));
-  const listed = storeCopies.copies.filter(copy => copy.rows.length === 0 || copy.rows.some(row => !gone.has(copyRowKey(copy.path, row))));
+  const leftBy = new Map<StoreCopy, LeftText[]>();
+  for (const copy of storeCopies.copies) {
+    if (searched === null || !copy.rows.some(row => gone.has(copyRowKey(copy.path, row)))) continue;
+    leftBy.set(copy, leftTextIn(copy, searched));
+  }
+  for (const [copy, left] of leftBy) {
+    for (const item of left) {
+      console.log(
+        `  Still there: ${terminalText(copy.storeId)} ${terminalText(copy.path)}: ${terminalText(item.place)}: "${terminalText(previewOf(item.text))}"`,
+      );
+    }
+  }
+  const listed = storeCopies.copies.filter(
+    copy =>
+      copy.rows.length === 0 || copy.rows.some(row => !gone.has(copyRowKey(copy.path, row))) || (leftBy.get(copy)?.length ?? 0) > 0,
+  );
   if (listed.length > 0 || storeCopies.unchecked.length > 0) {
     console.log('Not promised gone: the places listed above were not changed or not checked.');
   }

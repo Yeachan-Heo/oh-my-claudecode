@@ -6,7 +6,7 @@ import { catalog } from '../catalog.js';
 import { REGISTRY } from '../registry.js';
 import { planBundle } from '../bundle-plan.js';
 import { retiredBundleProblem } from '../bundle-plan-planning.js';
-import { bundleView } from '../bundle-plan-state.js';
+import { bundleView, viewOf } from '../bundle-plan-state.js';
 import { loadPanelWith } from '../panel.js';
 import { depsWith, useBundleSandbox, userEnv } from './bundle-plan-fixture.js';
 import {
@@ -90,15 +90,15 @@ const MEMORY_USERS: Array<{ who: string; env: Record<string, string>; state: str
     who: 'a user with only decision-memory',
     env: { OMC_MEMORY: '1' },
     state: 'on',
-    has: ['memory-capture'],
-    lacks: ['memory', 'memory-recall', 'memory-index', 'recall-search', 'memory-history', 'off-record'],
+    has: ['memory-capture', 'memory-history'],
+    lacks: ['memory', 'memory-recall', 'memory-index', 'recall-search', 'off-record'],
   },
   {
     who: 'a user with both',
     env: { OMC_MEMORY: '1', OMC_MEMORY_RECALL: 'on' },
     state: 'on',
-    has: ['memory-capture'],
-    lacks: ['memory', 'memory-recall', 'memory-index', 'recall-search', 'memory-history', 'off-record'],
+    has: ['memory-capture', 'memory-history'],
+    lacks: ['memory', 'memory-recall', 'memory-index', 'recall-search', 'off-record'],
   },
 ];
 
@@ -139,11 +139,19 @@ describe('the project memory bundle', () => {
   });
 
   it('says where the files are, how to turn it off and that the files stay', () => {
-    for (const after of [catalog.guides.bundles['project-memory']?.after, catalog.guides.features.memory?.after]) {
+    const bundleAfter = catalog.guides.bundles['project-memory']?.after;
+    const featureAfter = catalog.guides.features.memory?.after;
+    expect(bundleAfter).toContain('omc features bundle disable project-memory');
+    expect(featureAfter).toContain('omc features disable memory');
+    for (const after of [bundleAfter, featureAfter]) {
       expect(after).toContain('.omc/wiki');
-      expect(after).toContain('omc features disable memory');
       expect(after).toMatch(/the files stay/i);
     }
+  });
+
+  it('says that the change record is an add-on, and that OMC_MEMORY=1 does not turn it on', () => {
+    expect(viewOf(loadPanelWith(depsWith({}, { OMC_MEMORY: '1' })), 'memory-history').state).toBe('off');
+    expect(catalog.guides.bundles['project-memory']?.after).toContain('This set adds the change record.');
   });
 
   it('names the set for an old id, and for no other id', () => {

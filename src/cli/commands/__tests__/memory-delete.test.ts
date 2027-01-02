@@ -29,6 +29,7 @@ import { clearWorktreeCache } from '../../../lib/worktree-paths.js';
 import { getNotepadPath } from '../../../hooks/notepad/index.js';
 import { MEMORY_STORES } from '../../../features/memory/stores.js';
 import { findTextCopies } from '../../../features/memory/store-copies.js';
+import { openFtsDatabase } from '../../../lib/fts-store.js';
 import { type DeleteConsent, memoryDeleteCommand, registerMemoryDeleteCommand } from '../memory-delete.js';
 
 vi.mock('../../../features/memory/purge-copies.js', () => ({
@@ -760,7 +761,7 @@ describe('memory delete: copies in other stores', () => {
 
     expect(readEntry(project, id)).toBeNull();
     expect(readFileSync(notes, 'utf8')).toContain(ENTRY_TEXT);
-    expect(logged()).toContain('Copies in other stores, not changed by this command:');
+    expect(logged()).toContain('Copies in other stores. Nothing is removed unless a row key is given with --copy:');
     expect(logged()).toContain('a summary that keeps fewer words, or a text in another language, is not found');
   });
 
@@ -867,7 +868,7 @@ describe('memory delete: choosing copy rows from the list', () => {
 
   /** The key the list shows for the row whose preview is `text`. */
   function keyShownFor(text: string): string {
-    const shown = logs.find(line => line.startsWith('[') && line.includes(`"${text}"`));
+    const shown = logs.map(line => line.trimStart()).find(line => line.startsWith('[') && line.includes(`"${text}"`));
     const key = /^\[([0-9a-f]{12})\]/.exec(shown ?? '')?.[1];
     if (key === undefined) throw new Error(`no row with this text in the list: ${logged()}`);
     return key;
@@ -952,6 +953,50 @@ describe('memory delete: choosing copy rows from the list', () => {
 
     expect(readFileSync(notes, 'utf8')).toBe(after);
     expect(errored()).toContain('--copy needs the entry in memory');
+  });
+
+  it('removes a chosen row of a WAL database after an earlier read, while a connection holds it idle', async () => {
+    const id = seed();
+    const index = MEMORY_STORES.find(store => store.id === 'mem-index')?.locate(project)[0];
+    if (index === undefined) throw new Error('the transcript index names no place');
+    mkdirSync(dirname(index), { recursive: true });
+    const holder = openFtsDatabase(index);
+    try {
+      holder.db.exec('CREATE TABLE notes (body TEXT)');
+      const insert = holder.db.prepare('INSERT INTO notes (body) VALUES (?)');
+      for (const body of [NEIGHBOUR_FIRST, ENTRY_TEXT, NEIGHBOUR_LAST]) insert.run(body);
+      expect(existsSync(`${index}-wal`)).toBe(true);
+      expect(await memoryDeleteCommand(id, { project }, noTerminal().consent)).toBe(2);
+      const key = keyShownFor(ENTRY_TEXT);
+
+      await memoryDeleteCommand(id, { project, yes: true, copy: [key] });
+
+      expect(errored()).not.toContain('in use');
+      expect(logged()).toContain('Removed the copy row');
+      expect(holder.db.prepare('SELECT body FROM notes ORDER BY rowid').all()).toEqual([
+        { body: NEIGHBOUR_FIRST },
+        { body: NEIGHBOUR_LAST },
+      ]);
+      expect(readEntry(project, id)).toBeNull();
+    } finally {
+      holder.close();
+    }
+  });
+
+  it('lists a copy as still there, with the line and the text left in its file, when a long line is removed and a short line stays', async () => {
+    const LONG_LINE = 'Deploy the billing service only from the release branch.';
+    const SHORT_LINE = 'PIN: 4711-8812';
+    const id = createEntry(project, { title: 'Billing rule', body: `${LONG_LINE}\n${SHORT_LINE}` }).id;
+    const notes = seedNotepadLines([NEIGHBOUR_FIRST, LONG_LINE, SHORT_LINE, NEIGHBOUR_LAST]);
+    expect(await memoryDeleteCommand(id, { project }, noTerminal().consent)).toBe(2);
+    const key = keyShownFor(LONG_LINE);
+
+    expect(await memoryDeleteCommand(id, { project, yes: true, copy: [key] })).toBe(1);
+
+    expect(readFileSync(notes, 'utf8')).toBe(`${NEIGHBOUR_FIRST}\n${SHORT_LINE}\n${NEIGHBOUR_LAST}\n`);
+    expect(readEntry(project, id)).toBeNull();
+    expect(logged()).toContain(`Still there: notepad ${notes}: line 2: "${SHORT_LINE}"`);
+    expect(logged()).toContain('Not promised gone');
   });
 });
 

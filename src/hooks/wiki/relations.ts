@@ -153,6 +153,27 @@ export function checkRelations(
   return { accepted, rejected };
 }
 
+/**
+ * The refusal reason when the relation table does not allow a relation of this name from a subject with subjectTags to a target:
+ * the subject has the domain tag of the relation, and the target the range tag. A name the table lacks has no tags. readTargetTags
+ * gives the tags of the target, or null when there is no such target, which is refused after the domain check. Null when allowed.
+ */
+export function relationTableRefusal(
+  schema: WikiRelationSchema,
+  rel: string,
+  subjectTags: readonly string[],
+  readTargetTags: () => readonly string[] | null,
+): string | null {
+  const type = schema.relations.find(relation => relation.rel === rel);
+  const from = type?.from ?? ANY_TAG;
+  const to = type?.to ?? ANY_TAG;
+  if (from !== ANY_TAG && !subjectTags.includes(from)) return `domain: subject page lacks tag ${from}`;
+  const targetTags = readTargetTags();
+  if (targetTags === null) return 'target page not found';
+  if (to !== ANY_TAG && !targetTags.includes(to)) return `range: target page lacks tag ${to}`;
+  return null;
+}
+
 function checkRelation(
   root: WikiRoot,
   schema: WikiRelationSchema,
@@ -160,14 +181,16 @@ function checkRelation(
   input: WikiRelationInput,
   defaultSource: string | undefined,
 ): WikiRelation | string {
-  const type = schema.relations.find(r => r.rel === input.rel);
-  if (!type) return `relation type not in schema: ${input.rel}`;
-  if (type.from !== ANY_TAG && !page.frontmatter.tags.includes(type.from)) return `domain: subject page lacks tag ${type.from}`;
+  if (!schema.relations.some(r => r.rel === input.rel)) return `relation type not in schema: ${input.rel}`;
 
   const targetFilename = resolvePageReference(root, input.to);
-  const target = readPage(root, targetFilename);
-  if (!target) return 'target page not found';
-  if (type.to !== ANY_TAG && !target.frontmatter.tags.includes(type.to)) return `range: target page lacks tag ${type.to}`;
+  const refusal = relationTableRefusal(
+    schema,
+    input.rel,
+    page.frontmatter.tags,
+    () => readPage(root, targetFilename)?.frontmatter.tags ?? null,
+  );
+  if (refusal !== null) return refusal;
 
   const source = input.source || defaultSource;
   if (!input.evidence || !source) return 'missing evidence or source';

@@ -18,5 +18,8 @@ export function checkoutIdentityOf(directory: string): string | null;
 /** The .omc directory that holds the memory of a directory under OMC_MEMORY=1, or null when that location is refused. */
 export function memoryOmcRoot(directory: string): Promise<string | null>;
 
+/** The .omc directory that holds the observation queue of a directory (observationQueueRoot in memory-root.mjs), or null when the memory location is refused. */
+export function observationQueueRoot(directory: string, omcRoot: string, env?: NodeJS.ProcessEnv): Promise<string | null>;
+
 /** The egress object of a memory call made from `cwd` for the memory root `root`. */
 export function memoryEgressOf(cwd: string, root: string, options?: MemoryEgressOptions): MemoryEgress;

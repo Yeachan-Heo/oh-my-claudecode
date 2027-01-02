@@ -5,6 +5,7 @@
 
 import { switchesOf } from './needs.js';
 import { REGISTRY } from './registry.js';
+import { MEMORY_READER_OF } from './readers.js';
 import type { BundlePlan, PlanLeft, PlanOptions, PlanQuestion } from './bundle-plan.js';
 import { assemble, CATEGORY, draftOf, invalidPlan, memberDraft, type Draft, type PlanByHand } from './bundle-plan-assembly.js';
 import {
@@ -24,7 +25,7 @@ import {
   viewOfBundle,
   type Member,
 } from './bundle-plan-state.js';
-import type { BundleEntry, BundleMember, Catalog, OptionalTexts, PanelModel, SwitchId, SwitchView } from './types.js';
+import type { BundleEntry, BundleMember, Catalog, OptionalTexts, PanelModel, ReaderName, SwitchId, SwitchView } from './types.js';
 
 const SECOND_SOURCE_OFF_NOTE = 'Reset would leave it on through another place, so it is set off.';
 const READER_DEPENDS_OFF_NOTE = 'Without OMC_NOTIFY=0 the config file may still send notices, so it is set off.';
@@ -36,6 +37,10 @@ const SET_BY_YOU_NOTE = 'on, set by you -> on by default';
 const DEPENDS_NOTE = 'back to its default';
 /** The row of a switch that the user set off by hand, which the bundle turns on. */
 const OFF_BY_YOU_NOTE = 'off, set by you; the bundle turns it on';
+/** The row of a switch that the plan leaves out while OMC_MEMORY=1 would turn it on: its off value is written, so it stays off. */
+const OFF_UNDER_MEMORY_NOTE = 'Set off, since you left it out: OMC_MEMORY=1 would turn it on.';
+/** The readers of the switches that OMC_MEMORY=1 turns on. */
+const UMBRELLA_READERS = new Set<ReaderName>(Object.values(MEMORY_READER_OF));
 
 /** The note of a plan that turns on OMC_MEMORY: what waits for approval is reviewed first, and refusing the plan writes nothing. */
 const MEMORY_REVIEW_NOTE = 'Run omc memory review first to approve what waits for you. Refusing this plan writes nothing.';
@@ -159,8 +164,24 @@ function freeUnit(model: PanelModel, m: Member, order: number): Unit {
   return withOptions(model, unit, m, order);
 }
 
-/** A part or an add-on: it comes on only when the rules below let it. Its gaps of `switch` kind are checked later. */
-function positionUnit(model: PanelModel, m: Member, withs: ReadonlySet<string>, withouts: ReadonlySet<string>, order: number): Unit {
+/** Whether OMC_MEMORY=1 turns on the switch of a member by itself. */
+function turnedOnByMemory(m: Member): boolean {
+  const reader = entryOf(m.feature)?.reader;
+  return reader !== undefined && UMBRELLA_READERS.has(reader);
+}
+
+/**
+ * A part or an add-on: it comes on only when the rules below let it. Its gaps of `switch` kind are checked later.
+ * `memoryOn` says that the plan leaves OMC_MEMORY on: a switch that it turns on is then written off when it is left out.
+ */
+function positionUnit(
+  model: PanelModel,
+  m: Member,
+  withs: ReadonlySet<string>,
+  withouts: ReadonlySet<string>,
+  memoryOn: boolean,
+  order: number,
+): Unit {
   const unit = newUnit(m, true, order);
   const view = viewOf(model, m.feature);
   const state = memberState(model, m);
@@ -171,6 +192,20 @@ function positionUnit(model: PanelModel, m: Member, withs: ReadonlySet<string>, 
   if (state === 'on' && m.mode !== undefined && (view.mode ?? 'on') !== m.mode) {
     unit.left.push(leftOf(model, m, `on, ${view.mode ?? 'on'}; the bundle uses ${m.mode}`));
     return unit;
+  }
+  // OMC_MEMORY=1 turns this switch on by itself, so leaving it out writes its off value; the row must not claim it is left out.
+  if (withouts.has(m.feature) && memoryOn && turnedOnByMemory(m)) {
+    if (view.held !== undefined) {
+      unit.byHand.push({ id: m.feature, title: view.title, howTo: view.held });
+      return unit;
+    }
+    if (view.canToggle) {
+      const draft = memberDraft(model, m, 'off', order, OFF_UNDER_MEMORY_NOTE);
+      // A switch that is off already stays off: writing its off value removes no protection, so the draft asks for no consent.
+      unit.drafts.push(isOnNow(model, m.feature) ? draft : { ...draft, consent: [] });
+      unit.left.push(leftOf(model, m, 'you left it out'));
+      return unit;
+    }
   }
   if (state === 'on') return withOptions(model, unit, m, order);
   if (withouts.has(m.feature)) {
@@ -327,11 +362,12 @@ export function planOn(model: PanelModel, catalog: Catalog, b: BundleEntry, opti
     }
   });
 
+  const memoryOn = isOnNow(model, 'memory') || onAfterSet(model, units).has('memory');
   for (const item of b.choices.filter((choice) => choice.pick === 'all').flatMap((choice) => choice.of)) {
-    units.push(positionUnit(model, { role: 'part', feature: item.feature, spec: item, mode: item.mode }, withs, withouts, order++));
+    units.push(positionUnit(model, { role: 'part', feature: item.feature, spec: item, mode: item.mode }, withs, withouts, memoryOn, order++));
   }
   for (const item of b.addons) {
-    units.push(positionUnit(model, { role: 'addon', feature: item.feature, spec: item, mode: item.mode }, withs, withouts, order++));
+    units.push(positionUnit(model, { role: 'addon', feature: item.feature, spec: item, mode: item.mode }, withs, withouts, memoryOn, order++));
   }
 
   // A part or an add-on whose `switch` need cannot be met once the changes are made is removed; the rest are checked

@@ -244,21 +244,22 @@ describe('observation corpora (knowledge agent)', () => {
     expect(prompt).not.toContain('later off title');
   });
 
-  it('does not send the observations of a session whose off-record marker cannot be read', async () => {
+  it('sends no observation of any session when the folder of the off-record markers cannot be read', async () => {
     const jev = jevFolder();
     mkdirSync(jev, { recursive: true });
     vi.stubEnv('OMC_JEV_LOG_DIR', jev);
     seedRow('s-unreadable', 'unreadable marker title');
     buildCorpus({ omcRoot, eventsRoot: omcRoot, name: 'auth', filters: { limit: 50 } });
-    // A file where the marker folder belongs: the marker cannot be read, so the session counts as off-record.
+    // A file where the marker folder belongs: no marker can be read, so every session counts as off-record.
     writeFileSync(join(jev, 'off-record'), '');
     const runModel = vi.fn(async () => reply('primed'));
 
     await primeCorpus({ omcRoot, name: 'auth', runModel, sessionId: '11111111-2222-4333-8444-555555555555' });
 
     const prompt = runModel.mock.calls[0][0].prompt;
-    expect(prompt).toContain('auth uses jwt');
+    expect(prompt).not.toContain('auth uses jwt');
     expect(prompt).not.toContain('unreadable marker title');
+    expect(prompt).toContain('"observations": []');
   });
 
   it('primes again before a question when a session of the corpus was switched off-record since priming', async () => {

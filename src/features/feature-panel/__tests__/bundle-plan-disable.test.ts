@@ -4,6 +4,7 @@ import { join } from 'node:path';
 import { describe, expect, it } from 'vitest';
 import { getUserConfigPath } from '../../../utils/paths.js';
 import { ADAPTERS } from '../adapters/index.js';
+import { catalog } from '../catalog.js';
 import { planBundle } from '../bundle-plan.js';
 import { REGISTRY } from '../registry.js';
 import { applyChangesWith, loadPanelWith } from '../panel.js';
@@ -361,6 +362,40 @@ describe('disable with a second source', () => {
     await applyChangesWith(d, plan.changes);
     expect(userEnv()).toEqual({ OMC_MEMORY: '1', OMC_MEMORY_INDEX: '0' });
     expect(viewOf(loadPanelWith(d), 'memory-index').state).toBe('off');
+  });
+});
+
+describe('project memory: what the set turns on and off with OMC_MEMORY=1', () => {
+  it('a switch that OMC_MEMORY=1 turns on, and the plan leaves out, is set off with 0 and stays off once saved', async () => {
+    const d = depsWith();
+    const plan = planBundle(loadPanelWith(d), catalog, 'project-memory', 'on', { without: ['memory-index'] });
+    expect(plan.rows).toContainEqual(expect.objectContaining({ id: 'memory-index', from: 'off', to: 'off' }));
+    expect(plan.left).toContainEqual(expect.objectContaining({ id: 'memory-index', text: 'you left it out' }));
+    await applyChangesWith(d, plan.changes);
+    expect(userEnv()).toMatchObject({ OMC_MEMORY: '1', OMC_MEMORY_INDEX: '0' });
+    expect(viewOf(loadPanelWith(d), 'memory-index').state).toBe('off');
+  });
+
+  it('a switch that OMC_MEMORY=1 already turns on is set off when the plan leaves it out', async () => {
+    const d = depsWith({}, { OMC_MEMORY: '1' });
+    const plan = planBundle(loadPanelWith(d), catalog, 'project-memory', 'on', { without: ['memory-index'] });
+    expect(plan.rows).toContainEqual(expect.objectContaining({ id: 'memory-index', from: 'on', to: 'off' }));
+    await applyChangesWith(d, plan.changes);
+    expect(userEnv()).toMatchObject({ OMC_MEMORY_INDEX: '0' });
+    expect(viewOf(loadPanelWith(d), 'memory-index').state).toBe('off');
+  });
+
+  it('the plan that turns the set off takes back what the set turned on; off-record stays on unless the plan names it', async () => {
+    const d = depsWith();
+    await applyChangesWith(d, planBundle(loadPanelWith(d), catalog, 'project-memory', 'on').changes);
+    const plan = planBundle(loadPanelWith(d), catalog, 'project-memory', 'off');
+    expect(plan.left).toContainEqual(expect.objectContaining({ id: 'off-record', text: 'kept: turning it off removes protection' }));
+    await applyChangesWith(d, plan.changes);
+    const model = loadPanelWith(d);
+    for (const id of ['memory', 'memory-recall', 'memory-index', 'recall-search', 'memory-history', 'memory-capture']) {
+      expect([id, viewOf(model, id).state]).toEqual([id, 'off']);
+    }
+    expect(viewOf(model, 'off-record').state).toBe('on');
   });
 });
 

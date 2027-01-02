@@ -67,6 +67,7 @@ const ROW_PAGE = 500;
 const READ_LIMIT_TEXT = sizeText(READ_LIMIT_BYTES);
 const FILE_LIMIT_REASON = `more than ${MAX_FILES_PER_STORE} files: the rest is not read`;
 const DATABASE_FILE = /\.(db|sqlite3?)$/i;
+const LETTER_OR_DIGIT = /[\p{L}\p{N}]/u;
 const DATABASE_SIDE_FILE = /\.(db|sqlite3?)-(wal|shm)$/i;
 const GZIP_FILE = /\.gz$/i;
 const VIRTUAL_TABLE = /^\s*CREATE\s+VIRTUAL\s+TABLE\b/i;
@@ -275,7 +276,7 @@ export function findEntryCopies(
 }
 
 /** The text of the entry without its title heading: a copy of the text holds the body, and the page keeps the heading before it. */
-function entryTextOf(project: string, id: string, scope: PurgeScope): SearchedText | null {
+export function entryTextOf(project: string, id: string, scope: PurgeScope): SearchedText | null {
   try {
     const record = readEntry(scope === 'global' ? globalWikiOf(project) : project, entryIdOf(id));
     if (record === null) return null;
@@ -285,6 +286,73 @@ function entryTextOf(project: string, id: string, scope: PurgeScope): SearchedTe
     return { title: record.title, body };
   } catch {
     return null;
+  }
+}
+
+/** A piece of the entry's text that a copy's place still holds: where it is, and the text found there. */
+export interface LeftText {
+  place: string;
+  text: string;
+}
+
+/**
+ * The text of the entry that a copy's place still holds, checked after the rows of the copy were removed. A line of any length counts when it has
+ * a letter or a digit, so a short line that is left is named, where the rows need MIN_LINE characters. A place that cannot be checked is
+ * named with the reason, so it is never taken for gone.
+ */
+export function leftTextIn(copy: StoreCopy, text: SearchedText): LeftText[] {
+  if (!existsSync(copy.path)) return [];
+  const fragments = fragmentsOf(text);
+  try {
+    return DATABASE_FILE.test(copy.path) ? databaseTextLeft(copy.path, copy.storeId, fragments) : fileTextLeft(copy.path, fragments);
+  } catch (error) {
+    return [{ place: 'cannot be checked', text: errorMessage(error) }];
+  }
+}
+
+/** The lines of the entry's text a copy can hold, each with a letter or a digit, in its own form and in its JSON-escaped form. */
+function fragmentsOf(text: SearchedText): string[] {
+  const source = text.body.trim() !== '' ? text.body : text.title;
+  const fragments = new Set<string>();
+  for (const line of source.split('\n')) {
+    const trimmed = line.trim();
+    if (!LETTER_OR_DIGIT.test(trimmed)) continue;
+    fragments.add(trimmed);
+    fragments.add(JSON.stringify(trimmed).slice(1, -1));
+  }
+  return [...fragments];
+}
+
+/** The lines of a text file that hold one of the fragments, by number. */
+function fileTextLeft(path: string, fragments: readonly string[]): LeftText[] {
+  const left: LeftText[] = [];
+  readFileSync(path, 'utf8')
+    .split('\n')
+    .forEach((line, index) => {
+      const fragment = fragments.find(item => line.includes(item));
+      if (fragment !== undefined) left.push({ place: `line ${index + 1}`, text: fragment });
+    });
+  return left;
+}
+
+/** The tables of a database the search reads, that hold one of the fragments, named by table. */
+function databaseTextLeft(path: string, storeId: string, fragments: readonly string[]): LeftText[] {
+  const database = openFtsDatabaseReadOnly(path);
+  try {
+    const left: LeftText[] = [];
+    for (const table of tablesOf(database.db).filter(item => searchesTable(storeId, item.name))) {
+      const perQuery = Math.max(1, Math.floor(MAX_TERMS_PER_QUERY / table.columns.length));
+      for (let start = 0; start < fragments.length; start += perQuery) {
+        const group = fragments.slice(start, start + perQuery);
+        if (!rowHoldsAny(database.db, table.name, table.columns, group)) continue;
+        for (const fragment of group) {
+          if (rowHoldsAny(database.db, table.name, table.columns, [fragment])) left.push({ place: `table ${table.name}`, text: fragment });
+        }
+      }
+    }
+    return left;
+  } finally {
+    database.close();
   }
 }
 

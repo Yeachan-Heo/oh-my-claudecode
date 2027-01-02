@@ -9,7 +9,7 @@ import { createHash, randomUUID } from 'node:crypto';
 import { chmodSync, closeSync, existsSync, lstatSync, mkdirSync, openSync, readFileSync, readdirSync, readSync, realpathSync, renameSync, rmSync, statSync, unlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { basename, dirname, isAbsolute, join, relative, resolve, sep } from 'node:path';
-import { type AtomicBatchWrite, atomicWriteBatchSync, atomicWriteFileSync } from '../../lib/atomic-write.js';
+import { atomicWriteFileSync } from '../../lib/atomic-write.js';
 import { type BackupFile, encodeBackup, isSafeArchivePath, parseBackup } from '../backup/index.js';
 import { assertNoBlacklistedField, assertNotBlacklisted } from '../../lib/memory-guard/blacklist.js';
 import { memoryGuardEnabled } from '../../lib/memory-guard/config.js';
@@ -32,9 +32,6 @@ const DEFAULT_RETAIN = 7;
 const DEFAULT_INTERVAL_HOURS = 24;
 const HOUR_MS = 3_600_000;
 const SNAPSHOT_NAME = /^(pre-restore-)?(\d{4}-\d{2}-\d{2}T\d{2}-\d{2}-\d{2}-\d{3}Z)$/;
-/** A restore batch takes files up to this many bytes in total; a larger file is written on its own. */
-const CHUNK_BYTES = 512 * 1024;
-const CHUNK_WRITES = 60;
 const EVENTS_DB = 'observations/events.db';
 const EVENTS_DB_WAL = `${EVENTS_DB}-wal`;
 const RAW_COPY_ATTEMPTS = 5;
@@ -318,12 +315,20 @@ function checkedProjectRootOf(directory: string): string {
  */
 export function collectMemorySet(directory: string): BackupFile[] {
   const projectRoot = projectRootOf(directory);
+  return memorySetOf(projectRoot, memoryOmcRootOf(projectRoot), new Set<string>());
+}
+
+/**
+ * The memory set of a project with its events database taken from `eventsRoot`: the memory root for a snapshot, and the root a restore writes to for
+ * its pre-restore snapshot, so that snapshot holds every database the restore replaces. The manifest names the events database as the project's only
+ * when it is taken from the memory root under OMC_MEMORY=1; a restore reads that name back (eventsOfProjectOf). `kept` names areas a restore replaces,
+ * which its pre-restore snapshot takes even where the registry leaves them out without the switch.
+ */
+function memorySetOf(projectRoot: string, eventsRoot: string, kept: ReadonlySet<string>): BackupFile[] {
   const stateRoot = getOmcRoot(projectRoot);
-  const eventsRoot = memoryOmcRootOf(projectRoot);
-  const areas = areasOf().filter((area) => isBackedUp(area.store));
+  const areas = areasOf().filter((area) => isBackedUp(area.store) || kept.has(area.id));
   const manifest: { areas: string[]; events?: string } = { areas: areas.map((area) => area.id) };
-  // Under OMC_MEMORY=1 the events database is the project's, at the memory root; the manifest names it, so a restore can tell it from a checkout's own.
-  if (memorySwitch('memory', process.env)) manifest.events = EVENTS_IN_MEMORY;
+  if (memorySwitch('memory', process.env) && eventsRoot === memoryOmcRootOf(projectRoot)) manifest.events = EVENTS_IN_MEMORY;
   const files: BackupFile[] = [{ path: MANIFEST, mode: 0o600, data: Buffer.from(`${JSON.stringify(manifest)}\n`) }];
   for (const area of areas) files.push(...filesOfArea(area, projectRoot, stateRoot, eventsRoot));
   return files;
@@ -449,8 +454,18 @@ export function assertNoLinkOnPath(folder: string, target: string): void {
   }
 }
 
-/** Whether the registry of memory stores (features/memory/stores.ts) answers `yes` for the backup of the store. */
+/**
+ * The stores a snapshot takes only under OMC_MEMORY=1. Without the switch they are left out, as they were before. A snapshot that already holds one
+ * restores it without the switch: the restore places every area of the registry (areasOf), so it does not ask for the switch.
+ */
+const SWITCHED_STORES: ReadonlySet<string> = new Set(['wiki-claims', 'session-summaries', 'global-library']);
+
+/**
+ * Whether the registry of memory stores (features/memory/stores.ts) answers `yes` for the backup of the store, and the store is taken in this run
+ * (SWITCHED_STORES). The global library answers through this too, so `backup run` writes no library snapshot without the switch.
+ */
 export function isBackedUp(store: string): boolean {
+  if (SWITCHED_STORES.has(store) && !memorySwitch('memory', process.env)) return false;
   return MEMORY_STORES.some((entry) => entry.id === store && entry.backup.kind === 'yes');
 }
 
@@ -563,7 +578,7 @@ export function withSnapshotLock<T>(omcRoot: string, fn: () => T): T {
   return lock.value as T;
 }
 
-function writeSnapshot(projectRoot: string, options: RunBackupOptions, env: NodeJS.ProcessEnv, now: Date, checkout: string): RunBackupResult {
+function writeSnapshot(projectRoot: string, options: RunBackupOptions, env: NodeJS.ProcessEnv, now: Date, checkout: string, eventsRoot: string, kept: ReadonlySet<string>): RunBackupResult {
   const { retain } = memoryBackupSettings(env);
   const omcRoot = memoryOmcRootOf(projectRoot);
   const dir = snapshotDir(omcRoot);
@@ -571,7 +586,7 @@ function writeSnapshot(projectRoot: string, options: RunBackupOptions, env: Node
   const name = `${options.prefix ?? ''}${snapshotName(now)}`;
   const path = join(dir, `${name}.ndjson`);
   if (existsSync(path)) throw new Error(`snapshot ${name} already exists`);
-  const files = collectMemorySet(projectRoot);
+  const files = memorySetOf(projectRoot, eventsRoot, kept);
   const projectId = getProjectIdentifier(projectRoot, env);
   const digest = digestOf(projectRoot);
   const encoded = encodeBackup({
@@ -591,11 +606,20 @@ function writeSnapshot(projectRoot: string, options: RunBackupOptions, env: Node
 
 /** Writes a snapshot of the memory set and applies the retention. The snapshot name is the time, so it must be new. */
 export function runMemoryBackup(options: RunBackupOptions): RunBackupResult {
+  return takeSnapshot(options);
+}
+
+/**
+ * Writes a snapshot with its events database taken from `eventsRoot`, or from the memory root when none is given. A restore passes the root it writes
+ * to, so its pre-restore snapshot holds the database the restore replaces.
+ */
+function takeSnapshot(options: RunBackupOptions, eventsRoot?: string, kept: ReadonlySet<string> = new Set<string>()): RunBackupResult {
   const projectRoot = checkedProjectRootOf(options.projectRoot);
   const env = options.env ?? process.env;
   // Checked before the lock, so a refused checkout writes nothing, not even the lock file.
   const checkout = checkoutOrRefuse(projectRoot, env);
-  return withSnapshotLock(memoryOmcRootOf(projectRoot), () => writeSnapshot(projectRoot, options, env, options.now ?? new Date(), checkout));
+  const memoryRoot = memoryOmcRootOf(projectRoot);
+  return withSnapshotLock(memoryRoot, () => writeSnapshot(projectRoot, options, env, options.now ?? new Date(), checkout, eventsRoot ?? memoryRoot, kept));
 }
 
 /**
@@ -611,7 +635,7 @@ export function runMemoryBackupIfDue(options: RunBackupOptions): RunBackupResult
   return withSnapshotLock(omcRoot, () => {
     const newest = newestRegularOf(omcRoot, getProjectIdentifier(projectRoot, env), checkout, legacyCheckoutOf(checkout, env), digestOf(projectRoot));
     if (newest && now.getTime() - newest.time < memoryBackupSettings(env).intervalHours * HOUR_MS) return null;
-    return writeSnapshot(projectRoot, options, env, now, checkout);
+    return writeSnapshot(projectRoot, options, env, now, checkout, omcRoot, new Set<string>());
   });
 }
 
@@ -747,24 +771,6 @@ function filesOnDisk(area: Area, projectRoot: string, stateRoot: string, eventsR
   return listFiles(location, flat ? false : area.recursive, flat ? MARKDOWN : area.accepts).map((relative) => join(location, relative));
 }
 
-function batches(writes: AtomicBatchWrite[]): AtomicBatchWrite[][] {
-  const out: AtomicBatchWrite[][] = [];
-  let current: AtomicBatchWrite[] = [];
-  let bytes = 0;
-  for (const write of writes) {
-    const size = Buffer.byteLength(write.content);
-    if (current.length > 0 && (current.length >= CHUNK_WRITES || bytes + size > CHUNK_BYTES)) {
-      out.push(current);
-      current = [];
-      bytes = 0;
-    }
-    current.push(write);
-    bytes += size;
-  }
-  if (current.length > 0) out.push(current);
-  return out;
-}
-
 export interface RestoreResult {
   restored: number;
   removed: number;
@@ -873,7 +879,10 @@ export async function restoreMemoryBackup(options: {
   }
 
   return withProjectMemoryLock(memoryRoot, async () => {
-    const preRestore = runMemoryBackup({ projectRoot, env: options.env, now: options.now, prefix: 'pre-restore-' });
+    // Taken from the root this restore writes the events database to, so the pre-restore snapshot holds the database the restore replaces. The areas the
+    // restore replaces are held too, also those the registry leaves out of a snapshot taken without OMC_MEMORY=1.
+    const replaced = new Set(areasOf().filter((area) => inSnapshot(area) && gateOpen(area)).map((area) => area.id));
+    const preRestore = takeSnapshot({ projectRoot, env: options.env, now: options.now, prefix: 'pre-restore-' }, eventsRoot, replaced);
     const keep = new Set(restorable.map((file) => targets.get(file.path) as string));
     let removed = 0;
     for (const area of areasOf()) {
@@ -886,7 +895,6 @@ export async function restoreMemoryBackup(options: {
       }
     }
 
-    const writes: AtomicBatchWrite[] = [];
     // The database goes before its log: restoring it removes the log of the database it replaces.
     const ordered = [...restorable].sort((a, b) => Number(a.path === EVENTS_DB_WAL) - Number(b.path === EVENTS_DB_WAL));
     for (const file of ordered) {
@@ -899,14 +907,10 @@ export async function restoreMemoryBackup(options: {
         renameSync(staging, target);
         continue;
       }
-      if (file.data.length > CHUNK_BYTES) {
-        atomicWriteFileSync(target, file.data);
-        chmodSync(target, file.mode);
-        continue;
-      }
-      writes.push({ path: target, content: file.data.toString('utf8'), mode: file.mode });
+      // The bytes are written as they are: a text decode would change a binary file.
+      atomicWriteFileSync(target, file.data);
+      chmodSync(target, file.mode);
     }
-    for (const chunk of batches(writes)) atomicWriteBatchSync(chunk);
     const skipped = files.length - restorable.length;
     const projectEventsSkipped = projectEvents && !observations ? files.filter((file) => (places.get(file.path) as Place).area.id === EVENTS_AREA_ID).length : 0;
     return { restored: restorable.length, removed, preRestore: preRestore.name, scope: skipped > 0 ? 'shared' : 'all', skipped, projectEventsSkipped };

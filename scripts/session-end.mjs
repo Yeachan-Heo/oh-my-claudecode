@@ -5,6 +5,7 @@ import { recordSessionEnded } from './lib/coordinator-events.mjs';
 import { startObserverInBackground } from './lib/observer-launch.mjs';
 import { closeEvents, markSessionEnded, observationsOn, openEvents } from './lib/observation-store.mjs';
 import { resolveOmcStateRoot } from './lib/state-root.mjs';
+import { observationQueueRoot } from './lib/memory-root.mjs';
 import { isMainThread } from 'node:worker_threads';
 import { fileURLToPath } from 'node:url';
 import { resolve } from 'node:path';
@@ -20,13 +21,24 @@ const hookStartedAt = performance.timeOrigin;
 // Reasons of a SessionEnd that the user caused. Esc cancels a turn without a Stop hook, so these ends close the turn here.
 const USER_ENDED_REASONS = new Set(['clear', 'logout', 'prompt_input_exit', 'resume']);
 
-// With the observation switch on, the events database of the project records that this session has ended: the observer then
-// processes its partial batch. Best effort: a failure leaves the session to the idle rule of the observer.
-async function recordSessionEnd(cwd, sessionId) {
-  if (!observationsOn(process.env) || !sessionId) return;
+// The observation queue of a directory (observationQueueRoot) when the observation switch is on; null when nothing is queued there,
+// because the switch is off or the memory location is refused.
+async function observationQueueOf(cwd) {
+  if (!observationsOn(process.env)) return null;
+  try {
+    return await observationQueueRoot(cwd, await resolveOmcStateRoot(cwd), process.env);
+  } catch {
+    return null;
+  }
+}
+
+// The events database of the queue records that this session has ended: the observer then processes its partial batch. Best effort: a
+// failure leaves the session to the idle rule of the observer.
+async function recordSessionEnd(queueRoot, sessionId) {
+  if (!sessionId) return;
   let db = null;
   try {
-    db = openEvents(await resolveOmcStateRoot(cwd), { create: false });
+    db = openEvents(queueRoot, { create: false });
     if (db) markSessionEnded(db, sessionId);
   } catch {
     // The observer treats a session that is not recorded as ended as live until it is idle.
@@ -67,9 +79,13 @@ export async function runSessionEndHook() {
     if (ownershipMode(process.env) !== 'off') releaseSession(frame.value.session_id, resolveHostPid(process.env));
   } catch { /* release is advisory: the session ends either way */ }
   recordSessionEnded(frame.value); // the session coordinator's log; writes only for a coordinated or registered session
-  // The observer of the project turns the queued tool calls of this session into observations, in the background.
-  await recordSessionEnd(frame.value.cwd, frame.value.session_id);
-  startObserverInBackground({ directory: frame.value.cwd });
+  // The observer of the project turns the queued tool calls of this session into observations, in the background. Nothing is queued
+  // where the memory location is refused, so neither the session end is recorded nor an observer started.
+  const queueRoot = await observationQueueOf(frame.value.cwd);
+  if (queueRoot !== null) {
+    await recordSessionEnd(queueRoot, frame.value.session_id);
+    startObserverInBackground({ directory: frame.value.cwd });
+  }
   // The manifest still has a wiki producer: it is sealed with no work, so the worker does not wait for it.
   // An exception in one part does not skip the other. The run.cjs budget ending the process does skip the rest.
   try {

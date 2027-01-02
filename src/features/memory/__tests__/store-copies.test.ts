@@ -13,7 +13,16 @@ import { clearWorktreeCache, getOmcRoot } from '../../../lib/worktree-paths.js';
 import { createEntry } from '../entries.js';
 import { registerProject } from '../projects.js';
 import { MEMORY_STORES, type MemoryStore } from '../stores.js';
-import { findEntryCopies, findTextCopies, MAX_FILES_PER_STORE, MIN_LINE, READ_LIMIT_BYTES, type StoreCopy, uncoveredStores } from '../store-copies.js';
+import {
+  findEntryCopies,
+  findTextCopies,
+  leftTextIn,
+  MAX_FILES_PER_STORE,
+  MIN_LINE,
+  READ_LIMIT_BYTES,
+  type StoreCopy,
+  uncoveredStores,
+} from '../store-copies.js';
 
 // Links need a privilege on Windows, so the link case runs on the other systems only.
 const itWithLinks = process.platform === 'win32' ? it.skip : it;
@@ -478,6 +487,28 @@ describe('copies of an entry in the other stores', () => {
     writeAt(registered('notepad'), `${body}\n`);
 
     expect(copiesIn('notepad', body)).toEqual([expect.objectContaining({ match: 'exact', rows: [] })]);
+  });
+
+  it('names a short line of the text that is left in a file, by its number, and nothing once no line of the text is there', () => {
+    const pin = 'PIN: 4711-8812';
+    const text = { title: '', body: `Use the long rule for the team.\n${pin}` };
+    const notes = writeAt(registered('notepad'), `Intro line.\n${pin}\n`);
+    const copy: StoreCopy = { storeId: 'notepad', path: notes, match: 'partial', rows: [] };
+
+    expect(leftTextIn(copy, text)).toEqual([{ place: 'line 2', text: pin }]);
+
+    writeFileSync(notes, 'Intro line.\n');
+    expect(leftTextIn(copy, text)).toEqual([]);
+  });
+
+  it('names a short line of the text that is left in a database table, and nothing for a file that is gone', () => {
+    const pin = 'PIN: 4711-8812';
+    seedStore(registered('observations'), `Keep ${pin} with the rule.`);
+    const database = firstPathOf(registered('observations'));
+    const copy: StoreCopy = { storeId: 'observations', path: database, match: 'partial', rows: [] };
+
+    expect(leftTextIn(copy, { title: '', body: `Use the long rule.\n${pin}` })).toEqual([{ place: 'table notes', text: pin }]);
+    expect(leftTextIn({ ...copy, path: join(base, 'gone.md') }, { title: '', body: pin })).toEqual([]);
   });
 
   it('gives the rows of a possible copy that keeps most of the words of the entry, in a file and in a database', () => {

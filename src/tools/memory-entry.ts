@@ -39,7 +39,7 @@ import { noteId } from '../hooks/project-memory/note-id.js';
 import { loadProjectMemory } from '../hooks/project-memory/index.js';
 import { historyEnabled, unsafePageFilename } from '../hooks/wiki/history.js';
 import { nativeMemoryDocs } from '../hooks/wiki/memory-index.js';
-import { runWikiLifecycle, type WikiLifecycleEffect } from '../hooks/wiki/lifecycle.js';
+import { MOVED_NOTE_SOURCE_PREFIX, runWikiLifecycle, type WikiLifecycleEffect } from '../hooks/wiki/lifecycle.js';
 import { formatPageHistory, listPageVersions } from '../hooks/wiki/past-time.js';
 import { edgeLine, NEIGHBOR_LIMIT, NEIGHBOR_MAX_HOPS, neighborhoodOf } from '../hooks/wiki/graph.js';
 import { linkPage, unlinkPage } from '../hooks/wiki/relations.js';
@@ -368,9 +368,10 @@ function writtenRevision(effects: WikiLifecycleEffect[]): number {
 function editSourcesOf(current: EntryRecord, args: MemoryEntryArgs, wiki: WikiRoot): string[] | undefined {
   if (args.mirrors === undefined) return sourcesFor(current.sources, args.source, undefined);
   if (args.mirrors === '') {
-    // sourcesFor keeps the mirror when it is given no mirror, so the mirror is dropped here.
+    // sourcesFor keeps the mirror and the moved note when it is given neither, so both are dropped here. The lifecycle writes the moved
+    // note again from movedFromNote, which a write that names sources keeps, and refuses a moved note among the sources it is given.
     const kept = sourcesFor(current.sources, args.source, undefined) ?? current.sources;
-    return kept.filter(item => !item.startsWith(MIRROR_SOURCE_PREFIX));
+    return kept.filter(item => !item.startsWith(MIRROR_SOURCE_PREFIX) && !item.startsWith(MOVED_NOTE_SOURCE_PREFIX));
   }
   return sourcesFor(current.sources, args.source, mirrorSource(args.mirrors, projectOfWiki(wiki)));
 }
