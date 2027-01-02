@@ -193,7 +193,7 @@ export async function disableIncomingCall(deps: IncomingCallDeps): Promise<Incom
     await deps.twilio.unroute(trunk, sipUrl);
     removeNumberCopy();
   } catch (error) {
-    return refuse('restore', `The Twilio number was not restored: ${reasonOf(error)}. Turn the incoming calls off again to finish.`);
+    return refuse('restore', `The Twilio number was not restored: ${reasonOf(error)}. Run omc phone incoming-call off again to finish.`);
   }
 
   writePhoneConfig({ incomingCall: false });

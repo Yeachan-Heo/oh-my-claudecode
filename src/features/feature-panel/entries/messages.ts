@@ -157,6 +157,8 @@ const group: GroupFile = {
         { kind: 'sends-data', when: 'on', text: 'The call audio goes to LiveKit and OpenAI, and each answer of the session goes to Fish Audio to be spoken.' },
         { kind: 'runs-program', when: 'on', text: 'A voice process runs in the background from omc phone start until omc phone stop.' },
         { kind: 'writes-files', when: 'on', text: 'Settings and keys are kept in the phone folder under the OMC state directory; the words of calls stay in the session transcript.' },
+        { kind: 'sends-data', when: 'on', text: 'With incoming calls on, LiveKit Cloud gets your own number and your Twilio number, and creates the inbound trunk and the dispatch rule named omc-phone-incoming.' },
+        { kind: 'sends-data', when: 'on', text: 'With incoming calls on, Twilio moves your Twilio number onto the trunk omc-phone, so its calls reach LiveKit Cloud; omc phone incoming-call off puts the number back.' },
       ],
       surface: 'cli',
       needs: [{ kind: 'command', run: 'omc phone setup' }],

@@ -169,7 +169,7 @@ Prices are list prices from the providers' websites in USD, not checked against 
 - **Calls started by a session agent are limited to 10 an hour.** A shell under Claude Code, where `CLAUDECODE` or
   `CLAUDE_PID` is set, counts as an agent. The count survives a restart. Calls you start from your own shell are not
   counted against this limit.
-- **Only the Claude Code session answers.** Every answer, tool call and file change happens in that session.
+- **Who answers.** With the `agent` model, only the Claude Code session answers: every answer, tool call and file change happens in that session. With a direct model (`openai`, `claude-api`, `claude-p`), the model answers. Besides `end_call`, it has `session_status` and `prepare_command`; a command it prepares for a session waits for your consent by voice (see [Consent by voice](#consent-by-voice)).
 - **Language.** Polish is the checked language. English is not checked on a real call yet, so listen to the first call.
 - **Delay.** Silence is the time from the end of your speech to the first sound of the answer. The aim is a median of
   4.0 seconds or less. `omc phone status --latency` shows the median, the 90th percentile and the maximum from the saved
@@ -242,7 +242,7 @@ work without it, so a phone that is switched off can still be stopped, inspected
 | `omc phone service install` | On Linux, writes the systemd user unit of the phone and starts it, so the voice process runs without `omc phone start`. See [Running as a service](#running-as-a-service). | yes |
 | `omc phone service uninstall` | Stops the service and removes its unit. A call in progress ends first. | no |
 | `omc phone service status` | Shows whether the service runs, whether it starts at login, and whether its program still exists. | no |
-| `omc phone remove` | Stops and removes the service, when omc wrote its unit. Ends the call and the session, turns the missed call off, deletes the trunks, removes your own LiveKit and deletes the files. It does not turn the incoming calls off: run `omc phone incoming-call off` first. | no |
+| `omc phone remove` | Stops and removes the service, when omc wrote its unit. Ends the call and the session, turns the missed call off, turns the incoming calls off when they are on, deletes the trunks, removes your own LiveKit and deletes the files. | no |
 
 ## Trial call
 
@@ -310,9 +310,8 @@ Any other caller gets no model: the call ends.
 - **Undo:** `omc phone incoming-call off`. It removes the LiveKit rule, removes the origination address from the trunk, and puts
   the number back on the trunk it had, or on none. It runs without `OMC_PHONE=1` only while the voice process is stopped.
 - **Status:** `omc phone status` shows `Incoming calls: on` or `off`.
-- **Remove:** `omc phone remove` does not turn the incoming calls off. It does not delete the LiveKit trunk and rule
-  `omc-phone-incoming`, and it does not move the number off the trunk `omc-phone` before it deletes that trunk. Run
-  `omc phone incoming-call off` before `omc phone remove`.
+- **Remove:** `omc phone remove` turns the incoming calls off when they are on, as `omc phone incoming-call off` does, before it
+  deletes the trunks. You do not need to run `omc phone incoming-call off` first.
 
 ## Your own LiveKit
 
@@ -492,9 +491,11 @@ Remove does this, in order:
 2. Waits for a call in progress to end, and stops the voice process.
 3. Ends the session.
 4. Turns the missed call off, when it is on: the Twilio number gets the voice settings it had before, and the receiver stops. See [Missed call](#missed-call).
-5. Deletes the trunks, when setup may have made one: the Twilio trunk `omc-phone` with its credential list `omc-phone`, and the LiveKit trunk `omc-phone-twilio`. Setup may have made one when `calls.json` names a trunk or `runtime.json` exists, because setup writes `runtime.json` before it creates the trunk. Without either, this step is skipped and prints nothing. It takes the Twilio Auth Token from `OMC_TWILIO_AUTH_TOKEN`, then from `secrets.env`, and asks for it only when neither has it; it is not stored. The LiveKit trunk is deleted through LiveKit, so when your own LiveKit is installed and stopped, start it first with `OMC_PHONE=1 omc phone livekit start`.
-6. Removes your own LiveKit, when `omc phone livekit install` made one: its containers, their volumes and the `livekit/` folder.
-7. Deletes the phone folder, the bridge inbox in it, and the `phone` object of `calls.json`. Every other key of `calls.json` stays.
+5. Turns the incoming calls off, when they are on, as `omc phone incoming-call off` does. It takes the Twilio Auth Token as step 6
+   does, and needs the phone's Python environment; a refusal keeps the settings. See [Incoming calls](#incoming-calls).
+6. Deletes the trunks, when setup may have made one: the Twilio trunk `omc-phone` with its credential list `omc-phone`, and the LiveKit trunk `omc-phone-twilio`. Setup may have made one when `calls.json` names a trunk or `runtime.json` exists, because setup writes `runtime.json` before it creates the trunk. Without either, this step is skipped and prints nothing. It takes the Twilio Auth Token from `OMC_TWILIO_AUTH_TOKEN`, then from `secrets.env`, and asks for it only when neither has it; it is not stored. The LiveKit trunk is deleted through LiveKit, so when your own LiveKit is installed and stopped, start it first with `OMC_PHONE=1 omc phone livekit start`.
+7. Removes your own LiveKit, when `omc phone livekit install` made one: its containers, their volumes and the `livekit/` folder.
+8. Deletes the phone folder, the bridge inbox in it, and the `phone` object of `calls.json`. Every other key of `calls.json` stays.
 
 When the service of `omc phone service install` does not stop, nothing in Twilio or on disk changes, and the message says so. Run `omc phone remove` again once the service has stopped.
 
@@ -507,7 +508,7 @@ console, and the outbound trunk `omc-phone-twilio` in LiveKit), then exits with 
 Python environment is missing and the install never finished. The settings are kept when the Twilio Auth Token is empty,
 and after any other failure of a step.
 
-Remove does not turn the incoming calls off: run `omc phone incoming-call off` before it (see [Incoming calls](#incoming-calls)).
+Remove turns the incoming calls off when they are on, as step 5 says (see [Incoming calls](#incoming-calls)).
 
 Remove does not close your Twilio or LiveKit accounts, does not release your phone number, and does not delete the
 voice you chose at Fish Audio. It changes no other number of your Twilio account: only the number of the missed call, and the trunks named `omc-phone`, are touched.
