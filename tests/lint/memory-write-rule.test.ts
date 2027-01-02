@@ -9,7 +9,12 @@ import {
 
 const REPO_ROOT = resolve(join(import.meta.dirname, '../..'));
 /** Files that carry an exact copy of the rule between the two markers. */
-const COPIES = ['docs/CLAUDE.md', 'CLAUDE.md', 'skills/remember/SKILL.md'];
+const COPIES = ['skills/remember/SKILL.md'];
+/**
+ * CLAUDE.md and docs/CLAUDE.md change only at a release, together with bridge/claude-md-coordinator.cjs, which is built from
+ * docs/CLAUDE.md. A rule edit does not reach them, so they are kept out of the copy and phrase checks and only checked for holding no copy.
+ */
+const NO_COPIES = ['CLAUDE.md', 'docs/CLAUDE.md'];
 /** Files that describe memory to the model or to users. They hold no copy of the rule, only short claims about it. */
 const DESCRIPTIONS = [
   'README.md',
@@ -56,6 +61,13 @@ describe('memory write rule copies', () => {
   it.each(DESCRIPTIONS)('%s does not copy the rule', (relativePath) => {
     const text = readFileSync(join(REPO_ROOT, relativePath), 'utf8');
     expect(text).not.toContain(MEMORY_WRITE_RULE_START);
+    expect(text).not.toContain(MEMORY_WRITE_RULE.split('\n')[0]);
+  });
+
+  it.each(NO_COPIES)('%s holds no copy of the rule', (relativePath) => {
+    const text = readFileSync(join(REPO_ROOT, relativePath), 'utf8');
+    expect(text).not.toContain(MEMORY_WRITE_RULE_START);
+    expect(text).not.toContain(MEMORY_WRITE_RULE_END);
     expect(text).not.toContain(MEMORY_WRITE_RULE.split('\n')[0]);
   });
 
