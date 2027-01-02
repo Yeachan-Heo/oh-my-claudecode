@@ -52,6 +52,9 @@ describe('a held worker that writes its branch anew', () => {
   it.each<[string, string[], string[], 'held' | 'merged']>([
     ['a constructor over two lines', ['new', 'Slow;'], ['new', 'Slow;'], 'held'],
     ['one behind another word', ['await new', 'Slow;'], ['await new', 'Slow;'], 'held'],
+    ['a call behind a comment', ['await /* now */ enableSlow();'], ['await /* now */ enableSlow();'], 'held'],
+    ['a call without the comment that it had', ['await /* now */ enableSlow();'], ['await enableSlow();'], 'held'],
+    ['its own line in place of a call behind a comment', ['await /* now */ enableSlow();'], ['const limit = 1;'], 'merged'],
     ['one on a single line', ['new Slow;'], ['new Slow;'], 'held'],
     // An edited call that is edited again is still the one of the leader, on one line or on two.
     ['one on a single line, edited again', ['new Slow;'], ['new Other;'], 'held'],

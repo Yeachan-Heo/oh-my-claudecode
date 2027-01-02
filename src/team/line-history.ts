@@ -50,8 +50,8 @@ export function setsTheSame(mine: Place, theirs: Place): boolean {
 /** The last entry of a list gets a comma when another one follows it, and is still the same entry. */
 const withoutComma = (line: string): string => (line.endsWith(',') ? line.slice(0, -1).trimEnd() : line);
 
-/** What can follow a value alone in its line: a comma, and a comment on either side of it. */
-const AFTER_VALUE = /^\s*(?:\/\*.*?\*\/\s*)?(?:,\s*)?(?:\/\/.*|#.*|\/\*.*)?$/;
+/** What can follow a value alone in its line: a comma, and comments on either side of it. Each closed comment is read up to its first end only. */
+const AFTER_VALUE = /^\s*(?:(?=(\/\*.*?\*\/))\1\s*)*(?:,\s*(?:(?=(\/\*.*?\*\/))\2\s*)*)?(?:\/\/.*|#.*|\/\*(?!.*?\*\/).*)?$/;
 const VALUES = [
   /^(?:"(?:[^"\\]|\\.)*"|'(?:[^'\\]|\\.)*'|`(?:[^`\\]|\\.)*`|[-+]?\.?\d[\w.+-]*)/,
   /^[\p{L}\p{N}_$.-]*[\p{L}\p{N}][\p{L}\p{N}_$.-]*/u,
@@ -120,13 +120,19 @@ const USED = '(?=[a-z]*\\s*(?:(?:\\?\\.|\\.)\\s*[\\p{L}_$][\\p{L}\\p{N}_$]*\\s*(
  * a value comes before the sign. The slash is looked for first: looking back from each place in a long run of spaces takes seconds.
  */
 const TEXT = new RegExp(`${QUOTED}|(?=\\/)(?:(?<=${VALUE_START})${PATTERN}|(?<=[\\p{L}\\p{N}_$)\\]"'\`]\\s*(?:\\*{1,2}|<{1,2}|>{1,3}|\\/\\s)\\s*(?:~\\s*)*|~\\s*)${PATTERN}${USED})`, 'u');
-/** A closed block comment, which code can follow, or a comment up to the end of the line. The `//` of a URL is not one. */
-const COMMENT = /\/\*.*?\*\/\s*|\s*(?:(?<!\p{L}:)\/\/|\/\*).*$|(?:^|\s+)#.*$/u;
+const CLOSED = /(?:\s*\/\*(?:(?!\*\/).)*\*\/)/u.source;
+/** Comments up to the end of the line, or closed ones, which code can follow. The `//` of a URL is not one. */
+const COMMENT = new RegExp(`${CLOSED}*\\s*(?:(?<!\\p{L}:)\\/\\/|\\/\\*(?!.*?\\*\\/)|(?<=^|\\s)#).*$|${CLOSED}+\\s*`, 'u');
 const TEXT_OR_COMMENT = new RegExp(`(${TEXT.source})|${COMMENT.source}`, 'gu');
 /** The patterns here can try every part of a line against the rest of it. Data and minified code have lines of any length, so a longer one than this is only read once. */
 const LONG_LINE = 500;
 /** A line without its comments. The signs of a comment can also be in a text, such as `"https://example.com"`. A long line keeps them. */
-export const withoutComments = (line: string): string => line.length > LONG_LINE ? line : line.replace(TEXT_OR_COMMENT, (_all, text?: string) => text ?? '');
+export const withoutComments = (line: string): string => line.length > LONG_LINE ? line : line.replace(TEXT_OR_COMMENT, (all: string, text: string | undefined, at: number) => {
+  if (text !== undefined) return text;
+  const [before, after] = [line.slice(0, at), line.slice(at + all.length)];
+  // What is on both sides of a comment stays apart.
+  return before !== '' && after !== '' && (/^\s/.test(all) || (/[\p{L}\p{N}_$]$/u.test(before) && /^[\p{L}\p{N}_$]/u.test(after))) ? ' ' : '';
+});
 /** The head of a method, such as `stop(code) {`, also with its body. */
 const METHOD = /^(?:\p{L}+\s+)*[\p{L}_$#][\p{L}\p{N}_$]*\s*\([^()]*\)[^()=|&?]*\{/u;
 /** The head of a control-flow statement, such as `if (ready) {`, which has the shape of a method but is not a declaration. */
@@ -141,7 +147,7 @@ const ELEMENT_CALL = /[\p{L}\p{N}_$)](?:(?:\?\.|!)?\[(?:[^[\]]|\[[^[\]]*\])*\])+
 /** A constructor without brackets, such as `new Slow` at the end of a line. In a text another word follows: `new slow mode`. */
 const NEW_CALL = /(?:^|=>|[(=,:!&|?{};[]|\b(?:await|case|default|delete|do|else|return|throw|typeof|void|yield))\s*\bnew\s+[\p{L}_$][\p{L}\p{N}_$.]*(?=\s+(?:as|instanceof|satisfies)\b|(?!\s*[\p{L}\p{N}_$.("'`]))/u;
 /** A call of an expression, such as `(slow ?? fast)();`, or an import as a call. */
-const OTHER_CALL = /^(?:(?:await|return|void|yield|new)\s+|[!;])*\(.*\)(?:\?\.|!)?\s*\(|\bimport(?:\(|\s+\(\s*["'`])/u;
+const OTHER_CALL = /^(?:(?:await|return|void|yield|new)\b\s*|[!;])*\(.*\)(?:\?\.|!)?\s*\(|\bimport(?:\(|\s+\(\s*["'`])/u;
 
 /**
  * A name, also with an element as in `handlers["fast"]`, with a space before its opening bracket where a statement or a value begins, such as
