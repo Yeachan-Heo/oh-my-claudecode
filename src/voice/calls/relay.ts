@@ -11,7 +11,7 @@ import type { Duplex } from 'node:stream';
 import type { CallRecord, LiveCall, LiveCallWriter, LiveRest, SpokenLine, TurnTiming } from './core.js';
 import { reason } from './core.js';
 import type { FastAgent, FastReply, FastTurn, FastTurnInput, StartFastAgent } from './fast-agent.js';
-import { relayUrl, verifyTwilioSignature } from './twilio.js';
+import { RELAY_PATH_PREFIX, relayUrl, verifyTwilioSignature } from './twilio.js';
 import { acceptWebSocket, type WsConnection } from './ws.js';
 
 export interface RelayDeps {
@@ -38,7 +38,6 @@ export interface Relay {
   upgrade: (pathname: string, request: IncomingMessage, socket: Duplex, head: Buffer) => void;
 }
 
-const PATH_PREFIX = '/voice/relay/';
 const DEFAULT_SILENCE_MS = 10_000;
 const DEFAULT_HANDOVER_MS = 15_000;
 /** Silent periods in a row that end the call. */
@@ -71,7 +70,7 @@ export function createRelay(deps: RelayDeps): Relay {
       return session;
     },
     upgrade(pathname, request, socket, head) {
-      const secret = pathname.startsWith(PATH_PREFIX) ? pathname.slice(PATH_PREFIX.length) : '';
+      const secret = pathname.startsWith(RELAY_PATH_PREFIX) ? pathname.slice(RELAY_PATH_PREFIX.length) : '';
       const session = sessions.get(secret);
       if (session === undefined) return refuse(socket, 404, 'Not Found');
       const header = request.headers['x-twilio-signature'];

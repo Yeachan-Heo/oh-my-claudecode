@@ -1453,34 +1453,71 @@ function writesConfigSourceAt(commands, depth, child) {
   });
 }
 
-// The aliases a git command defines, by lower-case name, each with its values: the -c and --config-env settings of the command, and each GIT_CONFIG_KEY_n
-// with its GIT_CONFIG_VALUE_n that the command text assigns. Git reads an alias name without case, so alias.R defines r.
+// The aliases the variables of a command define, by lower-case name: each GIT_CONFIG_KEY_n with its GIT_CONFIG_VALUE_n, then GIT_CONFIG_PARAMETERS.
+// A line reads its variables for every git command, so they are read once per map (like configKeys). Git reads an alias name without case, so alias.R defines r.
+const variableAliasesOf = new WeakMap();
+function variableAliases(assigned) {
+  let found = variableAliasesOf.get(assigned);
+  if (found === undefined) {
+    found = new Map();
+    for (const [number, keys] of configKeys(assigned)) {
+      for (const key of keys) for (const value of assigned.get(`GIT_CONFIG_VALUE_${number}`) ?? []) defineAlias(found, key, [value]);
+    }
+    // GIT_CONFIG_PARAMETERS is the list of -c settings that git exports to the commands it runs (configParameterItems).
+    for (const value of assigned.get('GIT_CONFIG_PARAMETERS') ?? []) {
+      for (const item of configParameterItems(value) ?? []) {
+        const eq = item.indexOf('=');
+        if (eq !== -1) defineAlias(found, item.slice(0, eq), [item.slice(eq + 1)]);
+      }
+    }
+    variableAliasesOf.set(assigned, found);
+  }
+  return found;
+}
+
+// Adds values to the list of the alias that key names (alias.NAME); another key adds nothing. The values are pushed in place, and their cost is charged.
+function defineAlias(aliases, key, values) {
+  checkTime();
+  const match = /^alias\.(.+)$/i.exec(key);
+  if (match === null) return;
+  const name = match[1].toLowerCase();
+  let list = aliases.get(name);
+  if (list === undefined) aliases.set(name, (list = []));
+  chargeAliases(values.length);
+  for (const value of values) list.push(value);
+}
+
+// The cost of the aliases a reading stores is charged to the budget of the pass, at 10 per value, as a copy of the variables is (assignedValues). Once the
+// budget is spent, the reading ends as it does past its time limit (checkTime).
+function chargeAliases(count) {
+  if (activeBudget === null) return;
+  activeBudget.inherited -= count * 10;
+  if (inheritedSpent()) throw new RangeError(TOO_SLOW_LABEL);
+}
+
+// The aliases a git command defines, by lower-case name, each with its values: the -c and --config-env settings of the command, then the variables
+// (variableAliases). A command with no setting gets the map of the variables itself, which is not changed.
 function aliasValues(invocation, assigned) {
+  const variables = variableAliases(assigned);
+  if (invocation.configs.length === 0) return variables;
   const aliases = new Map();
-  const define = (key, values) => {
-    checkTime();
-    const match = /^alias\.(.+)$/i.exec(key);
-    if (match === null) return;
-    const name = match[1].toLowerCase();
-    aliases.set(name, [...(aliases.get(name) ?? []), ...values]);
-  };
   for (const { setting, env } of invocation.configs) {
     if (setting !== undefined) {
       const eq = setting.indexOf('=');
-      if (eq !== -1) define(setting.slice(0, eq), [setting.slice(eq + 1)]);
+      if (eq !== -1) defineAlias(aliases, setting.slice(0, eq), [setting.slice(eq + 1)]);
     } else {
       const eq = env.indexOf('=');
-      if (eq !== -1) define(env.slice(0, eq), assigned.get(env.slice(eq + 1)) ?? [null]);
+      if (eq !== -1) defineAlias(aliases, env.slice(0, eq), assigned.get(env.slice(eq + 1)) ?? [null]);
     }
   }
-  for (const [number, keys] of configKeys(assigned)) {
-    for (const key of keys) for (const value of assigned.get(`GIT_CONFIG_VALUE_${number}`) ?? []) define(key, [value]);
-  }
-  // GIT_CONFIG_PARAMETERS is the list of -c settings that git exports to the commands it runs (configParameterItems).
-  for (const value of assigned.get('GIT_CONFIG_PARAMETERS') ?? []) {
-    for (const item of configParameterItems(value) ?? []) {
-      const eq = item.indexOf('=');
-      if (eq !== -1) define(item.slice(0, eq), [item.slice(eq + 1)]);
+  // The values of the variables come after the settings, as git reads them. A name that both give appends them to its own list.
+  for (const [name, values] of variables) {
+    const own = aliases.get(name);
+    if (own === undefined) {
+      aliases.set(name, values);
+    } else {
+      chargeAliases(values.length);
+      for (const value of values) own.push(value);
     }
   }
   return aliases;
@@ -4086,16 +4123,22 @@ const EVALUATED_UNREAD_LABEL = 'a PowerShell text the guard cannot read';
 const EVALUATED_DEPTH = 8;
 
 // The targets of the destructive commands that evaluator runs start (see evaluatedTexts). Each text is read as a command, and a text that
-// runs another evaluator is read the same way, up to EVALUATED_DEPTH.
-function evaluatedTargets(command, directory, depth = 0) {
-  return evaluatedTexts(command, directory, checkTime).flatMap((run) => {
-    if (run.kind === 'unread' || depth >= EVALUATED_DEPTH) return [{ label: EVALUATED_UNREAD_LABEL, dir: directory, gitArgs: null, targetUncertain: true }];
+// runs another evaluator is read the same way, up to EVALUATED_DEPTH. Each target goes to add as it is found, so a limit that ends the reading
+// keeps the targets read before it (commandVerdict).
+function evaluatedTargets(command, directory, add, depth = 0) {
+  for (const run of evaluatedTexts(command, directory, checkTime)) {
+    if (run.kind === 'unread' || depth >= EVALUATED_DEPTH) {
+      add({ label: EVALUATED_UNREAD_LABEL, dir: directory, gitArgs: null, targetUncertain: true });
+      continue;
+    }
     const dir = run.dir ?? directory;
     const text = run.shell === 'powershell' ? normalizePowerShell(run.text) : run.text;
-    let targets = destructiveCommandTargets(text, dir);
-    if (targets.length === 0) targets = evaluatedTargets(run.text, dir, depth + 1);
-    return run.dir === null ? targets.map((target) => ({ ...target, targetUncertain: true })) : targets;
-  });
+    // The targets of a text whose directory is unknown are uncertain, and so are those of the texts it runs.
+    const keep = run.dir === null ? (target) => add({ ...target, targetUncertain: true }) : add;
+    const targets = destructiveCommandTargets(text, dir);
+    if (targets.length === 0) evaluatedTargets(run.text, dir, keep, depth + 1);
+    else targets.forEach(keep);
+  }
 }
 
 // The verdict on one command of a hook input (see guardrailsVerdict).
@@ -4138,7 +4181,15 @@ async function commandVerdict(command, payload, guard, preserve) {
       if (legacy !== shellCommand) targets = refusable(destructiveCommandTargets(legacy, directory));
     }
     // A text that a PowerShell evaluator runs (Invoke-Expression, pwsh -Command, cmd /c, Start-Process) is read as a command of its own.
-    if (isPowerShell) targets.push(...refusable(evaluatedTargets(command, directory)));
+    if (isPowerShell) {
+      // The targets are added in the finally, so a limit that ends the evaluator reading keeps the ones read before it.
+      const evaluated = [];
+      try {
+        evaluatedTargets(command, directory, (target) => evaluated.push(target));
+      } finally {
+        targets.push(...refusable(evaluated));
+      }
+    }
   } catch (error) {
     if (!(error instanceof RangeError && [TOO_DEEP_LABEL, TOO_SLOW_LABEL].includes(error.message))) throw error;
     // The PR flow is enforced whatever the guard mode is, so a text it could not read is refused here.

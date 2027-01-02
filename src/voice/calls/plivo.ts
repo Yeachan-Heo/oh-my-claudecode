@@ -69,7 +69,12 @@ export class PlivoProvider implements CallProvider {
   }
 
   /** The request UUID stands for the call until the answer webhook reports the call UUID. */
-  async initiate(request: { callId: string; to: string; from?: string }): Promise<{ providerCallId: string }> {
+  async initiate(request: {
+    callId: string;
+    to: string;
+    from?: string;
+    timeLimitSeconds?: number;
+  }): Promise<{ providerCallId: string }> {
     const webhook = `${this.settings.publicBaseUrl}/voice/plivo?callId=${encodeURIComponent(request.callId)}`;
     const body = await this.request('POST', '/Call/', {
       from: request.from ?? this.settings.from,
@@ -78,6 +83,8 @@ export class PlivoProvider implements CallProvider {
       answer_method: 'POST',
       hangup_url: webhook,
       hangup_method: 'POST',
+      // Plivo's default is 4 hours. The call is limited here, as the answer XML keeps it open for KEEP_ALIVE_SECONDS.
+      time_limit: request.timeLimitSeconds ?? KEEP_ALIVE_SECONDS,
     });
     const uuid = typeof body.request_uuid === 'string' ? body.request_uuid : undefined;
     if (uuid === undefined) throw new Error('plivo returned no request_uuid');

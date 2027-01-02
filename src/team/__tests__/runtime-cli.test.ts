@@ -21,12 +21,15 @@ import {
   runPersistentRecoveryOwnerLoop,
   finalizeRuntimeShutdown,
   createRuntimeStartupShutdownBarrier,
+  createWorkerAttentionReporter,
+  shutdownNotCleanedError,
   runWorkerLaunchFromEnvironment,
   selectRuntimeCliMode,
 } from '../runtime-cli.js';
 import { aliasActiveRecoveryRequest, canonicalRecoveryPayloadHash, readRecoveryOutcome, reserveRecoveryRequest, writeRecoveryFinal } from '../recovery-request-store.js';
 import { absPath, TeamPaths } from '../state-paths.js';
 import { reserveTeamInstance } from '../team-instance.js';
+import type { WorkerAttention } from '../worker-attention.js';
 
 let fixtureRoot: string | undefined;
 let previousHome: string | undefined;
@@ -184,6 +187,47 @@ describe('runtime-cli v2 shutdown publication', () => {
     }
   });
 
+  it('names the workers and the reason when a runtime-exit shutdown is preserved', () => {
+    expect(shutdownNotCleanedError({ outcome: 'preserved', reason: 'worker_panes_alive', workers: ['worker-1', 'worker-3'] }).message)
+      .toBe('team_shutdown_preserved:worker_panes_alive:workers=worker-1,worker-3');
+  });
+
+  it('names the reason and the detail when a runtime-exit shutdown fails', () => {
+    expect(shutdownNotCleanedError({ outcome: 'failed', reason: 'worker_remote_cleanup_failed', detail: 'worker-2: ssh closed' }).message)
+      .toBe('team_shutdown_failed:worker_remote_cleanup_failed:worker-2: ssh closed');
+  });
+
+});
+describe('runtime-cli worker attention reporting', () => {
+  const attention = (worker: string, key: string): WorkerAttention => ({
+    worker,
+    kind: 'silent',
+    reason: 'no report',
+    since: null,
+    task_ids: [],
+    key,
+  });
+
+  it('writes an attention line once per key, again after a key changes, and again after it leaves and returns', () => {
+    const lines: string[] = [];
+    const report = createWorkerAttentionReporter(line => { lines.push(line); });
+    const first = [attention('worker-1', 'silent:worker-1')];
+
+    report(first);
+    report(first);
+    expect(lines).toHaveLength(1);
+
+    report([attention('worker-1', 'silent:worker-1:changed')]);
+    expect(lines).toHaveLength(2);
+
+    report([attention('worker-1', 'silent:worker-1:changed')]);
+    expect(lines).toHaveLength(2);
+
+    report([]);
+    report(first);
+    expect(lines).toHaveLength(3);
+    expect(lines[2]).toContain('worker=worker-1');
+  });
 });
 describe('runtime-cli worker launch bootstrap', () => {
   it('rejects malformed launch JSON without echoing its secret payload', async () => {
@@ -582,6 +626,75 @@ describe('runtime-cli recovery pane refresh', () => {
       expect(runtime.workerPaneIds).toEqual(['%startup', '%replacement']);
       expect(classifyAllDeadRecoveryEvidence(refresh!, [{ liveness: 'alive' }] as never, true)).not.toBe('all_dead');
       expect(classifyAllDeadRecoveryEvidence(refresh!, [{ liveness: 'unknown' }] as never, true)).not.toBe('all_dead');
+    } finally {
+      rmSync(cwd, { recursive: true, force: true });
+    }
+  });
+
+  it('keeps a team with one worker stopped on purpose from reading as unknown when the others are dead', async () => {
+    const cwd = mkdtempSync(join(tmpdir(), 'runtime-cli-stopped-worker-refresh-'));
+    try {
+      const teamName = 'stopped-worker-team';
+      await reserveTeamInstance({ teamName, cwd, instanceId: INSTANCE_ID });
+      const configPath = absPath(cwd, TeamPaths.config(teamName));
+      mkdirSync(join(configPath, '..'), { recursive: true });
+      writeFileSync(configPath, JSON.stringify({
+        name: teamName,
+        instance_id: INSTANCE_ID,
+        worker_count: 2,
+        workers: [
+          { name: 'worker-1', index: 1, parked: { pane_id: '%parked', reason: 'sleep', interrupted: false, parked_at: new Date().toISOString(), conversation: null } },
+          { name: 'worker-2', index: 2, pane_id: '%worker-2', launch_attempt_id: 'attempt-worker-2' },
+        ],
+        agent_type: 'claude',
+        created_at: new Date().toISOString(),
+        tmux_session: `${teamName}:0`,
+        state_revision: 2,
+      }));
+      const runtime = { workerPaneIds: [] as string[] };
+
+      const refresh = await refreshRuntimeWorkerPaneIds(runtime, teamName, cwd, INSTANCE_ID);
+
+      expect(refresh).toEqual({ authoritativePaneIds: ['%worker-2'], allWorkerPaneIdsKnown: true });
+      expect(runtime.workerPaneIds).toEqual(['%worker-2']);
+      expect(classifyAllDeadRecoveryEvidence(refresh!, [
+        { liveness: 'unknown', providerLiveness: 'unknown', stoppedOnPurpose: true },
+        { liveness: 'dead', providerLiveness: 'dead' },
+      ] as never, true)).toBe('all_dead');
+    } finally {
+      rmSync(cwd, { recursive: true, force: true });
+    }
+  });
+
+  it('clears a team whose workers are all stopped on purpose, with no worker pane in the config', async () => {
+    const cwd = mkdtempSync(join(tmpdir(), 'runtime-cli-all-stopped-refresh-'));
+    try {
+      const teamName = 'all-stopped-team';
+      await reserveTeamInstance({ teamName, cwd, instanceId: INSTANCE_ID });
+      const configPath = absPath(cwd, TeamPaths.config(teamName));
+      mkdirSync(join(configPath, '..'), { recursive: true });
+      writeFileSync(configPath, JSON.stringify({
+        name: teamName,
+        instance_id: INSTANCE_ID,
+        worker_count: 2,
+        workers: [
+          { name: 'worker-1', index: 1, parked: { pane_id: '%parked-1', reason: 'sleep', interrupted: false, parked_at: new Date().toISOString(), conversation: null } },
+          { name: 'worker-2', index: 2, parked: { pane_id: '%parked-2', reason: 'sleep', interrupted: false, parked_at: new Date().toISOString(), conversation: null } },
+        ],
+        agent_type: 'claude',
+        created_at: new Date().toISOString(),
+        tmux_session: `${teamName}:0`,
+        state_revision: 2,
+      }));
+      const runtime = { workerPaneIds: [] as string[] };
+
+      const refresh = await refreshRuntimeWorkerPaneIds(runtime, teamName, cwd, INSTANCE_ID);
+
+      expect(refresh).toEqual({ authoritativePaneIds: [], allWorkerPaneIdsKnown: true });
+      expect(classifyAllDeadRecoveryEvidence(refresh!, [
+        { liveness: 'unknown', providerLiveness: 'unknown', stoppedOnPurpose: true },
+        { liveness: 'unknown', providerLiveness: 'unknown', stoppedOnPurpose: true },
+      ] as never, true)).toBe('clear');
     } finally {
       rmSync(cwd, { recursive: true, force: true });
     }
@@ -1017,7 +1130,8 @@ describe('runtime-cli recovery intent cleanup', () => {
   });
 
   it('does not let workers stopped on purpose vote in all-dead evidence', () => {
-    const refresh = { authoritativePaneIds: ['%worker-1', '%worker-2'], allWorkerPaneIdsKnown: true };
+    // The stopped worker has no pane, so only the voting worker's pane is evidence.
+    const refresh = { authoritativePaneIds: ['%worker-2'], allWorkerPaneIdsKnown: true };
     expect(classifyAllDeadRecoveryEvidence(refresh, [
       { liveness: 'dead', providerLiveness: 'dead', stoppedOnPurpose: true },
       { liveness: 'dead', providerLiveness: 'dead', stoppedOnPurpose: true },

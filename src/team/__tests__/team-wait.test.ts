@@ -399,6 +399,32 @@ describe('team wait: provider errors', () => {
 
     expect(result).toMatchObject({ ok: true, reason: 'timeout', workers: [{ worker: 'worker-1', new: false }] });
   });
+
+  it('ends a second wait without --timeout on a new provider error, not on the reminder of the error it already reported', async () => {
+    // The first wait reports this record at T0 and ends on it. Its worker stays stopped with an idle pane.
+    const rateLimited = (recordedAt: number): TeamSnapshotV2 =>
+      snapshotOf(
+        [worker('worker-1', { paneState: 'idle', providerFailure: { ...providerError('rate_limit'), at: iso(recordedAt) } })],
+        [task('1', 'in_progress', 'worker-1')],
+      );
+    const first = await runWait(cwd, { snapshot: () => rateLimited(T0), workers: ['worker-1'], silenceMinutes: 0 });
+    expect(first).toMatchObject({ ok: true, reason: 'worker_provider_error', waited_ms: 0 });
+
+    // The same record stays for hours. A repeated error is a new record, written three hours after T0.
+    const second = await runWait(cwd, {
+      start: T0 + MINUTE,
+      snapshot: (at) => rateLimited(at >= T0 + 3 * 60 * MINUTE ? at : T0),
+      workers: ['worker-1'],
+      silenceMinutes: 0,
+    });
+
+    expect(second).toMatchObject({
+      ok: true,
+      reason: 'worker_provider_error',
+      workers: [{ worker: 'worker-1', kind: 'provider_error', new: true }],
+    });
+    expect(waitedMs(second)).toBe(3 * 60 * MINUTE - MINUTE);
+  });
 });
 
 describe('team wait: idle teams and blocked workers', () => {
@@ -526,6 +552,19 @@ describe('team wait: waiting workers', () => {
     const result = await runWait(cwd, { snapshot: () => snap, workers: ['worker-1'], timeoutMinutes: 10 });
 
     expect(result).toMatchObject({ ok: true, reason: 'timeout', workers: [{ worker: 'worker-1', kind: 'waiting', new: false }] });
+  });
+
+  it('reports team_idle three minutes after a reported waiting worker that has no open task', async () => {
+    seedWaitState({ reported: { [`waiting:worker-1:${iso(T0)}`]: iso(T0) } });
+    // Task 1 is open but nobody owns it: the only worker has nothing to do but its question.
+    const waiting = snapshotOf(
+      [worker('worker-1', { paneState: 'idle', providerState: waitingState(T0) })],
+      [task('1', 'pending')],
+    );
+
+    const result = await runWait(cwd, { snapshot: () => waiting, workers: ['worker-1'], timeoutMinutes: 10 });
+
+    expect(result).toMatchObject({ ok: true, reason: 'team_idle', waited_ms: 3 * MINUTE });
   });
 
   it('ends with worker_blocked before worker_waiting, and lists both entries', async () => {

@@ -38,7 +38,10 @@ import type { TeamConfig, TeamSleepState } from './types.js';
 
 /** Pause between monitor rounds while nothing needs attention. */
 export const TEAM_WAIT_POLL_MS = 5_000;
-/** A reported condition stays quiet for this long before it may end a wait again. */
+/**
+ * A reported condition stays quiet for this long before it may end a wait again. A provider error is the exception: its key names
+ * its own record, so the reported record never ends a wait again and only a new record does.
+ */
 export const TEAM_WAIT_REMIND_MS = 2 * 60 * 60_000;
 /** A recovery record younger than this hides the dead entry of the worker it replaces. */
 export const RECOVERY_QUIET_MS = 5 * 60_000;
@@ -366,8 +369,11 @@ function isFreeWorker(
 ): boolean {
   if (isWorkerDead(worker)) return true;
   if (asking) return false;
-  // A provider error stops the worker, and a waiting one needs an answer: its idle pane does not mean it is free.
-  if (attention?.kind === 'provider_error' || attention?.kind === 'waiting') return false;
+  // A provider error stops the worker: its idle pane does not mean it is free.
+  if (attention?.kind === 'provider_error') return false;
+  // A waiting worker with an open task waits for the answer; one with no open task holds nothing but its question.
+  const waitingWithoutTask = attention?.kind === 'waiting' && attention.task_ids.length === 0;
+  if (attention?.kind === 'waiting' && !waitingWithoutTask) return false;
   // A worker whose remote link is down still works on its host: neither its pane nor its silence frees it.
   if (worker.remoteLink?.state === 'reconnecting') return false;
   // Held work that can start waits for a fix in the leader: the worker is not free, and recovering it would refuse its verdict.
@@ -380,6 +386,7 @@ function isFreeWorker(
   ) {
     return false;
   }
+  if (waitingWithoutTask) return true;
   if (
     attention &&
     attention.kind !== 'silent' &&
@@ -641,6 +648,8 @@ export async function waitForTeam(
       (entry) => !(entry.kind === 'dead' && (entry.worker === recovering || sleeping)),
     );
     const attentionByWorker = new Map(attention.map((entry) => [entry.worker, entry] as const));
+    // A provider error's key names its record: once reported, the same key is never new again.
+    const errorKeys = new Set(attention.filter((entry) => entry.kind === 'provider_error').map((entry) => entry.key));
     const deadKeys = new Set(attention.filter((entry) => entry.kind === 'dead').map((entry) => entry.key));
     // A dead entry counts only when the same key was also seen in the previous successful round.
     const visible = attention.filter((entry) => entry.kind !== 'dead' || previousDeadKeys.has(entry.key));
@@ -690,7 +699,8 @@ export async function waitForTeam(
     previousKeys = currentKeys;
     const isNew = (key: string): boolean => {
       const last = Date.parse(reported[key] ?? '');
-      return !Number.isFinite(last) || at - last >= TEAM_WAIT_REMIND_MS;
+      if (!Number.isFinite(last)) return true;
+      return !errorKeys.has(key) && at - last >= TEAM_WAIT_REMIND_MS;
     };
 
     const finish = async (reason: TeamWaitReason, ...extraKeys: string[]): Promise<TeamWaitResult> => {

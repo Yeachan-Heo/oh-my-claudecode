@@ -93,7 +93,8 @@ function reasonSuffix(state: ProviderStateRecord): string {
 
 /**
  * A waiting record older than the silence threshold no longer holds the worker's attention: the screen checks decide again.
- * A choice dialog never ages, and a threshold of 0 or less turns the aging off.
+ * A choice dialog never ages here: the provider state was reconciled with the screen, which drops the record once the dialog is gone.
+ * A threshold of 0 or less turns the aging off.
  */
 function waitingIsStale(state: ProviderStateRecord, now: number, silenceMs: number): boolean {
   if (state.reason === 'choice_dialog' || silenceMs <= 0) return false;
@@ -162,8 +163,13 @@ function attentionFor(
   }
 
   // Without a recorded error, a failed turn is reported with the same provider_error kind. A worker stopped by its input or a signal
-  // did not fail a turn.
-  if (providerState?.state === 'failed' && providerState.reason !== 'worker_stopped' && open.length > 0) {
+  // did not fail a turn, and a busy pane means the worker has started working again after the failed turn.
+  if (
+    providerState?.state === 'failed' &&
+    providerState.reason !== 'worker_stopped' &&
+    worker.paneState !== 'busy' &&
+    open.length > 0
+  ) {
     return {
       worker: worker.name,
       kind: 'provider_error',

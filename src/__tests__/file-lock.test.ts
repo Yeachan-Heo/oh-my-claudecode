@@ -879,6 +879,60 @@ describe('file-lock', () => {
       expect(existsSync(lockPath)).toBe(false);
     });
 
+    it('should keep a stale directory at the lock path and report the lock held', () => {
+      const lockPath = join(testDir, 'test.lock');
+      mkdirSync(lockPath);
+      const oldTime = new Date(Date.now() - 60_000);
+      utimesSync(lockPath, oldTime, oldTime);
+      const unlinkMock = fsModule.unlinkSync as unknown as ReturnType<typeof vi.fn>;
+      const actualUnlink = unlinkMock.getMockImplementation() as (...args: unknown[]) => unknown;
+      unlinkMock.mockImplementation((...args: unknown[]) => {
+        if (args[0] === lockPath) throw Object.assign(new Error('EPERM: operation not permitted'), { code: 'EPERM' });
+        return actualUnlink(...args);
+      });
+      try {
+        expect(acquireFileLockSync(lockPath, { staleLockMs: 1000 })).toBeNull();
+        expect(statSync(lockPath).isDirectory()).toBe(true);
+      } finally {
+        unlinkMock.mockImplementation(actualUnlink);
+      }
+    });
+
+    it('should rethrow EPERM when a stale regular file that cannot be read cannot be removed', () => {
+      const lockPath = join(testDir, 'test.lock');
+      writeFileSync(lockPath, JSON.stringify({ pid: 999999999, timestamp: Date.now() - 60_000 }));
+      const oldTime = new Date(Date.now() - 60_000);
+      utimesSync(lockPath, oldTime, oldTime);
+      const openSyncMock = fsModule.openSync as unknown as ReturnType<typeof vi.fn>;
+      const actualOpen = openSyncMock.getMockImplementation() as (...args: unknown[]) => unknown;
+      openSyncMock.mockImplementation((...args: unknown[]) => {
+        // Reads of the lock path are refused; the exclusive create still reaches the real open.
+        if (args[0] === lockPath && (Number(args[1]) & fsModule.constants.O_CREAT) === 0) {
+          throw Object.assign(new Error('EPERM: operation not permitted'), { code: 'EPERM' });
+        }
+        return actualOpen(...args);
+      });
+      const unlinkMock = fsModule.unlinkSync as unknown as ReturnType<typeof vi.fn>;
+      const actualUnlink = unlinkMock.getMockImplementation() as (...args: unknown[]) => unknown;
+      unlinkMock.mockImplementation((...args: unknown[]) => {
+        if (args[0] === lockPath) throw Object.assign(new Error('EPERM: operation not permitted'), { code: 'EPERM' });
+        return actualUnlink(...args);
+      });
+      try {
+        let thrown: unknown = null;
+        try {
+          acquireFileLockSync(lockPath, { staleLockMs: 1000 });
+        } catch (err) {
+          thrown = err;
+        }
+        expect((thrown as NodeJS.ErrnoException | null)?.code).toBe('EPERM');
+        expect(existsSync(lockPath)).toBe(true);
+      } finally {
+        openSyncMock.mockImplementation(actualOpen);
+        unlinkMock.mockImplementation(actualUnlink);
+      }
+    });
+
     it('should fail after timeout expires', () => {
       const lockPath = join(testDir, 'test.lock');
 

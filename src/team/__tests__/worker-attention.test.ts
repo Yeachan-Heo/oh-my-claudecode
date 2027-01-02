@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest';
 import type { TeamSnapshotV2 } from '../runtime-v2.js';
-import type { ProviderStateRecord } from '../provider-state.js';
+import { reconcileWithPane, type ProviderStateRecord } from '../provider-state.js';
 import type { TeamTask } from '../types.js';
 import {
   deriveWorkerAttention,
@@ -770,6 +770,22 @@ describe('deriveWorkerAttention: provider state', () => {
     expect(deriveWorkerAttention(snapshot, { now: NOW })).toEqual([]);
   });
 
+  it('provider_error row: a failed turn on a busy pane is not reported, because the worker works again', () => {
+    const failed = providerState({ state: 'failed', reason: 'usage_limit_exceeded', updated_at: minutesAgo(4) });
+    const working = snapshotOf(
+      [worker({ name: 'worker-2', paneState: 'busy', assignedTasks: ['2'], providerState: failed })],
+      [task('2', 'in_progress', { owner: 'worker-2' })],
+    );
+    expect(deriveWorkerAttention(working, { now: NOW })).toEqual([]);
+
+    // Positive control: the same failed turn on an idle pane is still a provider error.
+    const idle = snapshotOf(
+      [worker({ name: 'worker-2', paneState: 'idle', assignedTasks: ['2'], providerState: failed })],
+      [task('2', 'in_progress', { owner: 'worker-2' })],
+    );
+    expect(deriveWorkerAttention(idle, { now: NOW }).map((entry) => entry.kind)).toEqual(['provider_error']);
+  });
+
   it('one entry when the recorded provider error and a failed state both exist: the recorded error wins', () => {
     const snapshot = snapshotOf(
       [
@@ -874,6 +890,22 @@ describe('deriveWorkerAttention: provider state', () => {
       [],
     );
     expect(deriveWorkerAttention(snapshot, { now: NOW }).map((entry) => entry.kind)).toEqual(['waiting']);
+  });
+
+  it('waiting row: a choice dialog the screen no longer shows gives no entry, even without a final entry', () => {
+    const record = providerState({ state: 'waiting', reason: 'choice_dialog', turn_id: 'turn-9', updated_at: minutesAgo(600) });
+    const closed = reconcileWithPane(record, { busy: false, idle: true, choiceOpen: false }, NOW);
+    const snapshot = snapshotOf([worker({ name: 'worker-1', providerState: closed ?? undefined })], []);
+    expect(deriveWorkerAttention(snapshot, { now: NOW })).toEqual([]);
+  });
+
+  it('waiting row: a choice dialog still on screen keeps its entry however old its record is', () => {
+    const record = providerState({ state: 'waiting', reason: 'choice_dialog', turn_id: 'turn-9', updated_at: minutesAgo(600) });
+    const open = reconcileWithPane(record, { busy: false, idle: true, choiceOpen: true }, NOW);
+    const snapshot = snapshotOf([worker({ name: 'worker-1', providerState: open ?? undefined })], []);
+    expect(deriveWorkerAttention(snapshot, { now: NOW })).toEqual([
+      expect.objectContaining({ kind: 'waiting', key: 'waiting:worker-1:turn-9' }),
+    ]);
   });
 
   it('waiting row: a waiting record older than 30 minutes no longer hides the worker other attention', () => {
