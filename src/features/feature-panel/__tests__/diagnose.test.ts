@@ -307,7 +307,7 @@ describe('diagnoseFeatureWith', () => {
     expect(findings).toContainEqual(
       expect.objectContaining({
         status: 'unknown',
-        message: 'The version of omc-test-batch could not be started.',
+        message: 'omc-test-batch could not be started, so its version is unknown.',
         nextStep: 'Run `omc-test-batch --version` in a terminal.',
       }),
     );

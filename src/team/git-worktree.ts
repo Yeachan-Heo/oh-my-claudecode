@@ -426,6 +426,9 @@ function readRootAgentsBackup(
  */
 const WORKER_BLOCK = /<!-- OMC:TEAM:WORKER:START -->(?:(?!<!-- OMC:TEAM:WORKER:START -->)[\s\S])*?<!-- OMC:TEAM:WORKER:END -->\r?\n?/g;
 
+/** The line that opens the repository rules inside a worker block, after the overlay. */
+const RULES_LEAD = 'The rules of this repository follow this block. Follow them for code, style, tests and safety. For how to claim, report and finish team tasks, follow this block.';
+
 /**
  * The root AGENTS.md a worker reads: the worker overlay block first, then the repository's own AGENTS.md without any worker
  * block, so a reinstall never holds two. Without an original (missing or blank), the overlay alone.
@@ -437,13 +440,33 @@ export function composeRootAgents(overlay: string, original: string | undefined)
     '<!-- OMC:TEAM:WORKER:START -->',
     overlay.trimEnd(),
     '',
-    'The rules of this repository follow this block. Follow them for code, style, tests and safety. For how to claim, report and finish team tasks, follow this block.',
+    RULES_LEAD,
     'If the rules look cut off at the end, read the rest of AGENTS.md from disk.',
     'Do not edit or commit AGENTS.md in this copy; report a needed change to the leader.',
     '<!-- OMC:TEAM:WORKER:END -->',
     '',
     rules,
   ].join('\n');
+}
+
+/**
+ * The overlay a saved root AGENTS.md was composed from: the text of its worker block between the start marker and the rules.
+ * A saved file without a worker block is the overlay itself.
+ */
+function overlayOfSavedContent(saved: string): string {
+  const block = saved.match(WORKER_BLOCK)?.[0];
+  if (block === undefined) return saved;
+  const start = '<!-- OMC:TEAM:WORKER:START -->\n';
+  const rulesAt = block.indexOf(`\n\n${RULES_LEAD}`);
+  if (!block.startsWith(start) || rulesAt < 0) return saved;
+  return block.slice(start.length, rulesAt);
+}
+
+/**
+ * The overlay a backup reinstalls. A backup saved without overlayContent keeps it only inside installedContent, so it is taken from there.
+ */
+function savedOverlay(backup: WorktreeRootAgentsBackup): string {
+  return backup.overlayContent ?? overlayOfSavedContent(backup.installedContent);
 }
 
 /** Whether a path stays inside its base once any link in it is followed. */
@@ -1206,7 +1229,7 @@ export function advanceWorkerWorktreeToBase(
     // installed again from the saved copy. When that fails, the error names the saved copy and what to do with it.
     if (current === undefined && !backup.hadOriginal) {
       try {
-        installWorktreeRootAgents(teamName, workerName, repoRoot, wtPath, backup.overlayContent ?? backup.installedContent);
+        installWorktreeRootAgents(teamName, workerName, repoRoot, wtPath, savedOverlay(backup));
       } catch (error) {
         const reason = error instanceof Error ? error.message : String(error);
         fail(`agents_dirty: the managed root AGENTS.md of ${workerName} is missing and could not be installed again (${reason}). `
@@ -1235,7 +1258,7 @@ export function advanceWorkerWorktreeToBase(
     try {
       git(repoRoot, ['merge', '--ff-only', baseRef], wtPath);
     } finally {
-      installWorktreeRootAgents(teamName, workerName, repoRoot, wtPath, backup.overlayContent ?? backup.installedContent);
+      installWorktreeRootAgents(teamName, workerName, repoRoot, wtPath, savedOverlay(backup));
     }
     return;
   }
@@ -1427,7 +1450,7 @@ function removeWorkspaceCopies(
       throw codedError('worktree_foreign_registration', `preserving ${copy.path}, its .git file names ${owner} rather than ${copy.repoRoot}; check that the directory holds nothing you need, remove that directory by hand, then retry the team shutdown`);
     }
     if (hasCommitsOnlyOnWorkerRefs(copy.repoRoot, copy.path, branch, copy.baseCommit)) {
-      throw codedError('worktree_unmerged', `preserving ${copy.path} and branch ${branch} because they hold commits that only worker branches have; merge or discard the commits, then retry`);
+      throw codedError('worktree_unmerged', `preserving ${copy.path} because it holds commits that only worker branches have; nothing merges them at shutdown, so merge them by hand with ${mergeByHandCommands(copy.repoRoot, copy.path, branch)} run in ${copy.repoRoot}, or discard the commits, then retry`);
     }
   }
   prepareWorkerWorktreeForRemoval(teamName, workerName, repoRoot, wtPath);

@@ -16,6 +16,8 @@ import {
   workerWorktreeChangesOutside,
   composeRootAgents,
   advanceWorkerWorktreeToBase,
+  ensureWorkerWorkspaceCopies,
+  getWorktreePath,
 } from '../git-worktree.js';
 import { generateWorkerOverlay } from '../worker-bootstrap.js';
 
@@ -445,6 +447,25 @@ describe('git-worktree', () => {
       expect(readFileSync(agentsPath, 'utf-8')).toBe(installed);
     });
 
+    it('keeps one worker block when the base changes AGENTS.md and the backup has no overlayContent', () => {
+      commitRootAgentsBytes(Buffer.from('user rules\n'));
+      const workerName = 'worker-agents-base-changes-old-backup';
+      const info = createWorkerWorktree(teamName, workerName, repoDir);
+      const agentsPath = join(info.path, 'AGENTS.md');
+      const overlay = realWorkerOverlay(workerName, info.path);
+      installWorktreeRootAgents(teamName, workerName, repoDir, info.path, overlay);
+
+      const backupPath = join(repoDir, '.omc', 'state', 'team', teamName, 'workers', workerName, 'worktree-root-agents.json');
+      const backup = JSON.parse(readFileSync(backupPath, 'utf-8'));
+      delete backup.overlayContent;
+      writeFileSync(backupPath, JSON.stringify(backup));
+
+      commitRootAgentsBytes(Buffer.from('changed rules\n'));
+      const base = execFileSync('git', ['rev-parse', 'HEAD'], { cwd: repoDir, encoding: 'utf-8' }).trim();
+      expect(() => advanceWorkerWorktreeToBase(teamName, workerName, repoDir, base)).not.toThrow();
+      expect(readFileSync(agentsPath, 'utf-8')).toBe(composeRootAgents(overlay, 'changed rules\n'));
+    });
+
     it('reports agents_dirty, not a path traversal, when a first install finds AGENTS.md linked to a file outside the worktree', () => {
       const workerName = 'worker-agents-outside-first';
       const info = createWorkerWorktree(teamName, workerName, repoDir);
@@ -637,6 +658,19 @@ describe('git-worktree', () => {
       expect(reason).toContain(mode === 'named' ? 'git merge omc-team/test-wt/worker1' : `git merge ${sha}`);
       if (mode === 'detached') expect(reason).not.toContain('omc-team/test-wt/worker1');
       expect(execFileSync('git', ['rev-parse', 'HEAD'], { cwd: info!.path, encoding: 'utf-8' }).trim()).toBe(sha);
+    });
+
+    it.each(['named', 'detached'] as const)('names the merge command of a clean %s workspace copy the same way as a worktree', (mode) => {
+      ensureWorkerWorkspaceCopies(teamName, 'worker1', repoDir, [{ name: 'app', repoRoot: repoDir }], { mode });
+      const sha = commitInWorktree(join(getWorktreePath(repoDir, teamName, 'worker1'), 'app'));
+
+      const result = cleanupTeamWorktrees(teamName, repoDir);
+
+      expect(result.removed).toEqual([]);
+      const reason = result.preserved[0]?.reason ?? '';
+      expect(reason).toMatch(/worktree_unmerged/);
+      expect(reason).toContain(mode === 'named' ? 'git merge omc-team/test-wt/worker1' : `git merge ${sha}`);
+      if (mode === 'detached') expect(reason).not.toContain('omc-team/test-wt/worker1');
     });
 
     it('keeps the branch when the worker moved its worktree off the unmerged commit', () => {
