@@ -73,6 +73,11 @@ export interface CustomNote {
   conflicted?: boolean;
   /** Ids of the memory items this note conflicts with */
   conflict_with?: string[];
+  /**
+   * Set by `omc memory consolidate` when the note was moved to a wiki page: the page file name, and the sha256 of the text that
+   * was moved. While the text is that one, the note is not indexed; an edit brings it back.
+   */
+  moved?: { page: string; sha256: string };
 }
 
 export interface ConfigPattern {

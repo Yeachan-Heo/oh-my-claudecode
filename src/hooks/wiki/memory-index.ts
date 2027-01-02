@@ -566,6 +566,8 @@ async function projectMemoryDocs(root: string): Promise<MemoryDoc[]> {
       warnOnce(`project-memory-note:${index}`, `[omc] project memory note ${index} has no text and is skipped`);
       return;
     }
+    // A note moved to a wiki page by omc memory consolidate is indexed through the page, while its text is the one that was moved.
+    if (note.moved !== undefined && note.moved.sha256 === sha256Hex(note.content)) return;
     const timestamp = typeof note.timestamp === 'number' ? note.timestamp : mtime;
     const category = typeof note.category === 'string' && note.category !== '' ? note.category : 'uncategorized';
     docs.push({

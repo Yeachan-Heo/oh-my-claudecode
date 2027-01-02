@@ -56,6 +56,14 @@ import {
   type StoreContent,
 } from '../../features/memory/status.js';
 import type { Rule } from '../../features/memory/stores.js';
+import {
+  applyConsolidation,
+  previewConsolidation,
+  takeConsolidationSnapshot,
+  undoConsolidation,
+  type ConsolidateOutcome,
+} from '../../features/memory/consolidate.js';
+import type { Command } from 'commander';
 import { stripAnsi } from '../../utils/string-width.js';
 
 /** Longest title or file name printed on one line. */
@@ -549,4 +557,98 @@ export async function memoryDiagnoseCommand(root: string, logger: LoggerLike = c
   logger.log(`wiki directory: ${getWikiDir(root)}`);
   logger.log(`documents: ${(await collectMemoryDocs(root)).length}`);
   return probe.ok ? 0 : 1;
+}
+
+export interface MemoryConsolidateOptions {
+  /** Run id of a previewed run to write */
+  apply?: string;
+  /** Run id of a run to revert */
+  undo?: string;
+  project?: string;
+}
+
+/** One line per note of an applied run: what happened to it, and why it did not move. */
+function consolidateLine(outcome: ConsolidateOutcome): string {
+  switch (outcome.kind) {
+    case 'moved':
+      return `moved ${outcome.noteId} to ${terminalText(outcome.page)}${outcome.approved ? ', approval kept' : ', waits for approval'}`;
+    case 'already':
+      return `already moved ${outcome.noteId}`;
+    case 'changed':
+      return `changed ${outcome.noteId}: the note changed after the preview, so it was not moved`;
+    case 'conflict':
+      return `conflict ${outcome.noteId}: ${terminalText(outcome.reason)}`;
+  }
+}
+
+/**
+ * `omc memory consolidate`: without a run it previews the manual project notes and stores the preview as a run. `--apply <run>`
+ * writes their wiki pages, checks them and marks the notes; `--undo <run>` unmarks the notes and withdraws the pages. Needs OMC_MEMORY=1.
+ */
+export async function memoryConsolidateCommand(options: MemoryConsolidateOptions, logger: LoggerLike = console): Promise<number> {
+  if (!memorySwitch('memory', process.env)) {
+    logger.error('omc memory consolidate needs OMC_MEMORY=1');
+    return 1;
+  }
+  if (!historyEnabled()) {
+    logger.error('omc memory consolidate needs the wiki history: unset OMC_WIKI_HISTORY or set it to 1');
+    return 1;
+  }
+  if (options.apply !== undefined && options.undo !== undefined) {
+    logger.error('omc memory consolidate: give --apply or --undo, not both');
+    return 1;
+  }
+  const refusal = memoryWriteRefusal();
+  if (refusal !== null) {
+    logger.error(refusal);
+    return 1;
+  }
+  const session = resolveSessionMemoryRoot(options.project ?? process.cwd());
+  if (!session.ok) {
+    logger.error(`Memory location refused: ${session.reason}`);
+    return 1;
+  }
+  const root = session.root;
+  try {
+    if (options.apply !== undefined) {
+      const report = await applyConsolidation(root, options.apply);
+      for (const outcome of report.outcomes) logger.log(consolidateLine(outcome));
+      const count = (kind: ConsolidateOutcome['kind']): number => report.outcomes.filter(outcome => outcome.kind === kind).length;
+      logger.log(`moved ${count('moved')}, already ${count('already')}, changed ${count('changed')}, conflict ${count('conflict')}`);
+      return 0;
+    }
+    if (options.undo !== undefined) {
+      const report = await undoConsolidation(root, options.undo);
+      logger.log(`unmarked ${report.unmarked} notes; withdrew ${report.withdrawn.length} pages: ${report.withdrawn.map(terminalText).join(', ') || 'none'}`);
+      return 0;
+    }
+    const candidates = await previewConsolidation(root);
+    if (candidates.length === 0) {
+      logger.log('No manual project notes to move.');
+      return 0;
+    }
+    const runId = await takeConsolidationSnapshot(root, candidates);
+    for (const candidate of candidates) {
+      logger.log(`${candidate.noteId}  ${candidate.approved ? 'approved' : 'not approved'}  ${terminalText(candidate.title)}`);
+    }
+    logger.log(`Run ${runId}: ${candidates.length} notes would move to wiki pages. Write them with: omc memory consolidate --apply ${runId}`);
+    logger.log('A page whose note is not approved waits for approval; nothing is approved by the move.');
+    return 0;
+  } catch (error) {
+    logger.error(error instanceof Error ? error.message : String(error));
+    return 1;
+  }
+}
+
+/** Registers `omc memory consolidate` with --apply, --undo and --project. */
+export function registerMemoryConsolidateCommand(memoryCmd: Command): void {
+  memoryCmd
+    .command('consolidate')
+    .description('Move manual project notes into wiki pages: preview, then --apply <run> or --undo <run>')
+    .option('--apply <run>', 'Write, check and mark the notes of a previewed run')
+    .option('--undo <run>', 'Unmark the notes of a run and withdraw its pages')
+    .option('--project <dir>', 'Project directory; the current directory by default')
+    .action(async (options: MemoryConsolidateOptions) => {
+      process.exitCode = await memoryConsolidateCommand(options);
+    });
 }
