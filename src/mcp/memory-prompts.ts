@@ -30,10 +30,14 @@ export interface MemoryPromptListing {
   description: string;
 }
 
-export interface MemoryPromptResult {
+/**
+ * A type alias, not an interface: the SDK prompt result types carry a string index signature, which only an object type alias
+ * satisfies implicitly. An interface does not, so both SDK paths would refuse it.
+ */
+export type MemoryPromptResult = {
   description: string;
   messages: Array<{ role: 'user'; content: { type: 'text'; text: string } }>;
-}
+};
 
 /** A request the memory prompts refuse. The message says what is wrong in words. */
 export class MemoryPromptError extends Error {
