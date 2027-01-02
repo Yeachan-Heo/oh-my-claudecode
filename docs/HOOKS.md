@@ -215,7 +215,7 @@ Optional, all off by default:
 - `OMC_ADVISOR_EVERY_TOOLS` counted calls have happened (`0`, the default, turns this count off), or
 - `OMC_ADVISOR_EVERY_MIN` minutes have passed since the last review (`20` by default; the clock starts at the first counted call).
 
-After a failed review, no new review starts for 10 minutes. A session runs one review at a time.
+After a failed review, no new review starts for 10 minutes. A session runs one review at a time. A session that is off-record, or was at any time, gets no review, also after `omc: on-record` (see [Off-record sessions](JEV.md#off-record-sessions)).
 
 **Delivery.** The next tool call of that session shows the unread notes with its output. A `blocker` note also holds one Stop of the session. With `OMC_ADVISOR_STOP=note` it holds nothing: the blocker is shown in the system message of the next Stop that is released.
 

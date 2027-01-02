@@ -14,6 +14,7 @@ import { appendFileSync, closeSync, existsSync, mkdirSync, openSync, readdirSync
 import { dirname, join } from 'path';
 import { spawn } from 'child_process';
 import { fileURLToPath } from 'url';
+import { offRecordEverSync } from './off-record-gate.mjs';
 import { withStateFileLockAtPathSync } from './state-lock.mjs';
 
 const MINUTE_MS = 60 * 1000;
@@ -460,10 +461,11 @@ export function startAdvisorRun({ dir, job, env, now }) {
 
 /**
  * Called for every PostToolUse of the main session (not of a subagent). Counts the call and starts a review when one is due.
+ * A session that is or ever was off-record gets no review: the review sends the transcript, off-record stretch included.
  * Returns true when a run was started. A state.lock still busy after STATE_LOCK_WAIT_MS skips this call's count and decision.
  */
 export function onMainToolCall({ stateDir, directory, transcriptPath, sessionId, env = process.env, now = Date.now() }) {
-  if (!advisorEnabled(env)) return false;
+  if (!advisorEnabled(env) || offRecordEverSync(sessionId, env)) return false;
   const dir = sessionAdvisorDir(advisorDir(stateDir), sessionId);
   const state = tryUpdateAdvisorState(dir, (current) => ({
     toolsSinceRun: current.toolsSinceRun + 1,
