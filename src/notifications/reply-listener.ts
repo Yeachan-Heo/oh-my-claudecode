@@ -3832,7 +3832,7 @@ async function transcribeRecording(wavPath: string, mapping: SessionMapping): Pr
       throw new Error(reason);
     }
   }
-  return (await transcribe(wavPath)).text;
+  return (await transcribe(wavPath, { projectDir: mapping.projectPath })).text;
 }
 
 async function transcribeChannelAudio(audioPath: string, mapping: SessionMapping): Promise<string> {

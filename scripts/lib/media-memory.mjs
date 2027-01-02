@@ -386,6 +386,8 @@ export function transcriptOutput({ transcribe, cacheDir, timeoutMs, deadline }) 
       } catch (error) {
         // Cut off by the hook's budget: the answer goes out without a transcript, and the next Read tries again.
         if (deadline !== undefined && Date.now() >= deadline - SIDE_RESERVE_MS) return { text: '', coverage: 'unavailable' };
+        // disableExternalLLM keeps the recording here (src/voice/stt.ts): no transcript, and the other outputs are still published.
+        if (error?.code === 'EXTERNAL_LLM_DISABLED') return { text: '', coverage: 'unavailable' };
         throw error;
       }
       const { text } = result;
@@ -523,7 +525,7 @@ async function runSelectorModel(prompt, timeoutMs = SELECTOR_TIMEOUT_MS) {
  * The speech function and the selector of the built product (dist/). Speech is available only when the speech recognizer is
  * configured (OMC_VOICE_STT_CMD or OMC_VOICE_STT_URL); each one is null when it cannot be loaded.
  */
-export async function loadMediaDeps(env = process.env, moduleDir = dirname(fileURLToPath(import.meta.url))) {
+export async function loadMediaDeps(env = process.env, moduleDir = dirname(fileURLToPath(import.meta.url)), projectDir = undefined) {
   // Literal dist paths, checked by scripts/plugin-shipping-surface.mjs.
   let packageRoot;
   try {
@@ -536,7 +538,7 @@ export async function loadMediaDeps(env = process.env, moduleDir = dirname(fileU
   if (env.OMC_VOICE_STT_CMD?.trim() || env.OMC_VOICE_STT_URL?.trim()) {
     try {
       const stt = await import(pathToFileURL(join(packageRoot, 'dist', 'voice', 'stt.js')).href);
-      transcribe = (audioPath, options) => stt.transcribe(audioPath, { ...options, env });
+      transcribe = (audioPath, options) => stt.transcribe(audioPath, { ...options, env, projectDir });
     } catch {
       transcribe = null;
     }

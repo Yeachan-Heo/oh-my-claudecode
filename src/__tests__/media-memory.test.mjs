@@ -2,10 +2,10 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { spawnSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
-import { chmodSync, copyFileSync, existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { chmodSync, copyFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
-import { fileURLToPath } from 'node:url';
+import { fileURLToPath, pathToFileURL } from 'node:url';
 import { Command } from 'commander';
 import { resolveOmcStateRoot } from '../../scripts/lib/state-root.mjs';
 import {
@@ -370,6 +370,17 @@ describe('audio and the side read', () => {
     expect(readMediaEntries(dir).find((e) => e.kind === 'transcript')).toMatchObject({ coverage: 'unavailable' });
   });
 
+  it('records the transcript unavailable and keeps the probe when disableExternalLLM refuses the recording', async () => {
+    const dir = mediaStoreDir(stateBase, SESSION);
+    const speech = async () => { throw Object.assign(new Error('disableExternalLLM is set'), { code: 'EXTERNAL_LLM_DISABLED' }); };
+    const loadDeps = async () => ({ transcribe: speech, select: null });
+    const refused = await withPath(binDir({ ps: 'exec /bin/ps "$@"' }), () => addMediaFile({ omcRoot: stateBase, sessionId: SESSION, filePath: writeFile('refused.mp3', MP3), loadDeps }));
+    expect(refused.policy.ok).toBe(true);
+    const entries = readMediaEntries(dir);
+    expect(entries.find((e) => e.kind === 'transcript')).toMatchObject({ coverage: 'unavailable' });
+    expect(entries.some((e) => e.kind === 'probe')).toBe(true);
+  });
+
   it('replaces an unavailable transcript with a complete one, and runs no speech again for a complete one', async () => {
     const dir = mediaStoreDir(stateBase, SESSION);
     const path = writeFile('talk.mp3', MP3);
@@ -439,10 +450,10 @@ describe('media deps', () => {
     mkdirSync(join(pkg, 'dist', 'hooks', 'memory-recall'), { recursive: true });
     writeFileSync(join(pkg, 'package.json'), '{"type":"module"}\n');
     writeFileSync(join(pkg, 'scripts', 'provider', 'lib', 'redact.cjs'), 'module.exports = {};\n');
-    writeFileSync(join(pkg, 'dist', 'voice', 'stt.js'), 'export const transcribe = async (audioPath) => ({ text: `from bridge ${audioPath}` });\n');
+    writeFileSync(join(pkg, 'dist', 'voice', 'stt.js'), 'export const transcribe = async (audioPath, { projectDir }) => ({ text: `from bridge ${audioPath} ${projectDir}` });\n');
     writeFileSync(join(pkg, 'dist', 'hooks', 'memory-recall', 'selector.js'), "export const selectWithModel = async () => ({ ok: true, ids: ['x'] });\n");
-    const deps = await loadMediaDeps({ OMC_VOICE_STT_CMD: 'recognizer {audio_path}' }, join(pkg, 'bridge'));
-    expect(await deps.transcribe('talk.mp3', {})).toEqual({ text: 'from bridge talk.mp3' });
+    const deps = await loadMediaDeps({ OMC_VOICE_STT_CMD: 'recognizer {audio_path}' }, join(pkg, 'bridge'), '/project');
+    expect(await deps.transcribe('talk.mp3', {})).toEqual({ text: 'from bridge talk.mp3 /project' });
     expect(await deps.select('question', [], { timeoutMs: 1_000 })).toEqual({ ok: true, ids: ['x'] });
   });
 });
@@ -567,6 +578,36 @@ describe('hook', () => {
     expect(contextOf(result.stdout)).toBeNull();
     const root = await resolveOmcStateRoot(work);
     expect(existsSync(mediaStoreDir(root, SESSION))).toBe(false);
+  });
+
+  it('sends no recording when the project of the payload, or the root of its repository, disables external LLMs', () => {
+    const log = join(base, 'requests.log');
+    const stub = join(base, 'fetch-stub.mjs');
+    writeFileSync(stub, `import { appendFileSync } from 'fs';
+globalThis.fetch = async (url) => {
+  appendFileSync(${JSON.stringify(log)}, String(url) + '\\n');
+  return new Response(JSON.stringify({ text: 'remote words' }), { status: 200 });
+};
+`);
+    const env = {
+      OMC_MEDIA_MEMORY: '1',
+      OMC_VOICE_STT_URL: 'https://stt.example.test/v1/audio/transcriptions',
+      NODE_OPTIONS: `--import=${pathToFileURL(stub).href}`,
+      // The state root needs git; on macOS the lock of the store needs ps.
+      PATH: binDir({ git: `exec "${GIT}" "$@"`, ps: 'exec /bin/ps "$@"' }),
+    };
+    const mp3 = (n) => writeFile(`talk-${n}.mp3`, Buffer.concat([Buffer.from('ID3'), Buffer.alloc(16, n)]));
+    const requests = () => (existsSync(log) ? readFileSync(log, 'utf8').split('\n').filter(Boolean).length : 0);
+    expect(hookRun(readPayload(mp3(1)), env).status).toBe(0);
+    expect(requests()).toBe(1);
+
+    spawnSync(GIT, ['init', '-q', work]);
+    mkdirSync(join(work, 'sub'));
+    mkdirSync(join(work, '.claude'));
+    writeFileSync(join(work, '.claude', 'omc.jsonc'), '{ "security": { "disableExternalLLM": true } }');
+    expect(contextOf(hookRun(readPayload(mp3(2)), env).stdout)).toContain('audio/mpeg');
+    expect(contextOf(hookRun(readPayload(mp3(3), { cwd: join(work, 'sub') }), env).stdout)).toContain('audio/mpeg');
+    expect(requests()).toBe(1);
   });
 
   it('masks a credential in the OCR text before it is stored', async () => {
