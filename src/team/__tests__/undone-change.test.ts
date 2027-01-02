@@ -4,7 +4,7 @@ import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
-import { movesLinesOf, remerge } from '../undone-change.js';
+import { dropsLinesOf, editsPlaceOf, keepsLinesOf, movesLinesOf, remerge } from '../undone-change.js';
 
 const LINES = Array.from({ length: 30 }, (_, index) => `line ${index + 1}`);
 const text = (edits: Record<number, string> = {}): string => (
@@ -193,6 +193,223 @@ describe('remerge', () => {
     expect(git('count-objects', '-v')).toBe(objects);
   });
 
+  it('counts a blank line the worker kept removed', () => {
+    base = commit({ 'src/a.txt': 'a\n\nb\n' });
+    git('checkout', '-q', '-b', 'worker', base);
+    const worker = commit({ 'src/a.txt': 'a\nB\n' });
+    git('checkout', '-q', 'lead');
+    const removed = commit({ 'src/a.txt': 'a\nb\n' });
+    const restored = commit({ 'src/a.txt': 'a\n\nb\n' });
+    expect(dropsLinesOf(repo, removed, base, restored, worker, new Set())).toBe(true);
+  });
+
+  it.each([
+    ['another place in the file', [4], false],
+    ['the same place in the file', [1, 4], true],
+  ])('matches retained removals by occurrence when the worker removes %s', (_name, without, expected) => {
+    const body = (missing: number[] = []): string => [
+      'function one() {', '  return;', '}', 'function two() {', '  return;', '}',
+    ].filter((_, index) => !missing.includes(index)).join('\n') + '\n';
+    base = commit({ 'src/a.txt': body() });
+    git('checkout', '-q', '-b', 'worker', base);
+    const worker = commit({ 'src/a.txt': body(without) });
+    git('checkout', '-q', 'lead');
+    const removed = commit({ 'src/a.txt': body([1]) });
+    const restored = commit({ 'src/a.txt': body() });
+    expect(dropsLinesOf(repo, removed, base, restored, worker, new Set())).toBe(expected);
+  });
+
+  it('does not match the same removed text in another file', () => {
+    base = commit({ 'one.txt': 'return;\nkeep\n', 'two.txt': 'return;\nother\n' });
+    git('checkout', '-q', '-b', 'worker', base);
+    const worker = commit({ 'two.txt': 'other\n' });
+    git('checkout', '-q', 'lead');
+    const removed = commit({ 'one.txt': 'keep\n' });
+    const restored = commit({ 'one.txt': 'return;\nkeep\n' });
+    expect(dropsLinesOf(repo, removed, base, restored, worker, new Set())).toBe(false);
+  });
+
+  it.each([
+    ['recognizes an edited dropped addition whose identifiers are already', 'const limit = 100;', 'const limit = 250;', true],
+    ['recognizes an edited dropped addition whose only shared word is its name', 'timeout: 100;', 'timeout: 250;', true],
+    ['recognizes an edited dropped addition with another numeric sign', 'timeout: 100;', 'timeout: -250;', true],
+    ['does not take a new line for an edit of a dropped addition whose shared words are already', 'const a = 5;', 'const b = 5;', false],
+  ])('%s elsewhere in the leader file', (_name, addition, own, expected) => {
+    const body = (addition?: string): string => {
+      const lines = text().trimEnd().split('\n');
+      if (addition !== undefined) lines.splice(14, 0, addition);
+      return `${lines.join('\n')}\nfunction other() {\n  const limit = 1;\n  return limit;\n}\n`;
+    };
+    base = commit({ 'src/a.txt': body() });
+    const dropped = commit({ 'src/a.txt': body(addition) });
+    commit({ 'src/a.txt': body() });
+    git('checkout', '-q', '-b', 'worker', base);
+    const tip = commit({ 'src/a.txt': body(own) });
+    expect(editsPlaceOf(repo, dropped, git('rev-parse', 'lead'), base, tip)).toBe(expected);
+  });
+
+  it.each([
+    ['next to it', '    ', 'line2', true],
+    ['away from it', '    ', 'line3', true],
+    ['with its whitespace unchanged', '  ', 'line2', false],
+    ['taken out', undefined, 'line2', false],
+  ])('judges a dropped whitespace-only line the worker changed %s', (_name, blank, edited, expected) => {
+    const yaml = (line?: string, edit?: string): string => {
+      const lines = ['  line1', ...(line !== undefined ? [line] : []), '  line2', '  line3'];
+      if (edit === 'line2') lines.splice(lines.indexOf('  line2'), 1, '  line2 edited');
+      if (edit === 'line3') lines.splice(lines.indexOf('  line3'), 1, '  line3 edited');
+      return ['key: |', ...lines].join('\n') + '\n';
+    };
+    base = commit({ 'config.yaml': yaml() });
+    const dropped = commit({ 'config.yaml': yaml('  ') });
+    const removed = commit({ 'config.yaml': yaml() });
+    git('checkout', '-q', '-b', 'worker', base);
+    const tip = commit({ 'config.yaml': yaml(blank, edited) });
+    expect(editsPlaceOf(repo, dropped, removed, base, tip)).toBe(expected);
+  });
+
+  it('scopes inherited blank-line provenance to the file of the dropped commit', () => {
+    base = commit({ 'x.txt': 'alpha\nbeta\n', 'y.txt': 'gamma\ndelta\n' });
+    const dropped = commit({ 'x.txt': 'alpha\n\nbeta\n', 'y.txt': 'gamma\n\ndelta\n' });
+    const cleared = commit({ 'x.txt': 'alpha\nbeta\n' });
+    git('checkout', '-q', '-b', 'worker', cleared);
+    const tip = commit({ 'x.txt': 'alpha\n\nbeta edited\n' });
+    git('checkout', '-q', 'lead');
+    git('reset', '-q', '--hard', base);
+    const leader = commit({ 'y.txt': 'gamma\n\ndelta\n' });
+    expect(keepsLinesOf(repo, dropped, base, leader, tip)).toBe(false);
+  });
+
+
+  it.each([
+    ['restores', '1'.repeat(40), false],
+    ['keeps', '2'.repeat(40), true],
+  ])('judges a dropped submodule update the worker renamed and %s', (_name, pointer, expected) => {
+    const point = (sha: string): void => {
+      git('update-index', '--add', '--cacheinfo', `160000,${sha},module`);
+      git('commit', '-q', '-m', 'point');
+    };
+    point('1'.repeat(40));
+    base = git('rev-parse', 'HEAD');
+    point('2'.repeat(40));
+    const dropped = git('rev-parse', 'HEAD');
+    point('1'.repeat(40));
+    const restored = git('rev-parse', 'HEAD');
+    git('checkout', '-q', '-b', 'worker', restored);
+    git('update-index', '--add', '--cacheinfo', `160000,${'1'.repeat(40)},module2`);
+    git('update-index', '--force-remove', 'module');
+    git('commit', '-q', '-m', 'rename');
+    if (pointer !== '1'.repeat(40)) {
+      git('update-index', '--add', '--cacheinfo', `160000,${pointer},module2`);
+      git('commit', '-q', '-m', 'keep');
+    }
+    const tip = git('rev-parse', 'HEAD');
+    expect(editsPlaceOf(repo, dropped, restored, base, tip)).toBe(expected);
+  });
+
+  it.each([
+    ['edited the target', 'lib/v2', true],
+    ['kept the same target', 'lib/v1', false],
+  ])('judges a dropped symlink addition the worker %s', (_name, target, expected) => {
+    const blob = (content: string): string => execFileSync('git', ['hash-object', '-w', '--stdin'], {
+      cwd: repo, input: content, encoding: 'utf-8', stdio: 'pipe',
+    }).trim();
+    git('update-index', '--add', '--cacheinfo', `120000,${blob('lib/v1')},current`);
+    git('commit', '-q', '-m', 'add link');
+    const dropped = git('rev-parse', 'HEAD');
+    git('update-index', '--force-remove', 'current');
+    git('commit', '-q', '-m', 'remove link');
+    const restored = git('rev-parse', 'HEAD');
+    git('checkout', '-q', '-b', 'worker', restored);
+    git('update-index', '--add', '--cacheinfo', `120000,${blob(target)},current`);
+    git('commit', '-q', '-m', 'keep link');
+    const tip = git('rev-parse', 'HEAD');
+    expect(editsPlaceOf(repo, dropped, restored, base, tip)).toBe(expected);
+  });
+
+  it('accepts a worker that copies the restored symlink of a dropped target change', () => {
+    const blob = (content: string): string => execFileSync('git', ['hash-object', '-w', '--stdin'], {
+      cwd: repo, input: content, encoding: 'utf-8', stdio: 'pipe',
+    }).trim();
+    const point = (content: string): string => {
+      git('update-index', '--add', '--cacheinfo', `120000,${blob(content)},current`);
+      git('commit', '-q', '-m', 'point the link');
+      return git('rev-parse', 'HEAD');
+    };
+    const leader = point('lib/v1');
+    const dropped = point('lib/v2');
+    const restored = point('lib/v1');
+    git('update-index', '--add', '--cacheinfo', `120000,${blob('lib/v1')},copy`);
+    git('commit', '-q', '-m', 'copy the link');
+    const tip = git('rev-parse', 'HEAD');
+    expect(editsPlaceOf(repo, dropped, restored, leader, tip)).toBe(false);
+  });
+
+  it.each([
+    ['holds another value of a property', '  "timeout": 100,', '  "timeout": 250,', true],
+    ['holds another value of a property with a sign', '  "timeout": 100,', '  "timeout": -250,', true],
+    ['holds another value of a setting with a sign', 'timeout: 100', 'timeout: -250', true],
+    ['holds another value of a setting with a signed exponent', 'epsilon: 1e5', 'epsilon: 1e-5', true],
+    ['holds another value of a setting with a leading point', 'ratio: 5', 'ratio: .25', true],
+    ['holds another value of a property in one line', '{ "timeout": 100, "unit": "ms" }', '{ "timeout": 250, "unit": "ms" }', true],
+    ['holds another text in a choice', "mode = fast ? 'a' : 'b';", "mode = fast ? 'c' : 'b';", true],
+    ['holds another switch', 'timeout: true', 'timeout: false', true],
+    ['holds another switch before a comment', 'timeout = on # ms', 'timeout = off # ms', true],
+    ['accepts another switch of another setting', 'timeout: true', 'retries: false', false],
+    ['accepts another returned switch', 'return true;', 'return false;', false],
+    ['holds another text with escaped double quotes', '  message: "\\"hello\\"",', '  message: "\\"bye\\"",', true],
+    ['holds another text with escaped single quotes', "  message: '\\'hello\\'',", "  message: '\\'bye\\'',", true],
+    ['holds another text that ends with a backslash', "path = 'one\\'", "path = 'two\\'", true],
+    ['holds another plain value', 'mode: fast', 'mode: slow', true],
+    ['holds another plain text of several words', 'title: a fast build', 'title: one that takes longer', true],
+    ['holds another plain value in a list', '- mode: fast', '- mode: slow', true],
+    ['holds another plain value after an equals sign', 'MODE=fast', 'MODE=slow', true],
+    ['accepts another setting with the same plain value', 'mode: fast', 'level: fast', false],
+    ['accepts another setting with another plain value', 'mode: fast', 'level: slow', false],
+    ['accepts another comparison', 'mode == fast', 'mode == slow', false],
+    ['holds another value with a comment', 'const limit = 100;', 'const limit = 250; // worker', true],
+    ['holds another value after a block comment', 'const limit = 100;', 'const limit = /* worker */ 250;', true],
+    ['holds another value with a type', 'const limit = 100;', 'const limit: number = 250;', true],
+    ['holds another value that is exported', 'const limit = 100;', 'export const limit = 250;', true],
+    ['holds another expression', 'const limit = 100;', 'const limit = 250 * first;', true],
+    ['holds another kind of declaration', 'const limit = 100;', 'let limit = 250;', true],
+    ['accepts a new line that uses the name', 'const limit = 100;', 'const size = limit;', false],
+    ['accepts a new line with another name', 'const limit = 100;', 'const size = 7;', false],
+    ['accepts another property', '  "timeout": 100,', '  "retries": 3,', false],
+    ['accepts another property with the same value', '  "timeout": 3,', '  "retries": 3,', false],
+    ['accepts another property in one line', '{ "timeout": 3 }', '{ "retries": 3 }', false],
+    ['accepts another case', "case 'timeout':", "case 'retries':", false],
+    ['accepts another list entry', '  "timeout",', '  "retries",', false],
+  ])('%s where a dropped line was', (_name, addition, own, expected) => {
+    const body = (line?: string): string => `first\n${line === undefined ? '' : `${line}\n`}last case ms unit mode fast a b c timeout const limit\n`;
+    base = commit({ 'src/config.txt': body() });
+    const dropped = commit({ 'src/config.txt': body(addition) });
+    const removed = commit({ 'src/config.txt': body() });
+    git('checkout', '-q', '-b', 'worker', base);
+    const tip = commit({ 'src/config.txt': body(own) });
+    expect(editsPlaceOf(repo, dropped, removed, base, tip)).toBe(expected);
+  });
+
+  it.each(['folder', 'link'])('compares the other files of a commit where the worker has a %s in place of a file', (kind) => {
+    base = commit({ 'src/a.txt': 'a\nb\n', 'src/conf': 'old\n' });
+    const dropped = commit({ 'src/a.txt': 'a\n\nb\n', 'src/conf': 'new\n' });
+    const restored = commit({ 'src/a.txt': 'a\nb\n', 'src/conf': 'old\n' });
+    git('checkout', '-q', '-b', 'worker', dropped);
+    git('rm', '-q', 'src/conf');
+    if (kind === 'folder') commit({ 'src/conf/own.txt': 'own\n' });
+    else {
+      const target = execFileSync('git', ['hash-object', '-w', '--stdin'], { cwd: repo, input: 'a.txt', encoding: 'utf-8', stdio: 'pipe' }).trim();
+      git('update-index', '--add', '--cacheinfo', `120000,${target},src/conf`);
+      git('commit', '-q', '-m', 'link');
+    }
+    const kept = git('rev-parse', 'HEAD');
+    expect(keepsLinesOf(repo, dropped, base, base, kept)).toBe(true);
+    git('checkout', '-q', '-f', 'HEAD');
+    const own = commit({ 'src/a.txt': 'a\nb\nreturn;\n' });
+    expect(keepsLinesOf(repo, dropped, base, base, own)).toBe(false);
+    expect(editsPlaceOf(repo, dropped, restored, base, own)).toBe(false);
+  });
+
   describe('movesLinesOf', () => {
     const block = ['const first = 1;', 'const second = 2;', 'const third = 3;'];
     /** Whether a worker that adds these lines to src/b.txt, each after a line number, moved lines that a commit added. */
@@ -215,6 +432,7 @@ describe('remerge', () => {
     it.each([
       ['the same line', 'maxRetries: 1', '  maxRetries: 1  \n', false],
       ['a longer line', 'maxRetries: 1', 'maxRetries: 10\n', true],
+      ['a line with another numeric sign', 'maxRetries: 1', 'maxRetries: -10\n', true],
       ['the same line with a NUL byte', 'maxRetries: 1\0', 'maxRetries: 1\0\n', false],
       ['a line that lacks the NUL byte', 'maxRetries: 1\0', 'maxRetries: 1\n', true],
       ['nothing of a line with only NUL bytes', '\0'.repeat(9), 'other\n', true],

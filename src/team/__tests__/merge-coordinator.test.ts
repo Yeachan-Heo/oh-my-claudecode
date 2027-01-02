@@ -1,9 +1,10 @@
 import { describe, it, expect, beforeEach, afterEach } from 'vitest';
-import { mkdirSync, mkdtempSync, realpathSync, rmSync, writeFileSync, readFileSync, existsSync } from 'fs';
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync, readFileSync, existsSync } from 'fs';
 import { join } from 'path';
 import { tmpdir } from 'os';
 import { execFileSync } from 'child_process';
 import { checkMergeConflicts, mergeWorkerBranch, mergeAllWorkerBranches, configureHarnessMergeAttributes, removeHarnessMergeAttributes, HARNESS_MERGE_PATHS } from '../merge-coordinator.js';
+import { canonicalConfigKey, mergeConfigArgs, postMergeHookConfigOverrides } from '../merge-config.js';
 import { createWorkerWorktree, cleanupTeamWorktrees } from '../git-worktree.js';
 
 describe('harness merge ledger', () => {
@@ -233,6 +234,47 @@ describe('merge-coordinator', () => {
       expect(checkMergeConflicts(wt.branch, main, repoDir)).toContain('dir1');
     });
 
+    it('keeps the user locale environment for merge drivers', () => {
+      writeFileSync(join(repoDir, '.gitattributes'), 'file1.ts merge=keep\n');
+      execFileSync('git', ['add', '.gitattributes'], { cwd: repoDir, stdio: 'pipe' });
+      execFileSync('git', ['commit', '-m', 'Add merge driver attributes'], { cwd: repoDir, stdio: 'pipe' });
+      const driver = join(repoDir, '.git', 'locale-driver');
+      const marker = join(repoDir, '.git', 'locale-driver-env');
+      writeFileSync(driver, [
+        '#!/bin/sh',
+        `printf '%s\\n' "$LC_ALL" "$LC_CTYPE" "$LC_COLLATE" "$LANGUAGE" > ${JSON.stringify(marker)}`,
+        'cat "$3" > "$2"',
+        'exit 0',
+        '',
+      ].join('\n'), { mode: 0o755 });
+      execFileSync('git', ['config', 'merge.keep.driver', `${driver} %O %A %B`], { cwd: repoDir, stdio: 'pipe' });
+      const main = getMainBranch();
+      const wt = createWorkerWorktree(teamName, 'worker1', repoDir);
+      writeFileSync(join(wt.path, 'file1.ts'), 'export const x = 100;\n');
+      execFileSync('git', ['commit', '-am', 'Worker change'], { cwd: wt.path, stdio: 'pipe' });
+      writeFileSync(join(repoDir, 'file1.ts'), 'export const x = 200;\n');
+      execFileSync('git', ['commit', '-am', 'Main change'], { cwd: repoDir, stdio: 'pipe' });
+      const saved = {
+        LC_ALL: process.env.LC_ALL,
+        LC_CTYPE: process.env.LC_CTYPE,
+        LC_COLLATE: process.env.LC_COLLATE,
+        LANGUAGE: process.env.LANGUAGE,
+      };
+      try {
+        process.env.LC_ALL = 'de_DE.UTF-8';
+        process.env.LC_CTYPE = 'de_DE.UTF-8';
+        process.env.LC_COLLATE = 'de_DE.UTF-8';
+        process.env.LANGUAGE = 'de';
+        expect(checkMergeConflicts(wt.branch, main, repoDir)).toEqual([]);
+      } finally {
+        for (const [key, value] of Object.entries(saved)) {
+          if (value === undefined) delete process.env[key];
+          else process.env[key] = value;
+        }
+      }
+      expect(readFileSync(marker, 'utf8')).toBe('de_DE.UTF-8\nde_DE.UTF-8\nde_DE.UTF-8\nde\n');
+    });
+
     it('returns every conflicting path of a mixed conflict set', () => {
       const main = getMainBranch();
       const wt = createWorkerWorktree(teamName, 'worker1', repoDir);
@@ -263,33 +305,6 @@ describe('merge-coordinator', () => {
       expect(result.success).toBe(true);
       expect(result.mergeCommit).toBeTruthy();
       expect(result.conflicts).toEqual([]);
-    });
-
-    it('runs the hooks of the pinned hooks path in the merge checkout', () => {
-      const main = getMainBranch();
-      const wt = createWorkerWorktree(teamName, 'worker-hooks', repoDir);
-      writeFileSync(join(wt.path, 'worker-file.ts'), 'export const z = 4;\n');
-      execFileSync('git', ['add', '.'], { cwd: wt.path, stdio: 'pipe' });
-      execFileSync('git', ['commit', '-m', 'Worker change'], { cwd: wt.path, stdio: 'pipe' });
-      const workerSha = execFileSync('git', ['rev-parse', wt.branch], { cwd: repoDir, encoding: 'utf-8', stdio: 'pipe' }).trim();
-      const leaderSha = execFileSync('git', ['rev-parse', main], { cwd: repoDir, encoding: 'utf-8', stdio: 'pipe' }).trim();
-
-      // The hooks sit outside the repository, as a leader's untracked hooks directory would for a relative path.
-      const hooks = realpathSync.native(mkdtempSync(join(tmpdir(), 'merge-hooks-')));
-      const marker = join(hooks, 'post-merge.ran');
-      try {
-        writeFileSync(join(hooks, 'post-merge'), ['#!/bin/sh', `echo ran > "${marker}"`, 'exit 0', ''].join('\n'), { mode: 0o755 });
-        const result = mergeWorkerBranch(wt.branch, main, repoDir, {
-          workerSha,
-          leaderSha,
-          canMerge: () => true,
-          hooksPath: hooks,
-        });
-        expect(result?.success).toBe(true);
-        expect(existsSync(marker)).toBe(true);
-      } finally {
-        rmSync(hooks, { recursive: true, force: true });
-      }
     });
 
     it('fails and aborts on conflict', () => {
@@ -507,5 +522,134 @@ describe('harness-file auto-merge (#3224)', () => {
     const result = mergeWorkerBranch('wkr2', main, repoDir);
     expect(result.success).toBe(false);
     expect(result.conflicts).toContain('app.ts');
+  });
+});
+
+describe('config-defined post-merge hook suppression', () => {
+  let repoDir: string;
+  const git = (...args: string[]): void => {
+    execFileSync('git', args, { cwd: repoDir, stdio: 'pipe' });
+  };
+
+  beforeEach(() => {
+    repoDir = mkdtempSync(join(tmpdir(), 'merge-config-hooks-'));
+    git('init');
+  });
+
+  afterEach(() => {
+    rmSync(repoDir, { recursive: true, force: true });
+  });
+
+  it('returns nothing when no config-defined hook listens for post-merge', () => {
+    git('config', 'hook.other.command', 'true');
+    git('config', '--add', 'hook.other.event', 'pre-merge-commit');
+    expect(postMergeHookConfigOverrides(repoDir)).toEqual({ args: [], env: {} });
+  });
+
+  it('resets each matching event list and restores the other events in order, preserving hook name case', () => {
+    git('config', 'hook.single.command', 'true');
+    git('config', '--add', 'hook.single.event', 'post-merge');
+    git('config', 'hook.MultiHook.command', 'true');
+    git('config', '--add', 'hook.MultiHook.event', 'post-merge');
+    git('config', '--add', 'hook.MultiHook.event', 'pre-merge-commit');
+
+    expect(postMergeHookConfigOverrides(repoDir)).toEqual({
+      args: [
+        '-c', 'hook.single.event=',
+        '-c', 'hook.MultiHook.event=',
+        '-c', 'hook.MultiHook.event=pre-merge-commit',
+      ],
+      env: {},
+    });
+  });
+
+  it('re-emits the other hooks of a shared event so their relative order survives suppression', () => {
+    git('config', 'hook.setup.command', 'true');
+    git('config', '--add', 'hook.setup.event', 'pre-merge-commit');
+    git('config', '--add', 'hook.setup.event', 'post-merge');
+    git('config', 'hook.validate.command', 'true');
+    git('config', '--add', 'hook.validate.event', 'pre-merge-commit');
+
+    expect(postMergeHookConfigOverrides(repoDir)).toEqual({
+      args: [
+        '-c', 'hook.setup.event=',
+        '-c', 'hook.validate.event=',
+        '-c', 'hook.setup.event=pre-merge-commit',
+        '-c', 'hook.validate.event=pre-merge-commit',
+      ],
+      env: {},
+    });
+  });
+
+  it('applies empty event resets from the config before deciding', () => {
+    git('config', 'hook.cleared.command', 'true');
+    git('config', '--add', 'hook.cleared.event', 'post-merge');
+    git('config', '--add', 'hook.cleared.event', '');
+    git('config', 'hook.after-reset.command', 'true');
+    git('config', '--add', 'hook.after-reset.event', 'post-merge');
+    git('config', '--add', 'hook.after-reset.event', '');
+    git('config', '--add', 'hook.after-reset.event', 'pre-merge-commit');
+    git('config', '--add', 'hook.after-reset.event', 'post-merge');
+
+    expect(postMergeHookConfigOverrides(repoDir)).toEqual({
+      args: [
+        '-c', 'hook.after-reset.event=',
+        '-c', 'hook.after-reset.event=pre-merge-commit',
+      ],
+      env: {},
+    });
+  });
+
+  it('uses --config-env for a hook name containing equals', () => {
+    git('config', 'hook.a=b.command', 'true');
+    git('config', '--add', 'hook.a=b.event', 'post-merge');
+    git('config', '--add', 'hook.a=b.event', 'pre-merge-commit');
+
+    const overrides = postMergeHookConfigOverrides(repoDir);
+    expect(overrides.args).toEqual([
+      '--config-env=hook.a=b.event=OMC_HOOK_EVENT_0',
+      '--config-env=hook.a=b.event=OMC_HOOK_EVENT_1',
+    ]);
+    expect(overrides.env).toEqual({
+      OMC_HOOK_EVENT_0: '',
+      OMC_HOOK_EVENT_1: 'pre-merge-commit',
+    });
+  });
+});
+
+describe('merge config alias comparison', () => {
+  it('compares gpg.program and gpg.openpgp.program as one effective setting in config order', () => {
+    const repoDir = mkdtempSync(join(tmpdir(), 'merge-config-alias-'));
+    try {
+      execFileSync('git', ['init'], { cwd: repoDir, stdio: 'pipe' });
+      execFileSync('git', ['config', 'gpg.openpgp.program', 'shared-signer'], { cwd: repoDir, stdio: 'pipe' });
+      expect(mergeConfigArgs(repoDir, [
+        { key: 'gpg.program', value: 'include-signer' },
+        { key: 'gpg.openpgp.program', value: 'shared-signer' },
+      ]).args).toEqual([]);
+      execFileSync('git', ['config', '--unset', 'gpg.openpgp.program'], { cwd: repoDir, stdio: 'pipe' });
+      execFileSync('git', ['config', 'gpg.program', 'shared-signer'], { cwd: repoDir, stdio: 'pipe' });
+      expect(mergeConfigArgs(repoDir, [
+        { key: 'gpg.openpgp.program', value: 'include-signer' },
+        { key: 'gpg.program', value: 'shared-signer' },
+      ]).args).toEqual([]);
+      expect(mergeConfigArgs(repoDir, [
+        { key: 'gpg.openpgp.program', value: 'include-signer' },
+        { key: 'gpg.program', value: 'other-signer' },
+      ]).args).toEqual([
+        '-c', 'gpg.openpgp.program=include-signer',
+        '-c', 'gpg.program=other-signer',
+      ]);
+    } finally {
+      rmSync(repoDir, { recursive: true, force: true });
+    }
+  });
+});
+
+describe('config key canonicalization', () => {
+  it('folds only ASCII letters like Git config keys', () => {
+    expect(canonicalConfigKey('MERGE.VERIFYSIGNATURES')).toBe('merge.verifysignatures');
+    expect(canonicalConfigKey('Branch.FEATURE.MergeOptions')).toBe('branch.FEATURE.mergeoptions');
+    expect(canonicalConfigKey('GPG.\u212aEY')).toBe('gpg.\u212aey');
   });
 });

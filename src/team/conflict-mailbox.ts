@@ -39,6 +39,7 @@ export interface MergeConflictArgs {
   conflictingFiles: string[];
   mergeBaseSha: string;
   observedAt: number;
+  note?: string;
 }
 
 export interface RebaseConflictArgs {
@@ -56,11 +57,12 @@ export interface RebaseConflictArgs {
  * Pure: same input → same output.
  */
 export function formatMergeConflictForLeader(args: MergeConflictArgs): string {
-  const { workerName, workerBranch, leaderBranch, conflictingFiles, mergeBaseSha, observedAt } = args;
+  const { workerName, workerBranch, leaderBranch, conflictingFiles, mergeBaseSha, observedAt, note } = args;
   const ts = new Date(observedAt).toISOString();
   const safeFiles = conflictingFiles.map(sanitizeConflictPath);
   const fileList = safeFiles.map((f) => `- \`${f}\``).join('\n');
   const shellFiles = safeFiles.map(shellQuote).join(' ');
+  const noteBlock = note ? `\n\n${note}` : '';
   return `### Merge conflict: ${workerName} → ${leaderBranch}
 
 **Worker branch:** \`${workerBranch}\`
@@ -69,7 +71,7 @@ export function formatMergeConflictForLeader(args: MergeConflictArgs): string {
 **Observed at:** ${ts}
 
 **Conflicting files:**
-${fileList}
+${fileList}${noteBlock}
 
 **Leader: choose strategy.** To resolve, run:
 

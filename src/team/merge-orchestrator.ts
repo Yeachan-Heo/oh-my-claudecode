@@ -58,36 +58,46 @@
 //      deletes the sentinel is already inside the trust boundary.
 
 import { execFileSync } from 'node:child_process';
-import { closeSync, existsSync, mkdtempSync, openSync, readFileSync, realpathSync, rmSync, statSync } from 'node:fs';
-import { mkdir, appendFile } from 'node:fs/promises';
-import { tmpdir } from 'node:os';
-import { dirname, isAbsolute, join } from 'node:path';
-
-import { atomicWriteJson, ensureDirWithMode, validateResolvedPath } from './fs-utils.js';
-import { safeRealpath } from '../lib/safe-realpath.js';
-import { isRuntimeV2Enabled } from './runtime-flags.js';
-import { sanitizeName } from './tmux-session.js';
-import { teamOmcRoot } from './state-paths.js';
-import { untrustedWorktreeGit, listTeamWorktrees, getWorktreePath, getBranchName } from './git-worktree.js';
-import { checkMergeConflicts, mergeWorkerBranch, validateBranchName, configureHarnessMergeAttributes, removeHarnessMergeAttributes } from './merge-coordinator.js';
-import { appendToInbox } from './worker-bootstrap.js';
-import { INBOX_SECTION_DELIMITER, REBASE_RESOLVED_NOTICE } from './worker-inbox.js';
+import { existsSync, readFileSync } from 'node:fs';
+import { appendFile, mkdir } from 'node:fs/promises';
+import { dirname, join, resolve } from 'node:path';
+import { formatMergeConflictForLeader, formatRebaseConflictForWorker } from './conflict-mailbox.js';
+import { copiesLinesOf, keepsEditedLinesOf } from './copied-lines.js';
+import { atomicWriteJson, validateResolvedPath } from './fs-utils.js';
+import { getBranchName, getWorktreePath, keptCommitRefs, listKeptCommits, listTeamWorktrees, untrustedWorktreeGit } from './git-worktree.js';
+import { keepsModeChangeOf, keepsRemovalOf } from './kept-removals.js';
 import { appendToLeaderInbox, ensureLeaderInbox } from './leader-inbox.js';
 import {
-  formatMergeConflictForLeader,
-  formatRebaseConflictForWorker,
-} from './conflict-mailbox.js';
+  autoMergeCommandDirectoryHint, configKey, conversionArgs, effectiveGpgFormat, leaderConfigContext, leaderHookSource, readMergeConfig,
+} from './leader-merge-config.js';
 import {
-  isHookPaused,
-  pauseHookViaSentinel,
-  resumeHookViaSentinel,
-} from './worker-commit-cadence.js';
+  formatLeaderBlockedMessage, formatWorkerBaseRewrittenMessage, formatWorkerLookalikeMessage, formatWorkerWithdrawnMessage, type Lookalike,
+} from './leader-merge-messages.js';
+import { advanceLeader, gitErrorText, type LeaderAdvance, leaderBlocker } from './leader-publication.js';
+import { asciiLowerCase } from './merge-config.js';
 import {
-  loadCarriedCommits, loadDroppedLeaderCommits, loadHeldWorkers, loadMergedTips, loadWithdrawnCommits, mergedTipRef, pinCarriedCommits,
-  pinDroppedLeaderCommits, pinHeldWorker, pinMergedTip, pinPendingMergedTip, pinWithdrawnCommits, unpinCarriedCommits, unpinHeldWorker,
-  unpinMergedTip,
+  checkMergeConflicts, configureHarnessMergeAttributes, mergeWorkerBranch, removeHarnessMergeAttributes, validateBranchName,
+} from './merge-coordinator.js';
+import { gitConfigValue, gitOutput, gitOutputWithEnv, gitRevParseHead, isDetachedHead, leaderWorktreePath, OBJECT_SHA, rebaseStateDir } from './merge-git.js';
+import { commitsWithPatch, computePatchSet, type PatchSet } from './merge-patch-sets.js';
+import { leaderMergeOptions, publicationSignatureRejected } from './merge-signature-policy.js';
+import {
+  carryingTipAt, loadCarriedCommits, loadCarryingTip, loadDroppedLeaderCommits, loadHeldWorkers, loadMergedTips, loadWithdrawnCommits, mergedTipRef,
+  pendingMergeLanded, pinCarriedCommits, pinCarryingTip, pinDroppedLeaderCommits, pinHeldWorker, pinMergedTip, pinPendingMergedTip, pinWithdrawnCommits,
+  unpinCarriedCommits, unpinHeldWorker, unpinMergedTip,
 } from './merge-tip-refs.js';
-import { addsLinesOf, movesLinesOf, remerge } from './undone-change.js';
+import { ensureMergerWorktree, materializeTrackedAttributes, withTrackedFilterPrograms } from './merger-worktree.js';
+import { leaderHasChangesOf, sameInPathsOf } from './restored-changes.js';
+import { isRuntimeV2Enabled } from './runtime-flags.js';
+import { teamOmcRoot } from './state-paths.js';
+import { sanitizeName } from './tmux-session.js';
+import {
+  addsAnything, addsLinesOf, addsOnlyLinesOf, dropsLinesOf, editsPlaceOf, keepsAddedLinesOf, keepsLinesOf, keepsOpaqueFileOf, movesLinesOf, remerge,
+  renamedAfterRestore, tookVersionOf,
+} from './undone-change.js';
+import { appendToInbox } from './worker-bootstrap.js';
+import { isHookPaused, pauseHookViaSentinel, resumeHookViaSentinel } from './worker-commit-cadence.js';
+import { INBOX_SECTION_DELIMITER, REBASE_RESOLVED_NOTICE } from './worker-inbox.js';
 
 // ---------------------------------------------------------------------------
 // Public API
@@ -95,6 +105,7 @@ import { addsLinesOf, movesLinesOf, remerge } from './undone-change.js';
 
 export interface OrchestratorConfig {
   teamName: string;
+  instanceId?: string;
   repoRoot: string;
   leaderBranch: string;
   cwd: string;
@@ -133,6 +144,18 @@ export interface OrchestratorHandle {
 // Internal types & state
 // ---------------------------------------------------------------------------
 
+interface WithdrawnRecord {
+  tip: string;
+  /** Leader tip when the publication was withdrawn; without it only a worker holding the leader tip recovers. */
+  base?: string;
+}
+
+/** Published tips that hold a worker back, and the leader commit a worker that drops them can start again from. */
+interface LostDeliveries {
+  tips: string[];
+  base: string;
+}
+
 /**
  * What the leader was already told about a held worker: the base that was rewritten and the commit that looks undone.
  * `tipSha` is the worker tip at that time.
@@ -145,13 +168,18 @@ interface HeldNotice {
 
 interface PersistedState {
   lastShas: Record<string, string>;
+  baseShas?: Record<string, string>;
+  withdrawnShas?: { instanceId?: string; leaderBranch: string; workers: Record<string, WithdrawnRecord | string> };
+  lostDeliveries?: { instanceId?: string; leaderBranch: string; workers: Record<string, LostDeliveries> };
+  /** Tips undone while landing, by the worker that published them. Like the merged-tip records, they outlive an instance. */
+  withdrawnTipOwners?: { leaderBranch: string; tips: Record<string, string> };
+  service?: { generation: number; attemptId: string; instanceId?: string };
   /** Notices about held workers that the leader already has, by worker name. */
   heldNotices?: Record<string, HeldNotice>;
-  service?: { generation: number; attemptId: string };
+  pendingFanOut?: { instanceId?: string; leaderBranch: string; workers: Record<string, PendingPublication> };
+  /** Commits named above that no ref keeps, because Git refused it. Git may prune them while workers still hold parts. */
+  unkeptShas?: string[];
 }
-
-const OBJECT_SHA = /^(?:[0-9a-f]{40}|[0-9a-f]{64})$/;
-const HEX_SHA = /^[0-9a-f]+$/;
 
 const liveServiceOwners = new Map<string, { generation: number; attemptId: string }>();
 
@@ -163,6 +191,8 @@ interface WorkerEntry {
   lastObservedSha: string;
   /** The leader tip checked against the last observation. */
   lastCheckedLeaderSha?: string;
+  /** Configuration the last failed merge used. Another configuration makes the same tips worth a new try. */
+  failedConfigKey?: string;
   /** Verified against live refs during this registration. */
   baseSha?: string;
   /** Upstream seen during our own rebase, which the worker did not contribute. */
@@ -170,6 +200,8 @@ interface WorkerEntry {
   rebase?: { originalSha: string; onto?: string };
   /** `${leaderSha}:${workerSha}` of the last leader-sync refusal reported to the leader inbox. */
   leaderBlockedKey?: string;
+  /** `${leaderSha}:${workerSha}` of the last publication signature refusal reported to the leader inbox. */
+  signatureBlockedKey?: string;
   /** Whether the leader was told this worker still carries commits undone on the leader. */
   withdrawnReported?: boolean;
   /** Leader tip remembered while this worker is held for undone work, for recovery onto it. */
@@ -190,19 +222,28 @@ interface WorkerEntry {
   /** The last message about this held worker could not be written and is still owed to the leader. */
   noticeOwed?: boolean;
   consecutiveFailures: number;
+  /** Fan-out rebase failures and the poll cycle before retrying this receiver. */
+  fanOutFailures?: number;
+  fanOutRetryAt?: number;
+  publicationBlocker?: string;
 }
 
-interface Lookalike {
-  workerCommit: string;
-  undoneCommit: string;
+interface LeaderFetchCycle {
+  leaderFetched: boolean;
 }
+
+type PendingPublication = WorkerTips & { candidate: string; receiverBases?: Record<string, string>; checkoutRequired?: boolean };
 
 interface WorkerTips {
   workerSha: string;
   leaderSha: string;
 }
 
-type PendingReason = 'worker-base-unknown' | 'rebase-in-progress' | 'merge-conflict' | 'leader-blocked' | 'drain-timeout';
+type PendingReason = 'publication-blocked' | 'worker-base-unknown' | 'rebase-in-progress' | 'merge-conflict' | 'leader-blocked' | 'drain-timeout';
+
+function backoffTicks(failures: number): number {
+  return Math.min(30, Math.pow(2, failures));
+}
 
 const DEFAULT_POLL_INTERVAL_MS = 1000;
 const DEFAULT_DRAIN_TIMEOUT_MS = 10000;
@@ -250,7 +291,7 @@ function orchestratorEventLogPath(repoRoot: string, teamName: string): string {
 // ---------------------------------------------------------------------------
 
 function assertLeaderBranchAllowed(leaderBranch: string): void {
-  const stripped = leaderBranch.replace(/^refs\/heads\//i, '').toLowerCase();
+  const stripped = asciiLowerCase(leaderBranch.replace(/^refs\/heads\//i, ''));
   if (stripped === 'main' || stripped === 'master') {
     throw new Error('auto-merge refuses main/master leader branch — use a feature branch');
   }
@@ -268,6 +309,8 @@ function assertRuntimeV2Gate(): void {
 
 export type OrchestratorEventType =
   | 'commit_observed'
+  | 'publication_blocked'
+  | 'hook_commit_rejected'
   | 'merge_attempted'
   | 'merge_succeeded'
   | 'merge_conflict'
@@ -324,420 +367,31 @@ function createMutex(): <T>(fn: () => Promise<T>) => Promise<T> {
 // Git helpers (all sync; mockable via vi.mock('node:child_process'))
 // ---------------------------------------------------------------------------
 
-function gitOutput(cwd: string, ...args: string[]): string {
-  return execFileSync('git', args, {
-    cwd,
-    encoding: 'utf-8',
-    stdio: 'pipe',
-    windowsHide: true,
-  }).trim();
-}
-
-// Patch ids compare changes rather than commit ids, so a rebased or cherry-picked
-// copy of an undone commit is recognised. Force the diff format with command-line
-// options so the user's Git configuration cannot change which commits match.
-const PATCH_LOG_OPTIONS = [
-  '--no-merges',
-  '--root',
-  '-p',
-  '--binary',
-  '--full-index',
-  '--no-renames',
-  '--no-ext-diff',
-  '--no-textconv',
-  '--no-color',
-  '--no-show-signature',
-  '--no-decorate',
-  '--no-notes',
-  '--no-relative',
-  '--diff-algorithm=myers',
-  '--no-indent-heuristic',
-  '--inter-hunk-context=0',
-  '--src-prefix=a/',
-  '--dst-prefix=b/',
-  '--format=commit %H',
-];
-const PATCH_BUFFER_SIZE = 64 * 1024 * 1024;
-
-interface PatchSet {
-  byCommit: Map<string, string>;
-  ids: Set<string>;
-}
-
-/** Commits with this patch id, newest first. */
-function commitsWithPatch(patches: PatchSet, patchId: string): string[] {
-  return Array.from(patches.byCommit).filter(([, id]) => id === patchId).map(([sha]) => sha);
-}
-
-// Context lines change when a rebase passes an edited neighbouring line. Context 0 keeps the id stable and is only
-// used to find such copies. Context 3 decides everything that can release a worker.
-function computePatchSet(cwd: string, include: string, exclude: string, contextLines: 0 | 3): PatchSet {
-  return readPatchSet(cwd, [`--unified=${contextLines}`, include, `^${exclude}`]);
-}
-
-/** Runs Git with its standard output written to `output`, and standard input read from `input` when given. */
-function gitToFile(cwd: string, args: string[], output: string, input?: string): void {
-  const out = openSync(output, 'w');
-  const inFd = input === undefined ? undefined : openSync(input, 'r');
+// Rebase refuses tracked worktree or index changes unless rebase.autoStash handles them, and ignores submodules.
+function rebaseWouldRefuseWorktree(worktreePath: string): boolean {
   try {
-    execFileSync('git', args, { cwd, stdio: [inFd ?? 'ignore', out, 'pipe'], windowsHide: true });
-  } finally {
-    closeSync(out);
-    if (inFd !== undefined) closeSync(inFd);
+    if (gitOutput(worktreePath, 'config', '--bool', '--get', 'rebase.autoStash') === 'true') return false;
+  } catch (err) {
+    if ((err as { status?: number }).status !== 1) throw err; // A missing key is the only readable answer.
   }
-}
-
-function readPatchSet(cwd: string, args: string[]): PatchSet {
-  const byCommit = new Map<string, string>();
-  const ids = new Set<string>();
-  // A diff can outgrow any fixed buffer, so Git writes it to a file that patch-id reads from disk.
-  const dir = realpathSync.native(mkdtempSync(join(tmpdir(), 'omc-patch-')));
-  try {
-    const diffPath = join(dir, 'diff.patch');
-    const idsPath = join(dir, 'patch-ids.txt');
-    gitToFile(cwd, ['log', ...PATCH_LOG_OPTIONS, ...args], diffPath);
-    if (statSync(diffPath).size === 0) return { byCommit, ids };
-    gitToFile(cwd, ['patch-id', '--stable'], idsPath, diffPath);
-    for (const line of readFileSync(idsPath, 'utf-8').split('\n')) {
-      const trimmed = line.trim();
-      if (!trimmed) continue;
-      const parts = trimmed.split(/\s+/);
-      if (parts.length !== 2 || !HEX_SHA.test(parts[0]!) || !HEX_SHA.test(parts[1]!)) {
-        throw new Error('patch_id_parse_failed');
-      }
-      byCommit.set(parts[1]!, parts[0]!);
-      ids.add(parts[0]!);
+  for (const args of [
+    ['diff', '--quiet', '--ignore-submodules=all', 'HEAD', '--'],
+    ['diff', '--cached', '--quiet', '--ignore-submodules=all', 'HEAD', '--'],
+  ]) {
+    try {
+      gitOutput(worktreePath, ...args);
+    } catch (err) {
+      if ((err as { status?: number }).status === 1) return true;
+      throw err;
     }
-  } finally {
-    rmSync(dir, { recursive: true, force: true });
-  }
-  return { byCommit, ids };
-}
-
-function gitRevParseHead(repoRoot: string, branch: string): string {
-  const sha = gitOutput(repoRoot, 'rev-parse', `refs/heads/${branch}`);
-  if (!sha) throw new Error(`Could not resolve branch ${branch}`);
-  return sha;
-}
-
-
-function rebaseStateDir(worktreePath: string): string | undefined {
-  const gitDir = gitOutput(worktreePath, 'rev-parse', '--absolute-git-dir');
-  if (!gitDir) throw new Error('Could not resolve worktree Git directory');
-  const mergeDir = join(gitDir, 'rebase-merge');
-  if (statSync(mergeDir, { throwIfNoEntry: false })?.isDirectory()) return mergeDir;
-  const applyDir = join(gitDir, 'rebase-apply');
-  // git am uses the same directory with an applying marker.
-  return statSync(join(applyDir, 'rebasing'), { throwIfNoEntry: false }) ? applyDir : undefined;
-}
-
-function isWorktreeRegistered(repoRoot: string, wtPath: string): boolean {
-  try {
-    const out = execFileSync('git', ['worktree', 'list', '--porcelain'], {
-      cwd: repoRoot,
-      encoding: 'utf-8',
-      stdio: 'pipe',
-      windowsHide: true,
-    });
-    // git lists canonical paths; compare resolved paths so symlinked state dirs match.
-    const wanted = safeRealpath(wtPath);
-    for (const line of out.split('\n')) {
-      if (line.startsWith('worktree ')) {
-        if (safeRealpath(line.slice('worktree '.length).trim()) === wanted) return true;
-      }
-    }
-  } catch {
-    // best-effort
   }
   return false;
 }
+const PATCH_BUFFER_SIZE = 64 * 1024 * 1024;
 
-// The merger never holds the leader branch. A branch checked out in two worktrees
-// lets a merge move its ref without refreshing the leader's files and index, so
-// the leader's next commit would revert the merged work. The merger stays on a
-// detached HEAD; the merge commit reaches the leader through its own worktree.
-function ensureMergerWorktree(repoRoot: string, mergerPath: string, leaderBranch: string): void {
-  ensureDirWithMode(dirname(mergerPath));
-  if (existsSync(mergerPath) && isWorktreeRegistered(repoRoot, mergerPath)) {
-    // A merger left on the leader branch by an older build would move that ref.
-    // Detaching moves no ref.
-    let attached = true;
-    try {
-      gitOutput(mergerPath, 'symbolic-ref', '--quiet', 'HEAD');
-    } catch {
-      attached = false; // detached HEAD: symbolic-ref --quiet exits 1
-    }
-    if (attached) {
-      try {
-        execFileSync('git', ['checkout', '--force', '--detach'], {
-          cwd: mergerPath,
-          stdio: 'pipe',
-          windowsHide: true,
-        });
-      } catch (err) {
-        const stderr = String((err as { stderr?: unknown }).stderr ?? '').trim();
-        throw new Error(`Could not detach merger worktree ${mergerPath}: ${stderr || String(err)}`);
-      }
-    }
-    return; // reuse
-  }
-  // --detach: the leader branch may already be checked out in the leader's worktree.
-  execFileSync('git', ['worktree', 'add', '--force', '--detach', mergerPath, leaderBranch], {
-    cwd: repoRoot,
-    stdio: 'pipe',
-    windowsHide: true,
-  });
-}
-
-/** Merger checkouts, from this team or an older build's. They never take the leader's files. */
-const MERGER_CHECKOUT = /[\\/]team[\\/][^\\/]+[\\/]merger$/;
-
-interface Checkout {
-  path: string;
-  branch?: string;
-}
-
-function listCheckouts(repoRoot: string): Checkout[] {
-  const checkouts: Checkout[] = [];
-  for (const line of gitOutput(repoRoot, 'worktree', 'list', '--porcelain').split('\n')) {
-    if (line.startsWith('worktree ')) {
-      checkouts.push({ path: line.slice('worktree '.length).trim() });
-    } else if (line.startsWith('branch ') && checkouts.length > 0) {
-      checkouts[checkouts.length - 1].branch = line.slice('branch '.length).trim();
-    }
-  }
-  // A worktree whose directory was deleted but not pruned holds no checkout.
-  return checkouts.filter((checkout) => existsSync(checkout.path) && !MERGER_CHECKOUT.test(checkout.path));
-}
-
-/** Branch that a rebase in the worktree at `worktreePath` is finishing, or undefined when none runs there. */
-function rebaseBranch(worktreePath: string): string | undefined {
-  const stateDir = rebaseStateDir(worktreePath);
-  if (!stateDir) return undefined;
+function fetchLeaderBranch(worktreePath: string, leaderBranch: string, helperWorktree = false): void {
   try {
-    return readFileSync(join(stateDir, 'head-name'), 'utf-8').trim();
-  } catch {
-    return undefined;
-  }
-}
-
-/**
- * Worktree that takes the leader branch's files and index, or undefined when no worktree checks it out.
- * The repository's own worktree wins when it holds the branch. Throws when the branch is being rebased (its
- * worktree then has a detached HEAD) or when several other worktrees hold it.
- */
-function leaderWorktreePath(repoRoot: string, leaderBranch: string): string | undefined {
-  const branchRef = `refs/heads/${leaderBranch}`;
-  const checkouts = listCheckouts(repoRoot);
-  for (const checkout of checkouts) {
-    if (rebaseBranch(checkout.path) === branchRef) {
-      throw new Error(`${leaderBranch} is being rebased in ${checkout.path}`);
-    }
-  }
-  const holders = checkouts.filter((checkout) => checkout.branch === branchRef);
-  if (holders.length === 0) return undefined;
-  const root = safeRealpath(repoRoot);
-  const own = holders.find((checkout) => safeRealpath(checkout.path) === root);
-  if (own) return own.path;
-  if (holders.length === 1) return holders[0].path;
-  throw new Error(`${leaderBranch} is checked out in several worktrees: ${holders.map((h) => h.path).join(', ')}`);
-}
-
-/**
- * The leader's hooks directory as an absolute path, or undefined when the leader sets no core.hooksPath.
- * A relative core.hooksPath is relative to the worktree that runs the hook. The merger is a separate worktree
- * without the leader's untracked hook files, so the merge passes this path instead. The leader worktree also
- * resolves any symlink in that path. Refusals of the leader branch are left to advanceLeader.
- */
-function leaderHooksPath(repoRoot: string, leaderBranch: string): string | undefined {
-  let leaderWt: string | undefined;
-  try {
-    leaderWt = leaderWorktreePath(repoRoot, leaderBranch);
-  } catch {
-    return undefined;
-  }
-  const base = leaderWt ?? repoRoot;
-  let configured: string;
-  try {
-    configured = execFileSync('git', ['config', '--type=path', '--get', 'core.hooksPath'], {
-      cwd: base,
-      encoding: 'utf-8',
-      stdio: 'pipe',
-      windowsHide: true,
-    }).trim();
-  } catch (err) {
-    // Exit status 1: the key is not set. Any other failure stops the merge rather than skipping the hooks.
-    if ((err as { status?: number }).status === 1) return undefined;
-    throw err;
-  }
-  if (!configured) return undefined;
-  return isAbsolute(configured) ? configured : join(base, configured);
-}
-
-/** Outcome of moving the leader branch. Only `advanced` moves it. */
-type LeaderAdvance =
-  | { status: 'advanced'; recordSettled: boolean }
-  | { status: 'moved' }
-  | { status: 'blocked'; worktreePath?: string; detail: string };
-
-function gitErrorText(err: unknown): string {
-  const stderr = String((err as { stderr?: unknown }).stderr ?? '').trim();
-  return stderr || (err instanceof Error ? err.message : String(err));
-}
-
-/**
- * Move the leader branch from `leaderSha` to `mergeCommit`, or move nothing.
- * `moved`: the branch no longer points at `leaderSha` (it was reset or moved during the merge), or the
- * compare-and-swap lost a race. `blocked`: the leader cannot take the commit. With a leader worktree,
- * `merge --ff-only` refuses when local changes overlap the merge or when HEAD is not an ancestor of
- * `mergeCommit`; the leader branch is also blocked while it is being rebased or several worktrees hold it.
- * With a leader worktree, `merge --ff-only` also refreshes its files and index. Without one, the ref
- * moves alone through a compare-and-swap.
- */
-function advanceLeader(
-  repoRoot: string,
-  leaderBranch: string,
-  leaderSha: string,
-  mergeCommit: string,
-  record?: { tip: string; ref: string; oldTarget: string },
-): LeaderAdvance {
-  let leaderWt: string | undefined;
-  try {
-    leaderWt = leaderWorktreePath(repoRoot, leaderBranch);
-  } catch (err) {
-    return { status: 'blocked', detail: gitErrorText(err) };
-  }
-  // Read the ref again right before the update: a reset during the merge must not be carried forward.
-  if (gitRevParseHead(repoRoot, leaderBranch) !== leaderSha) return { status: 'moved' };
-  const recordAlreadySettled = record !== undefined && record.oldTarget === record.tip;
-  try {
-    if (leaderWt) {
-      gitOutput(leaderWt, 'merge', '--ff-only', '--no-autostash', '--no-overwrite-ignore', '--quiet', mergeCommit);
-    } else if (record) {
-      // Without a leader worktree the branch moves by a ref update, so move it and
-      // settle the pending merged-tip record in one atomic ref transaction.
-      execFileSync('git', ['update-ref', '--stdin'], {
-        cwd: repoRoot,
-        input: [
-          `update refs/heads/${leaderBranch} ${mergeCommit} ${leaderSha}`,
-          `update ${record.ref} ${record.tip} ${record.oldTarget}`,
-          '',
-        ].join('\n'),
-        encoding: 'utf-8',
-        stdio: 'pipe',
-        windowsHide: true,
-      });
-    } else {
-      gitOutput(repoRoot, 'update-ref', '-m', 'omc auto-merge', `refs/heads/${leaderBranch}`, mergeCommit, leaderSha);
-    }
-  } catch (err) {
-    if (!leaderWt) {
-      // A failed transaction may have lost the compare-and-swap race; a failure
-      // while the branch still points at `leaderSha` is a real Git failure.
-      if (gitRevParseHead(repoRoot, leaderBranch) !== leaderSha) return { status: 'moved' };
-      throw err;
-    }
-    return { status: 'blocked', worktreePath: leaderWt, detail: gitErrorText(err) };
-  }
-  return {
-    status: 'advanced',
-    recordSettled: recordAlreadySettled || (!leaderWt && record !== undefined),
-  };
-}
-
-function formatLeaderBlockedMessage(input: {
-  workerName: string;
-  workerBranch: string;
-  leaderBranch: string;
-  worktreePath?: string;
-  detail: string;
-}): string {
-  const where = input.worktreePath
-    ? `your worktree at \`${input.worktreePath}\` refused the update`
-    : 'the leader branch could not take the update';
-  return [
-    `## Auto-merge waiting: ${input.workerName} is not in your branch yet`,
-    '',
-    `\`${input.workerBranch}\` is ready to merge into \`${input.leaderBranch}\`, but ${where}:`,
-    '',
-    '```',
-    input.detail,
-    '```',
-    '',
-    'Nothing was changed. The merge is retried with a growing delay and lands once the blocker is gone.',
-  ].join('\n');
-}
-
-function formatWorkerWithdrawnMessage(input: {
-  workerName: string;
-  workerBranch: string;
-  leaderBranch: string;
-}): string {
-  return [
-    `## Auto-merge held: ${input.workerName} still contains commits undone on the leader`,
-    '',
-    `\`${input.workerBranch}\` still contains commits or changes that were merged into or committed on \`${input.leaderBranch}\` and then undone on the leader.`,
-    'New commits on this branch are not being merged while it still contains them.',
-    '',
-    'To resolve it, either:',
-    `- restore the undone commits on \`${input.leaderBranch}\` (a cherry-pick or rebased copy with a new id counts), or`,
-    `- move ${input.workerName}'s own newer commits onto the current \`${input.leaderBranch}\` without the undone commits:`,
-    `  \`git rebase --onto ${input.leaderBranch} <last undone commit>\``,
-    `  A plain \`git rebase\` onto \`${input.leaderBranch}\` copies the undone commits to new ids and keeps this worker held.`,
-    `- if a commit on \`${input.workerBranch}\` combines dropped leader work with its own changes (for example after \`git reset --soft\`), remove the dropped work from that branch before merging.`,
-    '',
-    `To get the undone change back through ${input.workerName} on purpose, restore it on \`${input.leaderBranch}\`; merging then resumes without dropping it from the worker branch.`,
-    '',
-    'Merging resumes for this worker once the undone work is restored on the leader or its branch no longer contains it.',
-  ].join('\n');
-}
-
-function formatWorkerBaseRewrittenMessage(input: {
-  workerName: string;
-  workerBranch: string;
-  leaderBranch: string;
-  /** Newest former leader commit the worker branch still contains, if any. */
-  staleBaseSha?: string;
-}): string {
-  const steps = [
-    ...(input.staleBaseSha
-      ? [`In the worker's worktree, run \`git rebase --onto ${input.leaderBranch} ${input.staleBaseSha} ${input.workerBranch}\`. It keeps only the commits made after the old leader commit. A plain \`git rebase\` can copy commits the leader dropped.`]
-      : ['Remove commits the leader dropped on purpose from the worker branch, if it has any.']),
-    `Check \`git log ${input.leaderBranch}..${input.workerBranch}\`: it must not list commits dropped from \`${input.leaderBranch}\` on purpose.`,
-    `In the leader's worktree, run \`git merge ${input.workerBranch}\`. Automatic merging of ${input.workerName} resumes after that; until then the worker should not commit.`,
-  ];
-  return [
-    `## Auto-merge held: ${input.workerName} is based on a commit the leader no longer has`,
-    '',
-    `\`${input.leaderBranch}\` was rewritten (rebase, amend or reset), so it no longer has some commits that the work of ${input.workerName} is based on.`,
-    `Commits on \`${input.workerBranch}\` are not merged automatically, because that could bring back work the leader dropped.`,
-    '',
-    ...steps.map((step, index) => `${index + 1}. ${step}`),
-    '',
-    `If \`${input.leaderBranch}\` lost those commits by mistake, bring the original commits back there instead (a merge, or a reset only if the branch has no newer commits; not a cherry-pick).`,
-  ].join('\n');
-}
-
-function formatWorkerLookalikeMessage(input: {
-  workerName: string;
-  workerBranch: string;
-  leaderBranch: string;
-  lookalike: Lookalike;
-}): string {
-  return [
-    `## Auto-merge held: ${input.workerName} may carry work that was undone on the leader`,
-    '',
-    `Commit ${input.lookalike.workerCommit} on \`${input.workerBranch}\` makes the same edit as ${input.lookalike.undoneCommit}, which was merged and then undone on \`${input.leaderBranch}\`. The lines around it differ, so it can be a rebased copy or a separate change.`,
-    '',
-    `1. If it is an unwanted copy, remove that commit from \`${input.workerBranch}\`. Keep it if it is a separate change or the edit is wanted again.`,
-    `2. Check \`git log ${input.leaderBranch}..${input.workerBranch}\`: it must not list other commits dropped from \`${input.leaderBranch}\` on purpose.`,
-    `3. If ${input.workerName} is still not merged, run \`git merge ${input.workerBranch}\` in the leader's worktree. Automatic merging resumes after that.`,
-  ].join('\n');
-}
-
-function fetchLeaderBranch(worktreePath: string, leaderBranch: string): void {
-  try {
-    gitOutput(worktreePath, 'fetch', '--no-tags', 'origin', leaderBranch);
+    gitOutput(worktreePath, 'fetch', '--no-tags', ...(helperWorktree ? ['--no-recurse-submodules'] : []), 'origin', leaderBranch);
   } catch {
     // Offline repositories can still merge and rebase against local refs.
   }
@@ -781,11 +435,27 @@ export async function startMergeOrchestrator(
   validateResolvedPath(mergerPath, join(teamOmcRoot(config.repoRoot), 'team'));
 
   // Bootstrap merger worktree + leader inbox.
-  ensureMergerWorktree(config.repoRoot, mergerPath, leaderBranchName);
+  try {
+    ensureMergerWorktree(config.repoRoot, mergerPath, leaderBranchName);
+  } catch (err) {
+    const message = err instanceof Error ? err.message : String(err);
+    let hint: string | undefined;
+    try {
+      hint = autoMergeCommandDirectoryHint(
+        leaderConfigContext(config.repoRoot, leaderBranchName, mergerPath), { error: message },
+      );
+    } catch {
+      // Report the original failure when checkout discovery is also unreadable.
+    }
+    throw hint === undefined ? err : new Error(`${message}\n${hint}`, { cause: err });
+  }
   await ensureLeaderInbox(config.teamName, config.cwd);
 
   // Merged tips are recorded only as private refs; settle and load them before taking service ownership.
   const mergedTips = new Set<string>(loadMergedTips(config.repoRoot, config.teamName, leaderBranchName));
+  // Tip and merge commit of publications whose worker was unregistered while Git could not tell whether they reached the
+  // leader. The pending ref keeps the same record for a restart, which settles it before anything is merged.
+  const unsettledTips = new Map<string, string>();
   // Their tip is in the leader again, so mergedTips no longer shows that the leader withdrew them.
   const withdrawnCommits = new Set<string>(loadWithdrawnCommits(config.repoRoot, config.teamName));
   // Dropped leader commits recorded when a worker was held for carrying them, so the hold outlives the leader reflog.
@@ -796,7 +466,11 @@ export async function startMergeOrchestrator(
   const heldWorkers = new Map<string, boolean>(loadHeldWorkers(config.repoRoot, config.teamName).map((name) => [name, true]));
   const persistedPath = persistedStatePath(config.repoRoot, config.teamName);
   const service = config.serviceGeneration === undefined || config.serviceAttemptId === undefined
-    ? undefined : { generation: config.serviceGeneration, attemptId: config.serviceAttemptId };
+    ? undefined : {
+        generation: config.serviceGeneration,
+        attemptId: config.serviceAttemptId,
+        ...(config.instanceId === undefined ? {} : { instanceId: config.instanceId }),
+      };
   const live = liveServiceOwners.get(config.teamName);
   if (service && live && (live.generation > service.generation || (live.generation === service.generation && live.attemptId !== service.attemptId))) {
     throw new Error('auto_merge_service_owned_by_live_generation');
@@ -806,10 +480,133 @@ export async function startMergeOrchestrator(
     && liveServiceOwners.get(config.teamName)?.attemptId === service.attemptId;
 
   const workers = new Map<string, WorkerEntry>();
+  // Registration writes state one worker at a time. Keep pending publications
+  // independently so registering a receiver first cannot erase the sender.
+  const pendingFanOut = new Map<string, PendingPublication>();
+  // Verified receiver bases survive a restart while their publication is pending.
+  const workerBaseShas = new Map<string, string>();
+  // Withdrawn worker tips stay ineligible on their old history until a reset or rebase onto the leader.
+  const withdrawnTips = new Map<string, WithdrawnRecord>();
+  // A withdrawn publication still holds other workers back, while the publishing worker keeps its own fence lifecycle.
+  // This outlasts that fence: the worker may still have to publish its replacement work after a restart.
+  const withdrawnTipOwners = new Map<string, string>();
+  // Published tips in a worker's history that its base may not cover: the sides of a delivery the leader lost, and what a
+  // rewritten branch kept of its own publication. One base cannot cover two unrelated tips.
+  const lostDeliveries = new Map<string, LostDeliveries>();
+  /** Commits of the saved state that no ref keeps. See PersistedState.unkeptShas. */
+  const unkeptCommits = new Set<string>();
+  if (existsSync(persistedPath)) {
+    try {
+      const saved = JSON.parse(readFileSync(persistedPath, 'utf-8')) as PersistedState;
+      const pending = saved.pendingFanOut;
+      if (pending?.leaderBranch === leaderBranchName && pending.instanceId === config.instanceId) {
+        for (const [name, tips] of Object.entries(pending.workers)) {
+          if (tips
+            && (tips.checkoutRequired === undefined || typeof tips.checkoutRequired === 'boolean')
+            && [tips.leaderSha, tips.workerSha, tips.candidate, ...Object.values(tips.receiverBases ?? {})].every(
+              sha => typeof sha === 'string' && /^(?:[0-9a-f]{40}|[0-9a-f]{64})$/.test(sha),
+            )) pendingFanOut.set(name, tips);
+        }
+      }
+      if (saved.baseShas && typeof saved.baseShas === 'object' && !Array.isArray(saved.baseShas)) {
+        const pendingReceivers = new Set<string>();
+        for (const publication of pendingFanOut.values()) {
+          for (const name of Object.keys(publication.receiverBases ?? {})) pendingReceivers.add(name);
+        }
+        for (const [name, sha] of Object.entries(saved.baseShas)) {
+          if (pendingReceivers.has(name) && typeof sha === 'string' && /^(?:[0-9a-f]{40}|[0-9a-f]{64})$/.test(sha)) {
+            workerBaseShas.set(name, sha);
+          }
+        }
+      }
+      // A withdrawal fence belongs to one team instance and leader branch, matching pendingFanOut.
+      // With no instanceId configured, absent instanceIds compare equal, but the leader branch must still match.
+      const withdrawn = saved.withdrawnShas;
+      if (withdrawn
+        && withdrawn.leaderBranch === leaderBranchName
+        && withdrawn.workers
+        && typeof withdrawn.workers === 'object'
+        && !Array.isArray(withdrawn.workers)) {
+        const shaPattern = /^(?:[0-9a-f]{40}|[0-9a-f]{64})$/;
+        for (const [name, record] of Object.entries(withdrawn.workers)) {
+          const tip = typeof record === 'string'
+            ? record
+            : record && typeof record === 'object' && !Array.isArray(record) && typeof record.tip === 'string'
+              ? record.tip : undefined;
+          if (!tip || !shaPattern.test(tip) || withdrawn.instanceId !== config.instanceId) continue;
+          if (typeof record === 'string') {
+            withdrawnTips.set(name, { tip: record });
+            continue;
+          }
+          withdrawnTips.set(name, {
+            tip: record.tip,
+            ...(typeof record.base === 'string' && shaPattern.test(record.base) ? { base: record.base } : {}),
+          });
+        }
+      }
+      const owners = saved.withdrawnTipOwners;
+      if (owners?.leaderBranch === leaderBranchName) {
+        for (const [tip, name] of Object.entries(owners.tips ?? {})) {
+          if (OBJECT_SHA.test(tip) && typeof name === 'string') withdrawnTipOwners.set(tip, name);
+        }
+      }
+      if (Array.isArray(saved.unkeptShas)) {
+        for (const sha of saved.unkeptShas) if (typeof sha === 'string') unkeptCommits.add(sha);
+      }
+      const lost = saved.lostDeliveries;
+      if (lost?.leaderBranch === leaderBranchName && lost.instanceId === config.instanceId) {
+        for (const [name, record] of Object.entries(lost.workers ?? {})) {
+          if (Array.isArray(record?.tips) && record.tips.length > 0
+            && [record.base, ...record.tips].every(sha => typeof sha === 'string' && /^(?:[0-9a-f]{40}|[0-9a-f]{64})$/.test(sha))) {
+            lostDeliveries.set(name, { tips: record.tips, base: record.base });
+          }
+        }
+      }
+    } catch {
+      // Missing or unreadable state cannot establish a pending publication.
+    }
+  }
   const mutex = createMutex();
   let stopped = false;
   let polling = false;
   let paused = false;
+  let pollCycleCount = 0;
+
+  // Refs that keep the commits named in the saved state from being pruned: without them Git cannot tell which commits of
+  // a removed publication a worker still has.
+  let keptCommits: Set<string> | undefined;
+
+  function updateKeptCommits(change: 'update' | 'delete', shas: string[]): void {
+    const run = (batch: string[]): void => {
+      execFileSync('git', ['update-ref', '--stdin'], {
+        cwd: config.repoRoot,
+        input: batch.map((sha) => `${change} ${keptCommitRefs(config.repoRoot, config.teamName)}${sha}${change === 'update' ? ` ${sha}` : ''}\n`).join(''),
+        stdio: 'pipe',
+        windowsHide: true,
+      });
+      for (const sha of batch) {
+        if (change === 'update') {
+          keptCommits!.add(sha);
+          unkeptCommits.delete(sha);
+        } else {
+          keptCommits!.delete(sha);
+        }
+      }
+    };
+    if (!shas.length) return;
+    try {
+      run(shas);
+    } catch {
+      // One commit that is already gone must not leave the others unprotected. The next save tries the rest again.
+      for (const sha of shas) {
+        try {
+          run([sha]);
+        } catch {
+          if (change === 'update' && isMissingObject(sha)) keptCommits!.add(sha);
+        }
+      }
+    }
+  }
 
   // Notices of the previous owner for workers that have not registered here yet. Registration saves the state, so they
   // must stay in it until their own worker takes them over.
@@ -824,6 +621,47 @@ export async function startMergeOrchestrator(
   }
 
   function persistState(): void {
+    if (!ownsService()) return;
+    if (service) {
+      try {
+        if (existsSync(persistedPath)) {
+          const saved = JSON.parse(readFileSync(persistedPath, 'utf-8')) as Partial<PersistedState> | null;
+          const savedService = saved?.service;
+          if (savedService
+            && service.instanceId !== undefined
+            && savedService.instanceId === service.instanceId
+            && Number.isSafeInteger(savedService.generation)
+            && (savedService.generation > service.generation
+              || (savedService.generation === service.generation && savedService.attemptId !== service.attemptId))) return;
+        }
+      } catch {
+        // An unreadable state file cannot claim ownership.
+      }
+    }
+    const pendingReceivers = new Set<string>();
+    for (const publication of pendingFanOut.values()) {
+      for (const name of Object.keys(publication.receiverBases ?? {})) pendingReceivers.add(name);
+    }
+    const baseShas = Object.fromEntries(
+      Array.from(workerBaseShas).filter(([name]) => pendingReceivers.has(name)),
+    );
+    const named = new Set([
+      ...Object.values(baseShas),
+      ...Array.from(pendingFanOut.values()).flatMap((tips) => [tips.leaderSha, tips.workerSha, ...Object.values(tips.receiverBases ?? {})]),
+      ...Array.from(withdrawnTips.values()).flatMap(({ tip, base }) => (base ? [tip, base] : [tip])),
+      ...Array.from(lostDeliveries.values()).flatMap(({ tips, base }) => [...tips, base]),
+    ]);
+    try {
+      if (!keptCommits) {
+        keptCommits = new Set(listKeptCommits(config.repoRoot, config.teamName));
+        for (const sha of keptCommits) unkeptCommits.delete(sha);
+      }
+      updateKeptCommits('update', [...named].filter((sha) => !keptCommits!.has(sha)));
+    } catch {
+      // The next save tries again.
+    }
+    for (const sha of named) if (!keptCommits?.has(sha)) unkeptCommits.add(sha);
+    for (const sha of unkeptCommits) if (!named.has(sha)) unkeptCommits.delete(sha);
     const heldNotices: Record<string, HeldNotice> = Object.fromEntries(savedNotices);
     for (const worker of workers.values()) {
       const { rewrittenBaseReported: baseSha, lookalikeReported: lookalikeSha, heldTipSha: tipSha } = worker;
@@ -833,13 +671,28 @@ export async function startMergeOrchestrator(
       lastShas: Object.fromEntries(
         Array.from(workers.values()).map((w) => [w.workerName, w.lastObservedSha]),
       ),
+      ...(Object.keys(baseShas).length ? { baseShas } : {}),
+      ...(withdrawnTips.size ? {
+        withdrawnShas: { instanceId: config.instanceId, leaderBranch: leaderBranchName, workers: Object.fromEntries(withdrawnTips) },
+      } : {}),
+      ...(lostDeliveries.size ? {
+        lostDeliveries: { instanceId: config.instanceId, leaderBranch: leaderBranchName, workers: Object.fromEntries(lostDeliveries) },
+      } : {}),
+      ...(withdrawnTipOwners.size ? {
+        withdrawnTipOwners: { leaderBranch: leaderBranchName, tips: Object.fromEntries(withdrawnTipOwners) },
+      } : {}),
       ...(Object.keys(heldNotices).length > 0 ? { heldNotices } : {}),
       ...(service ? { service } : {}),
+      ...(pendingFanOut.size ? {
+        pendingFanOut: { instanceId: config.instanceId, leaderBranch: leaderBranchName, workers: Object.fromEntries(pendingFanOut) },
+      } : {}),
+      ...(unkeptCommits.size ? { unkeptShas: [...unkeptCommits] } : {}),
     };
     try {
       atomicWriteJson(persistedPath, payload);
+      if (keptCommits) updateKeptCommits('delete', [...keptCommits].filter((sha) => !named.has(sha)));
     } catch {
-      // Observations on disk are diagnostic. A write failure cannot change eligibility.
+      // Retain in-memory retries even when the state directory is unavailable.
     }
   }
 
@@ -886,7 +739,7 @@ export async function startMergeOrchestrator(
     try {
       // A tip that was merged before has nothing new, also when the leader now has it only as a copy.
       if (Array.from(mergedTips).some((tip) => isAncestor(tips.workerSha, tip))) return;
-      staleBaseSha = formerLeaderCommit(tips);
+      staleBaseSha = formerLeaderCommit(tips) ?? droppedLeaderCommit(tips);
       if (!staleBaseSha && (!baseSha || isAncestor(baseSha, tips.leaderSha))) return;
     } catch {
       // Git could not tell; the message is owed until a later check can.
@@ -910,11 +763,65 @@ export async function startMergeOrchestrator(
     persistState();
   }
 
+  /** Keeps the dropped leader commits that a held worker has, so the hold outlasts the leader's reflog. False if Git refused: that is owed. */
+  function recordCarriedCommits(entry: WorkerEntry, commits: string[], { workerSha, leaderSha }: WorkerTips): boolean {
+    const hadCommits = carriedByBranch.get(entry.workerBranch) ?? new Set<string>();
+    const carriedDropped = commits.filter((sha) => !recordedDroppedCommits.has(sha) || !hadCommits.has(sha));
+    if (carriedDropped.length > 0) {
+      try {
+        pinDroppedLeaderCommits(config.repoRoot, config.teamName, carriedDropped);
+        for (const sha of carriedDropped) recordedDroppedCommits.add(sha);
+        pinCarriedCommits(config.repoRoot, config.teamName, entry.workerBranch, carriedDropped);
+        carriedByBranch.set(entry.workerBranch, new Set([...hadCommits, ...carriedDropped]));
+      } catch {
+        entry.noticeOwed = true; // the next poll records the evidence, although nothing moved
+        return false;
+      }
+    }
+    try {
+      // After a rewrite, only the history of the tip before leads from a dropped line to an edited one, so the record has both.
+      if (commits.length > 0) {
+        const saved = loadCarryingTip(config.repoRoot, config.teamName, entry.workerBranch);
+        const tip = carryingTipAt(config.repoRoot, saved, workerSha, leaderSha);
+        if (tip !== saved) pinCarryingTip(config.repoRoot, config.teamName, entry.workerBranch, tip);
+      }
+    } catch {
+      entry.noticeOwed = true;
+      return false;
+    }
+    return true;
+  }
+
+  /**
+   * Forgets the dropped commits that a worker was held for: all of them once its work is in the leader. Before that, those whose change
+   * the leader has again stay: the merge can still fail, and the leader can drop the change once more. One that only takes something out or changes a mode
+   * stays while the worker keeps a part of that against the merge base. A commit that Git has pruned can no longer be compared.
+   */
+  function releaseCarriedCommits(entry: WorkerEntry, tips?: WorkerTips): void {
+    const hadCommits = Array.from(carriedByBranch.get(entry.workerBranch) ?? []);
+    const keepsPart = (sha: string, { workerSha, leaderSha }: WorkerTips): boolean => {
+      const saved = loadCarryingTip(config.repoRoot, config.teamName, entry.workerBranch);
+      const bases = mergeBases(workerSha, leaderSha);
+      if (saved === undefined || bases.length === 0) return false;
+      const tip = carryingTipAt(config.repoRoot, saved, workerSha, leaderSha);
+      return keepsRemovalOf(config.repoRoot, sha, tip, bases, bases[0]!) || keepsModeChangeOf(config.repoRoot, sha, tip, bases, bases[0]!);
+    };
+    const released = hadCommits.filter((sha) => tips === undefined || isMissingObject(sha) || isDroppedLeaderCommit(sha, tips.leaderSha)
+      || (!addsAnything(config.repoRoot, sha) && !keepsPart(sha, tips)));
+    if (released.length === 0) return;
+    const kept = hadCommits.filter((sha) => !released.includes(sha));
+    if (kept.length > 0) carriedByBranch.set(entry.workerBranch, new Set(kept));
+    else carriedByBranch.delete(entry.workerBranch);
+    unpinCarriedCommits(config.repoRoot, config.teamName, entry.workerBranch, released, kept.length === 0);
+  }
+
   async function applyWithdrawnStatus(
     entry: WorkerEntry,
-    status: 'integrated' | 'inherited' | 'withdrawn' | 'eligible' | 'unknown',
+    status: 'integrated' | 'inherited' | 'withdrawn' | 'eligible' | 'unknown' | 'unreadable',
     tips: WorkerTips,
   ): Promise<void> {
+    // An unreadable Git read holds the worker without deleting or reporting anything yet.
+    if (status === 'unreadable') return;
     if (status !== 'unknown') {
       const changed = entry.rewrittenBaseReported !== undefined || entry.lookalikeReported !== undefined
         || entry.heldTipSha !== undefined;
@@ -931,11 +838,7 @@ export async function startMergeOrchestrator(
       if (status !== 'unknown' && heldWorkers.delete(sanitizeName(entry.workerName))) {
         unpinHeldWorker(config.repoRoot, config.teamName, entry.workerName);
       }
-      const hadCommits = carriedByBranch.get(entry.workerBranch);
-      if (status !== 'unknown' && hadCommits) {
-        carriedByBranch.delete(entry.workerBranch);
-        unpinCarriedCommits(config.repoRoot, config.teamName, entry.workerBranch, Array.from(hadCommits));
-      }
+      if (status !== 'unknown') releaseCarriedCommits(entry, status === 'integrated' ? undefined : tips);
       if (status === 'unknown') {
         // The leader may be merging the tip it was told about while the worker commits more, so keep that tip
         // unless the worker rewrote its branch.
@@ -945,7 +848,10 @@ export async function startMergeOrchestrator(
           entry.heldTipSha = tips.workerSha;
           if (changed) persistState();
         }
+        // The worker's base can be one that both still have. Without this record it would count again once the reflog has expired.
+        const recorded = recordCarriedCommits(entry, droppedCommitsToRecord(entry.workerBranch, tips), tips);
         await reportUnknownBase(entry, tips);
+        if (!recorded) entry.noticeOwed = true; // the message does not settle the evidence
       }
       return;
     }
@@ -956,19 +862,7 @@ export async function startMergeOrchestrator(
       heldWorkers.set(heldName, saved);
       if (!saved) entry.noticeOwed = true; // the next poll checks the worker again, although nothing moved
     }
-    const hadCommits = carriedByBranch.get(entry.workerBranch) ?? new Set<string>();
-    const carriedDropped = carriedDroppedLeaderCommits(entry.workerBranch, tips)
-      .filter((sha) => !recordedDroppedCommits.has(sha) || !hadCommits.has(sha));
-    if (carriedDropped.length > 0) {
-      try {
-        pinDroppedLeaderCommits(config.repoRoot, config.teamName, carriedDropped);
-        for (const sha of carriedDropped) recordedDroppedCommits.add(sha);
-        pinCarriedCommits(config.repoRoot, config.teamName, entry.workerBranch, carriedDropped);
-        carriedByBranch.set(entry.workerBranch, new Set([...hadCommits, ...carriedDropped]));
-      } catch {
-        entry.noticeOwed = true; // the next poll records the evidence, although nothing moved
-      }
-    }
+    recordCarriedCommits(entry, droppedCommitsToRecord(entry.workerBranch, tips), tips);
     if (entry.withdrawnReported) return;
     const told = await tellLeader(entry, formatWorkerWithdrawnMessage({
       workerName: entry.workerName,
@@ -1013,8 +907,159 @@ export async function startMergeOrchestrator(
       return true;
     } catch (err) {
       if ((err as { status?: number }).status === 1) return false;
+      // Git keeps every commit that a branch contains, so a pruned commit is in none of them.
+      if (isMissingObject(ancestor) && !isMissingObject(descendant)) return false;
       throw err;
     }
+  }
+
+  /** The newest commits that both histories contain. */
+  function sharedTips(first: string, second: string): string[] {
+    try {
+      return gitOutput(config.repoRoot, 'merge-base', '--all', '--', first, second).split('\n').filter(Boolean);
+    } catch (err) {
+      if ((err as { status?: number }).status === 1 || isMissingObject(first)) return [];
+      throw err;
+    }
+  }
+
+  /** Git pruned the commit because no ref could keep it, so nobody can tell which part of it a worker still holds. */
+  function isLostEvidence(sha: string): boolean {
+    return unkeptCommits.has(sha) && isMissingObject(sha);
+  }
+
+  function collectReceiverBases(workerName: string): Record<string, string> {
+    const receiverBases: Record<string, string> = {};
+    for (const other of workers.values()) {
+      if (other.workerName !== workerName && other.baseSha && !withdrawnTips.has(other.workerName)) {
+        receiverBases[other.workerName] = other.baseSha;
+      }
+    }
+    return receiverBases;
+  }
+
+  // Only a completed Git answer can discard a saved receiver base. A failed read keeps it pending for a later check.
+  function checkReceiverBase(base: string, receiverSha: string, targetSha: string): 'keep' | 'drop' | 'delivered' | 'unknown' {
+    try {
+      if (isAncestor(targetSha, receiverSha)) return 'delivered';
+      if (!isAncestor(base, receiverSha) || !isAncestor(base, targetSha)) return 'drop';
+      return 'keep';
+    } catch {
+      return 'unknown';
+    }
+  }
+
+  /**
+   * Whether the worker has commits of `part` that the leader does not. A rewritten worker may hold only its first commits.
+   * A copied or rebased commit restored on the leader counts as present, as in carriesWithdrawnWork().
+   * When Git can no longer tell, any commit the leader lacks may be one of them.
+   */
+  function holdsLostPart(part: string, workerSha: string, leaderSha: string, ownExempt = false): boolean {
+    if (isLostEvidence(part)) return !isAncestor(workerSha, leaderSha);
+    const sharedBases = sharedTips(part, workerSha).filter((sha) => !isAncestor(sha, leaderSha));
+    // The worker may publish a rewritten copy of its own undone publication. A missing part cannot be compared by
+    // patch id; the isLostEvidence case above is the conservative one.
+    if (sharedBases.length === 0 && (ownExempt || isMissingObject(part))) return false;
+    // A rewritten worker shares no commit with the part but can still hold a cherry-picked copy of it.
+    return carriesWithdrawnWork([{ sha: part, sharedBases }], workerSha, leaderSha);
+  }
+
+  /** `base` is a leader commit without these parts. A worker that drops them can start again from it or from a later one. */
+  function rememberLostParts(workerName: string, parts: string[], base: string): void {
+    const known = lostDeliveries.get(workerName)?.tips ?? [];
+    const added = parts.filter((sha) => !known.includes(sha));
+    if (!added.length) return;
+    lostDeliveries.set(workerName, { tips: [...known, ...added], base });
+    persistState();
+  }
+
+  // The worker's base covers only one of these tips, so nothing of the worker merges while the leader lacks any of them.
+  // They are forgotten only once the leader has the whole worker branch: a restart can bring an older base back.
+  // Throws when Git cannot tell.
+  function lostDeliveryBlocks(entry: WorkerEntry, tips: WorkerTips): boolean {
+    return (lostDeliveries.get(entry.workerName)?.tips ?? [])
+      .some((part) => holdsLostPart(part, tips.workerSha, tips.leaderSha, withdrawnTipOwners.get(part) === entry.workerName));
+  }
+
+  // A worker that dropped a lost delivery, for example with a reset and new commits between two polls, also dropped the
+  // base that delivery gave it. It gets a common base with the leader that is not older than the loss.
+  function baseAfterDroppedDelivery(entry: WorkerEntry, tips: WorkerTips): string | undefined {
+    const lost = lostDeliveries.get(entry.workerName);
+    if (!lost || !entry.baseSha || isAncestor(entry.baseSha, tips.workerSha)) return undefined;
+    return sharedTips(tips.workerSha, tips.leaderSha).find((sha) => sha === tips.leaderSha || isAncestor(lost.base, sha));
+  }
+
+  // A receiver can already hold a publication, for example when a post-merge hook rebased it. Its baseline moves to what it
+  // received, as after our own rebase: an older one would let its next publication replay the delivery after a leader reset.
+  // Returns whether the receiver holds the delivery. Throws when Git cannot tell, so the caller can keep the evidence.
+  function adoptDelivery(entry: WorkerEntry, receiverSha: string, delivery: WorkerTips, leaderSha: string): boolean {
+    // A hook may amend the merge, so the delivery is recognized by both histories it joins, not by its own SHA.
+    const parts = [delivery.leaderSha, delivery.workerSha];
+    // The delivery can replace a base that covers other published work, so that base is remembered with it.
+    const published = [...parts, ...[entry.baseSha, workerBaseShas.get(entry.workerName)].filter((sha) => sha !== undefined)];
+    rememberLostParts(entry.workerName, published.filter((sha) => holdsLostPart(sha, receiverSha, leaderSha)), leaderSha);
+    if (withdrawnTips.has(entry.workerName)) return false;
+    const own = pendingPublicationStatus(entry);
+    if (own === 'unreadable') throw new Error(`Could not verify the publication of ${entry.workerName}`);
+    if (own === 'withdrawn') return false;
+    const complete = parts.every((sha) => isAncestor(sha, receiverSha));
+    // A part the leader no longer has stays the baseline, so the receiver cannot publish it again. A rewritten
+    // receiver may have kept only the first commits of a part.
+    const base = (complete ? parts : parts.flatMap((sha) => sharedTips(sha, receiverSha)))
+      .find((sha) => !isAncestor(sha, leaderSha)) ?? (complete ? leaderSha : undefined);
+    if (!base || !isAncestor(base, receiverSha)) return false;
+    for (const known of [entry.baseSha, workerBaseShas.get(entry.workerName)]) {
+      if (known && known !== base && isAncestor(base, known) && isAncestor(known, receiverSha)) return true;
+    }
+    setWorkerBase(entry, base);
+    entry.rebaseBaseSha = base;
+    return true;
+  }
+
+  // A publication the leader lost stays pending until each receiver it may have reached was checked. Until then the
+  // receiver's older base would merge the removed work again, so the receiver checks for such deliveries itself.
+  function settleLostDeliveries(entry: WorkerEntry): 'none' | 'adopted' | 'unreadable' {
+    let result: 'none' | 'adopted' = 'none';
+    try {
+      for (const [sender, pending] of [...pendingFanOut]) {
+        if (sender === entry.workerName || !(entry.workerName in (pending.receiverBases ?? {}))) continue;
+        const published = gitRevParseHead(config.repoRoot, leaderBranchName);
+        if (isAncestor(pending.leaderSha, published) && isAncestor(pending.workerSha, published)) continue;
+        if (adoptDelivery(entry, gitRevParseHead(config.repoRoot, entry.workerBranch), pending, published)) result = 'adopted';
+      }
+    } catch {
+      return 'unreadable';
+    }
+    return result;
+  }
+
+  function rememberPendingFanOut(workerName: string, tips: WorkerTips, candidate: string, checkoutRequired: boolean): void {
+    const receiverBases = collectReceiverBases(workerName);
+    const previous = pendingFanOut.get(workerName)?.receiverBases;
+    if (previous) {
+      for (const [receiverName, base] of Object.entries(previous)) {
+        if (receiverName === workerName || receiverName in receiverBases || withdrawnTips.has(receiverName)) continue;
+        const receiver = workers.get(receiverName);
+        if (!receiver) {
+          receiverBases[receiverName] = base;
+          continue;
+        }
+        if (pendingPublicationStatus(receiver) !== 'none') continue;
+        let receiverSha: string;
+        try {
+          receiverSha = gitRevParseHead(config.repoRoot, receiver.workerBranch);
+        } catch {
+          receiverBases[receiverName] = base;
+          continue;
+        }
+        const disposition = checkReceiverBase(base, receiverSha, candidate);
+        if (disposition === 'drop' || disposition === 'delivered') continue;
+        receiverBases[receiverName] = base;
+        if (disposition === 'keep' && !receiver.baseSha) receiver.baseSha = base;
+      }
+    }
+    pendingFanOut.set(workerName, { ...tips, candidate, receiverBases, checkoutRequired });
+    persistState();
   }
 
   function readTips(entry: WorkerEntry): WorkerTips {
@@ -1029,6 +1074,31 @@ export async function startMergeOrchestrator(
     return current.workerSha === tips.workerSha && current.leaderSha === tips.leaderSha;
   }
 
+  function workerPublicationBlocker(entry: WorkerEntry, tips: WorkerTips): LeaderAdvance | undefined {
+    let liveWorkerSha: string;
+    try {
+      liveWorkerSha = gitRevParseHead(config.repoRoot, entry.workerBranch);
+    } catch {
+      return { status: 'moved' };
+    }
+    try {
+      if (!isAncestor(tips.workerSha, liveWorkerSha)) return { status: 'moved' };
+    } catch {
+      return { status: 'moved' };
+    }
+    try {
+      if (rebaseStateDir(entry.workerWorktreePath)) return { status: 'rebase-in-progress' };
+    } catch {
+      return { status: 'moved' };
+    }
+    if (isHookPaused(entry.workerWorktreePath)) return { status: 'rebase-in-progress' };
+    const withdrawal = withdrawalDisposition(entry, { workerSha: liveWorkerSha, leaderSha: tips.leaderSha });
+    if (withdrawal === 'blocked' || withdrawal === 'unreadable') {
+      return { status: 'moved' };
+    }
+    return undefined;
+  }
+
   function observeTip(entry: WorkerEntry, workerSha: string): boolean {
     if (entry.lastObservedSha === workerSha) return false;
     entry.lastObservedSha = workerSha;
@@ -1037,14 +1107,20 @@ export async function startMergeOrchestrator(
     return true;
   }
 
+  // Only a successful object lookup confirms absence; any real Git failure answers false and stays blocking.
   function isMissingObject(sha: string): boolean {
-    return execFileSync('git', ['cat-file', '--batch-check'], {
-      cwd: config.repoRoot,
-      input: sha + '\n',
-      encoding: 'utf-8',
-      stdio: 'pipe',
-      windowsHide: true,
-    }).trim() === sha + ' missing';
+    try {
+      const object = execFileSync('git', ['cat-file', '--batch-check'], {
+        cwd: config.repoRoot,
+        input: sha + '\n',
+        encoding: 'utf-8',
+        stdio: 'pipe',
+        windowsHide: true,
+      }).trim();
+      return object === sha + ' missing';
+    } catch {
+      return false;
+    }
   }
 
   function isInheritedTip(entry: WorkerEntry, workerSha: string): boolean {
@@ -1055,10 +1131,204 @@ export async function startMergeOrchestrator(
     } catch (err) {
       // A reset to a newly verified base can leave the previous rebase target unreachable.
       if (!isMissingObject(inheritedSha)) throw err;
+      // The base stays: a worker that dropped a lost delivery recovers only while it is known to have had one.
       entry.rebaseBaseSha = undefined;
-      if (entry.baseSha === inheritedSha) entry.baseSha = undefined;
       return false;
     }
+  }
+
+  // A withdrawal fence blocks every saved base while the worker keeps the withdrawn tip's history.
+  // A reset or rebase onto the leader that drops that history clears the fence and recovers
+  // with a common base of worker and leader that is not older than the withdrawal.
+  // A withdrawn tip that the leader later accepted ends the fence without claiming the leader tip as
+  // the worker's base; the caller adopts the withdrawn tip when both branches still contain it.
+  // A pruned withdrawn object can no longer be in the worker history; an unreadable Git answer
+  // stays blocking but is retried by normal polling instead of looking like definitive ineligibility.
+  function withdrawalDisposition(
+    entry: WorkerEntry,
+    tips: WorkerTips,
+  ): 'none' | 'blocked' | 'unreadable' | { accepted: string } | { recovered: string } {
+    const withdrawn = withdrawnTips.get(entry.workerName);
+    if (!withdrawn) return 'none';
+    try {
+      if (isAncestor(withdrawn.tip, tips.leaderSha)) {
+        if (droppedLeaderCommit(tips)) return 'blocked';
+        withdrawnTips.delete(entry.workerName);
+        persistState();
+        return { accepted: withdrawn.tip };
+      }
+    } catch {
+      if (!isMissingObject(withdrawn.tip)) return 'unreadable';
+    }
+    let commonBase: string;
+    try {
+      commonBase = gitOutput(config.repoRoot, 'merge-base', '--', tips.workerSha, tips.leaderSha);
+    } catch (err) {
+      return (err as { status?: number }).status === 1 ? 'blocked' : 'unreadable';
+    }
+    if (!commonBase) return 'blocked';
+    let withdrawnGone = true;
+    let restoredCopy = false;
+    let shared: string[] = [];
+    try {
+      const out = gitOutput(config.repoRoot, 'merge-base', '--all', '--', withdrawn.tip, tips.workerSha);
+      shared = out ? out.split('\n').filter(Boolean) : [];
+    } catch (err) {
+      if ((err as { status?: number }).status !== 1 && !isMissingObject(withdrawn.tip)) return 'unreadable';
+      // The leader has the whole worker branch, or the worker may still hold first commits of the withdrawn tip.
+      if (isLostEvidence(withdrawn.tip)) withdrawnGone = commonBase === tips.workerSha;
+    }
+    let sharedOutsideLeader: string[];
+    try {
+      sharedOutsideLeader = shared.filter((base) => !isAncestor(base, tips.leaderSha));
+    } catch {
+      return 'unreadable';
+    }
+    if (sharedOutsideLeader.length > 0) {
+      try {
+        if (carriesWithdrawnWork([{ sha: withdrawn.tip, sharedBases: sharedOutsideLeader }], tips.workerSha, tips.leaderSha)) {
+          return 'blocked';
+        }
+      } catch {
+        return 'unreadable';
+      }
+      restoredCopy = true;
+    }
+    if (!withdrawnGone) return 'blocked';
+    if (!restoredCopy) {
+      try {
+        // A worker holding the whole leader tip needs no recorded base, so a later leader rewind can recover.
+        if (commonBase !== tips.leaderSha
+          && (!withdrawn.base || !isAncestor(withdrawn.base, commonBase))) return 'blocked';
+      } catch {
+        return 'unreadable';
+      }
+    }
+    try {
+      if (droppedLeaderCommit(tips)) return 'blocked';
+    } catch {
+      return 'unreadable';
+    }
+    withdrawnTips.delete(entry.workerName);
+    persistState();
+    return { recovered: commonBase };
+  }
+
+  /** The exemption ends once the leader has the tip, so a restart must not bring it back after a later reset. */
+  function clearTipOwner(tip: string): void {
+    if (withdrawnTipOwners.delete(tip)) persistState();
+  }
+
+  /** True when the leader contains every patch of the tip, including as copied commits with other ids. */
+  function leaderRestoresTip(tip: string, leaderSha: string): boolean {
+    const recorded = patchSetNotIn(tip, leaderSha);
+    let patched = 0;
+    for (const count of recorded.counts.values()) patched += count;
+    // Merge or empty commits have no patch id; only a verified patch-for-patch restoration clears the exemption.
+    if (recorded.ids.size === 0 || patched !== recorded.commitCount) return false;
+    const leader = patchSetNotIn(leaderSha, tip);
+    for (const [patchId, count] of recorded.counts) {
+      if ((leader.counts.get(patchId) ?? 0) < count) return false;
+    }
+    // A copied patch only in the leader's history may have been reverted or overwritten since.
+    for (const patchId of recorded.ids) {
+      if (copyWasUndone(commitsWithPatch(recorded, patchId), tip, leaderSha)) return false;
+    }
+    return true;
+  }
+
+  function clearRestoredTipOwners(leaderSha: string): void {
+    for (const tip of [...withdrawnTipOwners.keys()]) {
+      try {
+        if (isAncestor(tip, leaderSha) || leaderRestoresTip(tip, leaderSha)) clearTipOwner(tip);
+      } catch (err) {
+        if (!isMissingObject(tip)) throw err;
+      }
+    }
+  }
+
+  /** Record a worker's withdrawn tip; an exempt record keeps its owner's own fence lifecycle. */
+  function applyWithdrawalFence(
+    entry: WorkerEntry,
+    workerSha: string,
+    published: string,
+    ownerExempt: boolean,
+    pendingWorkerSha?: string,
+  ): boolean {
+    const withdrawn = withdrawnTips.get(entry.workerName);
+    let changed = false;
+    // A repeated check of the receivers keeps the fence it started with.
+    const repeated = pendingWorkerSha === workerSha && withdrawn?.tip === workerSha;
+    if (!repeated && (!withdrawn || withdrawn.tip !== workerSha || withdrawn.base !== published)) {
+      withdrawnTips.set(entry.workerName, { tip: workerSha, base: published });
+      changed = true;
+    }
+    if (ownerExempt && withdrawnTipOwners.get(workerSha) !== entry.workerName) {
+      withdrawnTipOwners.set(workerSha, entry.workerName);
+      changed = true;
+    }
+    return changed;
+  }
+
+  // A publication the leader lost invalidates every saved base for this worker so an older pending
+  // fan-out or a later registration cannot make the withdrawn commits eligible again.
+  function withdrawPublication(entry: WorkerEntry, workerSha: string, published: string, ownerExempt = false): void {
+    const pending = pendingFanOut.get(entry.workerName);
+    const pendingWorkerSha = pending?.workerSha;
+    let changed = pendingFanOut.delete(entry.workerName);
+    // The fence below ends once the leader has what the worker kept of this tip. The worker may also hold the leader side
+    // of the publication, so both sides are remembered on their own.
+    if (pending) rememberLostParts(entry.workerName, [pending.leaderSha, pending.workerSha], published);
+    // The worker may have received other lost work after this publication, which the fence on this tip does not cover.
+    const settled = settleLostDeliveries(entry) !== 'unreadable';
+    const unverified: Record<string, string> = {};
+    for (const [receiverName, receiverBase] of Object.entries(pending?.receiverBases ?? {})) {
+      if (!pending) continue;
+      // After a restart the receiver may not be registered yet. Its saved base is corrected now, while the delivery is still known.
+      const receiver = workers.get(receiverName) ?? {
+        workerName: receiverName,
+        workerBranch: getBranchName(config.teamName, receiverName),
+        workerWorktreePath: getWorktreePath(config.repoRoot, config.teamName, receiverName),
+        lastObservedSha: '',
+        consecutiveFailures: 0,
+      };
+      try {
+        adoptDelivery(receiver, gitRevParseHead(config.repoRoot, receiver.workerBranch), pending, published);
+      } catch {
+        // A worker without a worktree is gone; any other failed read is repeated.
+        if (existsSync(receiver.workerWorktreePath)) unverified[receiverName] = receiverBase;
+      }
+    }
+    if (pending && Object.keys(unverified).length) pendingFanOut.set(entry.workerName, { ...pending, receiverBases: unverified });
+    if (settled && retireReceiver(entry.workerName)) changed = true;
+    if (workerBaseShas.delete(entry.workerName)) changed = true;
+    if (applyWithdrawalFence(entry, workerSha, published, ownerExempt, pendingWorkerSha)) changed = true;
+    entry.baseSha = undefined;
+    if (changed) persistState();
+  }
+
+  // Check the worker's own pending publication before accepting any saved, fan-out or registration
+  // base. An unconfirmed publication the leader lost is withdrawn; an unreadable state keeps blocking.
+  function pendingPublicationStatus(
+    entry: WorkerEntry,
+  ): 'none' | 'confirmed' | 'withdrawn' | 'unreadable' {
+    const pending = pendingFanOut.get(entry.workerName);
+    if (!pending) return 'none';
+    let published: string;
+    try {
+      published = gitRevParseHead(config.repoRoot, leaderBranchName);
+    } catch {
+      return 'unreadable';
+    }
+    try {
+      if (isAncestor(pending.leaderSha, published) && isAncestor(pending.workerSha, published)) {
+        return 'confirmed';
+      }
+    } catch {
+      return 'unreadable';
+    }
+    withdrawPublication(entry, pending.workerSha, published);
+    return pendingFanOut.has(entry.workerName) ? 'unreadable' : 'withdrawn';
   }
 
   function mergeBases(tip: string, other: string): string[] {
@@ -1084,6 +1354,96 @@ export async function startMergeOrchestrator(
     } catch (err) {
       if ((err as { status?: number }).status === 1) return undefined;
       throw err;
+    }
+  }
+
+  /**
+   * The commits the leader branch no longer has but the worker still contains, from the leader's reflog and the records
+   * kept for held workers, without those that another one contains. --fork-point alone finds only the newest shared commit, which is the leader's tip once
+   * the worker merged the leader again.
+   */
+  function formerLeaderTips(tips: WorkerTips): string[] {
+    const shas = (...args: string[]): string[] => gitOutput(config.repoRoot, ...args).split('\n').filter((sha) => OBJECT_SHA.test(sha));
+    const outside = new Set(shas('rev-list', tips.workerSha, `^${tips.leaderSha}`));
+    const former = new Set(shas('log', '-g', '--format=%H', `refs/heads/${leaderBranchName}`, '--').filter((sha) => outside.has(sha)));
+    for (const sha of recordedDroppedCommits) if (outside.has(sha)) former.add(sha);
+    const forkPoint = formerLeaderCommit(tips);
+    if (forkPoint) former.add(forkPoint);
+    return former.size > 1 ? shas('merge-base', '--independent', ...former) : Array.from(former);
+  }
+
+  /** A dropped leader commit whose changes the worker would bring back. */
+  function droppedLeaderCommit(tips: WorkerTips): string | undefined {
+    return formerLeaderTips(tips).find((tip) => bringsBack(tip, tips));
+  }
+
+  /**
+   * The dropped leader commits to record for a held worker: all of them, because it can take out the work of one and keep that of another.
+   * With each tip go the commits below it that the worker kept. A squash takes the tip out of its history, and the tip alone can be a removal.
+   */
+  function droppedCommitsToRecord(workerBranch: string, tips: WorkerTips): string[] {
+    return Array.from(new Set([
+      ...formerLeaderTips(tips).flatMap((tip) => {
+        const kept = Array.from(broughtBack(tip, tips));
+        return kept.length > 0 ? [tip, ...kept] : [];
+      }),
+      ...carriedDroppedLeaderCommits(workerBranch, tips),
+    ]));
+  }
+
+  /** Whether the worker would bring back changes of this dropped leader commit, judged from file contents. */
+  function bringsBack(tip: string, tips: WorkerTips): boolean {
+    return !broughtBack(tip, tips).next().done;
+  }
+
+  /** The commits up to this dropped one whose changes the worker would bring back; only `tip` where they cannot be told apart. */
+  function* broughtBack(tip: string, tips: WorkerTips): Generator<string, void> {
+    const { workerSha, leaderSha } = tips;
+    const { repoRoot } = config;
+    const bases = mergeBases(tip, leaderSha);
+    if (bases.length === 0) return yield tip;
+    const missing = gitOutput(repoRoot, 'rev-list', '--parents', tip, `^${leaderSha}`).split('\n').filter(Boolean)
+      .map((line) => line.split(' ') as [string, string?])
+      .filter(([sha, parent]) => !parent || !leaderHasChangesOf(repoRoot, sha, [parent], leaderSha));
+    const workerBases = mergeBases(workerSha, leaderSha);
+    // The worker can have kept what one commit changed although a later one undid it, which the result does not show.
+    const keepsUndone = (sha: string, parent: string): boolean => {
+      const renamed = renamedAfterRestore(repoRoot, sha, tip, workerSha);
+      return editsPlaceOf(repoRoot, sha, tip, leaderSha, workerSha)
+        || (remerge(repoRoot, sha, parent, leaderSha) === 'same' && remerge(repoRoot, sha, parent, workerSha, renamed) === 'altered')
+        || workerBases.some((base) => dropsLinesOf(repoRoot, sha, base, leaderSha, workerSha, renamed)
+          || keepsLinesOf(repoRoot, sha, base, leaderSha, workerSha) || copiesLinesOf(repoRoot, sha, base, leaderSha, workerSha));
+    };
+    if (leaderHasChangesOf(repoRoot, tip, bases, leaderSha)) {
+      // The leader has the result again. Text that one of these commits added and a later one removed is not in that
+      // result, so a worker that kept a part of it or moved it to another file would bring it back, unless the leader
+      // took both again.
+      const copies = patchSetNotIn(leaderSha, tip).ids;
+      const patches = patchSetNotIn(tip, leaderSha).byCommit;
+      for (const [sha, parent] of missing) {
+        if (parent && !copies.has(patches.get(sha) ?? '')
+          && ((movesLinesOf(repoRoot, sha, leaderSha, workerSha)
+            // Where the leader renamed the file, lines that the worker shares with it look new. A merge adds none of them.
+            && (workerBases.length === 0 || workerBases.some((base) => movesLinesOf(repoRoot, sha, base, workerSha))))
+            || keepsUndone(sha, parent))) yield sha;
+      }
+      return;
+    }
+    if (missing.some(([, parent]) => !parent)) return yield tip;
+    // The worker can have taken the commits out together, where one of them alone would conflict.
+    // Or it merged the leader again and took the leader's version where the two conflicted. Without such a merge, a conflict shows an edit.
+    const tookOut = (base: string): boolean => remerge(repoRoot, tip, base, workerSha) === 'same';
+    const dropped = missing.map(([sha]) => sha);
+    if ((bases.every(tookOut)
+      || (workerBases.some((base) => !isAncestor(base, tip)) && workerBases.every((base) => tookVersionOf(repoRoot, dropped, tip, base, workerSha))))
+      && !workerBases.some((base) => addsOnlyLinesOf(repoRoot, dropped, base, workerSha)
+        || dropped.some((sha) => movesLinesOf(repoRoot, sha, base, workerSha)))
+      && !missing.some(([sha, parent]) => keepsUndone(sha, parent!))) return;
+    for (const [sha, parent] of missing) {
+      // Where the worker's files are the leader's, a merge changes nothing; only moved lines could still come back.
+      if (sameInPathsOf(repoRoot, parent!, sha, leaderSha, workerSha)
+        ? addsLinesOf(repoRoot, [sha], leaderSha, workerSha)
+        : stillInWorker([sha], tips)) yield sha;
     }
   }
 
@@ -1219,29 +1579,56 @@ export async function startMergeOrchestrator(
   }
 
   /**
+   * Whether a leader commit is the merge that published this worker's own branch: its second parent was that branch's tip, and it
+   * brought the leader nothing else. Someone who merges by hand can add a change of the leader to the merge commit.
+   * What a worker may publish again after such a merge was undone is decided by the withdrawal records, not by the dropped merge.
+   */
+  function publishedWorker(workerBranch: string, sha: string): boolean {
+    const [first, second, ...more] = gitOutput(config.repoRoot, 'rev-parse', `${sha}^@`).split('\n').filter(Boolean);
+    if (!first || !second || more.length > 0) return false;
+    return gitOutput(config.repoRoot, 'log', '-g', '--format=%H', `refs/heads/${workerBranch}`, '--').split('\n').includes(second)
+      && remerge(config.repoRoot, second, sha, first) === 'same';
+  }
+
+  /**
+   * Whether the worker still has a part of a dropped commit that it had when it was held, although it rewrote its branch since: an edited line,
+   * a file without telling lines, or the removal of a line.
+   */
+  function keepsEditedWorkOfHeldTip(sha: string, bases: string[], workerBranch: string, { workerSha, leaderSha }: WorkerTips): boolean {
+    const saved = loadCarryingTip(config.repoRoot, config.teamName, workerBranch);
+    if (saved === undefined || !isAncestor(sha, saved) || isAncestor(sha, workerSha)) return false;
+    const tip = carryingTipAt(config.repoRoot, saved, workerSha, leaderSha);
+    return keepsOpaqueFileOf(config.repoRoot, sha, leaderSha, tip) || keepsRemovalOf(config.repoRoot, sha, tip, bases, leaderSha)
+      || keepsModeChangeOf(config.repoRoot, sha, tip, bases, leaderSha) || keepsEditedLinesOf(config.repoRoot, sha, tip, bases, leaderSha, workerSha);
+  }
+
+  /**
    * Whether the worker still adds a part of a dropped commit that it once had: it edited the work, which then conflicts
    * with the commit, or kept or moved only some of it. A worker that never had the commit wrote such lines itself.
    */
   function addsEditedDroppedWork(sha: string, inWorker: 'altered' | 'conflict', bases: string[], workerBranch: string, workerSha: string): boolean {
-    return bases.some((base) => (inWorker === 'conflict' && addsLinesOf(config.repoRoot, [sha], base, workerSha))
+    return bases.some((base) => (inWorker === 'conflict' && keepsAddedLinesOf(config.repoRoot, sha, base, workerSha))
       || movesLinesOf(config.repoRoot, sha, base, workerSha)) && workerOnceHad(workerBranch, sha);
   }
 
   /**
    * Commits the leader dropped whose change the worker has under any commit id, whole or edited, and still adds to the merge base.
-   * Merging it again would bring back work the leader removed.
+   * Merging it again would bring back work the leader removed. With `underNewIds`, commits that the worker still contains
+   * are left out: droppedLeaderCommit() judges those by what the worker's files have of them. So are merges of its own branch.
    */
-  function carriedDroppedLeaderCommits(workerBranch: string, tips: WorkerTips): string[] {
+  function carriedDroppedLeaderCommits(workerBranch: string, tips: WorkerTips, underNewIds = false): string[] {
     const { workerSha, leaderSha } = tips;
     const dropped = droppedLeaderEvidence(leaderSha);
     if (dropped.length === 0) return [];
     const carried: string[] = [];
     let bases: string[] | undefined;
     for (const sha of dropped) {
+      if (underNewIds && (isAncestor(sha, workerSha) || publishedWorker(workerBranch, sha))) continue;
       const inWorker = remerge(config.repoRoot, `${sha}^`, sha, workerSha);
       bases ??= mergeBases(workerSha, leaderSha);
       if (inWorker !== 'same') {
-        if (addsEditedDroppedWork(sha, inWorker, bases, workerBranch, workerSha) && !addedAgainAfterRemoval(sha, bases, tips)) carried.push(sha);
+        if ((addsEditedDroppedWork(sha, inWorker, bases, workerBranch, workerSha) || keepsEditedWorkOfHeldTip(sha, bases, workerBranch, tips))
+          && !addedAgainAfterRemoval(sha, bases, tips)) carried.push(sha);
         continue;
       }
       // Work already in the merge base is not added again by merging the worker.
@@ -1253,8 +1640,8 @@ export async function startMergeOrchestrator(
     return carried;
   }
 
-  function carriesDroppedLeaderWork(workerBranch: string, tips: WorkerTips): boolean {
-    return carriedDroppedLeaderCommits(workerBranch, tips).length > 0;
+  function carriesDroppedLeaderWork(workerBranch: string, tips: WorkerTips, underNewIds = false): boolean {
+    return carriedDroppedLeaderCommits(workerBranch, tips, underNewIds).length > 0;
   }
 
   // The dropped leader commits for the last reflog content seen.
@@ -1372,19 +1759,26 @@ export async function startMergeOrchestrator(
    * the durable record; the in-memory set stays an ancestry antichain: an existing tip is
    * dropped when the new tip contains it, and a missing object drops only its record.
    */
-  function recordMergedTip(tip: string, settled: boolean, existed: boolean): void {
+  function recordMergedTip(tip: string, settled: boolean, existed: boolean, exemptOwner?: string): void {
     let keepTip = true;
     let pruneError: unknown;
     const superseded: string[] = [];
     const missing: string[] = [];
     for (const existing of Array.from(mergedTips)) {
       if (existing === tip) continue;
+      const existingExemptOwner = withdrawnTipOwners.get(existing);
       try {
         if (isAncestor(existing, tip)) {
-          superseded.push(existing);
-          continue;
+          // An owner-exempt record cannot replace a record that is not exempt for that owner.
+          if (exemptOwner === undefined || existingExemptOwner === exemptOwner) {
+            superseded.push(existing);
+            continue;
+          }
         }
-        if (keepTip && isAncestor(tip, existing)) keepTip = false;
+        if (keepTip && isAncestor(tip, existing)
+          && (existingExemptOwner === undefined || existingExemptOwner === exemptOwner)) {
+          keepTip = false;
+        }
       } catch (err) {
         if (!isMissingObject(existing)) {
           pruneError = err;
@@ -1416,9 +1810,27 @@ export async function startMergeOrchestrator(
     mergedTips.add(tip);
   }
 
+  /** Records publications of unregistered workers that reached the leader. One that Git cannot check yet stays unsettled. */
+  function settleUnregisteredTips(): void {
+    for (const [tip, candidate] of [...unsettledTips]) {
+      try {
+        const published = gitRevParseHead(config.repoRoot, leaderBranchName);
+        if (pendingMergeLanded(config.repoRoot, leaderBranchName, published, tip, candidate)) {
+          recordMergedTip(tip, false, mergedTips.has(tip));
+          clearTipOwner(tip);
+        }
+        unsettledTips.delete(tip);
+      } catch {
+        // The next check tries again. Until then the tip counts as merged, which holds only workers that carry it.
+      }
+    }
+  }
+
   function dropMergedTip(sha: string): void {
     mergedTips.delete(sha);
+    unsettledTips.delete(sha);
     unpinMergedTip(config.repoRoot, config.teamName, sha);
+    clearTipOwner(sha);
   }
 
   /**
@@ -1450,80 +1862,252 @@ export async function startMergeOrchestrator(
     entry: WorkerEntry,
     tips: WorkerTips,
     freshWorktreeBaseSha?: string,
-  ): 'integrated' | 'inherited' | 'withdrawn' | 'eligible' | 'unknown' {
+  ): 'integrated' | 'inherited' | 'withdrawn' | 'eligible' | 'unknown' | 'unreadable' {
+    const pending = pendingPublicationStatus(entry);
+    // A withdrawal made just now goes on to withdrawalDisposition(): the worker may already have replaced that work.
+    if (pending === 'unreadable') return 'unreadable';
+    const deliveries = settleLostDeliveries(entry);
+    if (deliveries === 'unreadable') return 'unreadable';
     const { workerSha, leaderSha } = tips;
+    try {
+      clearRestoredTipOwners(leaderSha);
+    } catch {
+      return 'unreadable';
+    }
     if (isAncestor(workerSha, leaderSha)) {
-      entry.baseSha = workerSha;
+      const hadWithdrawn = withdrawnTips.delete(entry.workerName);
+      if (lostDeliveries.delete(entry.workerName) || hadWithdrawn) persistState();
+      setWorkerBase(entry, workerSha);
       entry.consecutiveFailures = 0;
+      entry.publicationBlocker = undefined;
       return 'integrated';
     }
+    // A recorded merged tip that the leader no longer contains and the worker still carries is withdrawn work.
     const outsideLeader: Array<{ sha: string; sharedBases: string[] }> = [];
-    for (const mergedSha of Array.from(mergedTips)) {
-      let mergedInLeader: boolean;
-      try {
-        mergedInLeader = isAncestor(mergedSha, leaderSha);
-      } catch (err) {
-        // A rewritten branch and Git GC can remove a recorded tip; no live worker can carry it.
-        // Only delete the record when the object is really gone; other Git failures stop the check.
-        if (!isMissingObject(mergedSha)) throw err;
-        dropMergedTip(mergedSha);
-        continue;
+    settleUnregisteredTips();
+    try {
+      for (const mergedSha of new Set([...mergedTips, ...unsettledTips.keys()])) {
+        if (withdrawnTipOwners.get(mergedSha) === entry.workerName) continue;
+        let mergedInLeader: boolean;
+        try {
+          mergedInLeader = isAncestor(mergedSha, leaderSha);
+        } catch (err) {
+          // A rewritten branch and Git GC can remove a recorded tip; no live worker can carry it.
+          // Only delete the record when the object is really gone; other Git failures stop the check.
+          if (!isMissingObject(mergedSha)) throw err;
+          dropMergedTip(mergedSha);
+          continue;
+        }
+        if (mergedInLeader) continue;
+        let bases: string[];
+        try {
+          bases = mergeBases(mergedSha, workerSha);
+        } catch (err) {
+          if (!isMissingObject(mergedSha)) throw err;
+          dropMergedTip(mergedSha);
+          continue;
+        }
+        // Every commit reachable from a recorded tip was merged, so a shared commit outside the
+        // leader means the worker still carries withdrawn work even if its branch was rewound.
+        const sharedBases = bases.filter((base) => !isAncestor(base, leaderSha));
+        outsideLeader.push({ sha: mergedSha, sharedBases });
       }
-      if (mergedInLeader) continue;
-      let bases: string[];
-      try {
-        bases = mergeBases(mergedSha, workerSha);
-      } catch (err) {
-        if (!isMissingObject(mergedSha)) throw err;
-        dropMergedTip(mergedSha);
-        continue;
+      if ((outsideLeader.length > 0 && carriesWithdrawnWork(outsideLeader, workerSha, leaderSha)) || movesWithdrawnLines(entry, tips)) {
+        return 'withdrawn';
       }
-      // Every commit reachable from a recorded tip was merged, so a shared commit outside the
-      // leader means the worker still carries withdrawn work even if its branch was rewound.
-      const sharedBases = bases.filter((base) => !isAncestor(base, leaderSha));
-      outsideLeader.push({ sha: mergedSha, sharedBases });
+    } catch {
+      return 'unreadable';
     }
-    if ((outsideLeader.length > 0 && carriesWithdrawnWork(outsideLeader, workerSha, leaderSha)) || movesWithdrawnLines(entry, tips)) {
-      return 'withdrawn';
+    try {
+      if (lostDeliveryBlocks(entry, tips)) {
+        if (withdrawnTips.has(entry.workerName)) return 'unknown';
+        // Registration passes its base only once, so keep it until the leader has every side again.
+        entry.baseSha ??= freshWorktreeBaseSha;
+        return isInheritedTip(entry, workerSha) ? 'inherited' : 'unknown';
+      }
+    } catch {
+      return 'unreadable';
     }
+    const withdrawal = withdrawalDisposition(entry, tips);
+    if (withdrawal === 'blocked') return 'unknown';
+    if (withdrawal === 'unreadable') return 'unreadable';
     if (isInheritedTip(entry, workerSha)) {
       entry.lookalike = undefined;
       return 'inherited';
     }
-    entry.lookalike = findLookalike(outsideLeader.map(({ sha }) => sha), workerSha, leaderSha);
+    try {
+      // A lost delivery can hold the worker like withdrawn work: a rewritten branch can copy a part with its context
+      // shifted. An owner's own exempt publication, and a part Git pruned, are not compared as copies.
+      const lostParts = (lostDeliveries.get(entry.workerName)?.tips ?? []).filter((part) => (
+        withdrawnTipOwners.get(part) !== entry.workerName && !isMissingObject(part)
+      ));
+      entry.lookalike = findLookalike([...outsideLeader.map(({ sha }) => sha), ...lostParts], workerSha, leaderSha);
+    } catch {
+      return 'unreadable';
+    }
     if (entry.lookalike) return 'unknown';
     if (entry.heldTipSha && isMissingObject(entry.heldTipSha)) entry.heldTipSha = undefined;
-    const baseCandidates = [freshWorktreeBaseSha ?? entry.baseSha, entry.withdrawnBaseSha];
+    if (withdrawal !== 'none' && 'recovered' in withdrawal) {
+      setWorkerBase(entry, withdrawal.recovered);
+      return 'eligible';
+    }
+    if (withdrawal !== 'none' && 'accepted' in withdrawal && isAncestor(withdrawal.accepted, workerSha)) {
+      // Anchor on the accepted tip, not the leader tip: a later leader reset removing it must not
+      // make the worker eligible to republish the removed history.
+      setWorkerBase(entry, withdrawal.accepted);
+      return 'eligible';
+    }
+    try {
+      // The worker may have picked up a later leader commit that the leader dropped since. No base makes up for that.
+      if (droppedLeaderCommit(tips)) {
+        // A withdrawn worker's commits are recorded, so the hold outlasts the leader's reflog.
+        return !formerLeaderCommit(tips) && carriesDroppedLeaderWork(entry.workerBranch, tips) ? 'withdrawn' : 'unknown';
+      }
+    } catch {
+      return 'unreadable';
+    }
+    const baseCandidates = [
+      deliveries === 'adopted' ? entry.baseSha : freshWorktreeBaseSha ?? entry.baseSha,
+      entry.withdrawnBaseSha,
+    ];
     if (entry.heldTipSha) baseCandidates.push(entry.heldTipSha);
     // After a held worker is released by a restored (copied) change, its old base can be the
     // common ancestor rather than the tip remembered while it was held.
-    if (entry.withdrawnBaseSha) baseCandidates.push(...mergeBases(workerSha, leaderSha));
+    // The saved hold and the recorded merged work that both share show this also after a restart.
+    try {
+      if (heldWorkers.has(sanitizeName(entry.workerName)) || outsideLeader.some(({ sharedBases }) => sharedBases.length > 0)) baseCandidates.push(...mergeBases(workerSha, leaderSha));
+    } catch {
+      return 'unreadable';
+    }
     for (let i = 0; i < baseCandidates.length; i += 1) {
       const baseSha = baseCandidates[i];
-      if (!baseSha) continue;
-      if (isAncestor(baseSha, workerSha) && isAncestor(baseSha, leaderSha)) {
-        // The worker may have picked up a later leader commit that the leader dropped since. Only a worker released
-        // by a restored change still contains such commits rightly.
-        if ((i === 0 || baseSha === entry.heldTipSha) && formerLeaderCommit(tips)) continue;
-        if (carriesDroppedLeaderWork(entry.workerBranch, tips)) return 'withdrawn';
-        entry.baseSha = baseSha;
-        entry.withdrawnBaseSha = undefined;
-        return 'eligible';
+      if (!baseSha || (i > 0 && baseSha === baseCandidates[0])) continue;
+      try {
+        if (isAncestor(baseSha, workerSha) && isAncestor(baseSha, leaderSha)) {
+          if (carriesDroppedLeaderWork(entry.workerBranch, tips, true)) return 'withdrawn';
+          setWorkerBase(entry, baseSha);
+          entry.withdrawnBaseSha = undefined;
+          return 'eligible';
+        }
+      } catch {
+        return 'unreadable';
       }
+    }
+    const newBase = baseAfterDroppedDelivery(entry, tips);
+    if (newBase) {
+      setWorkerBase(entry, newBase);
+      return 'eligible';
     }
     return 'unknown';
   }
 
-  async function fanOutRebase(triggeringWorker: string): Promise<void> {
+  // A newer publication can deliver a receiver while an older publication's
+  // fan-out is still pending. Retire that delivery from every pending record so
+  // replaying the older saved base cannot revive discarded leader history.
+  function retireReceiver(workerName: string): boolean {
+    let changed = false;
+    for (const pending of pendingFanOut.values()) {
+      if (pending.receiverBases && workerName in pending.receiverBases) {
+        delete pending.receiverBases[workerName];
+        changed = true;
+      }
+    }
+    return changed;
+  }
+
+  // Forget one stale receiver entry in only the publication being processed, not in newer pending publications.
+  function forgetReceiverBase(trackedBases: Record<string, string> | undefined, workerName: string): void {
+    if (!trackedBases || !(workerName in trackedBases)) return;
+    delete trackedBases[workerName];
+    persistState();
+  }
+
+  function setWorkerBase(entry: WorkerEntry, baseSha: string | undefined): void {
+    entry.baseSha = baseSha;
+    if (!baseSha) return;
+    const known = workerBaseShas.get(entry.workerName);
+    if (known === baseSha) return;
+    if (known) {
+      let older = false;
+      try {
+        older = isAncestor(baseSha, known);
+      } catch {
+        // Let the verified base replace an unreadable one.
+      }
+      if (older) {
+        let containsKnown: boolean | undefined;
+        try {
+          containsKnown = isAncestor(known, gitRevParseHead(config.repoRoot, entry.workerBranch));
+        } catch {
+          // A failed Git read keeps the remembered base.
+          containsKnown = undefined;
+        }
+        // Keep the remembered newer base while the worker branch still contains it.
+        if (containsKnown !== false) return;
+      }
+    }
+    workerBaseShas.set(entry.workerName, baseSha);
+    persistState();
+  }
+
+  function resetFanOutRetry(workerName: string): void {
+    const receiver = workers.get(workerName);
+    if (!receiver) return;
+    receiver.fanOutFailures = 0;
+    receiver.fanOutRetryAt = undefined;
+  }
+
+  function fetchLeaderOnce(worktreePath: string, cycle: LeaderFetchCycle, helperWorktree = false): void {
+    if (cycle.leaderFetched) return;
+    cycle.leaderFetched = true;
+    fetchLeaderBranch(worktreePath, leaderBranchName, helperWorktree);
+  }
+
+  async function fanOutRebase(
+    triggeringWorker: string,
+    receiverBases?: Record<string, string>,
+    cycle: LeaderFetchCycle = { leaderFetched: false },
+  ): Promise<void> {
     for (const other of workers.values()) {
       if (stopped || !ownsService()) return;
       if (other.workerName === triggeringWorker) continue;
+      const trackedBases = receiverBases ?? pendingFanOut.get(triggeringWorker)?.receiverBases;
+      const savedBase = receiverBases?.[other.workerName] ?? trackedBases?.[other.workerName];
+      if (receiverBases && !savedBase) continue;
       const wtPath = other.workerWorktreePath;
       const foreign = untrustedWorktreeGit(config.repoRoot, wtPath);
       if (foreign) {
         console.warn(`[team] rebase skipped for ${other.workerName}: ${wtPath}/.git names ${foreign}, not ${config.repoRoot}`);
         continue;
       }
+      if (savedBase) {
+        let disposition: 'keep' | 'drop' | 'delivered' | 'unknown';
+        try {
+          const receiverSha = gitRevParseHead(config.repoRoot, other.workerBranch);
+          const leaderSha = gitRevParseHead(config.repoRoot, leaderBranchName);
+          disposition = checkReceiverBase(savedBase, receiverSha, leaderSha);
+          if (disposition === 'delivered') {
+            // Retiring the receiver also removes it from older publications, so those the leader lost are settled first.
+            const delivery = pendingFanOut.get(triggeringWorker);
+            if (settleLostDeliveries(other) === 'unreadable') disposition = 'unknown';
+            else if (delivery) adoptDelivery(other, receiverSha, delivery, leaderSha);
+          }
+        } catch {
+          disposition = 'unknown';
+        }
+        if (disposition === 'delivered') {
+          resetFanOutRetry(other.workerName);
+          if (retireReceiver(other.workerName)) persistState();
+          continue;
+        }
+        if (disposition === 'drop') {
+          resetFanOutRetry(other.workerName);
+          forgetReceiverBase(trackedBases, other.workerName);
+          continue;
+        }
+        if (disposition === 'unknown') continue;
+      }
+      if ((other.fanOutRetryAt ?? 0) > pollCycleCount) continue;
       let pausedHere = false;
       let rebaseActive = false;
       try {
@@ -1538,16 +2122,26 @@ export async function startMergeOrchestrator(
         if (other.rebase || isHookPaused(wtPath)) continue;
 
         const tips = readTips(other);
-        const status = workerStatus(other, tips);
+        // An unknown receiver base is never rescued with an older saved base: if the leader was reset
+        // after the newer base was published, rebasing from the older one would replay removed work.
+        const status = workerStatus(other, tips, other.baseSha ?? savedBase);
         await applyWithdrawnStatus(other, status, tips);
+        if (status === 'unknown' && savedBase) {
+          if (other.baseSha === savedBase) other.baseSha = undefined;
+          resetFanOutRetry(other.workerName);
+          forgetReceiverBase(trackedBases, other.workerName);
+          continue;
+        }
         if (status !== 'integrated' && status !== 'eligible') continue;
-        await logEvent({ type: 'rebase_triggered', worker: other.workerName });
-
         if (!canProcess(other) || isHookPaused(wtPath) || rebaseStateDir(wtPath)) continue;
+        // Rebase refuses a dirty worktree: check locally before pausing cadence or contacting origin.
+        if (rebaseWouldRefuseWorktree(wtPath)) continue;
+        await logEvent({ type: 'rebase_triggered', worker: other.workerName });
+        if (!canProcess(other)) continue;
         await pauseHookViaSentinel(wtPath);
         pausedHere = true;
         if (!canProcess(other)) continue;
-        fetchLeaderBranch(wtPath, leaderBranchName);
+        fetchLeaderOnce(wtPath, cycle);
         if (!canProcess(other) || !isHookPaused(wtPath) || rebaseStateDir(wtPath) || !tipsMatch(other, tips)
             || gitOutput(wtPath, 'symbolic-ref', '--quiet', 'HEAD') !== `refs/heads/${other.workerBranch}`) {
           continue;
@@ -1560,8 +2154,10 @@ export async function startMergeOrchestrator(
           const stateDir = rebaseStateDir(wtPath);
           rebaseActive = Boolean(stateDir);
           if (!stateDir) {
-            // git refused to start the rebase (e.g. dirty worktree): no conflict to report.
+            // git refused to start the rebase: no conflict to report.
             const stderr = String((err as { stderr?: unknown }).stderr ?? '').trim();
+            other.fanOutFailures = (other.fanOutFailures ?? 0) + 1;
+            other.fanOutRetryAt = pollCycleCount + backoffTicks(other.fanOutFailures);
             await logEvent({
               type: 'rebase_start_failed',
               worker: other.workerName,
@@ -1598,21 +2194,29 @@ export async function startMergeOrchestrator(
             observedAt: Date.now(),
           });
           await appendToInbox(config.teamName, other.workerName, message, config.cwd).catch(() => undefined);
+          if (!canProcess(other)) continue;
           await logEvent({ type: 'rebase_conflict', worker: other.workerName, data: { conflictingFiles } });
+          if (!canProcess(other)) continue;
+          resetFanOutRetry(other.workerName);
+          if (retireReceiver(other.workerName)) persistState();
           continue;
         }
 
         other.baseSha = undefined;
         const rebased = readTips(other);
         if (rebased.leaderSha === tips.leaderSha && isAncestor(tips.leaderSha, rebased.workerSha)) {
-          other.baseSha = tips.leaderSha;
+          setWorkerBase(other, tips.leaderSha);
           other.rebaseBaseSha = tips.leaderSha;
         }
+        resetFanOutRetry(other.workerName);
+        if (retireReceiver(other.workerName)) persistState();
         observeTip(other, rebased.workerSha);
         other.lastCheckedLeaderSha = undefined;
         await logEvent({ type: 'rebase_succeeded', worker: other.workerName });
       } catch {
-        // A ref, worktree, or sentinel check failed. Continue with the other workers.
+        // A ref, worktree, or sentinel check failed. Back off this receiver and continue with the others.
+        other.fanOutFailures = (other.fanOutFailures ?? 0) + 1;
+        other.fanOutRetryAt = pollCycleCount + backoffTicks(other.fanOutFailures);
       } finally {
         if (pausedHere && !rebaseActive && canProcess(other)) {
           try {
@@ -1625,12 +2229,12 @@ export async function startMergeOrchestrator(
     }
   }
 
-  async function reportMergeConflict(
+  async function notifyMergeConflict(
     entry: WorkerEntry,
     conflictingFiles: string[],
     mergeBaseSha: string,
+    note?: string,
   ): Promise<void> {
-    entry.consecutiveFailures += 1;
     const message = formatMergeConflictForLeader({
       workerName: entry.workerName,
       workerBranch: entry.workerBranch,
@@ -1638,28 +2242,222 @@ export async function startMergeOrchestrator(
       conflictingFiles,
       mergeBaseSha,
       observedAt: Date.now(),
+      ...(note === undefined ? {} : { note }),
     });
     await appendToLeaderInbox(config.teamName, message, config.cwd).catch(() => undefined);
+    if (!ownsService()) return;
     await logEvent({
       type: 'merge_conflict',
       worker: entry.workerName,
-      data: { conflictingFiles, mergeBaseSha },
+      ...(note === undefined ? {} : { reason: note }),
+      data: { conflictingFiles, mergeBaseSha, ...(note === undefined ? {} : { note }) },
     });
+  }
+
+  async function reportMergeConflict(
+    entry: WorkerEntry,
+    conflictingFiles: string[],
+    mergeBaseSha: string,
+    note?: string,
+  ): Promise<void> {
+    entry.consecutiveFailures += 1;
+    await notifyMergeConflict(entry, conflictingFiles, mergeBaseSha, note);
+  }
+
+  async function reportBlocked(entry: WorkerEntry, reason: string): Promise<PendingReason> {
+    entry.consecutiveFailures += 1;
+    if (entry.publicationBlocker !== reason) {
+      const notified = Array.from(workers.values()).some(worker => worker.publicationBlocker === reason);
+      entry.publicationBlocker = reason;
+      await logEvent({ type: 'publication_blocked', worker: entry.workerName, reason });
+      if (!notified && ownsService()) {
+        const message = `## Auto-merge blocked on ${leaderBranchName}\n\n${reason}\n\nWorker commits remain on their branches.`;
+        await appendToLeaderInbox(config.teamName, message, config.cwd).catch(() => undefined);
+      }
+    }
+    return 'publication-blocked';
+  }
+
+  async function reportLeaderBlocked(
+    entry: WorkerEntry,
+    leaderSha: string,
+    workerSha: string,
+    detail: string,
+    worktreePath?: string,
+  ): Promise<PendingReason> {
+    // Count it as a failure so the poll interval backs off while the leader stays blocked.
+    entry.consecutiveFailures += 1;
+    const key = `${leaderSha}:${workerSha}`;
+    if (entry.leaderBlockedKey !== key) {
+      // The key says the notice reached the leader, so it is set only after the inbox write succeeds.
+      try {
+        await appendToLeaderInbox(config.teamName, formatLeaderBlockedMessage({
+          workerName: entry.workerName,
+          workerBranch: entry.workerBranch,
+          leaderBranch: config.leaderBranch,
+          worktreePath,
+          detail,
+        }), config.cwd);
+      } catch {
+        return 'leader-blocked'; // not marked as sent: the next attempt writes it again
+      }
+      entry.leaderBlockedKey = key;
+      if (!ownsService()) return 'leader-blocked';
+      await logEvent({ type: 'leader_blocked', worker: entry.workerName, reason: detail });
+      await logEvent({ type: 'publication_blocked', worker: entry.workerName, reason: detail });
+    }
+    return 'leader-blocked';
+  }
+
+  /**
+   * The newest published commit that a rewritten worker branch still contains, preferring one this publication added.
+   * An amended merge keeps several unrelated ones, and the base covers one and is not saved, so all are remembered.
+   */
+  function retainedPublication(entry: WorkerEntry, tips: WorkerTips, liveWorkerSha: string): string | undefined {
+    const shared = sharedTips(tips.workerSha, liveWorkerSha);
+    rememberLostParts(entry.workerName, shared, tips.leaderSha);
+    return shared.find(sha => !isAncestor(sha, tips.leaderSha)) ?? shared[0];
+  }
+
+  async function finishPublication(
+    entry: WorkerEntry,
+    tips: WorkerTips,
+    candidate: string,
+    deadline?: number,
+    cycle: LeaderFetchCycle = { leaderFetched: false },
+    publication?: { recordSettled: boolean; recordExisted: boolean },
+  ): Promise<PendingReason | undefined> {
+    // A hook may amend the merge, replacing its SHA while retaining both histories.
+    const published = gitRevParseHead(config.repoRoot, leaderBranchName);
+    const integrated = (published === candidate && !pendingFanOut.has(entry.workerName))
+      || (isAncestor(tips.leaderSha, published) && isAncestor(tips.workerSha, published));
+    const record = (exemptOwner?: string): void => {
+      recordMergedTip(tips.workerSha, publication?.recordSettled ?? false, publication?.recordExisted ?? false, exemptOwner);
+    };
+    if (!integrated) {
+      const ownerExempt = publication !== undefined;
+      // Know the exemption before pruning refs, and persist it before refs change so a crash between
+      // this step and recordMergedTip leaves the saved exemption with the pinned records.
+      const pending = pendingFanOut.get(entry.workerName);
+      const fenceChanged = applyWithdrawalFence(entry, tips.workerSha, published, ownerExempt, pending?.workerSha);
+      if (fenceChanged) persistState();
+      // The merge landed and a hook or reset undid it. Record the tip before the pending
+      // state is retired so other workers carrying the same change stay withdrawn.
+      record(ownerExempt ? entry.workerName : undefined);
+      withdrawPublication(entry, tips.workerSha, published, ownerExempt);
+      return 'worker-base-unknown';
+    }
+    record();
+    clearTipOwner(tips.workerSha);
+    const pending = pendingFanOut.get(entry.workerName);
+    const retrying = tips === pending;
+    if (!retrying) {
+      setWorkerBase(entry, tips.workerSha);
+      entry.lastCheckedLeaderSha = published;
+      releaseCarriedCommits(entry);
+    } else {
+      // An older fan-out can fill a pre-publication base before confirmation.
+      // Promote it to the confirmed tip, or to the part of it that a rewritten worker branch kept, if the base is older.
+      let promotedBase: string | undefined;
+      try {
+        const liveWorkerSha = gitRevParseHead(config.repoRoot, entry.workerBranch);
+        // The base covers only worker commits. Leader work the worker took over must not return with them after a reset.
+        rememberLostParts(
+          entry.workerName,
+          sharedTips(tips.leaderSha, liveWorkerSha).filter(sha => !isAncestor(sha, tips.workerSha)),
+          tips.leaderSha,
+        );
+        const retained = isAncestor(tips.workerSha, liveWorkerSha)
+          ? tips.workerSha
+          : retainedPublication(entry, tips, liveWorkerSha);
+        // Without a base, commits this process first saw after a restart may have been published and removed before.
+        const baseIsOlder = retained !== undefined && (entry.baseSha
+          ? isAncestor(entry.baseSha, retained)
+          : entry.lastObservedSha === tips.workerSha);
+        if (baseIsOlder) promotedBase = retained;
+      } catch {
+        // Retiring the publication with the older base would let a later poll merge it again after a leader reset.
+        // Only a base whose commit is gone cannot be read later either.
+        if (!entry.baseSha || !isMissingObject(entry.baseSha)) return 'worker-base-unknown';
+      }
+      if (promotedBase) setWorkerBase(entry, promotedBase);
+    }
+    entry.consecutiveFailures = 0;
+    entry.publicationBlocker = undefined;
+    if (retrying && deadline === undefined) {
+      const before = Object.keys(pending.receiverBases ?? {}).length;
+      await fanOutRebase(entry.workerName, pending.receiverBases, cycle);
+      if (!canProcess(entry)) return 'drain-timeout';
+      const remaining = Object.keys(pending.receiverBases ?? {}).length;
+      if (!remaining) pendingFanOut.delete(entry.workerName);
+      if (!remaining || remaining !== before) persistState();
+      if (remaining) return 'publication-blocked';
+    }
+    await logEvent({
+      type: 'merge_succeeded',
+      worker: entry.workerName,
+      data: { mergeCommit: candidate, targetSha: tips.workerSha },
+    });
+
+    if (!canProcess(entry, deadline)) return 'drain-timeout';
+    if (deadline !== undefined) {
+      const current = readTips(entry);
+      observeTip(entry, current.workerSha);
+      if (!isAncestor(current.workerSha, current.leaderSha)) return 'worker-base-unknown';
+      setWorkerBase(entry, current.workerSha);
+    } else if (!retrying) {
+      await fanOutRebase(entry.workerName, undefined, cycle);
+      if (!canProcess(entry)) return 'drain-timeout';
+      const currentPending = pendingFanOut.get(entry.workerName);
+      if (currentPending && Object.keys(currentPending.receiverBases ?? {}).length === 0) {
+        pendingFanOut.delete(entry.workerName);
+        persistState();
+      }
+    }
+    return undefined;
   }
 
   // Workers whose refusal was already logged; the warning is printed once per worker, not per cycle.
   const refusedWorkers = new Set<string>();
-  async function processWorker(entry: WorkerEntry, deadline?: number): Promise<PendingReason | undefined> {
+  async function processWorker(
+    entry: WorkerEntry,
+    deadline?: number,
+    cycle: LeaderFetchCycle = { leaderFetched: false },
+  ): Promise<PendingReason | undefined> {
     // Each attempt holds its own lease, so a merge the drain timeout left running keeps the attributes until it ends.
     const lease = configureHarnessMergeAttributes(config.repoRoot);
     try {
-      return await processWorkerLocked(entry, deadline);
+      return await processWorkerLocked(entry, deadline, cycle);
     } finally {
       removeHarnessMergeAttributes(config.repoRoot, lease);
     }
   }
 
-  async function processWorkerLocked(entry: WorkerEntry, deadline?: number): Promise<PendingReason | undefined> {
+  function leaderOperationBlocker(): string | undefined {
+    let leaderWt: string | undefined;
+    try {
+      leaderWt = leaderWorktreePath(config.repoRoot, leaderBranchName);
+    } catch {
+      // A leader checkout that cannot take the update is reported when publication runs.
+      return undefined;
+    }
+    return leaderWt ? leaderBlocker(leaderWt) : undefined;
+  }
+
+  function failedConfigChanged(entry: WorkerEntry): boolean {
+    if (entry.failedConfigKey === undefined) return false;
+    try {
+      return configKey(leaderConfigContext(config.repoRoot, leaderBranchName, mergerPath)) !== entry.failedConfigKey;
+    } catch {
+      return false; // Unreadable for now; the next poll looks again.
+    }
+  }
+
+  async function processWorkerLocked(
+    entry: WorkerEntry,
+    deadline?: number,
+    cycle: LeaderFetchCycle = { leaderFetched: false },
+  ): Promise<PendingReason | undefined> {
     return mutex(async () => {
       if (!canProcess(entry, deadline)) return 'drain-timeout';
       // The worker can rewrite its .git file; host git in its worktree would then read a foreign repository's config and hooks.
@@ -1691,8 +2489,40 @@ export async function startMergeOrchestrator(
       const wasPaused = entry.rebase !== undefined || isHookPaused(wtPath);
       const idle = !draining && workerSha === entry.lastObservedSha && !wasPaused;
       try {
+        // Resume before idle/integrated checks can skip the already published worker.
+        const pending = pendingFanOut.get(entry.workerName);
+        if (pending && !draining) {
+          if (pending.checkoutRequired !== false) {
+            let leaderWt: string | undefined;
+            try {
+              leaderWt = leaderWorktreePath(config.repoRoot, leaderBranchName);
+            } catch {
+              return 'publication-blocked';
+            }
+            if (!leaderWt || gitOutput(leaderWt, 'branch', '--show-current') !== leaderBranchName) return 'publication-blocked';
+            pending.checkoutRequired = false;
+            persistState();
+          }
+          const result = await finishPublication(entry, pending, pending.candidate, undefined, cycle);
+          if (workerSha === pending.workerSha || !canProcess(entry)) return result;
+          // The confirmation could not be read. Newer work waits, so the next one still sees the published tip as the last observed.
+          if (result === 'worker-base-unknown' && pendingFanOut.get(entry.workerName) === pending) return result;
+          // A blocked receiver must not prevent publication of newer sender work.
+          if (gitRevParseHead(config.repoRoot, entry.workerBranch) !== workerSha) return 'worker-base-unknown';
+        }
         const tips = { workerSha, leaderSha: gitRevParseHead(config.repoRoot, leaderBranchName) };
-        if (idle && !entry.noticeOwed && tips.leaderSha === entry.lastCheckedLeaderSha) return;
+        if (idle && !entry.noticeOwed && tips.leaderSha === entry.lastCheckedLeaderSha && !failedConfigChanged(entry)) return;
+        entry.failedConfigKey = undefined;
+        const rejectSignature = async (): Promise<PendingReason> => {
+          // Keep the worker eligible for the next poll: trust material or policy may change.
+          entry.consecutiveFailures += 1;
+          const key = `${tips.leaderSha}:${tips.workerSha}`;
+          if (entry.signatureBlockedKey !== key) {
+            entry.signatureBlockedKey = key;
+            await notifyMergeConflict(entry, ['(merge failed after clean check)'], 'unknown');
+          }
+          return draining && !tipsMatch(entry, tips) ? 'worker-base-unknown' : 'merge-conflict';
+        };
 
         if (observeTip(entry, workerSha)) {
           await logEvent({ type: 'commit_observed', worker: entry.workerName, data: { sha: workerSha } });
@@ -1719,6 +2549,7 @@ export async function startMergeOrchestrator(
 
         const status = workerStatus(entry, tips);
         await applyWithdrawnStatus(entry, status, tips);
+        if (status === 'unreadable' && !draining) return 'worker-base-unknown';
         if (status === 'withdrawn') {
           entry.lastCheckedLeaderSha = tips.leaderSha;
           return 'worker-base-unknown';
@@ -1729,57 +2560,131 @@ export async function startMergeOrchestrator(
         }
 
         if (status === 'eligible') {
+          const blocker = leaderOperationBlocker();
+          if (blocker) return reportBlocked(entry, blocker);
           await logEvent({ type: 'merge_attempted', worker: entry.workerName, data: { targetSha: workerSha } });
           if (!tipsMatch(entry, tips)) return 'worker-base-unknown';
         }
         if (!canProcess(entry, deadline)) return 'drain-timeout';
 
         // The conflict preview reads attributes from the merger worktree.
-        if (status === 'eligible') {
-          gitOutput(mergerPath, 'reset', '--hard', tips.leaderSha);
-        } else {
-          // Refresh the scratch index and files without writing the shared leader ref.
-          gitOutput(mergerPath, 'read-tree', '--reset', '-u', tips.leaderSha);
+        const setupContext = leaderConfigContext(config.repoRoot, leaderBranchName, mergerPath);
+        const setupConfig = readMergeConfig(setupContext, mergerPath, workerSha);
+        const conversions = conversionArgs(mergerPath, setupConfig);
+        const conversionsEnv = { ...process.env, ...conversions.env };
+        const prepared = materializeTrackedAttributes(mergerPath, setupConfig, tips.leaderSha);
+        let leaderWtBefore: string | undefined;
+        try {
+          leaderWtBefore = leaderWorktreePath(config.repoRoot, leaderBranchName);
+        } catch {
+          // A leader worktree that cannot take the update is reported when publication runs.
         }
+        // Detach a legacy merger that still shares the leader branch. A detached one is reset, which runs no checkout hook that could edit
+        // files before the merge. Work that cannot merge only refreshes the scratch index and files, without writing the shared leader ref.
+        const detach = isDetachedHead(mergerPath) ? ['reset', '--hard'] : ['checkout', '--detach', '--force'];
+        const refresh = status === 'eligible' ? detach : ['read-tree', '--reset', '-u'];
+        withTrackedFilterPrograms(mergerPath, setupConfig, tips.leaderSha, prepared, () => {
+          gitOutputWithEnv(mergerPath, conversionsEnv, ...conversions.args, ...refresh, '--no-recurse-submodules', tips.leaderSha);
+        });
 
+        // Checkout can run a hook that changes repository config.
+        let configContext = leaderConfigContext(config.repoRoot, leaderBranchName, mergerPath);
+        // Taken before the settings are used, so a change during the merge is noticed too.
+        let usedConfigKey = configKey(configContext);
+        let mergeConfig = readMergeConfig(configContext, mergerPath, workerSha);
         // Check the same commits even for unknown work, so drain can hand off actual conflicts.
-        const conflicts = checkMergeConflicts(workerSha, tips.leaderSha, mergerPath);
+        const conflicts = checkMergeConflicts(workerSha, tips.leaderSha, mergerPath, mergeConfig);
         if (conflicts.length > 0) {
           if (!tipsMatch(entry, tips)) return 'worker-base-unknown';
           if (status === 'eligible' && rebaseStateDir(wtPath)) return 'rebase-in-progress';
           const mergeBaseSha = gitOutput(config.repoRoot, 'merge-base', '--', tips.leaderSha, workerSha);
           entry.lastCheckedLeaderSha = tips.leaderSha;
-          await reportMergeConflict(entry, conflicts, mergeBaseSha || 'unknown');
+          entry.failedConfigKey = usedConfigKey;
+          const note = autoMergeCommandDirectoryHint(configContext, { conflict: true }, workerSha);
+          await reportMergeConflict(entry, conflicts, mergeBaseSha || 'unknown', note);
           return draining && !tipsMatch(entry, tips) ? 'worker-base-unknown' : 'merge-conflict';
         }
-        if (status === 'unknown') return 'worker-base-unknown';
+        if (status === 'unknown' || status === 'unreadable') return 'worker-base-unknown';
 
-        fetchLeaderBranch(mergerPath, leaderBranchName);
+        fetchLeaderOnce(mergerPath, cycle, true);
         if (rebaseStateDir(wtPath)) return 'rebase-in-progress';
         if (isHookPaused(wtPath) || !tipsMatch(entry, tips)) return 'worker-base-unknown';
         if (!canProcess(entry, deadline)) return 'drain-timeout';
 
+        // The conflict preview and fetch can run hooks that change repository config.
+        configContext = leaderConfigContext(config.repoRoot, leaderBranchName, mergerPath);
+        usedConfigKey = configKey(configContext);
+        mergeConfig = readMergeConfig(configContext, mergerPath, workerSha);
         // Checkout can run a hook. Check the worker phase again at the actual merge.
         // The merger is detached: the leader sha is the base. The merge commit reaches the leader below.
-        const result = mergeWorkerBranch(entry.workerBranch, tips.leaderSha, mergerPath, {
+        const mergeOptions = leaderMergeOptions(
+          configContext,
+          gitConfigValue(configContext, `branch.${leaderBranchName}.mergeOptions`),
+          effectiveGpgFormat(mergeConfig),
+          mergerPath,
+          workerSha,
+        );
+        const result = mergeWorkerBranch(entry.workerBranch, leaderBranchName, mergerPath, {
           ...tips,
-          hooksPath: leaderHooksPath(config.repoRoot, leaderBranchName),
-          canMerge: () => !isHookPaused(wtPath) && !rebaseStateDir(wtPath) && canProcess(entry, deadline),
+          mergeOptions,
+          mergeConfig,
+          hookSource: leaderHookSource(config.repoRoot, leaderBranchName, mergerPath, tips.leaderSha),
+          canMerge: () => !isHookPaused(wtPath) && !rebaseStateDir(wtPath)
+            && !gitOutput(mergerPath, 'branch', '--show-current')
+            && canProcess(entry, deadline),
         });
         if (!result) {
           if (!canProcess(entry, deadline)) return 'drain-timeout';
           return rebaseStateDir(wtPath) ? 'rebase-in-progress' : 'worker-base-unknown';
         }
         if (!result.success) {
+          // A signature-verifying merge can fail here while trust material changes; keep it retryable.
+          if (publicationSignatureRejected(config.repoRoot, leaderBranchName, mergerPath, tips.workerSha)) {
+            return rejectSignature();
+          }
           entry.lastCheckedLeaderSha = tips.leaderSha;
+          entry.failedConfigKey = usedConfigKey;
           const files = result.conflicts.length ? result.conflicts : ['(merge failed after clean check)'];
-          await reportMergeConflict(entry, files, 'unknown');
+          const note = autoMergeCommandDirectoryHint(configContext, { error: result.error, conflict: result.conflicts.length > 0 }, workerSha);
+          await reportMergeConflict(entry, files, 'unknown', note);
           return draining && !tipsMatch(entry, tips) ? 'worker-base-unknown' : 'merge-conflict';
         }
 
-        if (!result.mergeCommit) return 'worker-base-unknown';
+        const candidate = result.mergeCommit;
+        if (!candidate || !isAncestor(workerSha, candidate) || !isAncestor(tips.leaderSha, candidate)) {
+          return 'worker-base-unknown';
+        }
+
+        // Keep the verified base on refusal so the same worker tip can be retried.
+        try {
+          const blocker = leaderOperationBlocker();
+          if (blocker) return reportBlocked(entry, blocker);
+        } catch (err) {
+          return reportBlocked(entry, err instanceof Error ? err.message : String(err));
+        }
+        if (!tipsMatch(entry, tips)) {
+          await logEvent({ type: 'publication_blocked', worker: entry.workerName, reason: 'Leader or worker tip changed.' });
+          return 'worker-base-unknown';
+        }
+        if (rebaseStateDir(wtPath) || isHookPaused(wtPath)) return 'rebase-in-progress';
+        if (!canProcess(entry, deadline)) return 'drain-timeout';
+
+        let leaderWtAtMerge: string | undefined;
+        try {
+          leaderWtAtMerge = leaderWorktreePath(config.repoRoot, leaderBranchName);
+        } catch (err) {
+          return reportLeaderBlocked(entry, tips.leaderSha, workerSha, gitErrorText(err));
+        }
+        if (leaderWtBefore && leaderWtAtMerge !== leaderWtBefore) {
+          const where = leaderWtAtMerge ?? leaderWtBefore ?? config.repoRoot;
+          const branch = gitOutput(where, 'branch', '--show-current');
+          const head = gitOutput(where, 'rev-parse', 'HEAD');
+          return reportBlocked(entry, `Checkout changed during publication. Inspect ${branch || 'detached HEAD'} at ${head} ` +
+            `and ${leaderBranchName} before continuing. The candidate was ${candidate}.`);
+        }
+
         // Recorded before the leader can move. If the merge does not land, the commits stay out of the leader and do not count.
-        const withdrawn = withdrawnCommitsMergedWithoutChange(workerSha, tips.leaderSha, result.mergeCommit)
+        const withdrawn = withdrawnCommitsMergedWithoutChange(workerSha, tips.leaderSha, candidate)
           .filter((sha) => !withdrawnCommits.has(sha));
         if (withdrawn.length > 0) {
           pinWithdrawnCommits(config.repoRoot, config.teamName, withdrawn);
@@ -1787,88 +2692,123 @@ export async function startMergeOrchestrator(
         }
         // Make the record durable before the leader can move. If Git refuses it,
         // report a Git failure like any other and retry on the next poll.
-        const pendingRecord = pinPendingMergedTip(config.repoRoot, config.teamName, workerSha, result.mergeCommit, leaderBranchName);
+        const pendingRecord = pinPendingMergedTip(config.repoRoot, config.teamName, workerSha, candidate, leaderBranchName);
         if (pendingRecord === 'failed') throw new Error('merged_tip_ref_failed');
         const dropPending = (): void => {
-          if (pendingRecord === 'pending') unpinMergedTip(config.repoRoot, config.teamName, workerSha);
+          if (pendingRecord !== 'settled') unpinMergedTip(config.repoRoot, config.teamName, workerSha);
         };
+
+        // Candidate merge hooks can change repository config before post-merge runs.
+        const publicationContext = leaderConfigContext(config.repoRoot, leaderBranchName, mergerPath);
+        const hookConfig = readMergeConfig(publicationContext, mergerPath, tips.workerSha);
+        const verifyBeforePublish = () => publicationSignatureRejected(
+          config.repoRoot, leaderBranchName, mergerPath, tips.workerSha,
+        );
         let landed: LeaderAdvance;
         try {
           landed = advanceLeader(
-            config.repoRoot,
-            leaderBranchName,
-            tips.leaderSha,
-            result.mergeCommit,
+            config.repoRoot, leaderBranchName, tips.leaderSha, candidate, hookConfig, mergerPath, tips.workerSha,
+            verifyBeforePublish, () => workerPublicationBlocker(entry, tips),
             {
               tip: workerSha,
               ref: mergedTipRef(config.repoRoot, config.teamName, workerSha),
-              oldTarget: pendingRecord === 'settled' ? workerSha : result.mergeCommit,
+              oldTarget: pendingRecord === 'settled' ? workerSha : candidate,
             },
           );
         } catch (err) {
-          dropPending();
+          // Git can report a failure after the update landed. Drop the record only when the leader is known not to hold it.
+          let mayHoldMerge = true;
+          try {
+            mayHoldMerge = isAncestor(candidate, gitRevParseHead(config.repoRoot, leaderBranchName));
+          } catch {
+            // Unreadable: a later start settles the record from Git's evidence.
+          }
+          if (!mayHoldMerge) dropPending();
           throw err;
         }
         if (landed.status === 'moved') {
           dropPending();
+          await logEvent({ type: 'publication_blocked', worker: entry.workerName, reason: 'Leader or worker tip changed.' });
           return 'worker-base-unknown';
+        }
+        if (landed.status === 'rebase-in-progress') {
+          dropPending();
+          return 'rebase-in-progress';
+        }
+        if (landed.status === 'signature-rejected') {
+          dropPending();
+          return rejectSignature();
         }
         if (landed.status === 'blocked') {
           dropPending();
-          // Count it as a failure so the poll interval backs off while the leader stays blocked.
-          entry.consecutiveFailures += 1;
-          const key = `${tips.leaderSha}:${workerSha}`;
-          if (entry.leaderBlockedKey !== key) {
-            // The key says the notice reached the leader, so it is set only after the inbox write succeeds.
-            try {
-              await appendToLeaderInbox(config.teamName, formatLeaderBlockedMessage({
-                workerName: entry.workerName,
-                workerBranch: entry.workerBranch,
-                leaderBranch: config.leaderBranch,
-                worktreePath: landed.worktreePath,
-                detail: landed.detail,
-              }), config.cwd);
-            } catch {
-              return 'leader-blocked'; // not marked as sent: the next attempt writes it again
-            }
-            entry.leaderBlockedKey = key;
-            await logEvent({ type: 'leader_blocked', worker: entry.workerName, reason: landed.detail });
-          }
-          return 'leader-blocked';
+          const hint = autoMergeCommandDirectoryHint(publicationContext, { error: landed.detail }, tips.workerSha);
+          return reportLeaderBlocked(
+            entry, tips.leaderSha, workerSha,
+            hint === undefined ? landed.detail : `${landed.detail}\n${hint}`,
+            landed.worktreePath,
+          );
         }
         entry.leaderBlockedKey = undefined;
-        // The merge reached the leader. Record the worker tip even if a post-merge hook resets it now.
-        recordMergedTip(workerSha, landed.recordSettled, pendingRecord === 'settled');
-
-        // A post-merge hook can undo the merge before Git returns.
+        entry.signatureBlockedKey = undefined;
         entry.baseSha = undefined;
-        const mergedLeaderSha = gitRevParseHead(config.repoRoot, leaderBranchName);
-        if (!isAncestor(workerSha, mergedLeaderSha)) return 'worker-base-unknown';
-        entry.baseSha = workerSha;
-        entry.lastCheckedLeaderSha = mergedLeaderSha;
-        entry.consecutiveFailures = 0;
-        await logEvent({
-          type: 'merge_succeeded',
-          worker: entry.workerName,
-          data: { mergeCommit: result.mergeCommit, targetSha: workerSha },
-        });
-
-        if (!canProcess(entry, deadline)) return 'drain-timeout';
-        if (draining) {
-          const current = readTips(entry);
-          observeTip(entry, current.workerSha);
-          if (!isAncestor(current.workerSha, current.leaderSha)) return 'worker-base-unknown';
-          entry.baseSha = current.workerSha;
-        } else {
-          await fanOutRebase(entry.workerName);
+        rememberPendingFanOut(entry.workerName, tips, candidate, landed.checkoutRequired !== false);
+        if (landed.rejectedHookTip) {
+          const reason = `Post-merge hook produced ${landed.rejectedHookTip}, which does not retain leader ${tips.leaderSha} ` +
+            `and worker ${tips.workerSha} history; published the plain merge ${candidate} instead.`;
+          await logEvent({ type: 'hook_commit_rejected', worker: entry.workerName, reason });
+          if (!canProcess(entry, deadline)) return 'drain-timeout';
+          await appendToLeaderInbox(
+            config.teamName,
+            `## Auto-merge post-merge hook result was discarded\n\n${reason}`,
+            config.cwd,
+          ).catch(() => undefined);
+          if (!canProcess(entry, deadline)) return 'drain-timeout';
         }
-        return undefined;
+
+        // A post-merge hook can move the leader checkout before publication returns.
+        let leaderWtAfterPublish: string | undefined;
+        try {
+          leaderWtAfterPublish = leaderWorktreePath(config.repoRoot, leaderBranchName);
+        } catch (err) {
+          return reportBlocked(entry, gitErrorText(err));
+        }
+        const checkedOut = leaderWtAfterPublish
+          ? gitOutput(leaderWtAfterPublish, 'branch', '--show-current')
+          : undefined;
+        if ((leaderWtBefore && leaderWtAfterPublish !== leaderWtBefore)
+          || (leaderWtAfterPublish !== undefined && checkedOut !== leaderBranchName)) {
+          const where = leaderWtAfterPublish ?? leaderWtBefore ?? config.repoRoot;
+          const branch = checkedOut ?? gitOutput(where, 'branch', '--show-current');
+          const head = gitOutput(where, 'rev-parse', 'HEAD');
+          return reportBlocked(entry, `Checkout changed during publication. Inspect ${branch || 'detached HEAD'} at ${head} ` +
+            `and ${leaderBranchName} before continuing. The candidate was ${candidate}.`);
+        }
+        const publishedPending = pendingFanOut.get(entry.workerName);
+        if (publishedPending?.checkoutRequired && leaderWtAfterPublish && checkedOut === leaderBranchName) {
+          publishedPending.checkoutRequired = false;
+          persistState();
+        }
+        return await finishPublication(entry, tips, candidate, deadline, cycle, {
+          recordSettled: landed.recordSettled ?? false,
+          recordExisted: pendingRecord === 'settled',
+        });
       } catch (err) {
         entry.consecutiveFailures += 1;
+        const message = err instanceof Error ? err.message : String(err);
+        let hint: string | undefined;
+        try {
+          hint = autoMergeCommandDirectoryHint(
+            leaderConfigContext(config.repoRoot, leaderBranchName, mergerPath),
+            { error: message },
+            workerSha,
+          );
+        } catch {
+          // Keep reporting the original failure when checkout discovery is also unreadable.
+        }
         await logEvent({
           type: 'merge_conflict',
           worker: entry.workerName,
-          reason: `git_check_failed:${err instanceof Error ? err.message : String(err)}`,
+          reason: `git_check_failed:${message}${hint === undefined ? '' : `\n${hint}`}`,
         });
         return 'worker-base-unknown';
       }
@@ -1881,7 +2821,7 @@ export async function startMergeOrchestrator(
       entry.baseSha = undefined;
       try {
         if (rebase.onto && isAncestor(rebase.onto, workerSha)) {
-          entry.baseSha = rebase.onto;
+          setWorkerBase(entry, rebase.onto);
           entry.rebaseBaseSha = rebase.onto;
         }
       } catch {
@@ -1906,18 +2846,21 @@ export async function startMergeOrchestrator(
     await appendToInbox(config.teamName, entry.workerName, resolvedMessage, config.cwd).catch(() => undefined);
     if (!canProcess(entry, deadline) || rebaseStateDir(entry.workerWorktreePath)) return;
     await resumeHookViaSentinel(entry.workerWorktreePath);
+    if (!canProcess(entry, deadline)) return;
     await logEvent({ type: 'rebase_resolved', worker: entry.workerName });
   }
 
   async function runPollOnce(): Promise<void> {
     if (stopped || paused || polling || !ownsService()) return;
     polling = true;
+    pollCycleCount += 1;
+    const cycle: LeaderFetchCycle = { leaderFetched: false };
     try {
       for (const entry of workers.values()) {
         if (stopped || !ownsService()) break;
         // Cap per-worker exponential backoff so failures never starve a worker.
-        const skipModulo = Math.min(30, Math.pow(2, entry.consecutiveFailures));
-        if (pollTickCount % skipModulo === 0) await processWorker(entry);
+        const skipModulo = backoffTicks(entry.consecutiveFailures);
+        if (pollTickCount % skipModulo === 0) await processWorker(entry, undefined, cycle);
       }
     } finally {
       polling = false;
@@ -1963,30 +2906,68 @@ export async function startMergeOrchestrator(
         heldTipSha: savedNotices.get(workerName)?.tipSha,
         consecutiveFailures: 0,
       };
+      const knownBase = workerBaseShas.get(workerName);
+      if (knownBase) entry.baseSha = knownBase;
       try {
         entry.lastObservedSha = gitRevParseHead(config.repoRoot, workerBranch);
+        let pendingState = pendingPublicationStatus(entry);
+        const deliveries = pendingState === 'none' || pendingState === 'confirmed' ? settleLostDeliveries(entry) : 'none';
+        if (deliveries === 'unreadable') pendingState = 'unreadable';
+        // Nothing merges while the publication is unreadable, and a withdrawal clears the base, so keep it for the retry.
+        if (pendingState === 'unreadable') entry.baseSha ??= freshWorktreeBaseSha;
+        const allowsSavedBase = pendingState === 'none' || pendingState === 'confirmed';
+        const acceptedKnownBase = allowsSavedBase ? workerBaseShas.get(workerName) : undefined;
+        let rememberedBase = acceptedKnownBase;
+        if (acceptedKnownBase) {
+          try {
+            if (!isAncestor(acceptedKnownBase, entry.lastObservedSha)) {
+              // The user reset the worker branch away from the remembered base.
+              rememberedBase = undefined;
+              workerBaseShas.delete(workerName);
+              if (entry.baseSha === acceptedKnownBase) entry.baseSha = undefined;
+            }
+          } catch {
+            // A failed Git read keeps the remembered base.
+          }
+        }
         const rebaseDir = rebaseStateDir(workerWorktreePath);
         if (rebaseDir) {
           // A rebase paused across the registration keeps its resolution and the commits after it. The base the worktree
           // started from is durable and is checked against both tips on every use, so it also survives an abort of this rebase.
-          if (freshWorktreeBaseSha) entry.baseSha = freshWorktreeBaseSha;
+          if (freshWorktreeBaseSha && allowsSavedBase && deliveries !== 'adopted') entry.baseSha = freshWorktreeBaseSha;
           adoptRebase(entry, rebaseDir);
         } else {
+          let startupBase = allowsSavedBase ? freshWorktreeBaseSha : undefined;
+          if (freshWorktreeBaseSha && rememberedBase) {
+            try {
+              // Prefer the remembered verified base when the startup metadata is older than it.
+              if (isAncestor(freshWorktreeBaseSha, rememberedBase)) startupBase = undefined;
+            } catch {
+              // A failed comparison keeps the startup base, which workerStatus verifies anyway.
+            }
+          }
           const leaderSha = gitRevParseHead(config.repoRoot, leaderBranchName);
           const tips = { workerSha: entry.lastObservedSha, leaderSha };
-          const status = workerStatus(entry, tips, freshWorktreeBaseSha);
-          // Leave any eligible work observed during registration for the first poll.
-          if (status !== 'eligible') {
-            entry.lastCheckedLeaderSha = leaderSha;
-            // Keep the creation base for when a withdraw-before-restart is later restored to the leader.
-            if (status === 'withdrawn' && freshWorktreeBaseSha) entry.baseSha = freshWorktreeBaseSha;
+          const status = workerStatus(entry, tips, startupBase);
+          // Leave eligible or unreadable work for the first poll so transient Git failures are retried.
+          if (status !== 'eligible' && status !== 'unreadable') entry.lastCheckedLeaderSha = leaderSha;
+          // Registration passes its base only once, so the retry needs it. A withdrawn worker recovers from its own record.
+          if (status === 'unreadable' && !withdrawnTips.has(workerName)) entry.baseSha ??= freshWorktreeBaseSha;
+          // Keep the creation base for when a withdraw-before-restart is later restored to the leader.
+          if (status === 'withdrawn' && freshWorktreeBaseSha) entry.baseSha = freshWorktreeBaseSha;
+          if (status === 'unknown' && freshWorktreeBaseSha) {
+            // A base that both still have is judged again on every poll, so the worker is released when the leader has the dropped
+            // commits again.
+            const shared = [entry.lastObservedSha, leaderSha].every((tip) => isAncestor(freshWorktreeBaseSha, tip));
+            if (shared) entry.baseSha = freshWorktreeBaseSha;
+            else entry.reportBaseSha = freshWorktreeBaseSha;
           }
-          if (status === 'unknown') entry.reportBaseSha = freshWorktreeBaseSha;
           await applyWithdrawnStatus(entry, status, tips);
         }
       } catch {
-        // A live tip can be reconciled on a later poll or drain when Git is readable. Until a poll checks it,
-        // the registration's notice to the leader stays owed.
+        // A live tip can be reconciled on a later poll or drain when Git is readable, which verifies this base first.
+        // Until a poll checks it, the registration's notice to the leader stays owed.
+        if (!withdrawnTips.has(workerName)) entry.baseSha ??= freshWorktreeBaseSha;
         entry.noticeOwed = true;
       }
       workers.set(workerName, entry);
@@ -1996,8 +2977,28 @@ export async function startMergeOrchestrator(
 
     async unregisterWorker(workerName: string): Promise<void> {
       if (!ownsService()) return;
+      // Receivers may already hold this publication, and nothing else records it. It blocks them only while the leader
+      // lacks a part of it that they have, so it is remembered without asking Git, also for a reset that comes later.
+      const pendingPublication = pendingFanOut.get(workerName);
+      if (pendingPublication) {
+        // Dropping the sender also drops the path that would record its landed tip in mergedTips and settle the
+        // merged-tip ref. Record only a publication Git evidence shows reached the leader, before sender state goes.
+        unsettledTips.set(pendingPublication.workerSha, pendingPublication.candidate);
+        settleUnregisteredTips();
+      }
+      for (const receiverName of Object.keys(pendingPublication?.receiverBases ?? {})) {
+        const { leaderSha, workerSha } = pendingPublication!;
+        rememberLostParts(receiverName, [leaderSha, workerSha], leaderSha);
+      }
+      pendingFanOut.delete(workerName);
+      for (const pending of pendingFanOut.values()) {
+        if (pending.receiverBases) delete pending.receiverBases[workerName];
+      }
+      const hadBase = workerBaseShas.delete(workerName);
+      const hadWithdrawn = withdrawnTips.delete(workerName);
+      const hadLost = lostDeliveries.delete(workerName);
       const hadNotice = savedNotices.delete(workerName);
-      if (workers.delete(workerName) || hadNotice) persistState();
+      if (workers.delete(workerName) || hadBase || hadWithdrawn || hadLost || hadNotice) persistState();
     },
 
     setPaused(value: boolean): void {

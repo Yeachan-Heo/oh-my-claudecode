@@ -9,13 +9,23 @@
  */
 
 import { execFileSync } from 'node:child_process';
-import { appendFileSync, mkdirSync, readFileSync, unlinkSync, writeFileSync } from 'node:fs';
+import {
+  appendFileSync, mkdirSync, readFileSync, rmSync, unlinkSync, writeFileSync,
+} from 'node:fs';
 import { isAbsolute, join } from 'node:path';
 import { withFileLockSync } from '../lib/file-lock.js';
 import { atomicWriteJson } from './fs-utils.js';
 import { listTeamWorktrees } from './git-worktree.js';
+import { createPostMergeSuppressedHookDir, mergeConfigArgs, postMergeHookConfigOverrides, type GitConfigSetting, type HookSource } from './merge-config.js';
 
 const BRANCH_NAME_RE = /^[a-zA-Z0-9][a-zA-Z0-9/_.-]*$/;
+
+/** Git's sane isspace(): space, tab, LF and CR only (sane_ctype.h). */
+export function isGitSpace(char: string): boolean {
+  return char === ' ' || char === '\t' || char === '\n' || char === '\r';
+}
+
+const GIT_MERGE_OUTPUT_LIMIT = 256 * 1024 * 1024;
 
 /**
  * Validate branch name to prevent flag injection in git commands.
@@ -104,12 +114,14 @@ function isLiveLease(lease: string): boolean {
 
 function readMergeOursDriver(repoRoot: string): string | null {
   try {
-    return execFileSync('git', ['config', '--local', '--get', 'merge.ours.driver'], {
+    const output = execFileSync('git', ['config', '--local', '--get', 'merge.ours.driver'], {
       cwd: repoRoot,
       encoding: 'utf-8',
       stdio: 'pipe',
       windowsHide: true,
-    }).trim();
+    });
+    if (output.endsWith('\r\n')) return output.slice(0, -2);
+    return output.endsWith('\n') ? output.slice(0, -1) : output;
   } catch {
     // Exit status 1: the key is not set.
     return null;
@@ -209,12 +221,20 @@ export function removeHarnessMergeAttributes(repoRoot: string, lease: string): v
   }, HARNESS_MERGE_LOCK_OPTS);
 }
 
+/** Error text from a Git call, keeping stdout for messages Git writes there. */
+function commandErrorText(err: unknown): string {
+  const stderr = String((err as { stderr?: unknown }).stderr ?? '').trim();
+  const stdout = String((err as { stdout?: unknown }).stdout ?? '').trim();
+  return [stderr, stdout].filter(Boolean).join('\n') || (err instanceof Error ? err.message : String(err));
+}
+
 export interface MergeResult {
   workerName: string;
   branch: string;
   success: boolean;
   conflicts: string[];
   mergeCommit?: string;
+  error?: string;
 }
 
 /**
@@ -230,6 +250,63 @@ const CONFLICT_PATH_RES = [
   /^CONFLICT \(rename\/rename\): .+? renamed to (.+?) in .+? and to (.+?) in /,
 ];
 
+function legacyMergeTreeConflictPaths(output: string): string[] {
+  const conflicts: string[] = [];
+  for (const line of output.split('\n')) {
+    const match = CONFLICT_PATH_RES.map((re) => line.match(re)).find((m) => m);
+    if (match) {
+      conflicts.push(...match.slice(1).map((path) => path.trim()));
+    } else {
+      // Conflict kinds without a pattern keep the previous parse.
+      const legacy = line.match(/^CONFLICT\s.*?:\s+.*?\s+in\s+(.+)$/);
+      if (legacy) conflicts.push(legacy[1].trim());
+    }
+  }
+  return conflicts;
+}
+
+/**
+ * Parse `git merge-tree --write-tree -z` conflict records. The path lists and
+ * the stable CONFLICT types are locale-independent, unlike the human wording
+ * that legacyMergeTreeConflictPaths() reads.
+ */
+function structuredMergeTreeConflictPaths(output: string): string[] {
+  const tokens = output.split('\0');
+  let index = 1;
+  while (index < tokens.length && tokens[index] !== '') index += 1;
+  index += 1;
+  const conflicts: string[] = [];
+  while (index < tokens.length) {
+    const countText = tokens[index];
+    if (!countText) {
+      index += 1;
+      continue;
+    }
+    if (!/^\d+$/.test(countText)) break;
+    const count = Number(countText);
+    index += 1;
+    if (index + count + 1 >= tokens.length) break;
+    const paths = tokens.slice(index, index + count);
+    const type = tokens[index + count]!;
+    index += count + 2;
+    if (!type.startsWith('CONFLICT')) continue;
+    if (type === 'CONFLICT (file/directory)' && paths.length > 1) {
+      conflicts.push(paths[1]!);
+    } else if (type === 'CONFLICT (rename/rename)' && paths.length > 1) {
+      conflicts.push(...paths.slice(1));
+    } else if (paths.length > 0) {
+      conflicts.push(paths[0]!);
+    }
+  }
+  return conflicts;
+}
+
+function mergeTreeConflictPaths(output: string): string[] {
+  return output.includes('\0')
+    ? structuredMergeTreeConflictPaths(output)
+    : legacyMergeTreeConflictPaths(output);
+}
+
 /**
  * Check for merge conflicts between a worker branch and the base branch.
  * Does NOT actually merge — uses `git merge-tree --write-tree` (Git 2.38+)
@@ -240,35 +317,31 @@ const CONFLICT_PATH_RES = [
 export function checkMergeConflicts(
   workerBranch: string,
   baseBranch: string,
-  repoRoot: string
+  repoRoot: string,
+  mergeConfig?: GitConfigSetting[],
 ): string[] {
   validateBranchName(workerBranch);
   validateBranchName(baseBranch);
 
   // Try git merge-tree --write-tree (Git 2.38+) for accurate conflict detection
   try {
+    const config = mergeConfigArgs(repoRoot, mergeConfig);
     execFileSync(
-      'git', ['merge-tree', '--write-tree', baseBranch, workerBranch],
-      { cwd: repoRoot, encoding: 'utf-8', stdio: ['pipe', 'pipe', 'pipe'], windowsHide: true }
+      'git', [...config.args, 'merge-tree', '--write-tree', '-z', baseBranch, workerBranch],
+      {
+        cwd: repoRoot,
+        encoding: 'utf-8',
+        stdio: ['pipe', 'pipe', 'pipe'],
+        windowsHide: true,
+        env: { ...process.env, ...config.env },
+      }
     );
     // Exit code 0 means no conflicts
     return [];
   } catch (err: unknown) {
     const error = err as { status?: number; stdout?: string };
     if (error.status === 1 && typeof error.stdout === 'string') {
-      // Exit code 1 means conflicts — parse conflicting file paths from output
-      const lines = error.stdout.split('\n');
-      const conflicts: string[] = [];
-      for (const line of lines) {
-        const match = CONFLICT_PATH_RES.map((re) => line.match(re)).find((m) => m);
-        if (match) {
-          conflicts.push(...match.slice(1).map((path) => path.trim()));
-        } else {
-          // Conflict kinds without a pattern keep the previous parse.
-          const legacy = line.match(/^CONFLICT\s.*?:\s+.*?\s+in\s+(.+)$/);
-          if (legacy) conflicts.push(legacy[1].trim());
-        }
-      }
+      const conflicts = mergeTreeConflictPaths(error.stdout);
       return conflicts.length > 0 ? conflicts : ['(merge-tree reported conflicts)'];
     }
     // If merge-tree --write-tree is not supported, fall back to overlap heuristic
@@ -299,23 +372,13 @@ export function checkMergeConflicts(
   return workerFiles.filter(f => baseFiles.has(f));
 }
 
-/** The environment of one Git call with core.hooksPath set, added after any config Git already got from its environment. */
-function hooksPathEnv(hooksPath: string): NodeJS.ProcessEnv {
-  const index = Number(process.env.GIT_CONFIG_COUNT ?? '0');
-  return {
-    ...process.env,
-    GIT_CONFIG_COUNT: String(index + 1),
-    [`GIT_CONFIG_KEY_${index}`]: 'core.hooksPath',
-    [`GIT_CONFIG_VALUE_${index}`]: hooksPath,
-  };
-}
-
 interface PinnedMergeTarget {
   workerSha: string;
   leaderSha: string;
+  mergeOptions?: string;
+  mergeConfig?: GitConfigSetting[];
+  hookSource?: HookSource;
   canMerge: () => boolean;
-  /** Absolute hooks directory for the checkout and the merge. A relative core.hooksPath would name a folder the checkout lacks. */
-  hooksPath?: string;
 }
 
 /**
@@ -343,16 +406,26 @@ export function mergeWorkerBranch(
   validateBranchName(workerTip);
 
   const workerName = workerBranch.split('/').pop() || workerBranch;
-  // Git 2.31+ reads GIT_CONFIG_COUNT. Older Git ignores it and runs the checkout's own hooks.
-  const hookEnv = target?.hooksPath ? hooksPathEnv(target.hooksPath) : undefined;
   let mergeStarted = false;
+  let candidateHooks: string | undefined;
 
   try {
+    // Check smudged files with the same clean filters as the candidate merge.
     // Abort if working tree has uncommitted changes to tracked files to prevent clobbering.
     // Uses diff-index which ignores untracked files (e.g. .omc/ worktree metadata).
+    const dirtyConfig = mergeConfigArgs(repoRoot, target?.mergeConfig ?? []);
+    const dirtyEnv = { ...process.env, ...dirtyConfig.env };
+    // A post-checkout hook can touch a tracked file without changing it, leaving stale
+    // stat data that diff-index reports as an edit. Refresh first; a non-zero exit means
+    // real changes exist, which diff-index below still reports.
     try {
-      execFileSync('git', ['diff-index', '--quiet', 'HEAD', '--'], {
-        cwd: repoRoot, stdio: 'pipe', windowsHide: true
+      execFileSync('git', [...dirtyConfig.args, 'update-index', '-q', '--refresh'], {
+        cwd: repoRoot, stdio: 'pipe', windowsHide: true, env: dirtyEnv
+      });
+    } catch { /* real changes remain for diff-index */ }
+    try {
+      execFileSync('git', [...dirtyConfig.args, 'diff-index', '--quiet', 'HEAD', '--'], {
+        cwd: repoRoot, stdio: 'pipe', windowsHide: true, env: dirtyEnv
       });
     } catch {
       throw new Error('Working tree has uncommitted changes — commit or stash before merging');
@@ -372,12 +445,12 @@ export function mergeWorkerBranch(
       throw new Error('A merge is already in progress: conclude or abort it before merging');
     }
 
-    // Ensure we're on the base branch
-    execFileSync('git', ['checkout', baseBranch], {
-      cwd: repoRoot, stdio: 'pipe', windowsHide: true, env: hookEnv
-    });
-
-    if (target) {
+    // The orchestrator already detached at the pinned base for conflict preview.
+    if (!target) {
+      execFileSync('git', ['checkout', baseBranch], {
+        cwd: repoRoot, stdio: 'pipe', windowsHide: true
+      });
+    } else {
       try {
         // Checkout can run a hook that changes the leader ref or starts a worker rebase.
         const head = execFileSync('git', ['rev-parse', 'HEAD'], {
@@ -387,12 +460,43 @@ export function mergeWorkerBranch(
       } catch {
         return undefined;
       }
-    }
 
-    // Attempt merge
+      // Always install the wrapper directory so the candidate never runs
+      // post-merge, including when the merge adds it under a versioned
+      // core.hooksPath; publication runs it once. Repositories with no hooks
+      // pay for the temporary directory, one executable wrapper per candidate
+      // hook name, and a wrapper `git rev-parse` lookup for each hook Git consults.
+      candidateHooks = createPostMergeSuppressedHookDir({ source: target.hookSource });
+    }
     mergeStarted = true;
-    execFileSync('git', ['merge', '--no-ff', '-m', `Merge ${workerBranch} into ${baseBranch}`, workerTip], {
-      cwd: repoRoot, stdio: 'pipe', windowsHide: true, env: hookEnv
+    const mergeConfig = mergeConfigArgs(repoRoot, [
+      ...(target?.mergeConfig ?? []),
+      ...(target?.mergeOptions ? [{ key: 'branch.HEAD.mergeOptions', value: target.mergeOptions }] : []),
+    ]);
+    // The merger worktree is a scratch checkout: never let merge or abort recurse into submodules there.
+    if (target) mergeConfig.args.push('-c', 'submodule.recurse=false');
+    let mergeEnv: NodeJS.ProcessEnv = {
+      ...process.env,
+      ...mergeConfig.env,
+      ...(target ? { OMC_TEAM_MERGE_TARGET_BRANCH: baseBranch } : {}),
+    };
+    if (candidateHooks) {
+      // Config-defined hooks (hook.<name>.event) are not under core.hooksPath.
+      // Remove only their post-merge event so other events still run.
+      const hookOverrides = postMergeHookConfigOverrides(repoRoot, mergeConfig);
+      mergeConfig.args.push(...hookOverrides.args);
+      if (Object.keys(hookOverrides.env).length > 0) {
+        mergeEnv = { ...mergeEnv, ...hookOverrides.env };
+      }
+      // Keep our own override last so the hook wrapper can drop only it.
+      mergeConfig.args.push('-c', `core.hooksPath=${candidateHooks}`);
+    }
+    // The leader's merge options can have --no-commit, which would leave the merge open here without any error, or --edit, which
+    // would wait for an editor that nobody sees. Git refuses --squash together with --no-ff, and the leader needs a real merge.
+    execFileSync('git', [...mergeConfig.args, 'merge', '--no-ff', '--no-squash', '--commit', '--no-edit', '-m', `Merge ${workerBranch} into ${baseBranch}`, workerTip], {
+      cwd: repoRoot, stdio: 'pipe', windowsHide: true,
+      maxBuffer: GIT_MERGE_OUTPUT_LIMIT,
+      env: mergeEnv,
     });
 
     // Get merge commit hash
@@ -407,11 +511,14 @@ export function mergeWorkerBranch(
       conflicts: [],
       mergeCommit,
     };
-  } catch (_err) {
+  } catch (err) {
+    const error = commandErrorText(err);
     // Abort only a merge this call started; a refusal before it must not touch a merge the user has in progress
     if (mergeStarted) {
       try {
-        execFileSync('git', ['merge', '--abort'], { cwd: repoRoot, stdio: 'pipe', windowsHide: true });
+        execFileSync('git', [...(target ? ['-c', 'submodule.recurse=false'] : []), 'merge', '--abort'], {
+          cwd: repoRoot, stdio: 'pipe', windowsHide: true
+        });
       } catch { /* may not be in merge state */ }
     }
 
@@ -423,7 +530,10 @@ export function mergeWorkerBranch(
       branch: workerBranch,
       success: false,
       conflicts,
+      error,
     };
+  } finally {
+    if (candidateHooks) rmSync(candidateHooks, { recursive: true, force: true });
   }
 }
 

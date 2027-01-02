@@ -85,6 +85,8 @@ export interface CreateGitFixtureOpts {
   leaderBranchName?: string;
   teamName?: string;
   keepLeaderBranchCheckedOut?: boolean;
+  objectFormat?: 'sha1' | 'sha256';
+  repoDir?: string;
 }
 
 export async function createGitFixture(opts: CreateGitFixtureOpts): Promise<GitFixture> {
@@ -92,7 +94,7 @@ export async function createGitFixture(opts: CreateGitFixtureOpts): Promise<GitF
     workerCount,
     leaderBranchName = 'omc-team-test-leader',
     teamName = 'test-team',
-    keepLeaderBranchCheckedOut = false,
+    keepLeaderBranchCheckedOut = true,
   } = opts;
 
   // Guard: never allow main/master as leader branch (M3)
@@ -103,11 +105,11 @@ export async function createGitFixture(opts: CreateGitFixtureOpts): Promise<GitF
 
   // Create temp directory structure
   const tmpBase = mkdtempSync(join(tmpdir(), 'omc-test-'));
-  const repoRoot = join(tmpBase, 'repo');
+  const repoRoot = join(tmpBase, opts.repoDir ?? 'repo');
   mkdirSync(repoRoot, { recursive: true });
 
   // Init repo
-  git(repoRoot, ['init', '-b', leaderBranchName]);
+  git(repoRoot, ['init', '-b', leaderBranchName, ...(opts.objectFormat ? [`--object-format=${opts.objectFormat}`] : [])]);
   git(repoRoot, ['config', 'user.email', 'test@example.com']);
   git(repoRoot, ['config', 'user.name', 'Test User']);
   git(repoRoot, ['config', 'commit.gpgsign', 'false']);
@@ -120,7 +122,6 @@ export async function createGitFixture(opts: CreateGitFixtureOpts): Promise<GitF
   git(repoRoot, ['commit', '-m', 'chore: initial commit']);
 
   if (!keepLeaderBranchCheckedOut) {
-    // Most integration tests do not need the leader branch checked out.
     git(repoRoot, ['checkout', '--detach']);
   }
 

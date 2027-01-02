@@ -5,22 +5,10 @@
 
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { execFileSync, spawnSync } from 'node:child_process';
-import { randomUUID } from 'node:crypto';
 import { existsSync, mkdirSync, readFileSync, realpathSync, rmSync, unlinkSync, writeFileSync } from 'node:fs';
 import { dirname, isAbsolute, join } from 'node:path';
-
-import {
-  createGitFixture,
-  orchestratorEventLogPath,
-  readEventLog,
-  type GitFixture,
-} from './helpers/git-fixture.js';
-import {
-  startMergeOrchestrator,
-  recoverFromRestart,
-  type OrchestratorConfig,
-  type OrchestratorHandle,
-} from '../merge-orchestrator.js';
+import { git, useMergeFixture, withFailingGit } from './helpers/merge-fixture.js';
+import { startMergeOrchestrator, recoverFromRestart } from '../merge-orchestrator.js';
 import { atomicWriteJson } from '../fs-utils.js';
 import { createWorkerWorktree } from '../git-worktree.js';
 import { leaderInboxPath } from '../leader-inbox.js';
@@ -71,47 +59,28 @@ vi.mock('../fs-utils.js', async importOriginal => {
 });
 
 describe('M6: restart recovery', () => {
-  let fixture: GitFixture;
-  let config: OrchestratorConfig;
+  const context = useMergeFixture();
+  const { start, drain, ancestryStatus, events, commit, leaderPolicy, installGitHook } = context;
+  let fixture: typeof context.fixture;
+  let config: typeof context.config;
   let persistedPath: string;
-  let active: OrchestratorHandle | undefined;
 
-  async function start(): Promise<OrchestratorHandle> {
-    active = await startMergeOrchestrator(config);
-    return active;
-  }
+  beforeEach(() => {
+    ({ fixture, config } = context);
+    persistedPath = join(config.repoRoot, '.omc', 'state', 'team', config.teamName, 'auto-merge-state.json');
+  });
 
-  async function drain(handle: OrchestratorHandle) {
-    const result = await handle.drainAndStop();
-    active = undefined;
-    return result;
-  }
-
-  function ancestryStatus(sha: string, descendant = `refs/heads/${fixture.leaderBranch}`): number | null {
-    return spawnSync('git', [
-      'merge-base', '--is-ancestor', sha, descendant,
-    ], { cwd: fixture.repoRoot }).status;
-  }
+  afterEach(() => {
+    stateWriteFailure.fail = false;
+    refListFailure.fail = false;
+    heldPinFailure.fail = false;
+    leaderInboxFailure.fail = false;
+  });
 
   function refHasFile(ref: string, path: string): boolean {
     return spawnSync('git', ['cat-file', '-e', `${ref}:${path}`], {
       cwd: fixture.repoRoot, stdio: 'pipe',
     }).status === 0;
-  }
-
-  function events() {
-    return readEventLog(orchestratorEventLogPath(fixture.repoRoot, fixture.teamName));
-  }
-
-  function git(cwd: string, ...args: string[]): string {
-    return execFileSync('git', args, { cwd, encoding: 'utf-8', stdio: 'pipe' }).trim();
-  }
-
-  function commit(cwd: string, path: string, content: string): string {
-    writeFileSync(join(cwd, path), content);
-    git(cwd, 'add', '--', path);
-    git(cwd, 'commit', '-m', 'Update ' + path);
-    return git(cwd, 'rev-parse', 'HEAD');
   }
 
   function gitWithEnv(cwd: string, env: NodeJS.ProcessEnv, ...args: string[]): string {
@@ -138,43 +107,15 @@ describe('M6: restart recovery', () => {
     return leaderInbox().split('## Auto-merge held:').length - 1;
   }
 
-  function installGitHook(name: string, command: string): string {
-    const hooks = join(config.repoRoot, 'fixture-hooks');
-    mkdirSync(hooks);
-    git(config.repoRoot, 'config', 'core.hooksPath', hooks);
-    const path = join(hooks, name);
-    writeFileSync(path, ['#!/bin/sh', command, 'exit 0', ''].join('\n'), { mode: 0o755 });
-    return path;
-  }
+  it('recreates a missing registered merger on detached HEAD after restart', async () => {
+    const handle = await start();
+    const merger = handle.getState().mergerWorktreePath;
+    await drain(handle);
+    rmSync(merger, { recursive: true });
 
-  beforeEach(async () => {
-    vi.stubEnv('OMC_RUNTIME_V2', '1');
-    vi.stubEnv('OMC_STATE_DIR', undefined);
-    vi.stubEnv('OMC_TEAM_STATE_ROOT', undefined);
-    vi.stubEnv('OMC_DISABLE_MULTIREPO', '1');
-    fixture = await createGitFixture({
-      workerCount: 2,
-      teamName: `restart-${randomUUID()}`,
-      keepLeaderBranchCheckedOut: true,
-    });
-    const { teamName, leaderBranch } = fixture;
-    const repoRoot = realpathSync(fixture.repoRoot);
-    config = { teamName, repoRoot, leaderBranch, cwd: repoRoot, pollIntervalMs: 60_000 };
-    persistedPath = join(repoRoot, '.omc', 'state', 'team', teamName, 'auto-merge-state.json');
-  });
-
-  afterEach(async () => {
-    try {
-      await active?.drainAndStop();
-    } finally {
-      active = undefined;
-      stateWriteFailure.fail = false;
-      refListFailure.fail = false;
-      heldPinFailure.fail = false;
-      leaderInboxFailure.fail = false;
-      vi.unstubAllEnvs();
-      await fixture.cleanup();
-    }
+    await start();
+    expect(git(merger, 'branch', '--show-current')).toBe('');
+    expect(git(merger, 'rev-parse', 'HEAD')).toBe(fixture.getBranchSha(config.leaderBranch));
   });
 
   it('recoverFromRestart delivers orphan-rebase mailbox to affected worker', async () => {
@@ -281,7 +222,10 @@ describe('M6: restart recovery', () => {
 
     const workerSha = await fixture.commitFile(worker.name, 'README.md', '# worker edit\n');
     commit(repoRoot, 'README.md', '# leader edit\n');
-    const leaderSha = commit(repoRoot, '.gitattributes', 'README.md merge=ours\n');
+    const policy = leaderPolicy();
+    git(repoRoot, 'config', '--file', policy, 'merge.keepLeader.driver', 'true');
+    git(repoRoot, 'config', '--file', policy, 'user.email', 'leader@example.com');
+    const leaderSha = commit(repoRoot, '.gitattributes', 'README.md merge=keepLeader\n');
     expect(ancestryStatus(workerSha)).toBe(1);
 
     if (mode === 'restart') {
@@ -303,6 +247,7 @@ describe('M6: restart recovery', () => {
     expect(await drain(initial)).toEqual({ unmerged: [] });
     expect(ancestryStatus(workerSha)).toBe(0);
     expect(git(repoRoot, 'show', `${leaderBranch}:README.md`)).toBe('# leader edit');
+    expect(git(repoRoot, 'log', '-1', '--format=%ce')).toBe('leader@example.com');
   });
 
   it.each(['current', 'stale'])('skips a repeated merge with a %s observation on disk', async (state) => {
@@ -333,13 +278,34 @@ describe('M6: restart recovery', () => {
     expect(events().filter((event) => event.type === 'merge_attempted')).toHaveLength(1);
   });
 
-  it('drains a new commit on a registered worker without waiting for a poll', async () => {
+  it.each(['poll', 'drain'])('publishes additions, edits and deletions to the leader on %s', async mode => {
+    const { repoRoot, leaderBranch } = config;
+    const worker = fixture.workers[0];
+    writeFileSync(join(repoRoot, '.git/info/exclude'), '/.omc/\n');
+    const base = commit(repoRoot, 'remove.txt', 'obsolete');
+    git(worker.worktreePath, 'merge', '--ff-only', base);
     const handle = await start();
-    await handle.registerWorker('worker-1');
-    const sha = await fixture.commitFile('worker-1', 'worker.txt', 'worker result\n');
+    await handle.registerWorker(worker.name);
+    git(worker.worktreePath, 'rm', 'remove.txt');
+    writeFileSync(join(worker.worktreePath, 'README.md'), 'edited');
+    git(worker.worktreePath, 'add', 'README.md');
+    const sha = await fixture.commitFile(worker.name, 'added.txt', 'added');
 
-    expect(await drain(handle)).toEqual({ unmerged: [] });
+    if (mode === 'poll') await handle.pollOnce();
+    else expect(await drain(handle)).toEqual({ unmerged: [] });
+
     expect(ancestryStatus(sha)).toBe(0);
+    expect(git(repoRoot, 'branch', '--show-current')).toBe(leaderBranch);
+    expect(git(repoRoot, 'log', '-1', '--format=%P')).toBe(base + ' ' + sha);
+    for (const [path, content] of [['README.md', 'edited'], ['added.txt', 'added']]) {
+      expect(git(repoRoot, 'show', 'HEAD:' + path)).toBe(content);
+      expect(git(repoRoot, 'show', ':' + path)).toBe(content);
+      expect(readFileSync(join(repoRoot, path), 'utf8')).toBe(content);
+    }
+    expect(git(repoRoot, 'ls-tree', 'HEAD', 'remove.txt')).toBe('');
+    expect(git(repoRoot, 'ls-files', 'remove.txt')).toBe('');
+    expect(existsSync(join(repoRoot, 'remove.txt'))).toBe(false);
+    expect(git(repoRoot, 'status', '--porcelain')).toBe('');
   });
 
   it.each(['both branches', 'worker only', 'leader only'])(
@@ -597,10 +563,10 @@ describe('M6: restart recovery', () => {
   it('runs the leader hooks in the merge checkout when core.hooksPath is relative', async () => {
     const worker = fixture.workers[0];
     const hooks = join(config.repoRoot, '.githooks');
-    const log = join(config.repoRoot, 'post-merge.log');
+    const log = join(config.repoRoot, 'pre-merge-commit.log');
     mkdirSync(hooks);
     git(config.repoRoot, 'config', 'core.hooksPath', '.githooks');
-    writeFileSync(join(hooks, 'post-merge'), ['#!/bin/sh', `pwd -P >> "${log}"`, 'exit 0', ''].join('\n'), { mode: 0o755 });
+    writeFileSync(join(hooks, 'pre-merge-commit'), ['#!/bin/sh', `pwd -P >> "${log}"`, 'exit 0', ''].join('\n'), { mode: 0o755 });
     const handle = await start();
     await handle.registerWorker(worker.name);
     const sha = await fixture.commitFile(worker.name, 'worker.txt', 'worker result\n');
@@ -608,7 +574,6 @@ describe('M6: restart recovery', () => {
     await handle.pollOnce();
 
     expect(ancestryStatus(sha)).toBe(0);
-    // The leader's own fast-forward also runs the hook, so the log must name the merger checkout as well.
     expect(readFileSync(log, 'utf-8').trim().split('\n')).toContain(realpathSync(handle.getState().mergerWorktreePath));
     expect(await drain(handle)).toEqual({ unmerged: [] });
   });
@@ -1330,33 +1295,6 @@ describe('M6: restart recovery', () => {
     expect(fixture.getBranchSha(leaderBranch)).toBe(base);
   });
 
-  it('merges the checked SHA even when the worker ref moves at checkout', async () => {
-    const worker = fixture.workers[0];
-    const base = fixture.getBranchSha(config.leaderBranch);
-    const handle = await start();
-    await handle.registerWorker(worker.name);
-    const observed = await fixture.commitFile(worker.name, 'observed.txt', 'observed worker work\n');
-
-    git(worker.worktreePath, 'checkout', '--detach', base);
-    const replacement = commit(worker.worktreePath, 'replacement.txt', 'moved worker ref\n');
-    git(worker.worktreePath, 'checkout', worker.branch);
-    const branchRef = 'refs/heads/' + worker.branch;
-    installGitHook('post-checkout', ['git update-ref', branchRef, replacement, observed].join(' '));
-
-    await handle.pollOnce();
-    expect(fixture.getBranchSha(worker.branch)).toBe(replacement);
-    expect(ancestryStatus(observed)).toBe(0);
-    expect(ancestryStatus(replacement)).toBe(1);
-    expect(events()).toContainEqual(expect.objectContaining({
-      type: 'merge_succeeded', data: expect.objectContaining({ targetSha: observed }),
-    }));
-
-    expect(await drain(handle)).toEqual({
-      unmerged: [{ workerName: worker.name, reason: 'worker-base-unknown' }],
-    });
-    expect(ancestryStatus(replacement)).toBe(1);
-  });
-
   it('keeps a leader reset that happens during the merger checkout', async () => {
     const { repoRoot, teamName, leaderBranch } = config;
     const reset = fixture.getBranchSha(leaderBranch);
@@ -1366,7 +1304,8 @@ describe('M6: restart recovery', () => {
     const handle = await start();
     await handle.registerWorker(worker.workerName);
     const sha = commit(worker.path, 'worker.txt', 'worker work\n');
-    // The merger's checkout runs this hook; the leader's worktree is the one that gets reset.
+    // Only a merger of an older version, which still has the leader's branch, is checked out again. That checkout runs this hook.
+    git(handle.getState().mergerWorktreePath, 'symbolic-ref', 'HEAD', `refs/heads/${leaderBranch}`);
     installGitHook('post-checkout', [
       'unset GIT_DIR GIT_WORK_TREE GIT_INDEX_FILE GIT_COMMON_DIR GIT_PREFIX',
       'git -C "' + repoRoot + '" reset --hard ' + reset,
@@ -1392,6 +1331,8 @@ describe('M6: restart recovery', () => {
     await handle.registerWorker(worker.name);
     const sha = await fixture.commitFile(worker.name, 'README.md', '# pending worker edit\n');
     vi.stubEnv('OMC_TEST_CHECKOUT_WORKER_PATH', worker.worktreePath);
+    // Only a merger of an older version, which still has the leader's branch, is checked out again and runs the hook.
+    git(handle.getState().mergerWorktreePath, 'symbolic-ref', 'HEAD', `refs/heads/${config.leaderBranch}`);
 
     if (phase === 'pause marker') {
       installGitHook('post-checkout', ': > "$OMC_TEST_CHECKOUT_WORKER_PATH/.hook-paused"');
@@ -1414,6 +1355,87 @@ describe('M6: restart recovery', () => {
     expect(fixture.getBranchSha(worker.branch)).toBe(sha);
     expect(ancestryStatus(sha)).toBe(1);
     expect(events()).not.toContainEqual(expect.objectContaining({ type: 'merge_succeeded' }));
+  });
+
+  it('fans out a legacy receiver after restart without losing its verified base', async () => {
+    const { repoRoot, leaderBranch } = config;
+    const [sender, receiver] = fixture.workers;
+    commit(repoRoot, 'counter.txt', '0\n');
+    git(repoRoot, 'checkout', '--detach');
+    const metadata = JSON.parse(readFileSync(
+      join(repoRoot, '.omc', 'state', 'team', config.teamName, 'worktrees.json'), 'utf-8',
+    )) as Array<{ workerName: string; baseCommit?: string }>;
+    expect(metadata.find((w) => w.workerName === receiver.name)?.baseCommit).toBeUndefined();
+
+    const handle = await start();
+    await handle.registerWorker(sender.name);
+    await handle.registerWorker(receiver.name);
+    await fixture.commitFile(receiver.name, 'receiver.txt', 'receiver work\n');
+    const senderSha = await fixture.commitFile(sender.name, 'sender.txt', 'sender work\n');
+    const lock = join(repoRoot, '.git', 'refs', 'heads', `${leaderBranch}.lock`);
+    installGitHook('post-merge', [
+      `if [ "$(git rev-parse refs/heads/${leaderBranch})" = "$(git rev-parse HEAD)" ]; then`,
+      `  : > "${lock}"`,
+      'fi',
+      'echo 1 > counter.txt',
+      'git add counter.txt',
+      'git commit -m "hook counter"',
+    ].join('\n'));
+
+    await handle.pollOnce();
+    await drain(handle);
+    rmSync(lock, { force: true });
+
+    const restarted = await start();
+    await restarted.registerWorker(receiver.name);
+    await restarted.registerWorker(sender.name);
+    await restarted.pollOnce();
+    expect(git(repoRoot, 'show', `refs/heads/${leaderBranch}:counter.txt`)).toBe('1');
+    expect(ancestryStatus(senderSha, receiver.branch)).toBe(0);
+  });
+
+  it('keeps a pending receiver base when a newer publication supersedes it', async () => {
+    const { repoRoot, leaderBranch } = config;
+    const [sender, receiver] = fixture.workers;
+    git(repoRoot, 'checkout', '--detach');
+    const base = fixture.getBranchSha(leaderBranch);
+    await fixture.commitFile(receiver.name, 'receiver.txt', 'receiver work\n');
+    const senderSha = await fixture.commitFile(sender.name, 'sender.txt', 'sender work\n');
+    const tree = git(repoRoot, 'merge-tree', '--write-tree', base, senderSha).split('\n')[0];
+    const candidate = execFileSync('git', ['commit-tree', tree, '-p', base, '-p', senderSha, '-m', 'merge sender'], {
+      cwd: repoRoot, encoding: 'utf-8', stdio: 'pipe',
+    }).trim();
+    git(repoRoot, 'update-ref', `refs/heads/${leaderBranch}`, candidate, base);
+    const senderSha2 = await fixture.commitFile(sender.name, 'sender2.txt', 'sender work 2\n');
+    writeFileSync(join(receiver.worktreePath, '.hook-paused'), '');
+    atomicWriteJson(persistedPath, {
+      lastShas: { [receiver.name]: fixture.getBranchSha(receiver.branch), [sender.name]: senderSha2 },
+      pendingFanOut: {
+        instanceId: config.instanceId,
+        leaderBranch,
+        workers: {
+          [sender.name]: {
+            workerSha: senderSha,
+            leaderSha: base,
+            candidate,
+            receiverBases: { [receiver.name]: base },
+            checkoutRequired: false,
+          },
+        },
+      },
+    });
+
+    const restarted = await start();
+    await restarted.registerWorker(sender.name, base);
+    await restarted.registerWorker(receiver.name);
+    await restarted.pollOnce();
+    rmSync(join(receiver.worktreePath, '.hook-paused'), { force: true });
+    await restarted.pollOnce();
+    await restarted.pollOnce();
+
+    expect(ancestryStatus(senderSha2)).toBe(0);
+    expect(ancestryStatus(senderSha, receiver.branch)).toBe(0);
+    expect(ancestryStatus(senderSha2, receiver.branch)).toBe(0);
   });
 
   it('keeps a merge reversed by a post-merge hook pending through poll and drain', async () => {
@@ -3023,6 +3045,198 @@ describe('M6: restart recovery', () => {
     expect(ancestryStatus(next)).toBe(0);
     expect(await drain(handle)).toEqual({ unmerged: [] });
     expect(withdrawnNoticeCount()).toBe(1);
+  });
+
+  it('releases a withdrawn sender after both sides are restored as patch-equivalent commits', async () => {
+    const { repoRoot, leaderBranch } = config;
+    const [sender, receiver] = fixture.workers;
+    const base = fixture.getBranchSha(leaderBranch);
+    const handle = await start();
+    await handle.registerWorker(sender.name, base);
+    await handle.registerWorker(receiver.name, base);
+    const leaderSha = commit(repoRoot, 'leader.txt', 'leader work\n');
+    // The dirty receiver keeps the sender's publication pending in pendingFanOut.
+    writeFileSync(join(receiver.worktreePath, 'README.md'), 'local edits\n');
+    const senderSha = await fixture.commitFile(sender.name, 'sender.txt', 'sender work\n');
+    await handle.pollOnce();
+    expect(ancestryStatus(senderSha)).toBe(0);
+    const persisted = JSON.parse(readFileSync(persistedPath, 'utf-8')) as {
+      pendingFanOut?: { workers: Record<string, { receiverBases?: Record<string, string> }> };
+    };
+    expect(persisted.pendingFanOut?.workers[sender.name]?.receiverBases).toHaveProperty(receiver.name);
+
+    // The leader is reset while the dirty receiver keeps that publication pending.
+    git(repoRoot, 'reset', '--hard', base);
+    await handle.pollOnce();
+    await handle.pollOnce();
+    expect(withdrawnNoticeCount()).toBe(1);
+
+    // Advance the reset leader so the restored commits cannot reuse their old ids.
+    commit(repoRoot, 'after-reset.txt', 'work after reset\n');
+    // Restore both sides as copied commits with new ids.
+    git(repoRoot, 'cherry-pick', leaderSha);
+    git(repoRoot, 'cherry-pick', senderSha);
+    expect(ancestryStatus(leaderSha)).toBe(1);
+    expect(ancestryStatus(senderSha)).toBe(1);
+    expect(refHasFile(leaderBranch, 'leader.txt')).toBe(true);
+    expect(refHasFile(leaderBranch, 'sender.txt')).toBe(true);
+
+    const next = await fixture.commitFile(sender.name, 'next.txt', 'next work\n');
+    for (let poll = 0; poll < 6; poll += 1) await handle.pollOnce();
+
+    expect(ancestryStatus(next)).toBe(0);
+    expect(refHasFile(leaderBranch, 'next.txt')).toBe(true);
+    expect(await drain(handle)).toEqual({ unmerged: [] });
+  });
+
+  async function withdrawnSenderWithCopiedCommits(commits: string[], leaderCommit: (repoRoot: string) => string) {
+    const { repoRoot, leaderBranch } = config;
+    const [sender, receiver] = fixture.workers;
+    const base = fixture.getBranchSha(leaderBranch);
+    git(sender.worktreePath, 'reset', '--hard', base);
+    git(receiver.worktreePath, 'reset', '--hard', base);
+    const handle = await start();
+    await handle.registerWorker(sender.name, base);
+    await handle.registerWorker(receiver.name, base);
+    const leaderSha = leaderCommit(repoRoot);
+    writeFileSync(join(receiver.worktreePath, 'README.md'), 'local edits\n');
+    const senderShas: string[] = [];
+    for (const content of commits) {
+      senderShas.push(commit(sender.worktreePath, 'shared.txt', content));
+    }
+    await handle.pollOnce();
+    expect(ancestryStatus(senderShas[senderShas.length - 1]!)).toBe(0);
+    git(repoRoot, 'reset', '--hard', base);
+    await handle.pollOnce();
+    await handle.pollOnce();
+    commit(repoRoot, 'after-reset.txt', 'work after reset\n');
+    git(repoRoot, 'cherry-pick', leaderSha);
+    for (const sha of senderShas) git(repoRoot, 'cherry-pick', sha);
+    return { handle, sender, leaderBranch, base, senderShas };
+  }
+
+  it('releases a withdrawn sender when the leader copies both commits and the second rewrites the lines of the first', async () => {
+    const { repoRoot, leaderBranch } = config;
+    writeFileSync(join(repoRoot, 'shared.txt'), 'one\ntwo\nthree\nfour\nfive\n');
+    git(repoRoot, 'add', 'shared.txt');
+    git(repoRoot, 'commit', '-m', 'shared base');
+    const { handle, sender } = await withdrawnSenderWithCopiedCommits(
+      ['one\nWORKER\nthree\nfour\nfive\n', 'one\nFINAL\nthree\nfour\nfive\n'],
+      (root) => commit(root, 'leader.txt', 'leader work\n'),
+    );
+    expect(refHasFile(leaderBranch, 'leader.txt')).toBe(true);
+    const next = await fixture.commitFile(sender.name, 'next.txt', 'next work\n');
+    for (let poll = 0; poll < 6; poll += 1) await handle.pollOnce();
+
+    expect(ancestryStatus(next)).toBe(0);
+    expect(refHasFile(leaderBranch, 'next.txt')).toBe(true);
+    expect(await drain(handle)).toEqual({ unmerged: [] });
+  });
+
+  it('releases a withdrawn sender after the leader edits lines on top of a restored copy without undoing it', async () => {
+    const { repoRoot, leaderBranch } = config;
+    writeFileSync(join(repoRoot, 'shared.txt'), 'one\ntwo\nthree\nfour\nfive\n');
+    git(repoRoot, 'add', 'shared.txt');
+    git(repoRoot, 'commit', '-m', 'shared base');
+    const { handle, sender } = await withdrawnSenderWithCopiedCommits(
+      ['one\nWORKER\nthree\nfour\nfive\n'],
+      (root) => commit(root, 'leader.txt', 'leader work\n'),
+    );
+    // The leader copied the work, then edited the restored line further without undoing it.
+    commit(repoRoot, 'shared.txt', 'one\nWORKER plus leader\nthree\nfour\nfive\n');
+    commit(sender.worktreePath, 'shared.txt', 'one\nWORKER plus leader\nthree\nfour\nfive\n');
+    expect(refHasFile(leaderBranch, 'leader.txt')).toBe(true);
+    const next = await fixture.commitFile(sender.name, 'next.txt', 'next work\n');
+    for (let poll = 0; poll < 6; poll += 1) await handle.pollOnce();
+
+    expect(ancestryStatus(next)).toBe(0);
+    expect(refHasFile(leaderBranch, 'next.txt')).toBe(true);
+    expect(await drain(handle)).toEqual({ unmerged: [] });
+  });
+
+  async function withdrawnSenderWithDirtyReceiver(secondCommit: boolean) {
+    const { repoRoot, leaderBranch } = config;
+    const [sender, receiver] = fixture.workers;
+    const base = fixture.getBranchSha(leaderBranch);
+    const handle = await start();
+    await handle.registerWorker(sender.name, base);
+    await handle.registerWorker(receiver.name, base);
+    const leaderSha = commit(repoRoot, 'leader.txt', 'leader work\n');
+    writeFileSync(join(receiver.worktreePath, 'README.md'), 'local edits\n');
+    const firstSender = await fixture.commitFile(sender.name, 'sender.txt', 'sender work\n');
+    const senderSha = secondCommit
+      ? await fixture.commitFile(sender.name, 'sender-2.txt', 'second sender work\n')
+      : firstSender;
+    await handle.pollOnce();
+    expect(ancestryStatus(senderSha)).toBe(0);
+    git(repoRoot, 'reset', '--hard', base);
+    await handle.pollOnce();
+    await handle.pollOnce();
+    return { handle, sender, base, leaderSha, firstSender, senderSha };
+  }
+
+  it.each([
+    ['nothing is restored', false],
+    ['only one of two sender commits is restored', true],
+  ])('keeps a withdrawn sender out when %s', async (_label, partial) => {
+    const { repoRoot, leaderBranch } = config;
+    const { handle, sender, leaderSha, firstSender, senderSha } = await withdrawnSenderWithDirtyReceiver(partial);
+    git(repoRoot, 'cherry-pick', leaderSha);
+    if (partial) git(repoRoot, 'cherry-pick', firstSender);
+    expect(refHasFile(leaderBranch, 'leader.txt')).toBe(true);
+    expect(refHasFile(leaderBranch, 'sender-2.txt')).toBe(false);
+    const restoredHead = fixture.getBranchSha(leaderBranch);
+    const next = await fixture.commitFile(sender.name, 'next.txt', 'next work\n');
+    for (let poll = 0; poll < 6; poll += 1) await handle.pollOnce();
+
+    expect(fixture.getBranchSha(leaderBranch)).toBe(restoredHead);
+    expect(ancestryStatus(next)).toBe(1);
+    expect(ancestryStatus(senderSha)).toBe(1);
+    expect(refHasFile(leaderBranch, 'next.txt')).toBe(false);
+  });
+
+  it.each([false, true])('keeps a withdrawn sender out when the leader undoes the restored copies again (restart: %s)', async (restart) => {
+    const { repoRoot, leaderBranch } = config;
+    const setup = await withdrawnSenderWithDirtyReceiver(false);
+    const { sender, base, leaderSha, senderSha } = setup;
+    let { handle } = setup;
+    commit(repoRoot, 'after-reset.txt', 'work after reset\n');
+    git(repoRoot, 'cherry-pick', leaderSha);
+    git(repoRoot, 'cherry-pick', senderSha);
+    await handle.pollOnce();
+    await handle.pollOnce();
+
+    git(repoRoot, 'reset', '--hard', base);
+    if (restart) {
+      await drain(handle);
+      handle = await start();
+      await handle.registerWorker(sender.name, base);
+    }
+    const next = await fixture.commitFile(sender.name, 'next.txt', 'next work\n');
+    for (let poll = 0; poll < 4; poll += 1) await handle.pollOnce();
+
+    expect(ancestryStatus(next)).toBe(1);
+    expect(refHasFile(leaderBranch, 'sender.txt')).toBe(false);
+    expect(refHasFile(leaderBranch, 'leader.txt')).toBe(false);
+  });
+
+  it.skipIf(process.platform === 'win32')('keeps the withdrawn fence when the patch-id read fails', async () => {
+    const { repoRoot, leaderBranch } = config;
+    const { handle, sender, leaderSha, senderSha } = await withdrawnSenderWithDirtyReceiver(false);
+    git(repoRoot, 'cherry-pick', leaderSha);
+    git(repoRoot, 'cherry-pick', senderSha);
+    const next = await fixture.commitFile(sender.name, 'next.txt', 'next work\n');
+
+    await withFailingGit(repoRoot, 'patch-id', async () => {
+      await handle.pollOnce();
+    });
+    expect(ancestryStatus(next)).toBe(1);
+    expect(refHasFile(leaderBranch, 'next.txt')).toBe(false);
+
+    for (let poll = 0; poll < 6; poll += 1) await handle.pollOnce();
+    expect(ancestryStatus(next)).toBe(0);
+    expect(refHasFile(leaderBranch, 'next.txt')).toBe(true);
+    expect(await drain(handle)).toEqual({ unmerged: [] });
   });
 
   it('warns about plain rebase and resumes after dropping the undone commits with rebase --onto', async () => {
