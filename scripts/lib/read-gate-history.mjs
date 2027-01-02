@@ -38,8 +38,10 @@ export function readGateHistoryOn(env = process.env) {
  * The observations of one file, newest first, as `{ id, ts, type, title }`; `id` is the mem id that mem_get reads. Null when
  * the timeline is off, the store is missing or unusable, the lookup takes longer than HISTORY_BUDGET_MS, there is no
  * observation of the file, or the file changed after its newest observation (the timeline would be out of date).
- * A row names the file when its `files` list has the path as the tool call gave it, its realpath, or a path relative to
- * `projectRoot`. Observations of off-record sessions are left out, as in the session start index (offRecordEverSync).
+ * `omcRoot` is the .omc the observer writes the observations to: the memory location under OMC_MEMORY=1 (memoryOmcRoot), the state
+ * root otherwise. The caller passes it. A row names the file when its `files` list has the path as the tool call gave it, its
+ * realpath, or a path relative to `projectRoot`, the root of the checkout the file is read from (projectRootOf), never the memory
+ * location: an absolute path of another checkout names another file. Observations of off-record sessions are left out, as in the session start index (offRecordEverSync).
  */
 export function fileObservationRows({ omcRoot, absolutePath, projectRoot = '', env = process.env }) {
   if (!readGateHistoryOn(env)) return null;

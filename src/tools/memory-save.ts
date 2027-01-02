@@ -320,6 +320,19 @@ function isActive(target: WikiRoot, found: Found[], id: string): boolean {
   return found.some(f => sameStore(f.root, target) && f.entry.id === id) || readEntry(target, id)?.lifecycle === 'active';
 }
 
+/** True when the named entry is active in a store of the place other than the target, so a replacement there is not taken. */
+function inOtherLibrary(place: Place, found: Found[], id: string): boolean {
+  return found.some(f => !sameStore(f.root, place.target) && f.entry.id === id)
+    || place.stores.some(root => !sameStore(root, place.target) && readEntry(root, id)?.lifecycle === 'active');
+}
+
+/** The way to retire an active entry of the target store: a note is changed with the command it names, a wiki page is withdrawn. */
+function retireWayOf(place: Place, found: Found[], id: string): string {
+  const similar = found.find(f => f.entry.id === id && sameStore(f.root, place.target));
+  if (similar !== undefined && similar.entry.source !== 'wiki') return `change it with ${similar.entry.change}`;
+  return `withdraw it with memory_entry (action withdraw${typeof place.target === 'string' ? '' : ', scope global'})`;
+}
+
 /**
  * True when the similar entry is still the one the caller was shown: the same revision and hash for a wiki page, and the same
  * text for a note. A note has no revision, so the caller must name its hash; a wiki page needs its revision.
@@ -501,10 +514,17 @@ function save(place: Place, args: MemorySaveArgs, mirror: string | undefined, li
     if (links !== null) {
       throw new Error(`the text is already active as ${identical.entry.id}, so nothing was written; link it with memory_entry link`);
     }
-    if (args.replaces !== undefined && args.replaces !== identical.entry.id && isActive(place.target, found, args.replaces)) {
-      throw new Error(
-        `the text is already active as ${identical.entry.id}, so nothing was written. To retire ${args.replaces} too, withdraw it with memory_entry (action withdraw)`,
-      );
+    if (args.replaces !== undefined && args.replaces !== identical.entry.id) {
+      if (isActive(place.target, found, args.replaces)) {
+        throw new Error(
+          `the text is already active as ${identical.entry.id}, so nothing was written. To retire ${args.replaces} too, ${retireWayOf(place, found, args.replaces)}`,
+        );
+      }
+      if (inOtherLibrary(place, found, args.replaces)) {
+        throw new Error(
+          `the text is already active as ${identical.entry.id}, so nothing was written; ${args.replaces} is in the other library, and this save does not retire it`,
+        );
+      }
     }
     const entry = readEntry(place.target, identical.entry.id);
     if (!holdsText(entry, draft)) throw new Error(`the entry ${identical.entry.id} cannot be read after it was judged`);

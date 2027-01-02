@@ -1,7 +1,8 @@
 /**
  * Observation corpora for the knowledge agent. A corpus is a filtered set of observations saved as JSON under
  * `<omcRoot>/corpora/<name>.json`, where `omcRoot` is the root the corpora live in. The observations are read from `eventsRoot`, the
- * state root that holds events.db; the two differ under OMC_MEMORY=1. Priming sends the corpus to one persisted claude session in
+ * .omc the observer writes them to: the memory location under OMC_MEMORY=1 (memoryOmcRoot), the state root otherwise. The caller picks
+ * it, as the observer does; the two differ under OMC_MEMORY=1 in a linked worktree. Priming sends the corpus to one persisted claude session in
  * `<omcRoot>/corpora/<name>/`; questions resume that session. The model call is injected (`runModel`), so tests fake it.
  * Persistence is on for these sessions only: the corpus transcript lives in its own directory, not in the project's session list.
  */
@@ -87,7 +88,7 @@ function selectRows(rows, filters) {
 }
 
 /**
- * Writes the corpus file of `name` under `omcRoot` from the observations in `eventsRoot`. Returns { name, count, file }. Throws when the
+ * Writes the corpus file of `name` under `omcRoot` from the observations in `eventsRoot` (see the module comment). Returns { name, count, file }. Throws when the
  * observation store is unavailable or the name is not a slug.
  */
 export function buildCorpus({ omcRoot, eventsRoot, name, filters = {} }) {

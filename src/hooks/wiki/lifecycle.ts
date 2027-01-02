@@ -677,13 +677,6 @@ function writtenBy(root: WikiRoot, page: WikiPage, op: string, requestId: string
   return last?.op === op && last.requestId === requestId;
 }
 
-/** The request id of the write that last replaced the page's version, when that write was `op`; null otherwise. */
-export function lastRequestOf(root: WikiRoot, filename: string, op: string): string | null {
-  const rows = readHistoryRows(getWikiDir(root), filename);
-  const last = rows[rows.length - 1];
-  return last?.op === op && last.requestId !== undefined ? last.requestId : null;
-}
-
 /** The history row of the restate write a request made to a page, or undefined. Later writes to the page do not hide it. */
 export function restateRowOf(root: WikiRoot, filename: string, requestId: string): HistoryRow | undefined {
   return readHistoryRows(getWikiDir(root), filename).find(row => row.op === 'restate' && row.requestId === requestId);

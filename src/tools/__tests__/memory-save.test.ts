@@ -647,6 +647,26 @@ describe('memory_save', () => {
     expect(readFileSync(join(noteDir, doubles.note.file), 'utf8')).toBe('Refunds go to the card.\n');
   });
 
+  it('an identical active entry does not retire a Claude Code note by withdrawing it, and names the command that changes the note', async () => {
+    createEntry(project, { title: 'Payment plan', body: 'Net 14', decidedOn: '2027-01-10' });
+    writeNote('Refunds go to the card.\n');
+    const before = wikiFiles();
+
+    const outcome = await call({
+      title: 'Payment plan',
+      content: 'Net 14',
+      decided_at: '2027-01-15',
+      replaces: doubles.note.file,
+      expected_sha256: sha256Hex('Refunds go to the card.'),
+    });
+
+    expect(outcome.isError).toBe(true);
+    expect(outcome.text).toContain(`To retire ${doubles.note.file} too, change it with memory_save replaces payment-policy.md`);
+    expect(outcome.text).not.toContain('withdraw');
+    expect(readFileSync(join(noteDir, doubles.note.file), 'utf8')).toBe('Refunds go to the card.\n');
+    expect(wikiFiles()).toEqual(before);
+  });
+
   it('a note changed after the preview writes nothing and returns a new preview with its new hash', async () => {
     writeNote('Refunds go to the card.\n');
     const oldHash = sha256Hex('Refunds go to the card.');
@@ -1066,6 +1086,26 @@ describe('memory_save to the global library', () => {
     expect(wikiFiles()).toEqual(before);
   });
 
+  it('an identical active entry does not retire a wiki page of the project silently, and names the withdraw command', async () => {
+    createEntry(project, { title: 'Payment terms', body: 'Net 14', decidedOn: '2027-01-10' });
+    const old = createEntry(project, { title: 'Payment fees', body: 'Net 30', decidedOn: '2027-01-10' });
+    const before = wikiFiles();
+
+    const outcome = await call({
+      title: 'Payment terms',
+      content: 'Net 14',
+      decided_at: '2027-01-15',
+      replaces: old.id,
+      expected_revision: 1,
+    });
+
+    expect(outcome.isError).toBe(true);
+    expect(outcome.text).toContain(`To retire ${old.id} too, withdraw it with memory_entry (action withdraw)`);
+    expect(outcome.text).not.toContain('scope global');
+    expect(readEntry(project, old.id)).toMatchObject({ lifecycle: 'active' });
+    expect(wikiFiles()).toEqual(before);
+  });
+
   it('a damaged approval store after the write keeps the entry and reports the approval error', async () => {
     rememberRequest();
     mkdirSync(dirname(approvalStorePath()), { recursive: true });
@@ -1181,6 +1221,45 @@ describe('memory_save to the global library', () => {
     expect(outcome.text).toContain('other library');
     expect(pagesIn(library).filter(isPageFilename)).toEqual([lib.id]);
     expect(wikiFiles()).toEqual([]);
+  });
+
+  it('replaces names an entry of the other library while the same text is active here: it is refused and writes nothing', async () => {
+    const lib = createEntry(globalWikiOf(project), { title: 'Payment policy', body: 'Refunds in 14 days', decidedOn: '2027-01-10' });
+    createEntry(project, { title: 'Payment plan', body: 'Net 14', decidedOn: '2027-01-10' });
+    const before = wikiFiles();
+
+    const outcome = await call({
+      title: 'Payment plan',
+      content: 'Net 14',
+      decided_at: '2027-01-15',
+      replaces: lib.id,
+      expected_revision: 1,
+    });
+
+    expect(outcome.isError).toBe(true);
+    expect(outcome.text).toContain('other library');
+    expect(pagesIn(library).filter(isPageFilename)).toEqual([lib.id]);
+    expect(readEntry(globalWikiOf(project), lib.id)).toMatchObject({ lifecycle: 'active' });
+    expect(wikiFiles()).toEqual(before);
+  });
+
+  it('an identical active entry of the library names the withdraw command with scope global when it retires another library entry', async () => {
+    createEntry(globalWikiOf(project), { title: 'Invoices', body: 'Net 14', decidedOn: '2027-01-10' });
+    const old = createEntry(globalWikiOf(project), { title: 'Invoices old', body: 'Net 30', decidedOn: '2027-01-10' });
+
+    const outcome = await call({
+      title: 'Invoices',
+      content: 'Net 14',
+      decided_at: '2027-01-15',
+      scope: 'global',
+      replaces: old.id,
+      expected_revision: 1,
+    });
+
+    expect(outcome.isError).toBe(true);
+    expect(outcome.text).toContain(`To retire ${old.id} too, withdraw it with memory_entry (action withdraw, scope global)`);
+    expect(readEntry(globalWikiOf(project), old.id)).toMatchObject({ lifecycle: 'active' });
+    expect(pagesIn(library).filter(isPageFilename)).toHaveLength(2);
   });
 
   it('the off-record refusal stops a global save, and the preview still works', async () => {

@@ -2635,7 +2635,7 @@ function fitMemoryPages(memory, tryWith) {
 // The workspace layout block (opt-in, see workspaceTreeBlock) and the repo map block (opt-in, see repoMapStartEnabled) are
 // returned apart: the main path fits them after the advisories. The external context is a remote request that does not read the
 // memory: it starts before the rescan, so the rescan does not take its time from the budget.
-async function workspaceAdvisoryMessages({ directory, omcRoot, data, sessionId, projectMemoryModules, projectMemoryRoot, autoStore, deadline }) {
+async function workspaceAdvisoryMessages({ directory, omcRoot, memoryOmc, data, sessionId, projectMemoryModules, projectMemoryRoot, autoStore, deadline }) {
   // A lean worker start (leanWorkerStart) skips auto memory and the observation index here; the wiki index is skipped in absorbedWikiIndex.
   const lean = leanWorkerStart(process.env);
   const runs = absorbedAdvisoryMessages({ stateRoot: omcRoot }, sessionId);
@@ -2675,7 +2675,7 @@ async function workspaceAdvisoryMessages({ directory, omcRoot, data, sessionId, 
     lean ? null : autoMemoryMessage(autoStore),
     treeEnabled ? settledStep(workspaceTreeBlock(directory, projectMemoryRoot, projectMemoryModules)) : null,
     repoMapEnabled ? settledStep(runAbsorbedStep('repo-map', { directory, budgetTokens: repoMapStartTokens() })) : null,
-    lean ? null : observationIndexMessage(omcRoot, directory),
+    lean ? null : observationIndexMessage(memoryOmc, directory),
     externalPending,
   ]);
   const wikiMessage = wiki && envelopeText ? envelopeText.untrustedEnvelopeAround(wiki, 'file-content') : wiki;
@@ -2841,18 +2841,19 @@ async function externalStartMessage(directory, deadline) {
 const EXTERNAL_START_MAX_MS = 3000;
 
 // The observation index (OMC_OBSERVATIONS=1): the newest observations of the project, left out of sessions ever switched off-record.
-// Null without the switch, the store or rows.
-async function observationIndexMessage(omcRoot, directory) {
-  if (!observationsOn(process.env)) return null;
+// `eventsRoot` is the .omc the observer writes to (the memory location under OMC_MEMORY=1; null when it is refused). Null without the
+// switch, the store or rows.
+async function observationIndexMessage(eventsRoot, directory) {
+  if (!observationsOn(process.env) || eventsRoot === null) return null;
   // The store opens inside the guard: a damaged or foreign events database leaves out the index, never the start context.
   let db = null;
   try {
-    db = openEvents(omcRoot, { create: false });
+    db = openEvents(eventsRoot, { create: false });
     if (!db) return null;
     const rows = observationRowsOnRecord(db, INDEX_ROWS, offRecordEverSync);
     if (rows.length === 0) return null;
     const mode = explicitMode(await resolveMode({ cwd: directory, env: process.env }));
-    return observationIndexLines(rows, { maxBytes: 2000, reference: eventsDbPath(omcRoot), mode: mode?.id ?? null });
+    return observationIndexLines(rows, { maxBytes: 2000, reference: eventsDbPath(eventsRoot), mode: mode?.id ?? null });
   } catch {
     return null;
   } finally {
@@ -4076,7 +4077,7 @@ ${framed}
     // context, restore included, still fits, so a slow or failing step drops only its own text.
     // The batch collect runs beside the advisories and reports to the user (systemMessage), not to the model context.
     const batchLine = batchCollectMessage(directory);
-    const { advisories: workspaceAdvisories, memory: memoryContext, tree, autoMemory, quota, repoMap, refreshOffNotice } = await workspaceAdvisoryMessages({ directory, omcRoot, data, sessionId, projectMemoryModules, projectMemoryRoot, autoStore, deadline: sessionStartDeadline });
+    const { advisories: workspaceAdvisories, memory: memoryContext, tree, autoMemory, quota, repoMap, refreshOffNotice } = await workspaceAdvisoryMessages({ directory, omcRoot, memoryOmc, data, sessionId, projectMemoryModules, projectMemoryRoot, autoStore, deadline: sessionStartDeadline });
     if (refreshOffNotice) userMessages.push(cleanBlock(refreshOffNotice));
     const advisories = [...workspaceAdvisories, await whatsNewNoticeMessage()].filter(Boolean);
     const batchNotice = await batchLine;
