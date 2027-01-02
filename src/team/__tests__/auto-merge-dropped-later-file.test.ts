@@ -89,6 +89,11 @@ describe('a held worker that writes its branch anew', () => {
     ['brought the call back with the lines', [['first own line'], ['enableSlow();', ...OWN_LINES]], 'held'],
     ['brought the call back after the lines', [OWN_LINES, ['enableSlower();', ...OWN_LINES]], 'held'],
     ['took the call out, wrote its own and brought the call back with the lines', [['enableSlow();'], [], ['ownIndependent();'], ['enableSlow();', 'ownIndependent();', ...OWN_LINES]], 'held'],
+    ['had its own lines first and then only the call', [OWN_LINES, ['enableSlow();']], 'held'],
+    ['had its own line first and then only the call', [['ownIndependent();'], ['enableSlow();']], 'held', ['enableSlow();', 'ownIndependent();']],
+    ['had its own line first, then only the call, and edited that', [['ownIndependent();'], ['enableSlow();'], ['enableSlower();']], 'held', ['enableSlow();', 'ownIndependent();']],
+    ['had its own line first, then only the call, and took that out', [['ownIndependent();'], ['enableSlow();'], [], ['enableSlower();']], 'merged', ['enableSlow();', 'ownIndependent();']],
+    ['had only the call first and then its own line', [['enableSlow();'], OWN_LINES], 'merged'],
     ['took the call out and brought it back with the lines', [['enableSlow();'], [], ['enableSlow();', ...OWN_LINES]], 'held'],
   ])('whose own lines in the file of the call come back last, and that %s', async (_name, commits, result, kept = ['enableSlow();', ...OWN_LINES]) => {
     expect(await rewrite({}, call(...kept), commits.map((lines) => call(...lines)))).toBe(result);

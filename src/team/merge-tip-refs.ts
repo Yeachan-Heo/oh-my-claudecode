@@ -321,7 +321,7 @@ function commitsAfterRewrite(cwd: string, saved: string, savedTree: string, work
   const changed = changesFrom(cwd, from, [savedTree, ...steps.map(([, tree]) => tree)]);
   // The saved entries of the files that the saved tip changed.
   const entries = gitOutput(cwd, 'diff-tree', '-r', '--raw', '--no-abbrev', '--no-renames', '--ignore-submodules=none', from, savedTree).split('\n').filter(Boolean)
-    .map((line): SavedEntry & { back: number } => {
+    .map((line): SavedEntry & { back: number; isWhole: boolean } => {
       const [info, path] = [line.slice(0, line.indexOf('\t')), line.slice(line.indexOf('\t') + 1)];
       const [oldMode, mode, oldSha, sha] = info.slice(1).split(' ') as [string, string, string, string];
       const change = changed.get(savedTree)?.get(headerOf(path));
@@ -330,10 +330,10 @@ function commitsAfterRewrite(cwd: string, saved: string, savedTree: string, work
       const back = steps.map((_, i) => i).reduce((least, i) => (
         lacks[i]! < lacks[least]! || (lacks[i] === lacks[least] && sizesOf[i]! < sizesOf[least]!) ? i : least
       ), 0);
-      return { oldMode, mode, oldSha, sha, path, back };
+      return { oldMode, mode, oldSha, sha, path, back, isWhole: lacks[back] === 0 && sizesOf[back] === 0 };
     });
   if (entries.length === 0) return steps.slice(counts.indexOf(Math.min(...counts)));
-  const parts = partlySavedFiles(cwd, from, savedTree, steps.map(([, tree]) => tree), entries.filter(({ back }) => back > 0));
+  const parts = partlySavedFiles(cwd, from, savedTree, steps.map(([, tree]) => tree), entries.filter(({ back, isWhole }) => back > 0 || !isWhole));
   const start = Math.min(...entries.map(({ path, back }) => parts.get(path)?.first ?? back));
   return steps.slice(start).map(([sha, tree], i) => [sha, treeWith(cwd, tree, entries.flatMap((entry) => {
     const part = parts.get(entry.path);

@@ -97,11 +97,10 @@ const SEPARATOR = /^([^\p{L}\p{N}\s])\1{2,}$/u;
 /** What a line assigns: `enableFast();` of `const handle = enableFast();`. */
 const assignedIn = (line: string): string => line.replace(/^(?:(?:const|let|var)\s+)?[^=()"'`]+=(?![=>])\s*(?:[\p{L}_$][\p{L}\p{N}_$.]*\s*=(?![=>])\s*)*/u, '');
 
+/** The head of a declaration, or an import. */
+const DECLARATION = /^(?:import\b(?!\s*[(.])|(?:\p{L}+\s+)*(?:function|class|def|func|fn|interface|type|enum|namespace|module|struct|trait)\b)/u;
 /** A line that gives something a name or imports one. Another line of the same form then names another thing. */
-const isNaming = (line: string): boolean => (
-  definedIn(line) !== undefined
-  || /^(?:import\b(?!\s*[(.])|(?:\p{L}+\s+)*(?:function|class|def|func|fn|interface|type|enum|namespace|module|struct|trait)\b)/u.test(line)
-);
+const isNaming = (line: string): boolean => definedIn(line) !== undefined || DECLARATION.test(line);
 
 /** A text in quotes. */
 const QUOTED = /"(?:[^"\\]|\\.)*"|'(?:[^'\\]|\\.)*'|`(?:[^`\\]|\\.)*`/u.source;
@@ -244,18 +243,49 @@ const hasSpacedTemplate = (code: string, isValue: boolean): boolean => {
   });
 };
 
+/** The head of a function, a class and the like, or of a method. */
+const isDeclaring = (code: string): boolean => DECLARATION.test(code) || (METHOD.test(code) && !CONTROL.test(code));
+
+/**
+ * What follows the declarations that a line begins with: `enableSlow();` of `function noop() {} enableSlow();`. Brackets and semicolons in a text or
+ * a regular expression do not count. In a long line, only quotes show a text.
+ */
+const afterDeclarations = (code: string): string => {
+  const plain = code.length > LONG_LINE ? code : code.replace(new RegExp(TEXT, 'gu'), (text) => '_'.repeat(text.length));
+  let depth = 0;
+  for (let i = 0; i < plain.length; i += 1) {
+    const sign = plain[i]!;
+    if (sign === '"' || sign === "'" || sign === '`') {
+      for (i += 1; i < plain.length && plain[i] !== sign; i += 1) if (plain[i] === '\\') i += 1;
+    } else if ('([{'.includes(sign)) depth += 1;
+    else if (')]}'.includes(sign)) depth -= 1;
+    if (depth !== 0 || (sign !== ';' && sign !== '}')) continue;
+    const next = plain.slice(i + 1, i + 1 + LONG_LINE).replace(/^[\s;]+/, '');
+    // The body can come after a type in braces, and the names of an import are in braces too.
+    if (sign === '}' && /^(?:[{[|&>,]|from\b)/.test(next)) continue;
+    if (!isDeclaring(next)) return code.slice(i + 1).replace(/^[\s;]+/, '');
+  }
+  return '';
+};
+
+/** Whether something is called after the declarations that a line begins with. What their bodies call is a part of them. */
+const callsAfterDeclarations = (code: string): boolean => {
+  const rest = afterDeclarations(code);
+  return rest.length > LONG_LINE ? longLineHasCall(rest) : rest !== '' && hasCall(rest);
+};
+
 /**
  * Whether a line calls something, in whatever form: `await enableFast();`, `ready && enableFast(); // now`, or `return enableFast(` of a call
- * that goes on below. The head of a function or method names something instead.
+ * that goes on below. The head of a function or method names something instead, with what is in its body.
  */
 export const hasCall = (line: string): boolean => {
   // `yield* run (1)` calls in the same way as `yield run (1)`.
   const whole = withoutComments(line.replace(/\byield\s*\*(?!\/)\s*/g, 'yield '));
   const code = assignedIn(whole);
-  if (isNaming(code)) return false;
+  if (isNaming(code)) return callsAfterDeclarations(code);
   if (hasSpacedTemplate(code, code !== whole)) return true;
   if (code.length > LONG_LINE) return longLineHasCall(code) || hasCallInCode(code.replace(/\s+/g, ' '), code !== whole);
-  if (METHOD.test(code) && !CONTROL.test(code)) return false;
+  if (isDeclaring(code)) return callsAfterDeclarations(code);
   if (!whole.startsWith('* ') && hasCallInCode(code, code !== whole)) return true;
   return hasTaggedTemplate(code) || ELEMENT_CALL.test(code) || OTHER_CALL.test(code) || NEW_CALL.test(code)
     || Array.from(code.matchAll(CALLED)).some(([, first, name]) => !KEYWORDS.has(first ?? name!) && !/^(?:foreach|with)$/.test(first ?? name!))
