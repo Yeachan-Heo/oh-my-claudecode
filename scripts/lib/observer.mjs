@@ -23,6 +23,7 @@ import {
   dropPendingEvents,
   dropSessionEvents,
   eventSessions,
+  eventsDbPath,
   failureRetryAt,
   failuresUsed,
   insertObservation,
@@ -42,7 +43,6 @@ import {
   pruneProcessedEvents,
   sessionSummaryAccess,
   sessionSummaryRows,
-  summaryRows,
 } from './observation-store.mjs';
 
 let runClaudeChild = null;
@@ -197,27 +197,86 @@ function closeStores(db, store) {
 
 const batchKey = (session, ts) => JSON.stringify([session, ts]);
 
-// Whether the store has the batch of a session that ends at `ts`. A batch is stored once: a run interrupted after the store write is summarized
-// again by the next run, and this check keeps that second summary out.
+// Whether the store has the summary of the batch of a session that ends at `ts`.
 function batchStored(store, session, ts) {
   const [record] = sessionSummaryRows(store, { sessions: [session] });
   return record !== undefined && record.batches.some((batch) => batch.ts === ts);
 }
 
-// The batches that an earlier version wrote into the event database of the checkout are copied to the memory store, oldest first. A batch
-// the store already has (same session and time) is skipped, so a second import writes nothing. An off-record session is not copied.
-async function importCheckoutBatches(store, db, directory, isOff) {
-  const old = summaryRows(db, Number.MAX_SAFE_INTEGER).reverse();
-  if (old.length === 0) return;
-  const stored = new Set(
-    sessionSummaryRows(store, { limit: Infinity }).flatMap((record) => record.batches.map((batch) => batchKey(record.session, batch.ts))),
-  );
-  const offBySession = new Map();
-  for (const row of old) {
-    if (!offBySession.has(row.session)) offBySession.set(row.session, await isOff(row.session));
-    if (offBySession.get(row.session) || stored.has(batchKey(row.session, row.ts))) continue;
-    if (insertSummary(store, row.session, row.ts, row, String(directory ?? '')) !== null) stored.add(batchKey(row.session, row.ts));
+// Whether the store has the observations of the batch of a session that ends at `ts`.
+function observationsStored(store, session, ts) {
+  return store.prepare('SELECT 1 FROM observations WHERE session = ? AND ts = ? LIMIT 1').get(session, ts) !== undefined;
+}
+
+// Whether the store holds a batch that an interrupted run wrote: the run writes a batch to the store before it marks the batch's events, so
+// such a batch is only marked by the next run, with no model call and no second write.
+function batchWritten(store, session, ts) {
+  return observationsStored(store, session, ts) || batchStored(store, session, ts);
+}
+
+// The import mark of a table of the checkout's event database: the newest row id the store has read from it. It is kept in the store's meta
+// table, so a store that is deleted is read again in full.
+const importMarkKey = (table, omcRoot) => `import:${table}:${eventsDbPath(omcRoot)}`;
+
+function importMarkOf(store, key) {
+  const row = store.prepare('SELECT value FROM meta WHERE key = ?').get(key);
+  return row === undefined ? 0 : Number(row.value);
+}
+
+function setImportMark(store, key, id) {
+  store.prepare('INSERT INTO meta (key, value) VALUES (?, ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value').run(key, String(id));
+}
+
+// Observations of the checkout's old batches, in id order. A batch the store already has (same session and time) is skipped. An off-record
+// session is not copied.
+function copyObservations(store, rows, off) {
+  const batches = new Map();
+  for (const row of rows) {
+    if (off.get(row.session)) continue;
+    const key = batchKey(row.session, row.ts);
+    if (!batches.has(key)) batches.set(key, []);
+    batches.get(key).push(row);
   }
+  for (const batch of batches.values()) {
+    const { session, ts } = batch[0];
+    if (observationsStored(store, session, ts)) continue;
+    for (const row of batch) insertObservation(store, session, ts, row);
+  }
+}
+
+// Summaries of the checkout's old batches, in id order. A batch the store already has is skipped, and insertSummary refuses a session that
+// another producer owns. An off-record session is not copied.
+function copySummaries(store, rows, off, directory) {
+  for (const row of rows) {
+    if (off.get(row.session) || batchStored(store, row.session, row.ts)) continue;
+    insertSummary(store, row.session, row.ts, row, String(directory ?? ''));
+  }
+}
+
+// Copies the rows of one table of the checkout's event database that are above its import mark. The copy and the new mark are one store
+// transaction, so an interrupted import is read again from the old mark, and its batches are skipped. A checkout database with fewer rows than
+// the mark was replaced, so it is read from the start. A completed import reads only the newest id, until a new row is written.
+async function importCheckoutTable(store, db, omcRoot, directory, isOff, table, copy) {
+  const key = importMarkKey(table, omcRoot);
+  const newest = db.prepare(`SELECT COALESCE(MAX(id), 0) AS id FROM ${table}`).get().id;
+  let from = importMarkOf(store, key);
+  if (newest < from) from = 0;
+  if (newest === from) return;
+  const rows = db.prepare(`SELECT * FROM ${table} WHERE id > ? ORDER BY id`).all(from);
+  const off = new Map();
+  for (const row of rows) {
+    if (!off.has(row.session)) off.set(row.session, await isOff(row.session));
+  }
+  store.transaction(() => {
+    copy(store, rows, off, directory);
+    setImportMark(store, key, rows[rows.length - 1].id);
+  })();
+}
+
+// The rows that an earlier version wrote into the event database of the checkout (observations and summaries) are copied to the memory store.
+async function importCheckoutBatches(store, db, omcRoot, directory, isOff) {
+  await importCheckoutTable(store, db, omcRoot, directory, isOff, 'observations', copyObservations);
+  await importCheckoutTable(store, db, omcRoot, directory, isOff, 'summaries', copySummaries);
 }
 
 // Under OMC_MEMORY=1 a session that was ever off-record is left alone, also after `on-record` (see off-record-gate.mjs). Without it only a
@@ -243,8 +302,8 @@ export async function runObserver({
   if (!observationsOn(env)) return { status: 'off' };
   const reason = observationStoreUnavailableReason();
   if (reason) return { status: 'unavailable', reason };
-  // Under OMC_MEMORY=1 the summaries and the session records go to the memory location of the directory, which outlives a worktree. The event
-  // queue stays in omcRoot. Without the switch both are one database.
+  // Under OMC_MEMORY=1 the observations, the summaries and the session records go to the memory location of the directory, which outlives a
+  // worktree. The event queue stays in omcRoot. Without the switch both are one database.
   const storeRoot = memorySwitch('memory', env) ? await memoryOmcRoot(directory) : omcRoot;
   if (storeRoot === null) return { status: 'unavailable', reason: 'the memory location of this directory is refused' };
   let db;
@@ -271,7 +330,7 @@ export async function runObserver({
   const maxCalls = observerMaxCalls(env);
   try {
     pruneProcessedEvents(db, now);
-    if (store !== db) await importCheckoutBatches(store, db, directory, isOff);
+    if (store !== db) await importCheckoutBatches(store, db, omcRoot, directory, isOff);
     for (const session of eventSessions(db)) {
       if (await isOff(session)) dropSessionEvents(db, session);
     }
@@ -287,6 +346,10 @@ export async function runObserver({
         const batch = pendingEvents(db, session, BATCH_EVENTS);
         if (batch.length === 0) break;
         if (batch.length < BATCH_EVENTS && !closed) break;
+        if (store !== db && batchWritten(store, session, batch[batch.length - 1].ts)) {
+          markEventsProcessed(db, batch.map((event) => event.id));
+          continue;
+        }
         if (callsUsed(db, session) >= maxCalls) {
           // The budget of successful calls is spent: a closed session's events are dropped and the drop is logged. A live session keeps its events for a later run.
           if (closed) {
@@ -340,19 +403,28 @@ export async function runObserver({
         }
         // The observations carry the time of the events they come from, not the time the observer ran.
         const at = batch[batch.length - 1].ts;
-        // The summary is stored first, then the observations and the processed mark are written together in the queue. A run interrupted
-        // between the two is summarized again by the next run, and batchStored keeps that batch from being stored twice.
+        const ids = batch.map((event) => event.id);
         let stored = false;
-        if (parsed.summary && !summaryAllowed) {
-          logLine(dir, { event: 'summary_refused', session });
-        } else if (parsed.summary && !batchStored(store, session, at)) {
-          stored = insertSummary(store, session, at, parsed.summary, String(directory ?? '')) !== null;
-          if (!stored) logLine(dir, { event: 'summary_refused', session });
+        const writeBatch = () => {
+          for (const observation of kept) insertObservation(store, session, at, observation);
+          if (parsed.summary && !summaryAllowed) {
+            logLine(dir, { event: 'summary_refused', session });
+          } else if (parsed.summary && !batchStored(store, session, at)) {
+            stored = insertSummary(store, session, at, parsed.summary, String(directory ?? '')) !== null;
+            if (!stored) logLine(dir, { event: 'summary_refused', session });
+          }
+        };
+        // One database: the batch and its processed mark are one transaction. Two databases: the store is written first, then the mark; an
+        // interruption between the two is found by batchWritten on the next run.
+        if (store === db) {
+          db.transaction(() => {
+            writeBatch();
+            markEventsProcessed(db, ids);
+          })();
+        } else {
+          store.transaction(writeBatch)();
+          markEventsProcessed(db, ids);
         }
-        db.transaction(() => {
-          for (const observation of kept) insertObservation(db, session, at, observation);
-          markEventsProcessed(db, batch.map((event) => event.id));
-        })();
         if (parsed.summaryStatus === 'missing_progress_content') {
           logLine(dir, { event: 'missing_progress_content', session, lastSummaryStored: false });
         }

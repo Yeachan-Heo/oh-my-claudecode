@@ -481,6 +481,37 @@ describe('observer run', () => {
     expect(summary!.learned).toContain('sk-ant-');
   });
 
+  it('without the switch, a batch and its processed mark are written in one transaction', async () => {
+    seed('s1', 2);
+    const trigger = openEvents(omcRoot)!;
+    try {
+      trigger.prepare("CREATE TRIGGER interrupt_mark BEFORE UPDATE OF processed ON events BEGIN SELECT RAISE(ABORT, 'interrupted'); END;").run();
+    } finally {
+      closeEvents(trigger);
+    }
+
+    await expect(runObserver({ omcRoot, directory: root, env: ON, runModel: vi.fn(async () => answer(observationXml(2))), isOff: noOff })).rejects.toThrow('interrupted');
+    const interrupted = openEvents(omcRoot, { create: false })!;
+    try {
+      expect(observationRows(interrupted, 50)).toHaveLength(0);
+      interrupted.prepare('DROP TRIGGER interrupt_mark').run();
+    } finally {
+      closeEvents(interrupted);
+    }
+
+    const runModel = vi.fn(async () => answer(observationXml(2)));
+    await runObserver({ omcRoot, directory: root, env: ON, runModel, isOff: noOff });
+
+    expect(runModel).toHaveBeenCalledTimes(1);
+    const db = openEvents(omcRoot, { create: false })!;
+    try {
+      expect(observationRows(db, 50)).toHaveLength(2);
+      expect(pendingEvents(db, 's1', 50)).toHaveLength(0);
+    } finally {
+      closeEvents(db);
+    }
+  });
+
   it('reports busy and calls nothing while another observer holds the lease', async () => {
     seed('s1', 2);
     acquireLease(join(omcRoot, 'state', 'observations'), 'other-process', Date.now());
@@ -508,7 +539,7 @@ describe('observer run', () => {
     const MEMORY = { ...ON, OMC_MEMORY: '1' };
     let queueRoot: string;
 
-    // The memory location of the repository is its own .omc (not the state root), so the summaries live apart from the event queue.
+    // The memory location of the repository is its own .omc (not the state root), so the observations and summaries live apart from the event queue.
     beforeEach(() => {
       delete process.env.OMC_STATE_DIR;
       queueRoot = join(root, 'queue');
@@ -538,6 +569,37 @@ describe('observer run', () => {
       return (await storedRecord(session))?.batches ?? [];
     }
 
+    async function storedObservationTitles(session: string) {
+      const store = openEvents((await memoryOmcRoot(root))!, { create: false })!;
+      try {
+        return observationRows(store, 1000).filter((row) => row.session === session).map((row) => row.title).sort();
+      } finally {
+        closeEvents(store);
+      }
+    }
+
+    async function deleteStoredObservations() {
+      const store = openEvents((await memoryOmcRoot(root))!, { create: false })!;
+      try {
+        store.prepare('DELETE FROM observations').run();
+      } finally {
+        closeEvents(store);
+      }
+    }
+
+    // Writes to the checkout's event database the way an older version did, with the same statements.
+    function oldWrite(sql: string, ...params: Array<string | number>) {
+      const queue = openEvents(queueRoot)!;
+      try {
+        queue.prepare(sql).run(...params);
+      } finally {
+        closeEvents(queue);
+      }
+    }
+
+    const OLD_OBSERVATION = 'INSERT INTO observations (session, ts, type, title, narrative, files, concepts) VALUES (?, ?, ?, ?, ?, ?, ?)';
+    const OLD_SUMMARY = 'INSERT INTO summaries (session, ts, investigated, learned, completed, notes) VALUES (?, ?, ?, ?, ?, ?)';
+
     function addWorktree(): string {
       execFileSync('git', ['commit', '--allow-empty', '-q', '-m', 'init'], {
         cwd: root,
@@ -549,7 +611,7 @@ describe('observer run', () => {
       return worktree;
     }
 
-    it('keeps the summaries of a worktree after the worktree is removed', async () => {
+    it('keeps the observations and summaries of a worktree after the worktree is removed', async () => {
       const worktree = addWorktree();
       const worktreeRoot = join(worktree, '.omc');
       seedQueue(worktreeRoot, 's1', 2);
@@ -568,6 +630,7 @@ describe('observer run', () => {
       execFileSync('git', ['worktree', 'prune'], { cwd: root, stdio: 'ignore' });
       expect(existsSync(worktreeRoot)).toBe(false);
       expect((await storedBatches('s1')).map((batch) => batch.learned)).toEqual(['kept after removal']);
+      expect(await storedObservationTitles('s1')).toEqual(['Choice 0', 'Choice 1']);
     });
 
     it('asks for observations only when an extract owns the session, and stores no summary of the model', async () => {
@@ -585,9 +648,10 @@ describe('observer run', () => {
       expect(runModel.mock.calls[0][0].role).toContain('Do not write a summary element');
       expect(result).toMatchObject({ status: 'done', summaries: 0, observations: 2 });
       expect(await storedRecord('s1')).toMatchObject({ producer: 'extract', extract: 'the extract text', batches: [] });
+      expect(await storedObservationTitles('s1')).toEqual(['Choice 0', 'Choice 1']);
       const queue = openEvents(queueRoot, { create: false })!;
       try {
-        expect(observationRows(queue, 50)).toHaveLength(2);
+        expect(observationRows(queue, 50)).toHaveLength(0);
       } finally {
         closeEvents(queue);
       }
@@ -606,6 +670,7 @@ describe('observer run', () => {
       expect(runModel).toHaveBeenCalledTimes(1);
       expect(result).toMatchObject({ status: 'done', summaries: 0, observations: 0 });
       expect(await storedBatches('s1')).toEqual([]);
+      expect(await storedObservationTitles('s1')).toEqual([]);
       const queue = openEvents(queueRoot, { create: false })!;
       try {
         expect(observationRows(queue, 50)).toHaveLength(0);
@@ -616,7 +681,7 @@ describe('observer run', () => {
       expect(readFileSync(join(queueRoot, 'state', 'observations', 'observer.log'), 'utf8')).toContain('off_record_refused');
     });
 
-    it('stores a batch once when the run is interrupted between the summary and the processed mark', async () => {
+    it('stores a batch once when the run is interrupted between the store write and the processed mark', async () => {
       seedQueue(queueRoot, 's1', 2);
       const text = `${observationXml(2)}<summary><learned>once</learned></summary>`;
       const trigger = openEvents(queueRoot)!;
@@ -629,6 +694,7 @@ describe('observer run', () => {
       await expect(runObserver({ omcRoot: queueRoot, directory: root, env: MEMORY, runModel: vi.fn(async () => answer(text)), isOff: noOff })).rejects.toThrow('interrupted');
 
       expect((await storedBatches('s1')).map((batch) => batch.learned)).toEqual(['once']);
+      expect(await storedObservationTitles('s1')).toEqual(['Choice 0', 'Choice 1']);
       const interrupted = openEvents(queueRoot, { create: false })!;
       try {
         expect(pendingEvents(interrupted, 's1', 50)).toHaveLength(2);
@@ -641,12 +707,14 @@ describe('observer run', () => {
       const runModel = vi.fn(async () => answer(text));
       const result = await runObserver({ omcRoot: queueRoot, directory: root, env: MEMORY, runModel, isOff: noOff });
 
-      expect(runModel).toHaveBeenCalledTimes(1);
+      // The batch is in the store already: the next run marks its events and calls the model for nothing.
+      expect(runModel).not.toHaveBeenCalled();
       expect(result).toMatchObject({ status: 'done', summaries: 0 });
       expect((await storedBatches('s1')).map((batch) => batch.learned)).toEqual(['once']);
+      expect(await storedObservationTitles('s1')).toEqual(['Choice 0', 'Choice 1']);
       const queue = openEvents(queueRoot, { create: false })!;
       try {
-        expect(observationRows(queue, 50)).toHaveLength(2);
+        expect(observationRows(queue, 50)).toHaveLength(0);
         expect(pendingEvents(queue, 's1', 50)).toHaveLength(0);
       } finally {
         closeEvents(queue);
@@ -671,6 +739,96 @@ describe('observer run', () => {
       expect(again.status).toBe('done');
       expect((await storedBatches('s1')).map((batch) => batch.learned)).toEqual(['first', 'second']);
       expect(runModel).not.toHaveBeenCalled();
+    });
+
+    it('copies the observations of an old checkout once, and does not read them again after the copy', async () => {
+      oldWrite(OLD_OBSERVATION, 's1', 100, 'decision', 'Old one', 'old', 'src/a.ts', 'auth');
+      oldWrite(OLD_OBSERVATION, 's1', 100, 'decision', 'Old two', 'old', 'src/a.ts', 'auth');
+      const runModel = vi.fn();
+
+      await runObserver({ omcRoot: queueRoot, directory: root, env: MEMORY, runModel, isOff: noOff });
+      expect(await storedObservationTitles('s1')).toEqual(['Old one', 'Old two']);
+
+      await runObserver({ omcRoot: queueRoot, directory: root, env: MEMORY, runModel, isOff: noOff });
+      expect(await storedObservationTitles('s1')).toEqual(['Old one', 'Old two']);
+
+      // A completed copy reads nothing: rows removed from the store are not copied again.
+      await deleteStoredObservations();
+      await runObserver({ omcRoot: queueRoot, directory: root, env: MEMORY, runModel, isOff: noOff });
+      expect(await storedObservationTitles('s1')).toEqual([]);
+      expect(runModel).not.toHaveBeenCalled();
+    });
+
+    it('copies the rows an older version appends to the checkout after a copy', async () => {
+      oldWrite(OLD_OBSERVATION, 's1', 100, 'decision', 'Old one', 'old', 'src/a.ts', 'auth');
+      oldWrite(OLD_SUMMARY, 's1', 100, '', 'first', '', '');
+      const runModel = vi.fn();
+      await runObserver({ omcRoot: queueRoot, directory: root, env: MEMORY, runModel, isOff: noOff });
+
+      oldWrite(OLD_OBSERVATION, 's1', 200, 'decision', 'Appended', 'new', 'src/b.ts', 'auth');
+      oldWrite(OLD_SUMMARY, 's1', 200, '', 'appended', '', '');
+      await runObserver({ omcRoot: queueRoot, directory: root, env: MEMORY, runModel, isOff: noOff });
+
+      expect(await storedObservationTitles('s1')).toEqual(['Appended', 'Old one']);
+      expect((await storedBatches('s1')).map((batch) => batch.learned)).toEqual(['first', 'appended']);
+      expect(runModel).not.toHaveBeenCalled();
+    });
+
+    it('does not copy the old observations of an off-record session', async () => {
+      oldWrite(OLD_OBSERVATION, 's1', 100, 'decision', 'Kept', 'n', 'src/a.ts', 'auth');
+      oldWrite(OLD_OBSERVATION, 'off', 100, 'decision', 'Hidden', 'n', 'src/a.ts', 'auth');
+
+      await runObserver({ omcRoot: queueRoot, directory: root, env: MEMORY, runModel: vi.fn(), isOff: async (session) => session === 'off' });
+
+      expect(await storedObservationTitles('s1')).toEqual(['Kept']);
+      expect(await storedObservationTitles('off')).toEqual([]);
+    });
+
+    it('copies a checkout database that was replaced from its first row', async () => {
+      oldWrite(OLD_SUMMARY, 's1', 100, '', 'first', '', '');
+      oldWrite(OLD_SUMMARY, 's1', 200, '', 'second', '', '');
+      const runModel = vi.fn();
+      await runObserver({ omcRoot: queueRoot, directory: root, env: MEMORY, runModel, isOff: noOff });
+
+      // The checkout is rebuilt: its rows are new and its ids start again, below the copy's mark.
+      const queue = openEvents(queueRoot)!;
+      try {
+        queue.prepare('DELETE FROM summaries').run();
+        queue.prepare("DELETE FROM sqlite_sequence WHERE name = 'summaries'").run();
+      } finally {
+        closeEvents(queue);
+      }
+      oldWrite(OLD_SUMMARY, 's1', 300, '', 'replaced', '', '');
+      await runObserver({ omcRoot: queueRoot, directory: root, env: MEMORY, runModel, isOff: noOff });
+
+      expect((await storedBatches('s1')).map((batch) => batch.learned)).toEqual(['first', 'second', 'replaced']);
+    });
+
+    it('an interrupted copy stores nothing, and the next run copies every row once', async () => {
+      oldWrite(OLD_OBSERVATION, 's1', 100, 'decision', 'Old one', 'n', 'src/a.ts', 'auth');
+      oldWrite(OLD_OBSERVATION, 's1', 100, 'decision', 'Old two', 'n', 'src/a.ts', 'auth');
+      oldWrite(OLD_SUMMARY, 's1', 100, '', 'first', '', '');
+      const store = openEvents((await memoryOmcRoot(root))!)!;
+      try {
+        store.prepare("CREATE TRIGGER interrupt_copy BEFORE INSERT ON observations BEGIN SELECT RAISE(ABORT, 'interrupted'); END;").run();
+      } finally {
+        closeEvents(store);
+      }
+
+      await expect(runObserver({ omcRoot: queueRoot, directory: root, env: MEMORY, runModel: vi.fn(), isOff: noOff })).rejects.toThrow('interrupted');
+      expect(await storedObservationTitles('s1')).toEqual([]);
+      expect(await storedBatches('s1')).toEqual([]);
+
+      const repaired = openEvents((await memoryOmcRoot(root))!)!;
+      try {
+        repaired.prepare('DROP TRIGGER interrupt_copy').run();
+      } finally {
+        closeEvents(repaired);
+      }
+      await runObserver({ omcRoot: queueRoot, directory: root, env: MEMORY, runModel: vi.fn(), isOff: noOff });
+
+      expect(await storedObservationTitles('s1')).toEqual(['Old one', 'Old two']);
+      expect((await storedBatches('s1')).map((batch) => batch.learned)).toEqual(['first']);
     });
   });
 });
