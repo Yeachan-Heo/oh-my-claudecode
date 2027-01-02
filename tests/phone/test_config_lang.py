@@ -10,7 +10,6 @@ import sys
 import tempfile
 import unittest
 from pathlib import Path
-from types import MappingProxyType
 
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "..", "scripts", "phone"))
 
@@ -49,6 +48,27 @@ def _placeholders(template: str) -> frozenset[str]:
 
 def _pack_file(code: str) -> dict:
     return json.loads((lang.PACK_DIR / f"{code}.json").read_text(encoding="utf-8"))
+
+
+MINIMAL_PACK = {
+    "verified": False,
+    "texts": {},
+    "voicemail_phrases": ["x"],
+    "greeting_words": ["x"],
+    "stop_words": ["x"],
+    "consent_words": ["yes"],
+    "consent_addons": ["ok"],
+    "keywords": ["x"],
+    "pronunciation": {},
+    "plural": [{"form": "one", "equals": [1]}, {"form": "other"}],
+    "units": {"second": {"one": "second", "other": "seconds"}},
+}
+
+
+def _pack(**changes) -> lang.Language:
+    data = copy.deepcopy(MINIMAL_PACK)
+    data.update(changes)
+    return lang._from_data("xx", data)
 
 
 class LangTest(unittest.TestCase):
@@ -95,37 +115,140 @@ class LangTest(unittest.TestCase):
                 self.assertIn(f"not_ready_{reason}", texts, code)
 
     def test_text_fills_placeholders(self):
-        pack = lang.Language(
-            code="xx",
-            verified=False,
-            texts=MappingProxyType({"hi": "Hej {name}, masz {count}."}),
-            voicemail_phrases=(),
-            greeting_words=(),
-            stop_words=(),
-            keywords=(),
-            pronunciation=MappingProxyType({}),
-        )
+        pack = _pack(texts={"hi": "Hej {name}, masz {count}."})
         self.assertEqual(pack.text("hi", name="Ania", count="2"), "Hej Ania, masz 2.")
 
     def test_text_missing_field_raises_naming_the_field(self):
-        pack_with_placeholder = lang.Language(
-            code="xx",
-            verified=False,
-            texts=MappingProxyType({"hi": "Hej {name}."}),
-            voicemail_phrases=(),
-            greeting_words=(),
-            stop_words=(),
-            keywords=(),
-            pronunciation=MappingProxyType({}),
-        )
+        pack = _pack(texts={"hi": "Hej {name}."})
         with self.assertRaises(KeyError) as caught:
-            pack_with_placeholder.text("hi")
+            pack.text("hi")
         self.assertIn("name", str(caught.exception))
+
+    def test_both_packs_have_the_same_unit_names(self):
+        self.assertEqual(set(_pack_file("pl")["units"]), set(_pack_file("en")["units"]))
+
+    def test_trial_command_and_refusal_sentences_are_in_both_packs(self):
+        keys = (
+            "trial_questions",
+            "command_description",
+            "underscore",
+            "send_started",
+            "send_busy",
+            "send_duplicate",
+            "send_consent_busy",
+            "send_refused",
+            "send_hangup",
+            "send_result",
+            "send_result_empty",
+            "send_too_long",
+            "send_blocked",
+            "send_lost",
+            "send_not_sent",
+            "send_refused_not_background",
+            "send_refused_not_running",
+            "send_refused_background_idle",
+            "send_refused_hooks_not_enabled",
+            "send_refused_root_not_allowed",
+            "send_refused_not_listed",
+            "send_refused_check_failed",
+            "send_refused_spoken",
+            "state_sendable",
+            "state_not_sendable",
+            "state_pr_unread",
+            "state_reason_busy",
+            "state_reason_waiting",
+            "state_reason_not_background",
+            "state_reason_not_running",
+            "state_reason_background_idle",
+            "state_reason_unknown",
+            "pin_ask",
+            "pin_wrong",
+            "pin_refused",
+            "model_error",
+        )
+        for code in lang.SUPPORTED:
+            texts = _pack_file(code)["texts"]
+            for key in keys:
+                with self.subTest(code=code, key=key):
+                    self.assertIn(key, texts)
+
+    def test_command_description_names_the_session_and_the_whole_command(self):
+        for code in lang.SUPPORTED:
+            with self.subTest(code=code):
+                template = _pack_file(code)["texts"]["command_description"]
+                self.assertEqual(_placeholders(template), frozenset({"name", "text"}))
+                pack = lang.load("pl-PL" if code == "pl" else "en-US")
+                whole = "Run the tests. " * 20
+                self.assertIn(whole, pack.text("command_description", name="X", text=whole))
+
+    def test_unit_without_a_noun_for_every_plural_form_is_a_load_error(self):
+        with self.assertRaises(ValueError) as caught:
+            _pack(units={"second": {"one": "second"}})
+        self.assertIn("second", str(caught.exception))
+
+    def test_text_naming_an_unknown_unit_is_a_load_error(self):
+        with self.assertRaises(ValueError) as caught:
+            _pack(texts={"hi": "Left {hours:hour}."})
+        self.assertIn("hour", str(caught.exception))
+
+    def test_last_plural_rule_must_have_no_conditions(self):
+        with self.assertRaises(ValueError):
+            _pack(plural=[{"form": "one", "equals": [1]}])
+
+    def test_unit_takes_only_a_whole_number(self):
+        pack = _pack(texts={"hi": "{n:second}"})
+        for bad in ("5", True, 1.5):
+            with self.subTest(value=bad), self.assertRaises(TypeError):
+                pack.text("hi", n=bad)
 
     def test_text_unknown_key_raises_naming_the_key(self):
         with self.assertRaises(KeyError) as caught:
             lang.load("pl-PL").text("no-such-key")
         self.assertIn("no-such-key", str(caught.exception))
+
+
+class PluralTest(unittest.TestCase):
+    def test_polish_nouns_follow_the_count(self):
+        pack = lang.load("pl-PL")
+        expected = {
+            0: ("0 sekund", "0 minut", "od 0 minut"),
+            1: ("1 sekundę", "1 minutę", "od 1 minuty"),
+            2: ("2 sekundy", "2 minuty", "od 2 minut"),
+            5: ("5 sekund", "5 minut", "od 5 minut"),
+            12: ("12 sekund", "12 minut", "od 12 minut"),
+            22: ("22 sekundy", "22 minuty", "od 22 minut"),
+            25: ("25 sekund", "25 minut", "od 25 minut"),
+        }
+        for count, (seconds, minutes, since) in expected.items():
+            with self.subTest(count=count):
+                self.assertEqual(pack.text("state_read_fresh", seconds=count), f"Odczytano {seconds} temu.")
+                self.assertEqual(pack.text("state_changed_minutes", minutes=count), f"{minutes} temu")
+                self.assertEqual(
+                    pack.text("state_with_since", state="pracuje", minutes=count), f"pracuje, {since}"
+                )
+
+    def test_english_nouns_follow_the_count(self):
+        pack = lang.load("en-US")
+        expected = {
+            0: ("0 seconds", "0 minutes"),
+            1: ("1 second", "1 minute"),
+            2: ("2 seconds", "2 minutes"),
+            5: ("5 seconds", "5 minutes"),
+            12: ("12 seconds", "12 minutes"),
+            22: ("22 seconds", "22 minutes"),
+            25: ("25 seconds", "25 minutes"),
+        }
+        for count, (seconds, minutes) in expected.items():
+            with self.subTest(count=count):
+                self.assertEqual(pack.text("state_read_fresh", seconds=count), f"Read {seconds} ago.")
+                self.assertEqual(pack.text("state_changed_minutes", minutes=count), f"{minutes} ago")
+                self.assertEqual(
+                    pack.text("state_with_since", state="working", minutes=count), f"working, for {minutes}"
+                )
+
+    def test_plural_rule_comes_from_the_pack(self):
+        pack = _pack(plural=[{"form": "other"}], units={"second": {"other": "seconds"}}, texts={"t": "{n:second}"})
+        self.assertEqual(pack.text("t", n=1), "1 seconds")
 
 
 class ConfigTest(unittest.TestCase):

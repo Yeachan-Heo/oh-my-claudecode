@@ -88,6 +88,7 @@ export const GROUP_NAMES: Readonly<Record<GroupId, readonly string[]>> = {
     'EMAIL',
     'OPENCLAW',
     'PHONE',
+    'PHONE_INCOMING_PIN',
     'CHANNEL',
     'CHANNEL_GITHUB',
     'HOMEASSISTANT',

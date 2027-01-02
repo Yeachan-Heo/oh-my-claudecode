@@ -23,7 +23,14 @@ import { mediaUpgradeHandler, type RealtimeSettings } from './realtime.js';
 import { createStreamCalls, type StreamCalls } from './stream-session.js';
 import { TelnyxProvider, handleTelnyxWebhook } from './telnyx.js';
 import { consultTurn } from './turn.js';
-import { OwnerCallback, RELAY_PATH_PREFIX, STREAM_PATH_PREFIX, TwilioProvider, handleTwilioWebhook } from './twilio.js';
+import {
+  OwnerCallback,
+  RELAY_PATH_PREFIX,
+  STREAM_PATH_PREFIX,
+  TwilioProvider,
+  handleTwilioWebhook,
+  type OwnerCallbackTuning,
+} from './twilio.js';
 
 export interface VoiceRuntime {
   readonly config: CallsConfig;
@@ -55,6 +62,8 @@ export interface VoiceRuntimeOptions {
   /** Starts the claude session of a fast or stream call. Defaults to startFastAgent; the tests pass a stand-in. */
   startFast?: StartFastAgent;
   now?: () => number;
+  /** The delay, gap, limits and counter file of the owner callback. Unset fields keep the defaults of OwnerCallback. */
+  ownerCallback?: OwnerCallbackTuning;
 }
 
 /** The WebSocket upgrade handler of the receiver. */
@@ -134,6 +143,7 @@ export function createVoiceRuntime(options: VoiceRuntimeOptions): VoiceRuntime {
           policy: config.defaultPolicy,
           mode: config.defaultMode,
           now: options.now,
+          ...options.ownerCallback,
         });
   let receiver: Promise<IngressServer> | undefined;
 

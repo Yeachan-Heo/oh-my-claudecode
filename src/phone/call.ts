@@ -11,6 +11,7 @@ import { atomicWriteJsonSync } from '../lib/atomic-write.js';
 import { acquireFileLockSync, releaseFileLockSync } from '../lib/file-lock.js';
 import { isExternalLLMDisabled } from '../lib/security-config.js';
 import { readPhoneConfig, type PhoneConfig } from './config.js';
+import { keysForLivekit } from './livekit.js';
 import { phonePaths } from './paths.js';
 import {
   callActive,
@@ -71,7 +72,7 @@ async function placeLocked(driver: SessionDriver, source: CallSource): Promise<C
   }
 
   const config = readPhoneConfig();
-  const keys = readSecrets();
+  const keys = keysForLivekit(config.livekitUrl, readSecrets());
   if (!config.livekitUrl || !keys.LIVEKIT_API_KEY || !keys.LIVEKIT_API_SECRET) {
     return refuse('dial_failed', 'LiveKit is not set up. Run omc phone setup.');
   }

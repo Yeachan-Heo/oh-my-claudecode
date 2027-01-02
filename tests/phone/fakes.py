@@ -94,6 +94,8 @@ class FakeAgentSession:
         self.history = SimpleNamespace(items=[])
         self.agent_state = "listening"
         self.user_state = "listening"
+        # The model's reply in flight: None when no reply is on its way.
+        self.current_speech = None
         self.say = mock.Mock(side_effect=lambda text, **_: FakeHandle(self.said, text))
 
     def owner_says(self, text: str) -> None:
@@ -108,3 +110,40 @@ class FakeAgentSession:
     def emit(self, name: str, **kwargs) -> None:
         for fn in self.handlers.get(name, []):
             fn(SimpleNamespace(**kwargs))
+
+
+class FakeState:
+    """Stands in for state.State: sessions by address, their speech names, the refusal of each session that has one."""
+
+    def __init__(
+        self,
+        names: dict[str, str] | None = None,
+        busy: tuple[str, ...] = (),
+        unknown: tuple[str, ...] = (),
+    ) -> None:
+        self.names = {"t1": "praca"} if names is None else names
+        self.busy = set(busy)
+        self.unknown = set(unknown)
+        self.start = mock.AsyncMock()
+        self.stop = mock.AsyncMock()
+
+    def find_address(self, name: str) -> str | None:
+        wanted = name.strip().casefold()
+        matches = [a for a, n in self.names.items() if wanted in {a.casefold(), n.casefold()}]
+        return matches[0] if len(matches) == 1 else None
+
+    def speech_name(self, address: str) -> str | None:
+        return self.names.get(address)
+
+    def speech_names(self) -> list[str]:
+        return list(self.names.values())
+
+    def refusal(self, address: str) -> str | None:
+        if address in self.unknown:
+            return "unknown"
+        if address in self.busy:
+            return "busy"
+        return None
+
+    def text(self) -> str:
+        return "SNAPSHOT"

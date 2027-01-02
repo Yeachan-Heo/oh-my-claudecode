@@ -1,5 +1,6 @@
+import { realpathSync } from 'node:fs';
 import { homedir } from 'node:os';
-import { join } from 'node:path';
+import { basename, delimiter, isAbsolute, join } from 'node:path';
 
 export type ServiceName = 'wait' | 'recover' | 'event-watch' | 'reply-listener';
 
@@ -122,4 +123,30 @@ export function renderUnit(input: UnitInput): RenderedUnit {
     path: join(homedir(), 'Library', 'LaunchAgents', `com.oh-my-claudecode.${input.name}.plist`),
     content: launchdPlist(input, input.env),
   };
+}
+
+/**
+ * The node binary the services run: a PATH entry whose realpath is the running binary, so a Homebrew upgrade to a new
+ * version directory keeps the unit valid. The entry may reach the binary through a directory link (Homebrew's opt/node@22).
+ * Directories of fnm's per-shell multishells are skipped: they are removed when their shell ends, and the running binary
+ * is then the stable choice.
+ */
+export function stableNodePath(): string {
+  const running = process.execPath;
+  let real: string;
+  try {
+    real = realpathSync.native(running);
+  } catch {
+    return running;
+  }
+  for (const dir of (process.env.PATH ?? '').split(delimiter)) {
+    if (!isAbsolute(dir) || dir.includes('fnm_multishells')) continue;
+    const candidate = join(dir, basename(running));
+    try {
+      if (realpathSync.native(candidate) === real) return candidate;
+    } catch {
+      // Not in this directory.
+    }
+  }
+  return running;
 }

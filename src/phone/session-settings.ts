@@ -7,13 +7,19 @@
 import { existsSync, readFileSync } from 'node:fs';
 import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { gateHook, GATE_HOOK_TIMEOUT_SECONDS } from '../coordinator/gates.js';
+import { livekitDir } from './livekit.js';
+import { phoneSessionKey } from './permissions.js';
 import { phonePaths } from './paths.js';
+import { SECRET_NAMES } from './secrets.js';
 import type { DriverContext } from './session-driver.js';
 
 /** How the session reaches the bridge: its permission rules, environment, how to call the commands, and files it needs. */
 export interface BridgeAccess {
   /** Permission rules that let the session call the bridge without a question. */
   allow: string[];
+  /** Tools the session is refused outright, such as Edit and Write for a session that may not change files. Optional. */
+  deny?: string[];
   /** Environment variables the bridge access needs in the session. */
   env: Record<string, string>;
   /** How the session calls `wait`, `say`, `answer` and `later`; placed in the instruction. */
@@ -25,16 +31,8 @@ export interface BridgeAccess {
 /** Permission mode of the session, passed to its start. */
 export const SESSION_PERMISSION_MODE = 'auto';
 
-/** Keys of the session environment that stay empty: the session never reads these secrets. */
-export const WITHHELD_ENV_KEYS = [
-  'OMC_TWILIO_AUTH_TOKEN',
-  'OMC_FISH_API_KEY',
-  'FISH_API_KEY',
-  'OPENAI_API_KEY',
-  'LIVEKIT_API_KEY',
-  'LIVEKIT_API_SECRET',
-  'OMC_PHONE_SIP_PASSWORD',
-] as const;
+/** Keys of the session environment that stay empty: every key of the phone's secrets file, and the fish key name the setup reads. */
+export const WITHHELD_ENV_KEYS = ['OMC_FISH_API_KEY', ...SECRET_NAMES] as const;
 
 const LANGUAGE_NAMES: Record<string, string> = { pl: 'Polish', en: 'English' };
 
@@ -83,6 +81,8 @@ export function buildSessionSettings(ctx: DriverContext, access: BridgeAccess): 
   const { config } = ctx;
   // Absolute: the gate and the `//` deny rule compare the file by its full path, whatever the state folder is.
   const secretsFile = resolve(phonePaths().secretsFile);
+  // The own LiveKit key pair, in the LiveKit folder of the phone folder: the session may not read it either.
+  const keysFile = resolve(livekitDir(), 'keys.json');
   return {
     name: ctx.sessionName,
     extraEnv: {
@@ -91,8 +91,10 @@ export function buildSessionSettings(ctx: DriverContext, access: BridgeAccess): 
       DISABLE_OMC: '1',
       OMC_PHONE_BRIDGE_DIR: ctx.bridgeDir,
       ...access.env,
-      // The gate refuses a command that names this file; set after the bridge access, which cannot move it.
+      // The gate refuses a command that names this file, or the LiveKit key file beside it; set after the bridge access, which cannot move it.
       OMC_PHONE_SECRETS_FILE: secretsFile,
+      // The coordinator key of this session's purpose: its permission requests are recorded under it, and its desk reads them.
+      OMC_COORDINATOR_SESSION_KEY: phoneSessionKey(ctx.purpose),
       // Last, so no bridge access can hand a secret to the session.
       ...Object.fromEntries(WITHHELD_ENV_KEYS.map((key) => [key, ''])),
     },
@@ -100,12 +102,13 @@ export function buildSessionSettings(ctx: DriverContext, access: BridgeAccess): 
     hooks: {
       PreToolUse: [{ matcher: '*', hooks: [phoneHook(gate, ['irreversible'])] }],
       PostToolUse: [{ matcher: '*', hooks: [phoneHook(gate, ['incoming'])] }],
+      PermissionRequest: [{ matcher: '*', hooks: [gateHook('permission', GATE_HOOK_TIMEOUT_SECONDS)] }],
     },
     disableAllHooks: false,
     permissions: {
       allow: access.allow,
-      // A `//` rule names an absolute path; the secrets file's path starts with `/`.
-      deny: [`Read(/${secretsFile})`],
+      // A `//` rule names an absolute path; the key files' paths start with `/`.
+      deny: [...(access.deny ?? []), `Read(/${secretsFile})`, `Read(/${keysFile})`],
       additionalDirectories: config.directories,
       denyInsteadOfPrompting: true,
     },

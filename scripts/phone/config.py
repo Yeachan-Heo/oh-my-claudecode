@@ -41,6 +41,7 @@ class PhoneConfig:
     directories: tuple[str, ...]
     store_text: bool
     missed_call: bool
+    incoming_call: bool = False
     keywords: tuple[str, ...]
     pronunciation: Mapping[str, str]
     trunk_id: str | None = None
@@ -50,10 +51,18 @@ class PhoneConfig:
     address_form: str | None = None
     twilio_edge: str | None = None
     destination_country: str | None = None
+    # Model settings of the phone.openaiModel, phone.openaiEffort, phone.claudeModel and phone.claudeEffort keys.
+    # None means the model's default, which models.py names.
+    openai_model: str | None = None
+    openai_effort: str | None = None
+    claude_model: str | None = None
+    claude_effort: str | None = None
     livekit_api_key: str = field(repr=False)
     livekit_api_secret: str = field(repr=False)
     openai_api_key: str = field(repr=False)
     fish_api_key: str = field(repr=False)
+    # Read only when the model is claude-api; None for every other model.
+    anthropic_api_key: str | None = field(default=None, repr=False)
     sip_password: str | None = field(default=None, repr=False)
 
 
@@ -93,6 +102,13 @@ def _bool(data: Mapping, key: str) -> bool:
     if not isinstance(value, bool):
         _stop("invalid", key)
     return value
+
+
+def _flag(data: Mapping, key: str) -> bool:
+    """A flag the runtime file may leave out: absent means False, as the TypeScript side reads it."""
+    if key not in data:
+        return False
+    return _bool(data, key)
 
 
 def _port(data: Mapping, key: str) -> int:
@@ -149,6 +165,7 @@ def _secret(env: Mapping[str, str], name: str) -> str:
 
 def load(env: Mapping[str, str] = os.environ) -> PhoneConfig:
     runtime = _read_runtime(env)
+    model = _str(runtime, "model")
     language = _str(runtime, "language")
     try:
         pack = lang.load(language)
@@ -163,6 +180,11 @@ def load(env: Mapping[str, str] = os.environ) -> PhoneConfig:
     pronunciation = dict(pack.pronunciation)
     pronunciation.update(_str_map(runtime, "pronunciation"))
 
+    missed_call = _bool(runtime, "missedCall")
+    incoming_call = _flag(runtime, "incomingCall")
+    if incoming_call and missed_call:
+        raise SystemExit("settings incomingCall and missedCall cannot both be on")
+
     sip_password = env.get(SIP_PASSWORD_ENV, "")
     return PhoneConfig(
         account_id=_str(runtime, "accountId"),
@@ -172,12 +194,13 @@ def load(env: Mapping[str, str] = os.environ) -> PhoneConfig:
         language=language,
         livekit_url=_str(runtime, "livekitUrl"),
         port=_port(runtime, "port"),
-        model=_str(runtime, "model"),
+        model=model,
         session_model=_str(session, "model", "session"),
         session_effort=_str(session, "effort", "session"),
         directories=_str_list(runtime, "directories"),
         store_text=_bool(runtime, "storeText"),
-        missed_call=_bool(runtime, "missedCall"),
+        missed_call=missed_call,
+        incoming_call=incoming_call,
         keywords=keywords if keywords is not None else pack.keywords,
         pronunciation=MappingProxyType(pronunciation),
         trunk_id=_opt_str(runtime, "trunkId"),
@@ -187,9 +210,14 @@ def load(env: Mapping[str, str] = os.environ) -> PhoneConfig:
         address_form=_opt_str(runtime, "addressForm"),
         twilio_edge=_opt_str(runtime, "twilioEdge"),
         destination_country=_opt_str(runtime, "destinationCountry"),
+        openai_model=_opt_str(runtime, "openaiModel"),
+        openai_effort=_opt_str(runtime, "openaiEffort"),
+        claude_model=_opt_str(runtime, "claudeModel"),
+        claude_effort=_opt_str(runtime, "claudeEffort"),
         livekit_api_key=_secret(env, "LIVEKIT_API_KEY"),
         livekit_api_secret=_secret(env, "LIVEKIT_API_SECRET"),
         openai_api_key=_secret(env, "OPENAI_API_KEY"),
         fish_api_key=_secret(env, "FISH_API_KEY"),
+        anthropic_api_key=_secret(env, "ANTHROPIC_API_KEY") if model == "claude-api" else None,
         sip_password=sip_password or None,
     )

@@ -1,7 +1,8 @@
 /**
  * Phone settings: the `phone` object of calls.json. The voice-call reader ignores that object, so these settings never
- * change a classic, realtime, fast or stream call. Five keys fall back to the top level of calls.json when the `phone`
- * object does not name them. Provider secrets are never stored here.
+ * change a classic, realtime, fast or stream call. Four keys fall back to the top level of calls.json when the `phone`
+ * object does not name them. The Twilio account is read from the `phone` object only: the trunk and the number belong to it,
+ * and the top level can name another account. Provider secrets are never stored here.
  */
 import { existsSync, readFileSync } from 'node:fs';
 import { isAbsolute } from 'node:path';
@@ -9,11 +10,11 @@ import { atomicWriteJsonSync, userFileWriteTarget } from '../lib/atomic-write.js
 import { acquireFileLockSync, lockPathFor, releaseFileLockSync } from '../lib/file-lock.js';
 import { callsConfigPath } from '../voice/calls/config.js';
 
-export const PHONE_MODELS = ['agent'] as const;
+export const PHONE_MODELS = ['openai', 'claude-api', 'claude-p', 'agent'] as const;
 export type PhoneModel = (typeof PHONE_MODELS)[number];
 
 export interface PhoneConfig {
-  /** Twilio Account SID. Empty until setup writes it. */
+  /** Twilio Account SID, read from the phone object only. Empty until setup writes it. */
   accountId: string;
   /** Caller ID of outgoing calls, E.164. Empty until setup writes it. */
   from: string;
@@ -25,11 +26,21 @@ export interface PhoneConfig {
   language: string;
   /** LiveKit server address, ws:// or wss://. Empty until setup writes it. */
   livekitUrl: string;
+  /** SIP address of the LiveKit Cloud project, sip:<id>.sip.livekit.cloud. Empty until set by hand in calls.json. */
+  livekitSipUri: string;
   /** Twilio SIP trunk, written by setup. */
   trunkId?: string;
   /** Port of the voice process, on 127.0.0.1. */
   port: number;
   model: PhoneModel;
+  /** OpenAI model of the openai call model. Unset: the default of scripts/phone/models.py. */
+  openaiModel?: string;
+  /** Reasoning effort of the openai call model. Unset: the default of scripts/phone/models.py. */
+  openaiEffort?: string;
+  /** Claude model of the claude-api and claude-p call models. Unset: the default of each model. */
+  claudeModel?: string;
+  /** Effort of the claude-p call model. Unset: the default of scripts/phone/models.py. */
+  claudeEffort?: string;
   session: { model: string; effort: string };
   /** Project directories the session may read and change. Absolute paths. */
   directories: string[];
@@ -53,9 +64,18 @@ export interface PhoneConfig {
   destinationCountry?: string;
   /** Whether a call from the owner's number is answered with a callback. */
   missedCall: boolean;
+  /** Public address of the missed-call receiver: https, or http on the loopback address. Unset: none. */
+  publicBaseUrl?: string;
+  /** Port of the missed-call receiver, on 127.0.0.1. Must differ from port while the missed call is on or both ports are written. */
+  missedCallPort: number;
+  /** Whether calls from the owner's number are answered by a direct model. Off unless set to true. Cannot be on with missedCall. */
+  incomingCall: boolean;
+  /** Whether a note of each call is written to calls/notes when the call ends. Off unless set to true. */
+  callNote: boolean;
 }
 
 const DEFAULT_PORT = 8092;
+const DEFAULT_MISSED_CALL_PORT = 8093;
 const DEFAULT_SESSION = { model: 'sonnet', effort: 'medium' } as const;
 /** How long a write of calls.json waits for the lock the feature panel and setup take on the same file. */
 export const CALLS_LOCK_TIMEOUT_MS = 2_000;
@@ -158,16 +178,33 @@ function parsePhone(top: Raw): PhoneConfig {
   const inherited = (key: string): Source =>
     phone[key] !== undefined ? { name: `phone.${key}`, value: phone[key] } : { name: key, value: top[key] };
   const session = sessionOf(phone);
+  const port = portOf(own('port'));
+  const missedCallPort = portOf(own('missedCallPort'), DEFAULT_MISSED_CALL_PORT);
+  const missedCall = booleanOf(own('missedCall'), false);
+  const incomingCall = booleanOf(own('incomingCall'), false);
+  if (incomingCall && missedCall) throw new Error('calls.json phone.incomingCall and phone.missedCall cannot both be on');
+  // A default missed-call port equal to the voice port is fine while the missed call is off.
+  const bothNamed = phone.port !== undefined && phone.missedCallPort !== undefined;
+  if (missedCallPort === port && (missedCall || bothNamed)) {
+    throw new Error('calls.json phone.missedCallPort must differ from phone.port');
+  }
   return {
-    accountId: textOf(inherited('accountId')) ?? '',
+    accountId: textOf(own('accountId')) ?? '',
     from: e164Of(inherited('from')) ?? '',
     ownerNumber: ownerNumberOfSource(inherited('ownerNumber')) ?? '',
     fishVoiceId: textOf(inherited('fishVoiceId')) ?? '',
     language: languageOf(inherited('language')) ?? '',
     livekitUrl: websocketUrlOf(own('livekitUrl')) ?? '',
+    livekitSipUri: livekitSipUriOf(own('livekitSipUri')) ?? '',
     trunkId: textOf(own('trunkId')),
-    port: portOf(own('port')),
+    port,
+    missedCallPort,
+    publicBaseUrl: publicBaseUrlOf(own('publicBaseUrl')),
     model: modelOf(own('model')),
+    openaiModel: textOf(own('openaiModel')),
+    openaiEffort: textOf(own('openaiEffort')),
+    claudeModel: textOf(own('claudeModel')),
+    claudeEffort: textOf(own('claudeEffort')),
     session,
     directories: absolutePathsOf(own('directories')),
     journal: absolutePathOf(own('journal')),
@@ -179,7 +216,9 @@ function parsePhone(top: Raw): PhoneConfig {
     storeText: booleanOf(own('storeText'), false),
     twilioEdge: textOf(own('twilioEdge')),
     destinationCountry: countryOf(own('destinationCountry')),
-    missedCall: booleanOf(own('missedCall'), false),
+    missedCall,
+    incomingCall,
+    callNote: booleanOf(own('callNote'), false),
   };
 }
 
@@ -273,8 +312,48 @@ function websocketUrlOf(source: Source): string | undefined {
   return value;
 }
 
-function portOf(source: Source): number {
-  if (source.value === undefined) return DEFAULT_PORT;
+/** The SIP host of a LiveKit Cloud project, as its project settings show it: <id>.sip.livekit.cloud or <id>.<region>.sip.livekit.cloud, with or without sip:. */
+const LIVEKIT_SIP_HOST = /^(?:sip:)?([a-z0-9-]+(?:\.[a-z0-9-]+)?\.sip\.livekit\.cloud)$/;
+
+/** The SIP address of the LiveKit Cloud project, stored with its sip: prefix. */
+function livekitSipUriOf(source: Source): string | undefined {
+  const value = textOf(source);
+  if (value === undefined) return undefined;
+  const match = LIVEKIT_SIP_HOST.exec(value.toLowerCase());
+  if (match === null) {
+    throw new Error(`calls.json ${source.name} must be the SIP address of the LiveKit project, such as sip:vjnxecm0tjk.sip.livekit.cloud`);
+  }
+  return `sip:${match[1]}`;
+}
+
+/**
+ * The public address as the receiver and Twilio use it: https, or http on the loopback address, with no login, password,
+ * query, fragment or trailing slash. Null otherwise.
+ */
+export function publicAddressOf(value: string): string | null {
+  let url: URL;
+  try {
+    url = new URL(value);
+  } catch {
+    return null;
+  }
+  const loopback = url.hostname === '127.0.0.1' || url.hostname === 'localhost';
+  if (url.protocol !== 'https:' && !(url.protocol === 'http:' && loopback)) return null;
+  if (url.username !== '' || url.password !== '') return null;
+  if (url.search !== '' || url.hash !== '') return null;
+  return `${url.origin}${url.pathname.replace(/\/+$/, '')}`;
+}
+
+function publicBaseUrlOf(source: Source): string | undefined {
+  const value = textOf(source);
+  if (value === undefined) return undefined;
+  const address = publicAddressOf(value);
+  if (address === null) throw new Error(`calls.json ${source.name} must be an https address`);
+  return address;
+}
+
+function portOf(source: Source, fallback: number = DEFAULT_PORT): number {
+  if (source.value === undefined) return fallback;
   const value = source.value;
   if (typeof value !== 'number' || !Number.isSafeInteger(value) || value < 1 || value > 65535) {
     throw new Error(`calls.json ${source.name} must be a port number`);

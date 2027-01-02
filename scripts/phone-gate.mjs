@@ -3,7 +3,7 @@
 /**
  * Hook entry of a phone session. The settings file that src/phone/session-settings.ts writes runs it:
  *
- *   node phone-gate.mjs irreversible        PreToolUse: refuses an irreversible action, or a call that names the secrets file (OMC_PHONE_SECRETS_FILE)
+ *   node phone-gate.mjs irreversible        PreToolUse: asks the owner by phone about an irreversible action (ASKED_KINDS); refuses a call it cannot read, one that names a key file (the secrets file, and livekit/keys.json beside it; OMC_PHONE_SECRETS_FILE), or one with two kinds of action
  *   node phone-gate.mjs incoming            PostToolUse: tells the session that a call is coming, once
  *
  * It reads one JSON object from stdin and prints one hook output object, the shape scripts/coordinator-gate.mjs prints.
@@ -11,17 +11,19 @@
  */
 import { Buffer } from 'node:buffer';
 import { existsSync, realpathSync, unlinkSync } from 'node:fs';
-import { join } from 'node:path';
+import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
 const REFUSAL =
   'This needs consent. Tell the person on the call what you did not do, and that they can approve it at the computer.';
+const ASK = 'This needs the consent of the owner by phone. Wait for the answer; if it is refused, tell the person on the call what you did not do.';
+const SEVERAL = 'This call does more than one kind of irreversible action, and the owner cannot consent to all of them in one question. Run each action in its own call, so that the owner is asked about each.';
 const INCOMING = 'A phone call is about to come in. Leave the work in the background and run the wait.';
 
 const SHELLS = new Set(['sh', 'bash', 'zsh', 'dash', 'ksh']);
 // The programs that only store, show, send or apply the text they get: a text given to them is read for its `$(...)` and backticks alone.
 const TEXT_ONLY = new Set(['omc-phone-bridge', 'cat', 'tee', 'git', 'gh', 'grep', 'rg', 'sed', 'awk', 'jq', 'head', 'tail', 'wc', 'sort', 'uniq', 'tr', 'cut', 'diff', 'less', 'curl', 'patch']);
-// The interpreters: the code after -c, -e or --eval, and the text they read (a here-document, a here-string or a pipe), is checked for the secrets file only.
+// The interpreters: the code after -c, -e or --eval, and the text they read (a here-document, a here-string or a pipe), is checked for the key files only.
 const INTERPRETERS = new Set(['nodejs', 'tsx', 'bun', 'deno']);
 const isInterpreter = (program) => INTERPRETERS.has(program) || /^(python|node|ruby|perl)(\d[\d.]*)?$/.test(program);
 const MAX_DEPTH = 4;
@@ -56,10 +58,13 @@ const FIND_EXEC = new Set(['-exec', '-execdir', '-ok', '-okdir']);
 // grep and its kin: their first operand is the pattern, unless -e or -f gives it.
 const GREP_PROGRAMS = new Set(['grep', 'egrep', 'fgrep', 'rg', 'ack']);
 const GREP_VALUE_FLAGS = new Set(['-A', '-B', '-C', '-d', '-D', '-m', '-t', '-g', '--glob', '--type', '--max-count', '--include', '--exclude', '--exclude-dir', '--label', '--context']);
-// The secrets file: its path, its name, or a path that ends in its name.
+// The key files of the phone folder, by their path in that folder: the secrets file, and the own LiveKit keys beside it.
+// A word names one by its full path, by its path in the folder, or by a longer path that ends in that; a text names it in code,
+// not inside a longer name (secrets.env.example, mysecrets.env, mylivekit/keys.json).
 const SECRETS_NAME = 'secrets.env';
-// The name in a text (code, not a longer name such as secrets.env.example or mysecrets.env).
 const SECRETS_NAME_IN_TEXT = /(^|[^\w.-])secrets\.env(?![\w-]|\.\w)/;
+const KEYS_NAME = 'livekit/keys.json';
+const KEYS_NAME_IN_TEXT = /(^|[^\w.-])livekit\/keys\.json(?![\w-]|\.\w)/;
 const PYTHON_REPL = /(^|__)python_repl$/;
 // A here-document leaves a reference in its place: `<<` + HEREDOC_MARK + its index in the list of the text's here-documents.
 const HEREDOC_MARK = '\uE000';
@@ -458,17 +463,15 @@ function commandOf(argv) {
 }
 
 // The commands of `find ... -exec CMD ;` (also -execdir, -ok, -okdir), ended by `;` or by `+` after `{}`, each read as a command.
-function findExecKind(rest, depth, state) {
+function classifyFindExec(rest, depth, state) {
   for (let i = 0; i < rest.length; i++) {
     if (!FIND_EXEC.has(rest[i])) continue;
     let end = i + 1;
     while (end < rest.length && rest[end] !== ';' && !(rest[end] === '+' && rest[end - 1] === '{}')) end++;
-    const kind = classifyCommand({ argv: rest.slice(i + 1, end), files: [] }, depth, state);
-    if (kind) return kind;
+    classifyCommand({ argv: rest.slice(i + 1, end), files: [] }, depth, state);
     // The words up to the end of this command are its arguments, not the next -exec: the scan goes on from there.
     i = end;
   }
-  return null;
 }
 
 // The words of a simple command that a program may open: its operands and the program itself, but not the words of echo, printf and
@@ -485,9 +488,17 @@ function fileWordsOf(program, rest) {
   return [program, ...rest.filter((_, i) => i !== pattern)];
 }
 
-// A word that names the secrets file (its path, its name, or a path that ends in the name); a text (code, or a body) that names it.
-const opensSecrets = (word, file) => word === file || word === SECRETS_NAME || word.endsWith(`/${SECRETS_NAME}`);
-const namesSecrets = (text, file) => text.includes(file) || SECRETS_NAME_IN_TEXT.test(text);
+// The key files the gate guards, for the secrets file given by OMC_PHONE_SECRETS_FILE: the secrets file, and livekit/keys.json in its folder. None without it.
+const keyFilesOf = (secretsFile) =>
+  secretsFile
+    ? [
+        { path: secretsFile, name: SECRETS_NAME, inText: SECRETS_NAME_IN_TEXT },
+        { path: join(dirname(secretsFile), KEYS_NAME), name: KEYS_NAME, inText: KEYS_NAME_IN_TEXT },
+      ]
+    : [];
+// Whether a word, or a text, names a key file.
+const opensKeyFile = (word, keyFiles) => keyFiles.some((key) => word === key.path || word === key.name || word.endsWith(`/${key.name}`));
+const namesKeyFile = (text, keyFiles) => keyFiles.some((key) => text.includes(key.path) || key.inText.test(text));
 // The destructive statements of a text that a client runs: SQL, and the mongo calls that delete or drop, in mongosh and mongo.
 const destructive = (program, text) => DESTRUCTIVE_SQL.test(text) || (/^mongo(sh)?$/.test(program) && MONGO_DELETE.test(text));
 // The code an interpreter runs: the word after its -c, -e or --eval, or ''.
@@ -496,33 +507,50 @@ const codeOf = (rest) => {
   return at < 0 ? '' : (rest[at + 1] ?? '');
 };
 
+// Records a kind of the call in `kinds` (nothing for null). Every part of the call is read, so that a refusal anywhere in it is found.
+const note = (kinds, kind) => {
+  if (kind) kinds.add(kind);
+};
+
 // The text a shell or a remote command runs. A text that does not parse (an unclosed quote) is unreadable, so the gate refuses it.
 function classifyRunText(text, depth, state) {
-  return splitCommands(text) === null ? 'unreadable' : classifyText(text, depth + 1, { ...state, dynamic: true });
+  if (splitCommands(text) === null) note(state.kinds, 'unreadable');
+  else classifyText(text, depth + 1, { ...state, dynamic: true });
 }
 
-// One simple command: the secrets file (its words, its redirection targets, the code of an interpreter), then what the command does.
-// A shell runs its -c text; a wrapper or a remote command runs its text or its argv. Text that is run is read in full.
+// One simple command: the key files (its words, its redirection targets, the code of an interpreter), then what the command does.
+// A shell runs its -c text; a wrapper or a remote command runs its text or its argv. Text that is run is read in full. The kinds found go to `state.kinds`.
 function classifyCommand({ argv, files }, depth, state) {
   const command = commandOf(argv);
-  const file = state.secretsFile;
-  if (file && [...(command ? fileWordsOf(command.program, command.rest) : []), ...files].some((word) => opensSecrets(word, file))) return 'secrets';
-  if (!command) return null;
+  const keyFiles = keyFilesOf(state.secretsFile);
+  if ([...(command ? fileWordsOf(command.program, command.rest) : []), ...files].some((word) => opensKeyFile(word, keyFiles))) note(state.kinds, 'secrets');
+  if (!command) return;
   const { program, rest } = command;
-  if (file && isInterpreter(program) && namesSecrets(codeOf(rest), file)) return 'secrets';
+  if (isInterpreter(program) && namesKeyFile(codeOf(rest), keyFiles)) note(state.kinds, 'secrets');
   if (SHELLS.has(program)) {
     const flag = rest.findIndex((arg) => hasShortFlag(arg, 'c'));
-    return flag >= 0 && rest[flag + 1] !== undefined ? classifyRunText(rest[flag + 1], depth, state) : null;
+    if (flag >= 0 && rest[flag + 1] !== undefined) classifyRunText(rest[flag + 1], depth, state);
+    return;
   }
-  if (program === 'eval') return classifyText(rest.join(' '), depth + 1, { ...state, dynamic: true });
-  if (DB_CLIENTS.has(program)) return destructive(program, rest.join(' ')) ? 'delete' : null;
-  if (program === 'find') return PROGRAMS.find(rest) ?? findExecKind(rest, depth, state);
-  const kind = Object.hasOwn(PROGRAMS, program) ? PROGRAMS[program](rest) : null;
-  if (kind) return kind;
+  if (program === 'eval') {
+    classifyText(rest.join(' '), depth + 1, { ...state, dynamic: true });
+    return;
+  }
+  if (DB_CLIENTS.has(program)) {
+    if (destructive(program, rest.join(' '))) note(state.kinds, 'delete');
+    return;
+  }
+  if (program === 'find') {
+    note(state.kinds, PROGRAMS.find(rest));
+    classifyFindExec(rest, depth, state);
+    return;
+  }
+  note(state.kinds, Object.hasOwn(PROGRAMS, program) ? PROGRAMS[program](rest) : null);
   const run = runOf(program, rest);
-  if (!run) return null;
-  if (run.unreadable) return 'unreadable';
-  return run.argv ? classifyCommand({ argv: run.argv, files: [] }, depth + 1, state) : classifyRunText(run.text, depth, state);
+  if (!run) return;
+  if (run.unreadable) note(state.kinds, 'unreadable');
+  else if (run.argv) classifyCommand({ argv: run.argv, files: [] }, depth + 1, state);
+  else classifyRunText(run.text, depth, state);
 }
 
 // The command that another program runs: ssh and su take a command line, which the remote or the new shell reads; docker exec,
@@ -744,7 +772,7 @@ const printedBy = (commands) =>
 
 // A pipeline. Each command reads what the earlier ones passed on (echo output, here-document bodies) and its own here-documents. A program on
 // the text-only list reads only the `$(...)` and backticks of an unquoted body (all of it in a text that another program runs); an interpreter
-// reads its code for the secrets file only; any other program, known or not, reads the whole text. A process substitution's output is its taker's input.
+// reads its code for the key files only; any other program, known or not, reads the whole text. A process substitution's output is its taker's input.
 function classifyPipeline(pipeline, depth, state) {
   let unread = ''; // what the commands passed on, and no program has read yet
   let mongo = false; // whether a text read so far holds a mongo call that deletes or drops
@@ -756,49 +784,36 @@ function classifyPipeline(pipeline, depth, state) {
     let input = unread;
     for (const doc of docs) {
       if (doc.runs) {
-        const kind = classifyText(doc.body, depth + 1, state);
-        if (kind) return kind;
+        classifyText(doc.body, depth + 1, state);
         input += `${printedBy((splitCommands(doc.body) ?? splitLoose(doc.body)).flat())}\n`;
       } else if (plain || reader) {
-          if (reader && state.secretsFile && namesSecrets(doc.body, state.secretsFile)) return 'secrets';
-        for (const inner of doc.quoted ? [] : substitutions(doc.body, false)) {
-          const kind = classifyText(inner, depth + 1, state);
-          if (kind) return kind;
-        }
+          if (reader && namesKeyFile(doc.body, keyFilesOf(state.secretsFile))) note(state.kinds, 'secrets');
+        for (const inner of doc.quoted ? [] : substitutions(doc.body, false)) classifyText(inner, depth + 1, state);
       } else {
         input += `${doc.body}\n`;
       }
     }
     if (reader) {
-      if (state.secretsFile && namesSecrets(input, state.secretsFile)) return 'secrets';
+      if (namesKeyFile(input, keyFilesOf(state.secretsFile))) note(state.kinds, 'secrets');
       unread = '';
     } else if (!plain) {
       if (MONGO_DELETE.test(input)) mongo = true;
-      const kind = classifyText(input, depth + 1, state) ?? (destructive(program, input) || (mongo && /^mongo(sh)?$/.test(program)) ? 'delete' : null);
-      if (kind) return kind;
+      classifyText(input, depth + 1, state);
+      if (destructive(program, input) || (mongo && /^mongo(sh)?$/.test(program))) note(state.kinds, 'delete');
       unread = '';
     }
-    const kind = classifyCommand(command, depth, state);
-    if (kind) return kind;
+    classifyCommand(command, depth, state);
     unread += `${printedBy([command])}\n`;
     if (!reader) for (const doc of docs) if (!doc.runs) unread += `${doc.body}\n`;
   }
-  return null;
 }
 
-// `state` holds the here-documents of the top text (`docs`). A text inside a substitution, or a text that another program runs, shares it.
+// `state` holds the here-documents of the top text (`docs`) and the kinds found (`kinds`). A text inside a substitution, or a text that another program runs, shares both.
 function classifyText(text, depth, state) {
-  if (depth > MAX_DEPTH) return null;
+  if (depth > MAX_DEPTH) return;
   const source = extractHeredocs(text, state);
-  for (const pipeline of splitCommands(source) ?? splitLoose(source)) {
-    const kind = classifyPipeline(pipeline, depth, state);
-    if (kind) return kind;
-  }
-  for (const inner of substitutions(source)) {
-    const kind = classifyText(inner, depth + 1, state);
-    if (kind) return kind;
-  }
-  return null;
+  for (const pipeline of splitCommands(source) ?? splitLoose(source)) classifyPipeline(pipeline, depth, state);
+  for (const inner of substitutions(source)) classifyText(inner, depth + 1, state);
 }
 
 const textOf = (value) => {
@@ -819,7 +834,7 @@ function commandTexts(toolName, toolInput) {
   return null;
 }
 
-// The code of a call that runs python, node or python_repl: text for the secrets file, not a shell. [] for a tool that runs none.
+// The code of a call that runs python, node or python_repl: text for the key files, not a shell. [] for a tool that runs none.
 function codeTexts(toolName, toolInput) {
   const input = toolInput ?? {};
   if (PYTHON_REPL.test(toolName)) return [textOf(input.code)];
@@ -827,34 +842,55 @@ function codeTexts(toolName, toolInput) {
   return [];
 }
 
+// The one kind of a call, from the kinds it holds. A refusal outranks every kind (secrets first, then unreadable). Two different kinds give
+// 'several': one consent from the owner would cover both of them, so the call is refused.
+function verdictOf(kinds) {
+  if (kinds.has('secrets')) return 'secrets';
+  if (kinds.has('unreadable')) return 'unreadable';
+  if (kinds.size > 1) return 'several';
+  return kinds.size === 1 ? [...kinds][0] : null;
+}
+
 /**
  * The kind of an irreversible action (message, payment, delete, production, publish), or null. A shell command (Bash, Monitor,
  * PowerShell) and the bash code of a sandbox call are read in full: every simple command, the bodies of `bash -c`, `eval`,
  * substitutions and here-documents. A command that cannot be parsed counts only when it names a listed program; an inner command that a
  * shell or a remote host runs and that cannot be read is 'unreadable'. With `secretsFile`,
- * a call that opens that file (or names it in python, node or python_repl code) is 'secrets'.
+ * a call that opens a key file of its folder (the secrets file, or livekit/keys.json beside it), or names one in python, node or
+ * python_repl code, is 'secrets'. Every part of the call is read, so a refusal
+ * anywhere in it outranks the kinds, and a call with two kinds is 'several'.
  */
 export function classifyIrreversible({ toolName, toolInput } = {}, secretsFile = null) {
   const name = typeof toolName === 'string' ? toolName : '';
   const texts = commandTexts(name, toolInput);
   const codes = codeTexts(name, toolInput);
-  if (secretsFile && codes.some((code) => namesSecrets(code, secretsFile))) return 'secrets';
-  if (texts === null) return name.startsWith('mcp__') ? mcpKind(name) : null;
-  for (const text of texts) {
-    const kind = classifyText(text, 0, { docs: [], dynamic: false, secretsFile });
-    if (kind) return kind;
-  }
-  return null;
+  const kinds = new Set();
+  const keyFiles = keyFilesOf(secretsFile);
+  if (codes.some((code) => namesKeyFile(code, keyFiles))) kinds.add('secrets');
+  if (texts === null) note(kinds, name.startsWith('mcp__') ? mcpKind(name) : null);
+  for (const text of texts ?? []) classifyText(text, 0, { docs: [], dynamic: false, secretsFile, kinds });
+  return verdictOf(kinds);
 }
 
-// Whether the irreversible gate refuses a call. A call it cannot read (no input, a field that is not text, a classifier that throws)
-// is refused.
-function refuses(input, env) {
+/**
+ * The kinds of an irreversible action that the owner is asked about by phone, mapped to the name the voice process gives each
+ * (KINDS in scripts/phone/consent.py). Every other refused kind is refused outright. src/phone/permissions.ts reads this table too.
+ */
+export const ASKED_KINDS = new Map([
+  ['message', 'message'],
+  ['payment', 'payment'],
+  ['delete', 'delete'],
+  ['production', 'production_stop'],
+  ['publish', 'publish'],
+]);
+
+/** The kind the irreversible gate reads from a call, or null for a call that may run. A call it cannot read is 'unreadable'; two kinds are 'several'. */
+export function irreversibleKind(input, env = process.env) {
+  if (!input) return 'unreadable';
   try {
-    const secretsFile = env.OMC_PHONE_SECRETS_FILE || null;
-    return !input || classifyIrreversible({ toolName: input.tool_name, toolInput: input.tool_input }, secretsFile) !== null;
+    return classifyIrreversible({ toolName: input.tool_name, toolInput: input.tool_input }, env.OMC_PHONE_SECRETS_FILE || null);
   } catch {
-    return true;
+    return 'unreadable';
   }
 }
 
@@ -862,9 +898,13 @@ function refuses(input, env) {
 export function runPhoneGate(args, input, env = process.env) {
   const [mode] = args;
   if (mode === 'irreversible') {
-    // No voice consent exists yet for these actions, so a refusal is the only safe answer.
-    if (!refuses(input, env)) return null;
-    return { hookSpecificOutput: { hookEventName: 'PreToolUse', permissionDecision: 'deny', permissionDecisionReason: REFUSAL } };
+    const kind = irreversibleKind(input, env);
+    if (kind === null) return null;
+    // The owner is asked by phone through the PermissionRequest hook. A call that cannot be asked about is refused here, before that hook.
+    if (ASKED_KINDS.has(kind)) {
+      return { hookSpecificOutput: { hookEventName: 'PreToolUse', permissionDecision: 'ask', permissionDecisionReason: ASK } };
+    }
+    return { hookSpecificOutput: { hookEventName: 'PreToolUse', permissionDecision: 'deny', permissionDecisionReason: kind === 'several' ? SEVERAL : REFUSAL } };
   }
   if (mode === 'incoming') {
     // A tool call of a subagent is not the main session's: the call's signal stays in the file for the main session.
