@@ -122,7 +122,7 @@ omc memory import --from gbrain --apply --all         # every new page
 
 `--apply` together with `--dry-run` is refused.
 
-The import is refused before the first `gbrain` call, preview included, when `security.disableExternalLLM` is set in the user config, in the git checkout the command runs in, or in the git checkout that holds the directory given with `--project` (the directory itself outside git), or when `OMC_SECURITY=strict` is set.
+The import is refused before the first `gbrain` call, preview included, when `security.disableExternalLLM` is set in the user config, in the git checkout the command runs in, or in the git checkout that holds the directory given with `--project` (for a submodule, the superproject unless `OMC_STATE_DIR` is set; the directory itself outside git), or when `OMC_SECURITY=strict` is set.
 
 Pages under the publish prefix are never read. The import records each page in `<omc state>/memory-import/gbrain.json`, so a repeat run
 takes the next pages, and a page that gbrain changed is taken again.
