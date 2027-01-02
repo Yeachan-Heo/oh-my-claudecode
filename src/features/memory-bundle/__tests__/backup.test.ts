@@ -245,11 +245,11 @@ describe('omc memory backup', () => {
 
   it('restores a small skill file of bytes that are not UTF-8 exactly', async () => {
     const bytes = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0xff, 0xfe, 0x00, 0x80, 0xc3, 0x28]);
-    writeText(join(project, '.omc', 'skills', 'logo.png'), bytes);
+    writeText(join(project, '.omc', 'skills', 'logo.md'), bytes);
     expect(await memoryBackupRunCommand({ project, env, now: at(0) })).toBe(0);
-    writeText(join(project, '.omc', 'skills', 'logo.png'), 'changed\n');
+    writeText(join(project, '.omc', 'skills', 'logo.md'), 'changed\n');
     expect(await memoryRestoreCommand(newestSnapshotName(), { project, env, now: at(5) })).toBe(0);
-    expect(readFileSync(join(project, '.omc', 'skills', 'logo.png'))).toEqual(bytes);
+    expect(readFileSync(join(project, '.omc', 'skills', 'logo.md'))).toEqual(bytes);
   });
 
   it('keeps a damaged events database in the snapshot and restores its bytes', async () => {
@@ -1554,6 +1554,7 @@ describe('omc memory backup of every store the registry takes', () => {
     expect(manifest.path).toBe('manifest.json');
     expect(JSON.parse(manifest.data.toString('utf8'))).toEqual({
       areas: ['wiki-pages', 'wiki-history', 'wiki-claims', 'project-memory', 'notepad', 'observations', 'skills', 'agents-skills', 'session-summaries', 'session-summary-cache'],
+      events: 'memory',
     });
   });
 
@@ -1736,6 +1737,20 @@ describe('omc memory backup without OMC_MEMORY takes the areas it took before th
 
     expect(readFileSync(join(project, '.omc', 'skills', 'folder', 'SKILL.md'), 'utf8')).toBe('folder skill v1\n');
     expect(readFileSync(join(project, '.agents', 'skills', 'agent.md'), 'utf8')).toBe('agent skill v1\n');
+  });
+
+  it('keeps in the pre-restore snapshot of a flat snapshot only the top-level skill file the restore replaces', async () => {
+    const snap = runMemoryBackup({ projectRoot: project, now: at(0) });
+    writeText(join(project, '.omc', 'skills', 'review.md'), 'skill v2\n');
+    writeText(join(project, '.omc', 'skills', 'folder', 'SKILL.md'), 'folder skill v2\n');
+
+    const result = await restoreMemoryBackup({ projectRoot: project, name: snap.name, now: at(1) });
+
+    expect(readFileSync(join(project, '.omc', 'skills', 'review.md'), 'utf8')).toBe('skill v1\n');
+    expect(readFileSync(join(project, '.omc', 'skills', 'folder', 'SKILL.md'), 'utf8')).toBe('folder skill v2\n');
+    const preRestore = parseBackup(readFileSync(join(snapshotDir(omc), `${result.preRestore}.ndjson`), 'utf8')).files;
+    expect(preRestore.find((file) => file.path === 'skills/review.md')?.data.toString('utf8')).toBe('skill v2\n');
+    expect(preRestore.some((file) => file.path === 'skills/folder/SKILL.md')).toBe(false);
   });
 
   it('takes the claims, the session summaries and the global library with OMC_MEMORY=1', () => {
