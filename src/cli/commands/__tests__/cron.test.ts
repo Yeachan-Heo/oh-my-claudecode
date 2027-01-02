@@ -865,4 +865,34 @@ describe('cron wake flags on the command line', () => {
     expect(sentMessages()).toHaveLength(0);
     expect(finishedStatuses('ledger')).toEqual(['failed']);
   });
+
+  it('a call that never started books cost 0 in the ledger, and sends the start failure as an alert', async () => {
+    registerWakeJob('missing', "printf 'disk\\n'\n");
+    // The run starts the claude path stored by add. Once that file is gone, and OMC_PROVIDER_CLAUDE_BIN names a path that does not exist, the start fails.
+    rmSync(join(fakeDir, 'claude'));
+    process.env.OMC_PROVIDER_CLAUDE_BIN = join(fakeDir, 'no-such-claude');
+
+    await runCli(['run', 'missing', '--cwd', cwd]);
+
+    expect(modelCalls()).toBe(0);
+    expect(sentMessages()).toHaveLength(1);
+    expect(sentMessages()[0]).toContain('cannot start claude');
+    const rows = readFileSync(join(cwd, '.omc', 'cron', 'missing.runs.jsonl'), 'utf8').trim().split('\n').map((line) => JSON.parse(line) as { event: string; total_cost_usd?: number });
+    expect(rows.find((row) => row.event === 'done')?.total_cost_usd).toBe(0);
+  });
+
+  it('a call that started and reported no cost keeps its cost unknown: the ledger row has none, and the budget counts maxUsd', async () => {
+    registerWakeJob('no-cost', "printf 'disk\\n'\n", 1);
+    setReply({ is_error: false, result: 'hello' });
+
+    await runCli(['run', 'no-cost', '--cwd', cwd]);
+    expect(modelCalls()).toBe(1);
+    const rows = readFileSync(join(cwd, '.omc', 'cron', 'no-cost.runs.jsonl'), 'utf8').trim().split('\n').map((line) => JSON.parse(line) as { event: string });
+    expect(rows.find((row) => row.event === 'done')).not.toHaveProperty('total_cost_usd');
+
+    // 0.6 is counted for the call with no cost: 0.6 + 0.6 is over the total of 1, so the second run calls no model.
+    await runCli(['run', 'no-cost', '--cwd', cwd]);
+    expect(modelCalls()).toBe(1);
+    expect(sentMessages()[1]).toContain('budget of $1 would be exceeded');
+  });
 });

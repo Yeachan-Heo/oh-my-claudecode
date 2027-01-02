@@ -98,6 +98,7 @@ const STANDALONE_HOOK_LIB_FILES = [
   'non-interactive-env.mjs',
   'off-record-gate.mjs',
   'onepassword.mjs',
+  'owned-processes.mjs',
   'patch-targets.mjs',
   'precompact-publisher.mjs',
   'precompact-restore.mjs',

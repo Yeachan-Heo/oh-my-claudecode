@@ -777,11 +777,13 @@ async function wakeModelOnce(
   }
 
   const reply = await callWake(wake, wakeInput(prompt, output.text, quiet), cwd);
+  // A call that never started spent nothing. A call that started without a reported cost keeps its cost unknown: it counts maxUsd.
+  const cost = !reply.ok && reply.notStarted === true ? 0 : reply.totalCostUsd;
   const done: WakeLedgerRow = {
     event: 'done',
     job: wake.id,
     run,
-    ...(reply.totalCostUsd === undefined ? {} : { total_cost_usd: reply.totalCostUsd }),
+    ...(cost === undefined ? {} : { total_cost_usd: cost }),
     at: new Date().toISOString(),
   };
   let ledgerError: string | undefined;

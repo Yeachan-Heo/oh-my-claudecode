@@ -40,6 +40,16 @@ function mockConfigFiles(files: { user?: unknown; project?: unknown }): void {
   mockedReadFileSync.mockImplementation((path) => contents.get(String(path)) ?? '{}');
 }
 
+const projectDir = join('/work', 'repo');
+const subDir = join(projectDir, 'packages', 'app');
+
+/** Serve the project file of one directory only. */
+function serveProjectFileOf(dir: string, security: unknown): void {
+  const file = join(dir, '.claude', 'omc.jsonc');
+  mockedExistsSync.mockImplementation((path) => String(path) === file);
+  mockedReadFileSync.mockImplementation((path) => (String(path) === file ? JSON.stringify({ security }) : '{}'));
+}
+
 describe('security-config', () => {
   const originalSecurity = process.env.OMC_SECURITY;
 
@@ -345,20 +355,10 @@ describe('security-config', () => {
   });
 
   describe('isExternalLLMDisabled with a project directory', () => {
-    const projectDir = join('/work', 'repo');
-    const subDir = join(projectDir, 'packages', 'app');
-
     beforeEach(() => {
       delete process.env.OMC_SECURITY;
       clearSecurityConfigCache();
     });
-
-    /** Serve the project file of one directory only. */
-    function serveProjectFileOf(dir: string, security: unknown): void {
-      const file = join(dir, '.claude', 'omc.jsonc');
-      mockedExistsSync.mockImplementation((path) => String(path) === file);
-      mockedReadFileSync.mockImplementation((path) => (String(path) === file ? JSON.stringify({ security }) : '{}'));
-    }
 
     it('is false with no switch anywhere, with or without a directory', () => {
       serveProjectFileOf(projectDir, {});
@@ -391,6 +391,34 @@ describe('security-config', () => {
       serveProjectFileOf(projectDir, {});
 
       expect(isExternalLLMDisabled(subDir)).toBe(true);
+    });
+  });
+
+  describe('isProjectSkillsDisabled with a project directory', () => {
+    beforeEach(() => {
+      delete process.env.OMC_SECURITY;
+      clearSecurityConfigCache();
+    });
+
+    it('reads the switch of the given directory project file, not the working directory', () => {
+      serveProjectFileOf(projectDir, { disableProjectSkills: true });
+
+      expect(isProjectSkillsDisabled(projectDir)).toBe(true);
+      expect(isProjectSkillsDisabled(subDir)).toBe(false);
+      expect(isProjectSkillsDisabled()).toBe(false);
+    });
+
+    it('keeps the user switch for every directory', () => {
+      mockConfigFiles({ user: { disableProjectSkills: true } });
+
+      expect(isProjectSkillsDisabled(projectDir)).toBe(true);
+    });
+
+    it('applies OMC_SECURITY=strict to every directory', () => {
+      process.env.OMC_SECURITY = 'strict';
+      serveProjectFileOf(projectDir, {});
+
+      expect(isProjectSkillsDisabled(subDir)).toBe(true);
     });
   });
 });
