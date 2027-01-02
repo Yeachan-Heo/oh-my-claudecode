@@ -649,6 +649,7 @@ export function registerMemoryConsolidateCommand(memoryCmd: Command): void {
     .option('--undo <run>', 'Unmark the notes of a run and withdraw its pages')
     .option('--project <dir>', 'Project directory; the current directory by default')
     .action(async (options: MemoryConsolidateOptions) => {
-      process.exitCode = await memoryConsolidateCommand(options);
+      const exitCode = await memoryConsolidateCommand(options);
+      if (exitCode !== 0) process.exit(exitCode);
     });
 }
