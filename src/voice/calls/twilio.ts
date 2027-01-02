@@ -8,7 +8,9 @@
  * Reference: https://www.twilio.com/docs/usage/webhooks/webhooks-security
  */
 import { createHmac, randomUUID, timingSafeEqual } from 'node:crypto';
+import { readFileSync } from 'node:fs';
 import type { IngressRequest, IngressResult } from '../../ingress/http.js';
+import { atomicWriteJsonSync } from '../../lib/atomic-write.js';
 import { isExternalLLMDisabled } from '../../lib/security-config.js';
 import { isLiveMode, type CallMode, type CallPolicy } from './config.js';
 import { WEBHOOK_WAIT_MS, reason, type CallManager, type CallProvider, type CallRecord, type CallTarget } from './core.js';
@@ -420,7 +422,7 @@ const OWNER_CALLBACK_DELAY_MS = 3_000;
 const OWNER_CALLBACK_GAP_MS = 60_000;
 /** An open call that this process placed blocks callbacks for at most this long, so a lost status cannot block for good. */
 const OWNER_OPEN_LIMIT_MS = 60 * 60_000;
-/** Callbacks to the owner allowed in an hour and in a day, counted from the call records. */
+/** Default callbacks to the owner allowed in an hour and in a day. They count the call records, or the counter file when one is set. */
 const OWNER_HOUR_LIMIT = 5;
 const OWNER_DAY_LIMIT = 20;
 const HOUR_MS = 60 * 60_000;
@@ -441,20 +443,38 @@ export interface OwnerCallbackOptions {
   now?: () => number;
   /** The time before the callback is placed. Defaults to OWNER_CALLBACK_DELAY_MS. */
   delayMs?: number;
+  /** The least time between two callbacks. false turns the gap off. Defaults to OWNER_CALLBACK_GAP_MS. */
+  gapMs?: number | false;
+  /** Callbacks accepted in an hour. Defaults to OWNER_HOUR_LIMIT. */
+  hourLimit?: number;
+  /** Callbacks accepted in a day. false turns the day limit off. Defaults to OWNER_DAY_LIMIT. */
+  dayLimit?: number | false;
+  /**
+   * JSON file with the accepted callbacks and their CallSids, written 0600. The limits and the repeat check count it, so they
+   * survive a restart. A file that cannot be read refuses every callback. Unset: the limits count the call records.
+   */
+  counterFile?: string;
   /** Whether external models are refused for this project. Defaults to the same check voice_call makes. */
   externalModelsDisabled?: () => boolean;
 }
 
+/** The timing and limits of the owner callback. Unset fields keep the defaults. */
+export type OwnerCallbackTuning = Pick<OwnerCallbackOptions, 'delayMs' | 'gapMs' | 'hourLimit' | 'dayLimit' | 'counterFile'>;
+
 /**
  * The owner's callback. A call that reaches the Twilio number with no call id gets a busy reject, from the owner's number or
  * from any other. When the owner's number calls, the agent calls it back from the Twilio number after OWNER_CALLBACK_DELAY_MS.
- * One callback runs at a time, the next waits the gap, and the limits per hour and per day come from the call records. Numbers
- * stay out of the log.
+ * One callback runs at a time, the next waits the gap, and the limits per hour and per day come from the call records, or from
+ * the counter file when one is set. Numbers stay out of the log.
  */
 export class OwnerCallback {
   private readonly timers = new Set<ReturnType<typeof setTimeout>>();
   private readonly now: () => number;
   private readonly delayMs: number;
+  private readonly gapMs: number | false;
+  private readonly hourLimit: number;
+  private readonly dayLimit: number | false;
+  private readonly counterFile: string | undefined;
   private readonly externalDisabled: () => boolean;
   /** When this process made the callback. A record created before it was made by an earlier process. */
   private readonly startedAt: number;
@@ -471,6 +491,10 @@ export class OwnerCallback {
   ) {
     this.now = options.now ?? Date.now;
     this.delayMs = options.delayMs ?? OWNER_CALLBACK_DELAY_MS;
+    this.gapMs = options.gapMs ?? OWNER_CALLBACK_GAP_MS;
+    this.hourLimit = checkedLimit('hourLimit', options.hourLimit ?? OWNER_HOUR_LIMIT);
+    this.dayLimit = options.dayLimit === false ? false : checkedLimit('dayLimit', options.dayLimit ?? OWNER_DAY_LIMIT);
+    this.counterFile = options.counterFile;
     this.externalDisabled = options.externalModelsDisabled ?? (() => isExternalLLMDisabled());
     this.startedAt = this.now();
   }
@@ -478,17 +502,37 @@ export class OwnerCallback {
   /** Answers a call that has no call id. Every call gets the busy reject; the owner's first call also schedules a callback. */
   answer(params: Readonly<Record<string, string>>): IngressResult {
     if (this.closed || params.From !== this.ownerNumber || params.To !== this.options.twilioNumber) return busyReject();
-    // A repeated request, with the CallSid of a callback already taken, places nothing.
-    if (params.CallSid !== undefined && this.seenCallSids.has(params.CallSid)) return busyReject();
-    const refusal = this.refusal();
-    if (refusal === 'limit') {
-      console.error(`[omc-voice] owner callback refused: the limit of ${OWNER_HOUR_LIMIT} an hour or ${OWNER_DAY_LIMIT} a day is reached`);
+    const now = this.now();
+    let accepted: AcceptedCallback[] | undefined;
+    try {
+      accepted = this.counterFile === undefined ? undefined : readCounter(this.counterFile);
+    } catch (error) {
+      // Without a readable counter the limits cannot be checked, so no callback is placed: a broken file never means no limit.
+      console.error(`[omc-voice] owner callback refused: the counter file cannot be read: ${this.redact(reason(error))}`);
+      return busyReject();
     }
+    // A repeated request, with the CallSid of a callback already taken, places nothing.
+    const sid = params.CallSid;
+    if (sid !== undefined && (this.seenCallSids.has(sid) || accepted?.some((entry) => entry.callSid === sid))) {
+      return busyReject();
+    }
+    const refusal = this.refusal(now, accepted);
+    if (refusal === 'hour') console.error(`[omc-voice] owner callback refused: the limit of ${this.hourLimit} an hour is reached`);
+    if (refusal === 'day') console.error(`[omc-voice] owner callback refused: the limit of ${this.dayLimit} a day is reached`);
     if (refusal !== undefined) return busyReject();
     if (this.options.mode === 'stream' && this.externalDisabled()) {
       // The refusal voice_call makes too: no record is written, and the log gives the reason without the number.
       console.error('[omc-voice] owner callback refused: stream mode needs external models, which are disabled for this project');
       return busyReject();
+    }
+    if (accepted !== undefined && this.counterFile !== undefined) {
+      // The counter keeps the callbacks of the last day. A callback whose counter cannot be written is refused, since it would not count.
+      try {
+        writeCounter(this.counterFile, [...accepted.filter((entry) => now - entry.at < DAY_MS), { at: now, callSid: params.CallSid }]);
+      } catch (error) {
+        console.error(`[omc-voice] owner callback refused: the counter file cannot be written: ${this.redact(reason(error))}`);
+        return busyReject();
+      }
     }
     if (params.CallSid !== undefined) this.remember(params.CallSid);
     this.pending = true;
@@ -501,10 +545,9 @@ export class OwnerCallback {
   }
 
   /** The reason a callback is not taken now, or undefined when it may be taken. */
-  private refusal(): 'busy' | 'limit' | undefined {
+  private refusal(now: number, accepted: readonly AcceptedCallback[] | undefined): 'busy' | 'hour' | 'day' | undefined {
     if (this.pending) return 'busy';
-    const now = this.now();
-    if (this.lastPlacedAt !== undefined && now - this.lastPlacedAt < OWNER_CALLBACK_GAP_MS) return 'busy';
+    if (this.gapMs !== false && this.lastPlacedAt !== undefined && now - this.lastPlacedAt < this.gapMs) return 'busy';
     let lastHour = 0;
     let lastDay = 0;
     for (const record of this.manager.list()) {
@@ -514,12 +557,21 @@ export class OwnerCallback {
       const open = record.state !== 'completed' && record.state !== 'failed';
       // An open call blocks only when this process placed it, and only for OWNER_OPEN_LIMIT_MS.
       if (open && created >= this.startedAt && age < OWNER_OPEN_LIMIT_MS) return 'busy';
-      if (age < OWNER_CALLBACK_GAP_MS) return 'busy';
-      if (record.task !== OWNER_CALLBACK_TASK) continue;
+      if (this.gapMs !== false && age < this.gapMs) return 'busy';
+      // With a counter file the counter counts the callbacks; the records only block.
+      if (accepted === undefined && record.task === OWNER_CALLBACK_TASK) {
+        if (age < HOUR_MS) lastHour += 1;
+        if (age < DAY_MS) lastDay += 1;
+      }
+    }
+    for (const entry of accepted ?? []) {
+      const age = now - entry.at;
       if (age < HOUR_MS) lastHour += 1;
       if (age < DAY_MS) lastDay += 1;
     }
-    return lastHour >= OWNER_HOUR_LIMIT || lastDay >= OWNER_DAY_LIMIT ? 'limit' : undefined;
+    if (lastHour >= this.hourLimit) return 'hour';
+    if (this.dayLimit !== false && lastDay >= this.dayLimit) return 'day';
+    return undefined;
   }
 
   /** Keeps the CallSid of an accepted request. The oldest ones go first once the limit is reached. */
@@ -576,6 +628,51 @@ export class OwnerCallback {
 
 function busyReject(): IngressResult {
   return xml(twiml(BUSY_REJECT));
+}
+
+/** A callback the owner's number was answered with, as the counter file keeps it. */
+interface AcceptedCallback {
+  /** When the callback was accepted, in milliseconds. */
+  readonly at: number;
+  readonly callSid?: string;
+}
+
+/** The accepted callbacks in the counter file. A missing file has none; any other unreadable or malformed file throws. */
+function readCounter(file: string): AcceptedCallback[] {
+  let text: string;
+  try {
+    text = readFileSync(file, 'utf8');
+  } catch (error) {
+    if (typeof error === 'object' && error !== null && 'code' in error && error.code === 'ENOENT') return [];
+    throw error;
+  }
+  const parsed: unknown = JSON.parse(text);
+  if (!isCounter(parsed)) throw new Error('the file is not a counter of accepted callbacks');
+  return parsed.accepted;
+}
+
+function isCounter(value: unknown): value is { accepted: AcceptedCallback[] } {
+  if (typeof value !== 'object' || value === null || !('accepted' in value) || !Array.isArray(value.accepted)) return false;
+  return value.accepted.every(
+    (entry: unknown) =>
+      typeof entry === 'object' &&
+      entry !== null &&
+      'at' in entry &&
+      typeof entry.at === 'number' &&
+      Number.isFinite(entry.at) &&
+      (!('callSid' in entry) || typeof entry.callSid === 'string'),
+  );
+}
+
+/** Writes the counter file atomically. It is created 0600 and replaces the old file in one rename. */
+function writeCounter(file: string, accepted: readonly AcceptedCallback[]): void {
+  atomicWriteJsonSync(file, { accepted });
+}
+
+/** A limit is a whole number of callbacks of at least 1. A zero would refuse every callback without saying why. */
+function checkedLimit(name: string, value: number): number {
+  if (!Number.isInteger(value) || value < 1) throw new RangeError(`owner callback: ${name} must be a whole number of at least 1`);
+  return value;
 }
 
 function xml(body: string): IngressResult {

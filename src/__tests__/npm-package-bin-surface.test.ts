@@ -428,6 +428,9 @@ describe("npm package bin surface regression", () => {
       .split("\n")
       .filter(Boolean);
     expect(checkoutFiles.filter((file) => !PHONE_PAYLOADS.includes(file))).toEqual([]);
+    // A listed name must be a file of the checkout: a name with no file would ship nothing and hide the mistake.
+    expect(PHONE_PAYLOADS.filter((file: string) => !existsSync(join(PACKAGE_ROOT, file)))).toEqual([]);
+    expect(PHONE_PAYLOADS.filter((file: string) => !checkoutFiles.includes(file))).toEqual([]);
 
     // The packed fixture is built from the git index, so only committed files can be in the tarball.
     const committedFiles = execFileSync(

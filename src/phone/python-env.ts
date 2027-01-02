@@ -7,7 +7,9 @@ import { execFile } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import { chmodSync, cpSync, existsSync, mkdirSync, readFileSync, rmSync, statSync } from 'node:fs';
 import { dirname, join } from 'node:path';
+import { maskHighConfidenceSecrets } from '../../scripts/lib/jev-mask.mjs';
 import { atomicWriteFileSync, atomicWriteJsonSync } from '../lib/atomic-write.js';
+import { terminalText } from '../lib/terminal-text.js';
 import { getRuntimePackageVersion } from '../lib/version.js';
 import { getPackageDir } from '../utils/package-dir.js';
 import type { PhoneConfig } from './config.js';
@@ -35,6 +37,9 @@ const CANDIDATES = ['python3.14', 'python3.13', 'python3.12', 'python3'];
 const VERSION_QUERY = "import sys; print('%d.%d' % sys.version_info[:2])";
 /** Written after a successful install; holds the sha256 of requirements.lock it was made from. */
 const INSTALLED_MARK = '.installed';
+/** The end of a failed program's error output that an error message shows. */
+const ERROR_TAIL_LINES = 3;
+const ERROR_TAIL_CHARS = 300;
 
 /** Runs a program with execFile and resolves with its exit code and output; a program that cannot start gets code 1. */
 export function runProgram(
@@ -99,11 +104,11 @@ export async function ensurePythonEnv(version: string, run: RunCommand): Promise
   const found = await findPython(run);
   if (!found.ok) throw new Error(found.hint);
   const made = await run(found.command, ['-m', 'venv', join(dir, 'venv')]);
-  if (made.code !== 0) throw new Error(`creating the venv failed (exit ${made.code})`);
+  if (made.code !== 0) throw new Error(failureText('creating the venv failed', made));
   const installed = await run(python, ['-m', 'pip', 'install', '--disable-pip-version-check', '--requirement', 'requirements.lock'], {
     cwd: dir,
   });
-  if (installed.code !== 0) throw new Error(`installing the pinned packages failed (exit ${installed.code})`);
+  if (installed.code !== 0) throw new Error(failureText('installing the pinned packages failed', installed));
   atomicWriteFileSync(join(dir, INSTALLED_MARK), `${digest}\n`);
   return python;
 }
@@ -159,6 +164,22 @@ function readMark(dir: string): string | null {
   return existsSync(file) ? readFileSync(file, 'utf8').trim() : null;
 }
 
-function shellQuote(value: string): string {
+/** Quotes a value for a POSIX shell: single quotes, with each apostrophe written as '\''. */
+export function shellQuote(value: string): string {
   return `'${value.replace(/'/g, `'\\''`)}'`;
+}
+
+/** A failed step's message: its exit code and the end of its error output, with URL passwords masked. */
+function failureText(what: string, result: CommandResult): string {
+  const tail = errorTail(result.stderr);
+  return `${what} (exit ${result.code})${tail === '' ? '' : `: ${tail}`}`;
+}
+
+/** The last lines of a program's error output, safe to print: URL passwords masked, control characters shown as escapes. */
+function errorTail(stderr: string): string {
+  const lines = maskHighConfidenceSecrets(stderr)
+    .split('\n')
+    .map((line) => line.trim())
+    .filter((line) => line !== '');
+  return terminalText(lines.slice(-ERROR_TAIL_LINES).join(' | ')).slice(-ERROR_TAIL_CHARS);
 }

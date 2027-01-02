@@ -11,6 +11,10 @@ Both sides share the directory named by OMC_PHONE_BRIDGE_DIR:
 A turn is the file `turn-<n>`. The session takes it once (`taken-<n>`) and its text is emptied, so no later
 `wait` repeats it. Nothing stays on disk after the call: _clean() removes what the call left behind.
 
+A permission question (`permission-question`, written by the supervisor) closes the turn it meets: the phone side
+says nothing more of that turn, and the session's answer to it goes out as a later text, once the question is answered
+(`permission-answer`, written by write_permission_answer).
+
 Only the standard library and the phone's own lang and config modules are imported, so a session command starts fast.
 """
 
@@ -19,6 +23,7 @@ from __future__ import annotations
 import json
 import os
 import queue
+import secrets
 import sys
 import threading
 import time
@@ -56,8 +61,21 @@ NOT_DONE_HANGUP = "Not done: you can hang up only in the answer to the last turn
 CALL_OVER = "Not said: the call has ended. Say it in the next one."
 SPOKE_AGAIN = "Not said, because he spoke again."
 
+# A permission question the supervisor writes for the voice process, and the answer write_permission_answer() gives.
+# An open question closes the turn it meets (_speak_turn); the question's answer is then said as a later text.
+PERMISSION_QUESTION = "permission-question"
+PERMISSION_ANSWER = "permission-answer"
+# A call from the owner's number that has its PIN right, while it runs (written by the voice process, see mark_incoming_call).
+INCOMING_CALL = "incoming-call"
+# The claim of a call with a direct model, from its answer (or its dialing) until it ends: another call is refused
+# while it is held. The file holds the pid of the process that took it, and nothing else: src/phone/process.ts reads it
+# whole.
+INCOMING_CLAIM = "incoming-claim"
+# The tokens of the claims this process took and has not given back: only the call that took a claim gives it back.
+_claims: set[str] = set()
+
 # Files a call leaves behind; they are removed when a call starts and when it ends.
-_REMOVED_AT_CLEAN = ("later-", "blocked", "agent-waiting")
+_REMOVED_AT_CLEAN = ("later-", "blocked", "agent-waiting", "permission-")
 
 
 def _dir() -> Path:
@@ -111,19 +129,187 @@ def _clean(before: int) -> None:
             path.unlink(missing_ok=True)
 
 
-def _call_active() -> bool:
-    """The call's voice process is alive. Signal 0 only checks that the process exists."""
+def _pid_in(path: Path) -> int | None:
+    """The pid a bridge file holds; None when the file is missing or holds no number."""
     try:
-        os.kill(int((_dir() / "call").read_text(encoding="utf-8")), 0)
+        return int(path.read_text(encoding="utf-8").strip())
     except (OSError, ValueError):
+        return None
+
+
+def _pid_alive(pid: int) -> bool:
+    """The process exists. Not os.kill(pid, 0) on Windows: there it ends the process."""
+    if sys.platform == "win32":
+        return _windows_pid_alive(pid)
+    try:
+        os.kill(pid, 0)
+    except OSError:
         return False
     return True
+
+
+def _windows_pid_alive(pid: int) -> bool:
+    """Asks the process handle whether the process still runs."""
+    import ctypes
+    from ctypes import wintypes
+
+    still_active = 259
+    process_query_limited_information = 0x1000
+    kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+    kernel32.OpenProcess.restype = wintypes.HANDLE
+    kernel32.CloseHandle.argtypes = [wintypes.HANDLE]
+    handle = kernel32.OpenProcess(process_query_limited_information, False, pid)
+    if not handle:
+        return False
+    try:
+        code = wintypes.DWORD()
+        return bool(kernel32.GetExitCodeProcess(handle, ctypes.byref(code))) and code.value == still_active
+    finally:
+        kernel32.CloseHandle(handle)
+
+
+def _call_active() -> bool:
+    """The call's voice process is alive. A missing or unreadable `call` file is no call."""
+    pid = _pid_in(_dir() / "call")
+    return pid is not None and _pid_alive(pid)
+
+
+def _claim_taken(path: Path) -> bool:
+    """A claim file names a process that is still alive."""
+    pid = _pid_in(path)
+    return pid is not None and _pid_alive(pid)
+
+
+def _create_exclusive_in_place(path: Path, text: str) -> bool:
+    """Creates a file with `text` with O_EXCL, only when no file is there. False when one is.
+
+    The file can be seen empty for a moment: this is the fallback for a file system without hard links.
+    """
+    try:
+        descriptor = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+    except FileExistsError:
+        return False
+    with os.fdopen(descriptor, "w", encoding="utf-8") as handle:
+        handle.write(text)
+    return True
+
+
+def _create_exclusive(path: Path, text: str, token: str) -> bool:
+    """Creates a file with `text`, only when no file is there. False when one is.
+
+    The text goes to a working file named by `token` first, which is hard-linked to `path`: `path` holds all of the text
+    or nothing. Only an error other than FileExistsError from the link falls back to _create_exclusive_in_place.
+    The working file is removed in every case.
+    """
+    working = path.with_name(f".{path.name}.{token}")
+    descriptor = os.open(working, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+    try:
+        with os.fdopen(descriptor, "w", encoding="utf-8") as handle:
+            handle.write(text)
+        try:
+            os.link(working, path)
+        except FileExistsError:
+            return False
+        except OSError:
+            return _create_exclusive_in_place(path, text)
+        return True
+    finally:
+        working.unlink(missing_ok=True)
+
+
+def _take_stale_claim(path: Path) -> bool:
+    """Removes a claim whose process is gone. True when the claim is gone.
+
+    The claim is moved aside first, so a live claim that another call takes meanwhile is put back, never removed.
+    """
+    parked = path.with_name(f"{path.name}-{os.getpid()}-{time.time_ns()}")
+    try:
+        os.rename(path, parked)
+    except FileNotFoundError:
+        return True
+    except OSError:
+        return False
+    if _claim_taken(parked):
+        # Put back, unless another claim has taken the place meanwhile.
+        _create_exclusive(path, parked.read_text(encoding="utf-8"), secrets.token_hex(8))
+        parked.unlink(missing_ok=True)
+        return False
+    parked.unlink(missing_ok=True)
+    return True
+
+
+def claim_incoming() -> str | None:
+    """Takes the claim of a call with a direct model for this process. Returns the token that gives it back. None, and
+    nothing written, while a call runs (a model `agent` call has a `call` file) or another live claim exists.
+
+    The claim file appears whole, and holds the pid of this process.
+    """
+    if _call_active() or _claim_taken(_dir() / INCOMING_CLAIM):
+        return None
+    path = _ensure_dir() / INCOMING_CLAIM
+    token = secrets.token_hex(8)
+    for _ in range(2):  # the second try follows the removal of a stale claim
+        if _create_exclusive(path, str(os.getpid()), token):
+            _claims.add(token)
+            return token
+        if _claim_taken(path) or not _take_stale_claim(path):
+            return None
+    return None
+
+
+def _remove_if_ours(path: Path) -> None:
+    """Removes a file this process wrote. A file that names another pid stays, and a missing file is no error."""
+    if _pid_in(path) == os.getpid():
+        path.unlink(missing_ok=True)
+
+
+def release_incoming_claim(token: str) -> None:
+    """Gives back the claim that `token` names. Only the call that took it gives it back, once: a token that is not held
+    here, or one given back already, changes nothing."""
+    if token not in _claims:
+        return
+    _claims.discard(token)
+    _remove_if_ours(_dir() / INCOMING_CLAIM)
+
+
+def mark_incoming_call() -> None:
+    """Marks a call from the owner's number that has its PIN right: the voice process's pid, in the format of `call`."""
+    _write(INCOMING_CALL, str(os.getpid()))
+
+
+def unmark_incoming_call() -> None:
+    """Removes the mark of an incoming call, only when this process wrote it: another call's mark stays.
+    A missing mark is no error."""
+    _remove_if_ours(_dir() / INCOMING_CALL)
 
 
 def _session_working(first: int) -> bool:
     """The session took an earlier turn of this call and has not given its answer: it is busy, not gone."""
     taken = [n for n in _numbers("taken") if n > first]
     return bool(taken) and not (_dir() / f"given-{taken[-1]}").exists()
+
+
+def permission_question() -> dict | None:
+    """The open permission question as the supervisor wrote it: {"id", "kind", "description"}. None when none is open."""
+    try:
+        return json.loads((_dir() / PERMISSION_QUESTION).read_text(encoding="utf-8"))
+    except FileNotFoundError:
+        return None
+
+
+def permission_waiting() -> bool:
+    """A question is open and has no answer yet. The phone side stays silent until then."""
+    directory = _dir()
+    return (directory / PERMISSION_QUESTION).exists() and not (directory / PERMISSION_ANSWER).exists()
+
+
+def write_permission_answer(request_id: str, allowed: bool, reason: str) -> bool:
+    """Gives the decision for the open question `request_id`, in one step. False, and nothing written, when that question is not open or already answered."""
+    question = permission_question()
+    if question is None or question.get("id") != request_id or (_dir() / PERMISSION_ANSWER).exists():
+        return False
+    _write(PERMISSION_ANSWER, json.dumps({"id": request_id, "allowed": bool(allowed), "reason": reason}))
+    return True
 
 
 def _language() -> lang.Language:
@@ -184,16 +370,45 @@ def _unheard(before: int) -> str:
     return "".join(f"{text.strip()}\n\n" for text in texts)
 
 
+def _close_for_question(number: int, spoken: int) -> None:
+    """Closes turn `number` for a permission question. Its sentences not said yet and its answer go out as later texts,
+    except a `@@` tool call.
+
+    The voice process cuts off the model's reply when it asks the question, so the turn must end here: a reply that
+    waits for the question would never finish. The session's later `answer` sees the closed turn and writes a later text.
+    """
+    directory = _dir()
+    # Closed first: an `answer` that comes now is a later text too, not a file nothing reads.
+    _write(f"closed-{number}", "")
+    unsaid: list[Path] = []
+    index = spoken + 1
+    while (directory / f"part-{number}-{index}").exists():
+        unsaid.append(directory / f"part-{number}-{index}")
+        index += 1
+    if (directory / f"answer-{number}").exists():
+        unsaid.append(directory / f"answer-{number}")
+    for path in unsaid:
+        text = path.read_text(encoding="utf-8").strip()
+        path.unlink(missing_ok=True)
+        # A text starting with `@@` is a tool call (the hang-up), not words to say: _aside leaves it out the same way.
+        if text and not text.startswith("@@"):
+            _write(f"later-{time.time_ns()}", text)
+
+
 def _speak_turn(number: int, first: int, lines: queue.Queue[str | None], texts: lang.Language) -> bool:
     """Says what the session gives for turn `number`.
 
-    Returns False when a newer owner line or the end of the call cut the turn short.
+    Returns False when a newer owner line or the end of the call cut the turn short. Returns True when the turn ended:
+    an answer, a blocked session, a permission question (the turn is closed for it) or a long task.
     """
     directory = _dir()
     start = last_speech = time.monotonic()
     spoken = 0
     announced = False
     while True:
+        if permission_waiting():
+            _close_for_question(number, spoken)
+            return True
         now = time.monotonic()
         part = directory / f"part-{number}-{spoken + 1}"
         answer = directory / f"answer-{number}"

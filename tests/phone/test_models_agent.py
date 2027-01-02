@@ -142,11 +142,12 @@ class AgentModelTest(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(await asyncio.wait_for(chat, 10), (reply, []))
         return answer
 
-    def test_agent_is_the_only_model(self) -> None:
+    def test_every_allowed_model_passes_the_check_and_another_name_is_refused(self) -> None:
+        for name in ("openai", "claude-api", "claude-p", "agent"):
+            models.check(_config(name))
         self.assertIsInstance(models.choose(_config("agent")), models.ClaudeP)
-        models.check(_config("agent"))
-        with self.assertRaisesRegex(SystemExit, "allowed: agent"):
-            models.check(_config("openai"))
+        with self.assertRaisesRegex(SystemExit, "allowed: openai, claude-api, claude-p, agent"):
+            models.check(_config("gemini"))
 
     async def test_warm_up_starts_the_process_before_the_first_turn(self) -> None:
         models.warm_up(self.model, instruction="Zasady rozmowy.", tools=[])
