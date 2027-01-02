@@ -38,6 +38,7 @@ import { getWikiDir, hasUnknownLifecycle, isActivePage, readAllPages, readPageFi
 import type { WikiPage } from '../hooks/wiki/types.js';
 import { globalWikiOf } from '../features/memory/global.js';
 import { entriesAt } from '../features/memory/past.js';
+import { trustedDirectory } from '../lib/trusted-directory.js';
 import { approvedHashesOf, approvedHashesUnder, GLOBAL_STORAGE_KEY } from '../features/memory/approvals.js';
 import { approvableOf } from '../features/memory/approvable.js';
 import { otherHitKey, searchConsentedProjects } from '../features/memory/project-search.js';
@@ -279,7 +280,7 @@ function leafStrings(value: unknown, path = ''): Array<{ ref: string; text: stri
 
 /** The query vector of the call, embedded by the first index search that asks for it: every index search of the call takes it from here. */
 function queryVectorOf(ctx: RecallContext): () => Promise<Float32Array | null> {
-  ctx.queryVector ??= sharedQueryVector(ctx.query, memoryEgress(ctx.workingDirectory || process.cwd(), ctx.memoryRoot));
+  ctx.queryVector ??= sharedQueryVector(ctx.query, memoryEgress(ctx.workingDirectory || trustedDirectory(), ctx.memoryRoot));
   return ctx.queryVector;
 }
 
@@ -311,7 +312,7 @@ async function memoryIndexHits(
     scopes,
     limit: ctx.limit,
     mode: ctx.mode,
-    egress: memoryEgress(ctx.workingDirectory || process.cwd(), root),
+    egress: memoryEgress(ctx.workingDirectory || trustedDirectory(), root),
     queryVector: queryVectorOf(ctx),
   });
   if (!search) return null;
@@ -757,7 +758,7 @@ async function indexedItems(
     scopes: ['project', 'global'],
     mode: ctx.mode,
     limit: ctx.limit,
-    egress: memoryEgress(ctx.workingDirectory || process.cwd(), ctx.memoryRoot),
+    egress: memoryEgress(ctx.workingDirectory || trustedDirectory(), ctx.memoryRoot),
     queryVector: queryVectorOf(ctx),
   });
   if (!search) return null;
@@ -1040,7 +1041,7 @@ async function libraryWikiHits(ctx: RecallContext, noProject: NoProject): Promis
     ? await searchGlobalLibrary(ctx.query, {
       mode: ctx.mode,
       limit: ctx.limit,
-      egress: memoryEgress(ctx.workingDirectory || process.cwd(), ctx.memoryRoot),
+      egress: memoryEgress(ctx.workingDirectory || trustedDirectory(), ctx.memoryRoot),
       queryVector: queryVectorOf(ctx),
     })
     : null;
