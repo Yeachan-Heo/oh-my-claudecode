@@ -113,7 +113,7 @@ export const guide: GuideFile = {
       does: 'Claude can search in one go the notepad, project notes, the wiki, notes shared between agents, saved command output and past sessions. Claude Code\'s own memory is not one of them. Each hit says where it comes from.',
       when: 'You know you talked about blue-green deploys, but not whether it is in the wiki or in an old conversation.',
       example: 'Ask Claude: search our notes and past sessions for blue-green deploy.',
-      after: 'Claude searches only when it decides to or you ask, and adds nothing to messages. It matches words, not meaning: a note needs half of them, a past session all. With OMC_MEMORY=1 a hit keeps its text up to 16 000 bytes, and a cut note opens in full with memory_entry show. The tool appears after you restart Claude Code.',
+      after: 'Claude searches only when it decides to or you ask, and adds nothing to messages. It matches words, not meaning: a note needs half of them, a past session all. With OMC_MEMORY=1 a reply holds up to 16 000 bytes, and a cut note opens in full with memory_entry show. The tool appears after you restart Claude Code.',
       with: [
         { feature: 'output-index', why: 'Needed if saved command output should be searched too.' },
         { feature: 'memory-index', why: 'Gives better ranked hits from notes and the wiki.' },
