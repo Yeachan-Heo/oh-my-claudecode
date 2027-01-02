@@ -61,6 +61,8 @@ export interface ConsolidateUndoReport {
   unmarked: number;
   /** Pages that were active and are withdrawn now */
   withdrawn: string[];
+  /** Notes left with their pages, and why: a page or the note changed after the move */
+  kept: Array<{ noteId: string; reason: string }>;
 }
 
 const RUN_ID = /^[A-Za-z0-9-]{1,64}$/;
@@ -173,15 +175,26 @@ async function markNote(root: string, id: string, moved: { page: string; sha256:
   });
 }
 
-/** Removes the mark of every note that names one of the pages. Returns how many notes were unmarked. */
-async function unmarkPages(root: string, pages: ReadonlySet<string>): Promise<number> {
-  if (pages.size === 0) return 0;
+/** Why the pages of a note cannot be withdrawn: one is no longer active, or one does not hold the text of the note. Null when they can. */
+function undoBlockOf(note: CustomNote, pages: readonly EntryRecord[]): string | null {
+  const expected = pageTextOf(titleOf(note), note.content);
+  for (const page of pages) {
+    if (page.lifecycle === 'withdrawn') continue;
+    if (page.lifecycle !== 'active') return `the page ${page.id} is ${page.lifecycle}`;
+    if (lf(page.content) !== expected) return `the page ${page.id} holds other text than the note`;
+  }
+  return null;
+}
+
+/** Removes the mark of the notes with these ids. Returns how many notes were unmarked. */
+async function unmarkNotes(root: string, ids: ReadonlySet<string>): Promise<number> {
+  if (ids.size === 0) return 0;
   return withProjectMemoryLock(root, async (): Promise<number> => {
     const memory: ProjectMemory | null = await loadProjectMemory(root);
     if (!memory) return 0;
     let count = 0;
     for (const note of memory.customNotes) {
-      if (note.moved !== undefined && pages.has(note.moved.page)) {
+      if (note.moved !== undefined && ids.has(noteId(note))) {
         delete note.moved;
         count += 1;
       }
@@ -273,31 +286,46 @@ export async function applyConsolidation(root: string, runId: string, onStage?: 
 }
 
 /**
- * Reverts a run: the notes of its snapshot are unmarked, so they are indexed again, and their pages are withdrawn. A withdrawn page keeps
- * its text in the history and is not removed. A repeat of the undo finishes what an interrupted one left.
+ * Reverts a run: the notes of its snapshot are unmarked, so they are indexed again, and their pages are withdrawn. A note is left with its
+ * pages, and named in the report with the reason, when the user changed it after the move: a page that is no longer active or that
+ * does not hold the text of the note, or a note that is no longer in project memory. A withdrawn page keeps its text in the history and
+ * is not removed. A repeat of the undo finishes what an interrupted one left.
  */
 export async function undoConsolidation(root: string, runId: string, onStage?: ConsolidateStageHook): Promise<ConsolidateUndoReport> {
   const snapshot = readSnapshot(root, runId);
-  const ids = new Set(snapshot.items.map(item => item.noteId));
-  const pages = listEntries(root).flatMap(entry => (entry.movedFromNote !== undefined && ids.has(entry.movedFromNote)
-    ? [{ entry, noteId: entry.movedFromNote }]
-    : []));
+  const memory = await loadProjectMemory(root);
+  const entries = listEntries(root);
+  const restored: Array<{ noteId: string; marked: boolean; pages: EntryRecord[] }> = [];
+  const kept: ConsolidateUndoReport['kept'] = [];
+  for (const id of new Set(snapshot.items.map(item => item.noteId))) {
+    const note = memory?.customNotes.find(candidate => noteId(candidate) === id);
+    const pages = entries.filter(entry => entry.movedFromNote === id);
+    if (note === undefined) {
+      if (pages.length > 0) kept.push({ noteId: id, reason: 'the note is no longer in project memory' });
+      continue;
+    }
+    const reason = undoBlockOf(note, pages);
+    if (reason === null) restored.push({ noteId: id, marked: note.moved !== undefined, pages });
+    else kept.push({ noteId: id, reason });
+  }
 
-  const unmarked = await unmarkPages(root, new Set(pages.map(({ entry }) => entry.id)));
+  const unmarked = await unmarkNotes(root, new Set(restored.filter(item => item.marked).map(item => item.noteId)));
   onStage?.('unmark');
 
   const withdrawn: string[] = [];
-  for (const { entry, noteId: id } of pages) {
-    if (entry.lifecycle !== 'active') continue;
-    runWikiLifecycle(root, {
-      action: 'withdraw',
-      page: entry.id,
-      expectedRevision: entry.revision,
-      requestId: requestIdOf('consolidate-undo', runId, id),
-      reason: UNDO_REASON,
-    });
-    withdrawn.push(entry.id);
-    onStage?.('withdraw', id);
+  for (const { noteId: id, pages } of restored) {
+    for (const entry of pages) {
+      if (entry.lifecycle !== 'active') continue;
+      runWikiLifecycle(root, {
+        action: 'withdraw',
+        page: entry.id,
+        expectedRevision: entry.revision,
+        requestId: requestIdOf('consolidate-undo', runId, id),
+        reason: UNDO_REASON,
+      });
+      withdrawn.push(entry.id);
+      onStage?.('withdraw', id);
+    }
   }
-  return { runId, unmarked, withdrawn };
+  return { runId, unmarked, withdrawn, kept };
 }

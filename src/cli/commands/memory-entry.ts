@@ -239,8 +239,9 @@ function countsOf(values: string[]): Array<[string, number]> {
 
 /**
  * `omc memory list [--type <type>] [--tag <tag>] [--limit <n>] [--offset <n>]`: the active entries of the project, or with --global of the
- * global library, newest first, one page at a time. The lines are the ones memory_entry list gives for the same filters. With --json the
- * page is an `entries` array with each entry's state.
+ * global library, newest first, one page at a time. The lines are the ones memory_entry list gives for the same scope: --global is
+ * scope global, without it scope project; memory_entry with no scope reads the library outside git. With --json the page is an
+ * `entries` array with each entry's state.
  */
 export async function memoryEntryListCommand(options: MemoryEntryListOptions): Promise<ExitCode> {
   const json = options.json === true;

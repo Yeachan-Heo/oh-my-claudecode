@@ -7,6 +7,7 @@
 
 import { accessSync, constants, lstatSync, type Stats } from 'node:fs';
 import * as nodePath from 'node:path';
+import { MOVED_NOTE_SOURCE_PREFIX } from '../../hooks/wiki/lifecycle.js';
 
 /** Source prefix of an entry that mirrors a file: the source holds `mirror:<absolute path>`. */
 export const MIRROR_SOURCE_PREFIX = 'mirror:';
@@ -83,6 +84,11 @@ function isMirrorSource(source: string): boolean {
   return source.startsWith(MIRROR_SOURCE_PREFIX);
 }
 
+/** True when a source is the note an entry was moved from: the page keeps it, and a write does not name it. */
+function isMovedNoteSource(source: string): boolean {
+  return source.startsWith(MOVED_NOTE_SOURCE_PREFIX);
+}
+
 /** The file an entry mirrors, read from its sources; undefined when the entry mirrors no file. */
 export function mirrorOf(sources: readonly string[]): string | undefined {
   const source = sources.find(item => isMirrorSource(item) && item.length > MIRROR_SOURCE_PREFIX.length);
@@ -91,13 +97,14 @@ export function mirrorOf(sources: readonly string[]): string | undefined {
 
 /**
  * The sources a write gives an entry: the source the call names, then the mirror. Without a source the sources the entry keeps stay,
- * and without a new mirror the mirror it keeps stays. A source that names a mirror is refused: a mirror is given as mirrors.
+ * and without a new mirror the mirror it keeps stays. The note an entry was moved from is left out of the kept sources: the page keeps
+ * its own, and a write that names sources must not name it. A source that names a mirror is refused: a mirror is given as mirrors.
  * Undefined when the call gives neither a source nor a mirror, so the entry keeps all its sources.
  */
 export function sourcesFor(kept: readonly string[], source: string | undefined, mirror: string | undefined): string[] | undefined {
   if (source !== undefined && isMirrorSource(source)) throw new Error('sources: a file an entry mirrors is given as mirrors');
   if (source === undefined && mirror === undefined) return undefined;
-  const base = source === undefined ? kept.filter(item => !isMirrorSource(item)) : [source];
+  const base = source === undefined ? kept.filter(item => !isMirrorSource(item) && !isMovedNoteSource(item)) : [source];
   const current = mirror ?? kept.find(isMirrorSource);
   return current === undefined ? base : [...base, current];
 }

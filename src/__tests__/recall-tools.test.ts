@@ -552,6 +552,9 @@ describe('recall_search: summaries and archived sessions under OMC_MEMORY=1', ()
     process.env.HOME = home;
     process.env.USERPROFILE = home;
     process.env.OMC_MEMORY = '1';
+    // The trusted root of a call is the working directory of the process, so the call names a directory inside it.
+    process.chdir(home);
+    clearWorktreeCache();
     try {
       // The summary sits in the state root that the directory had before OMC_MEMORY=1; a refused memory location reads no events.
       const db = openEvents(getOmcRoot(home), { create: true });
@@ -570,6 +573,8 @@ describe('recall_search: summaries and archived sessions under OMC_MEMORY=1', ()
       const history = await searchSessionHistory({ query: QUERY, workingDirectory: home, skipOffRecord: true });
       expect(history.results).toEqual([]);
     } finally {
+      process.chdir(root);
+      clearWorktreeCache();
       for (const [name, value] of Object.entries(savedEnv)) {
         if (value === undefined) delete process.env[name];
         else process.env[name] = value;
@@ -1102,6 +1107,46 @@ describe('recall_search: other phrasings and the type and tag filter under OMC_M
       answeredBy({ 'blue green deploy': primary, 'deploy blue green': other }),
     );
     expect(result.hits.map((hit) => hit.ref)).toEqual([1, 11, 2, 12, 3, 13, 4, 14].map((n) => `notepad:line ${n}`));
+  });
+
+  it('keeps each fragment of one session, and a session with several fragments does not outrank a decision', async () => {
+    const decision = line(1, 'Blue green deploy decided for the API.');
+    const fragment = (text: string): RecallHit => ({ scope: 'sessions', ref: 'session:s1', text, storeScore: 1 });
+    const result = await search(
+      { query: 'blue green deploy', phrasings: ['deploy blue green'], scopes: ['notepad', 'sessions'] },
+      {
+        readers: {
+          notepad: async (ctx) => (ctx.query === 'blue green deploy' ? [decision] : []),
+          sessions: async (ctx) => (ctx.query === 'blue green deploy'
+            ? [
+              fragment('Blue green deploy came up first.'),
+              fragment('Blue green deploy was tested twice.'),
+              fragment('Blue green deploy rollout was agreed.'),
+            ]
+            : []),
+        },
+      },
+    );
+    expect(result.hits.map((hit) => hit.text)).toEqual([
+      'Blue green deploy decided for the API.',
+      'Blue green deploy came up first.',
+      'Blue green deploy was tested twice.',
+      'Blue green deploy rollout was agreed.',
+    ]);
+  });
+
+  it('keeps at most two hits of other projects after fusing the phrasings', async () => {
+    for (const [name, number] of [['alpha', 5555], ['beta', 5556], ['gamma', 5557]] as const) {
+      const foreign = realpathSync.native(mkdtempSync(join(tempRoot, `${name}-`)));
+      execFileSync('git', ['init', '-q'], { cwd: foreign });
+      createEntry(foreign, { title: `${name} port`, body: `Reservations of ${name} use port ${number}.`, decidedOn: '2026-12-01' });
+      await refreshIndex(foreign);
+      grantProjectConsent(foreign);
+    }
+
+    const result = await search({ query: 'reservations port', phrasings: ['gamma'], scopes: ['wiki'] });
+
+    expect(result.hits.filter((hit) => hit.label?.startsWith('project:'))).toHaveLength(2);
   });
 
   it('keeps the order of the query alone when a phrasing finds nothing', async () => {
@@ -2677,24 +2722,22 @@ describe('recall_search and the recall: a note moved to a wiki page under OMC_ME
     expect(hits[0]?.scope).toBe('wiki');
   });
 
-  it('shows the note again, once, when its page is withdrawn', async () => {
+  it('keeps a moved note out once its page is withdrawn', async () => {
     const { page, file } = await moveNote('manual', 'ops');
     withdrawPage(file, page);
 
-    const hits = await hitsHolding(CONTENT, ['wiki']);
+    const hits = await hitsHolding(CONTENT, ['project-memory', 'wiki']);
 
-    expect(hits).toHaveLength(1);
-    expect(hits[0]?.ref).toMatch(/^note:/);
+    expect(hits).toHaveLength(0);
   });
 
-  it('shows the note again, once, when its page is deleted', async () => {
+  it('keeps a moved note out once its page is deleted', async () => {
     const { file } = await moveNote('manual', 'ops');
     rmSync(file);
 
-    const hits = await hitsHolding(CONTENT, ['wiki']);
+    const hits = await hitsHolding(CONTENT, ['project-memory', 'wiki']);
 
-    expect(hits).toHaveLength(1);
-    expect(hits[0]?.ref).toMatch(/^note:/);
+    expect(hits).toHaveLength(0);
   });
 
   it('shows a moved note edited after the move with its new text, and its page with the text it was moved with', async () => {
@@ -2719,14 +2762,16 @@ describe('recall_search and the recall: a note moved to a wiki page under OMC_ME
     expect(hits).toHaveLength(1);
   });
 
-  it('leaves a moved automatic note out of the recall while its page serves it, and gives it back once the page is withdrawn', async () => {
-    const { page, file } = await moveNote('learned', 'env');
-    const shownCount = async (env: NodeJS.ProcessEnv): Promise<number> =>
-      (await loadApprovedCandidates(root, Date.now(), env)).filter((candidate) => candidate.text === CONTENT).length;
+  it('keeps a moved automatic note out of the recall after its page is withdrawn, and gives it back once its text changes', async () => {
+    const { note, page, file } = await moveNote('learned', 'env');
+    const shownCount = async (env: NodeJS.ProcessEnv, text: string): Promise<number> =>
+      (await loadApprovedCandidates(root, Date.now(), env)).filter((candidate) => candidate.text === text).length;
 
-    expect(await shownCount({})).toBe(1);
-    expect(await shownCount({ OMC_MEMORY: '1' })).toBe(0);
+    expect(await shownCount({}, CONTENT)).toBe(1);
+    expect(await shownCount({ OMC_MEMORY: '1' }, CONTENT)).toBe(0);
     withdrawPage(file, page);
-    expect(await shownCount({ OMC_MEMORY: '1' })).toBe(1);
+    expect(await shownCount({ OMC_MEMORY: '1' }, CONTENT)).toBe(0);
+    await saveProjectMemory(root, memoryFile([{ ...note, content: EDITED }]));
+    expect(await shownCount({ OMC_MEMORY: '1' }, EDITED)).toBe(1);
   });
 });

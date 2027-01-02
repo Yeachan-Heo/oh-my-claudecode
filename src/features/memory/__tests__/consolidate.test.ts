@@ -6,6 +6,7 @@ import { clearWorktreeCache } from '../../../lib/worktree-paths.js';
 import { noteId } from '../../../hooks/project-memory/note-id.js';
 import { loadProjectMemory, saveProjectMemory } from '../../../hooks/project-memory/storage.js';
 import type { CustomNote, ProjectMemory } from '../../../hooks/project-memory/types.js';
+import { runWikiLifecycle } from '../../../hooks/wiki/lifecycle.js';
 import { collectMemoryDocs } from '../../../hooks/wiki/memory-index.js';
 import { approvableOf } from '../approvable.js';
 import { approveEntry, isApproved } from '../approvals.js';
@@ -250,10 +251,12 @@ describe('omc memory consolidate', () => {
       await saveNotes(dir, [note]);
       approveEntry(dir, shown.entryId, shown.sha256);
 
+      let runId: string;
       if (stage === 'snapshot') {
         await expect(takeConsolidationSnapshot(dir, await previewConsolidation(dir), stopAt(stage))).rejects.toThrow('stopped at snapshot');
+        runId = await snapshotRun(dir);
       } else {
-        const runId = await snapshotRun(dir);
+        runId = await snapshotRun(dir);
         await expect(applyConsolidation(dir, runId, stopAt(stage))).rejects.toThrow(`stopped at ${stage}`);
       }
 
@@ -263,7 +266,8 @@ describe('omc memory consolidate', () => {
       if (held.moved !== undefined) expect(readEntry(dir, held.moved.page)).not.toBeNull();
       expect(pagesMovedFrom(dir, shown.entryId).length).toBeLessThanOrEqual(1);
 
-      const report = await applyConsolidation(dir, await snapshotRun(dir));
+      // The repeat applies the same run: a page written or marked under it is finished, not written a second time.
+      const report = await applyConsolidation(dir, runId);
 
       expect(report.outcomes).toEqual([expect.objectContaining({ noteId: shown.entryId })]);
       expect(report.outcomes[0].kind).toMatch(/^(moved|already)$/);
@@ -285,10 +289,54 @@ describe('omc memory consolidate', () => {
 
       const report = await undoConsolidation(dir, runId);
 
-      expect(report).toEqual({ runId, unmarked: 1, withdrawn: [page.id] });
+      expect(report).toEqual({ runId, unmarked: 1, withdrawn: [page.id], kept: [] });
       expect(readEntry(dir, page.id)).toMatchObject({ lifecycle: 'withdrawn', content: page.content });
       expect((await notesOf(dir))[0].moved).toBeUndefined();
       expect((await collectMemoryDocs(dir)).some(doc => doc.kind === 'note' && doc.content === NOTE_TEXT)).toBe(true);
+    });
+
+    it('unmarks the note when its page was deleted from disk, and withdraws nothing', async () => {
+      const dir = projectOf('undo-deleted');
+      await saveNotes(dir, [manual(NOTE_TEXT, 1)]);
+      const runId = await snapshotRun(dir);
+      await applyConsolidation(dir, runId);
+      const [page] = listEntries(dir);
+      rmSync(page.path);
+
+      const report = await undoConsolidation(dir, runId);
+
+      expect(report).toEqual({ runId, unmarked: 1, withdrawn: [], kept: [] });
+      expect((await notesOf(dir))[0].moved).toBeUndefined();
+      expect((await collectMemoryDocs(dir)).some(doc => doc.kind === 'note' && doc.content === NOTE_TEXT)).toBe(true);
+    });
+
+    it('leaves a page the user edited after the move, with its note, and reports why', async () => {
+      const dir = projectOf('undo-edited');
+      const note = manual(NOTE_TEXT, 1);
+      await saveNotes(dir, [note]);
+      const runId = await snapshotRun(dir);
+      await applyConsolidation(dir, runId);
+      const [page] = listEntries(dir);
+      runWikiLifecycle(dir, {
+        action: 'edit',
+        page: page.id,
+        content: 'Deploy runs on Friday.',
+        expectedRevision: page.revision,
+        requestId: 'test-edit-after-move',
+        reason: 'edited by hand in a test',
+      });
+
+      const report = await undoConsolidation(dir, runId);
+
+      expect(report).toEqual({
+        runId,
+        unmarked: 0,
+        withdrawn: [],
+        kept: [{ noteId: noteId(note), reason: expect.stringContaining(page.id) }],
+      });
+      expect(readEntry(dir, page.id)).toMatchObject({ lifecycle: 'active', content: `\n# ${NOTE_TEXT}\n\nDeploy runs on Friday.\n` });
+      expect((await notesOf(dir))[0].moved).toEqual({ page: page.id, sha256: approvableOf({ kind: 'note', note }).sha256 });
+      expect((await collectMemoryDocs(dir)).some(doc => doc.kind === 'note' && doc.content === NOTE_TEXT)).toBe(false);
     });
 
     it.each(['unmark', 'withdraw'] as const)('stopped at %s, a repeat of the undo finishes it', async stage => {

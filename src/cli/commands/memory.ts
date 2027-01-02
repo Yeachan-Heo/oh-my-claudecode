@@ -583,7 +583,8 @@ function consolidateLine(outcome: ConsolidateOutcome): string {
 
 /**
  * `omc memory consolidate`: without a run it previews the manual project notes and stores the preview as a run. `--apply <run>`
- * writes their wiki pages, checks them and marks the notes; `--undo <run>` unmarks the notes and withdraws the pages. Needs OMC_MEMORY=1.
+ * writes their wiki pages, checks them and marks the notes; `--undo <run>` unmarks the notes and withdraws the pages, and names each note
+ * it keeps with the reason. Needs OMC_MEMORY=1.
  */
 export async function memoryConsolidateCommand(options: MemoryConsolidateOptions, logger: LoggerLike = console): Promise<number> {
   if (!memorySwitch('memory', process.env)) {
@@ -620,6 +621,7 @@ export async function memoryConsolidateCommand(options: MemoryConsolidateOptions
     if (options.undo !== undefined) {
       const report = await undoConsolidation(root, options.undo);
       logger.log(`unmarked ${report.unmarked} notes; withdrew ${report.withdrawn.length} pages: ${report.withdrawn.map(terminalText).join(', ') || 'none'}`);
+      for (const item of report.kept) logger.log(`kept ${item.noteId}: ${terminalText(item.reason)}`);
       return 0;
     }
     const candidates = await previewConsolidation(root);

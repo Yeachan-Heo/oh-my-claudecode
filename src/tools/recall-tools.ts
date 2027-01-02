@@ -47,7 +47,7 @@ import { trustedDirectory } from '../lib/trusted-directory.js';
 import { approvedHashesOf, approvedHashesUnder, GLOBAL_STORAGE_KEY } from '../features/memory/approvals.js';
 import { approvableOf } from '../features/memory/approvable.js';
 import { otherHitKey, searchConsentedProjects } from '../features/memory/project-search.js';
-import { type MemoryCandidate, type MemoryGroup, type MemoryState, mergeMemoryResults } from '../features/memory/merge-results.js';
+import { MAX_OTHER_PROJECT_RESULTS, type MemoryCandidate, type MemoryGroup, type MemoryState, mergeMemoryResults } from '../features/memory/merge-results.js';
 import { readOtherTeamEntries, type TeamEntry } from '../features/memory/team.js';
 import { TeamKeysError } from '../features/memory/team-link.js';
 import {
@@ -787,7 +787,7 @@ function entryItem(fields: EntryFields, project: string, consent: ApprovalCheck,
 function entryItemsOf(memory: ProjectMemory | null, project: string, consent: ApprovalCheck, asOf: string | undefined): MemoryItem[] {
   if (memory === null) return [];
   const notes = memory.customNotes.flatMap((note): MemoryItem[] => {
-    // A note the wiki page it was moved to serves is found through that page (isServedByPage).
+    // A moved note is left out while its text is the one moved (isServedByPage), whatever state its wiki page is in; an active page finds it in the wiki scope.
     if (isServedByPage(project, note)) return [];
     const item = noteItemOf(note, project, consent);
     if (item === null || (asOf !== undefined && item.candidate.date > asOf)) return [];
@@ -1411,17 +1411,26 @@ function passesTagFilter(hit: RecallHit, filter: TagFilter): boolean {
 /** The constant of reciprocal rank fusion: the hit at rank r (from 1) of a list scores 1 / (RRF_K + r) in that list. */
 const RRF_K = 60;
 
+/** The identity of a hit across phrasings: its scope and ref, and for a session or output fragment its text too, since one session or output yields several fragments. */
+function fusionKeyOf(hit: RankedRecallHit): string {
+  const entry = `${hit.scope}:${hit.ref}`;
+  return hit.scope === 'sessions' || hit.scope === 'outputs' ? `${entry}\0${normalizedKey(hit.text)}` : entry;
+}
+
 /**
- * Fuses the ranked lists of the phrasings by reciprocal rank fusion. An entry, identified by its scope and ref, scores the sum over the lists
- * that hold it, so it is listed once however many phrasings find it. Ties keep the best rank the entry holds, then the order of the lists. Its
- * text is the text of its best-ranked hit, and a text already listed is left out.
+ * Fuses the ranked lists of the phrasings by reciprocal rank fusion. An entry scores the sum over the lists that hold it, once per list at its
+ * best rank there: it is listed once however many phrasings find it, and several hits of one entry in one list add no score. Ties keep the best
+ * rank the entry holds, then the order of the lists. Its text is the text of its best-ranked hit, and a text already listed is left out.
  */
 function fuseRanked(lists: RankedRecallHit[][]): RankedRecallHit[] {
   const fused = new Map<string, { hit: RankedRecallHit; best: number; score: number }>();
   for (const list of lists) {
+    const counted = new Set<string>();
     list.forEach((hit, index) => {
+      const key = fusionKeyOf(hit);
+      if (counted.has(key)) return;
+      counted.add(key);
       const rank = index + 1;
-      const key = `${hit.scope}:${hit.ref}`;
       const entry = fused.get(key);
       if (entry === undefined) {
         fused.set(key, { hit, best: rank, score: 1 / (RRF_K + rank) });
@@ -1446,6 +1455,16 @@ function fuseRanked(lists: RankedRecallHit[][]): RankedRecallHit[] {
     });
 }
 
+/** The hits with at most MAX_OTHER_PROJECT_RESULTS hits of other projects, the first of them in the order given; the other hits stay. */
+function keepOtherProjectHits(hits: RankedRecallHit[]): RankedRecallHit[] {
+  let others = 0;
+  return hits.filter((hit) => {
+    if (hit.tier !== OTHER_PROJECT_TIER) return true;
+    others += 1;
+    return others <= MAX_OTHER_PROJECT_RESULTS;
+  });
+}
+
 /**
  * Searches for the query, and under OMC_MEMORY=1 for each other phrasing, then merges the answers. One search keeps its order; several are fused
  * by reciprocal rank fusion. The reply keeps `limit` hits. Throws when the query or a phrasing has no words.
@@ -1457,8 +1476,8 @@ export async function recallSearch(args: RecallArgs, options: RecallOptions = {}
   if (phrasings.some((phrasing) => wordsOf(phrasing).length === 0)) throw new Error('a phrasing has no words to match');
   const mirrors: MirrorChecks = { presence: new Map(), hidden: new Set() };
   const runs = await Promise.all([args.query, ...phrasings].map((query) => searchPhrasing({ ...args, query }, options, mirrors)));
-  const hits = runs.length === 1 ? runs[0].hits : fuseRanked(runs.map((run) => run.hits));
-  const kept = hits.slice(0, args.limit ?? DEFAULT_LIMIT);
+  const fused = runs.length === 1 ? runs[0].hits : fuseRanked(runs.map((run) => run.hits));
+  const kept = keepOtherProjectHits(fused).slice(0, args.limit ?? DEFAULT_LIMIT);
   // The first search that refuses a store names the reason, as the first search of one query does.
   const refusals = runs.reduce<Partial<Record<RecallScope, string>>>((all, run) => ({ ...run.refusals, ...all }), {});
   return {

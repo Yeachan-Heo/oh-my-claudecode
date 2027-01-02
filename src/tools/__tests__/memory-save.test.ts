@@ -1495,4 +1495,67 @@ describe('memory_save links', () => {
     expect(outcome.isError).toBe(false);
     expect(lintWiki(project).filter(issue => issue.type === 'relation-invalid')).toEqual([]);
   });
+
+  it('a link the Relations table refuses refuses the call before the entry is written, and writes nothing', async () => {
+    const service = createEntry(project, { title: 'Payment service', body: 'Handles payments.', tags: ['service'] }).id;
+    const plain = target();
+    writeFileSync(
+      join(getWikiDir(project), SCHEMA_FILE),
+      '# Schema\n\n## Relations\n\n| Relation | From (tag) | To (tag) | Notes |\n|---|---|---|---|\n| CAUSES | incident | service | The incident led to the service |\n',
+    );
+    const before = wikiFiles();
+    const link = { title: 'Cache TTL', content: 'Use 30 seconds for the cache.', evidence: '30 seconds', link_kind: 'causes' };
+
+    const noDomain = await call({ ...link, linked_ids: [service] });
+    const noRange = await call({ ...link, tags: ['incident'], linked_ids: [plain] });
+
+    expect(noDomain.isError).toBe(true);
+    expect(noDomain.text).toContain('domain: subject page lacks tag incident');
+    expect(noRange.isError).toBe(true);
+    expect(noRange.text).toContain('range: target page lacks tag service');
+    expect(wikiFiles()).toEqual(before);
+    expect(listEntries(project).map(entry => entry.title)).not.toContain('Cache TTL');
+
+    const linked = await call({ ...link, tags: ['incident'], linked_ids: [service] });
+    expect(linked.isError).toBe(false);
+    expect(linked.body).toMatchObject({ status: 'saved', links: [{ to: service, rel: 'CAUSES', added: true }] });
+  });
+});
+
+describe('memory_save and memory_entry mirror a file of an entry moved from a note', () => {
+  let file: string;
+  let moved: string;
+
+  beforeEach(() => {
+    mkdirSync(join(project, 'docs'), { recursive: true });
+    file = join(project, 'docs', 'retry-spec.md');
+    writeFileSync(file, 'Retries reuse the cache.\n');
+    moved = createEntry(project, { title: 'Retry rule', body: 'Retries reuse the cache.', movedFromNote: 'note:7' }).id;
+  });
+
+  it('a replacement with mirrors keeps the note the entry was moved from', async () => {
+    const outcome = await call({
+      title: 'Retry rule',
+      content: 'Retries reuse the cache for 30 seconds.',
+      replaces: moved,
+      expected_revision: 1,
+      mirrors: file,
+      decided_at: '2027-01-16',
+    });
+
+    expect(outcome.isError).toBe(false);
+    expect(outcome.body).toMatchObject({ status: 'saved', id: moved });
+    expect(readEntry(project, moved)).toMatchObject({ movedFromNote: 'note:7', revision: 2 });
+    expect(readEntry(project, moved)?.sources).toEqual(expect.arrayContaining(['moved-note:note:7', `mirror:${file}`]));
+  });
+
+  it('an edit with mirrors keeps the note the entry was moved from', async () => {
+    const edited = await memoryEntryTool.handler({
+      action: 'edit', id: moved, mirrors: file, expected_revision: 1, reason: 'mirror the spec', workingDirectory: project,
+    });
+
+    expect(edited.isError).toBeUndefined();
+    expect(readEntry(project, moved)).toMatchObject({ movedFromNote: 'note:7', revision: 2 });
+    expect(readEntry(project, moved)?.sources).toEqual(expect.arrayContaining(['moved-note:note:7', `mirror:${file}`]));
+  });
 });
