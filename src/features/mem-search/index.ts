@@ -125,6 +125,14 @@ function indexedText(text: string): string {
   return maskSecrets(privateTagsOn() ? stripPrivate(text) : text);
 }
 
+/**
+ * The text a row shows. A row stored while OMC_PRIVATE_TAGS was unset keeps its private blocks, and a transcript that is gone is never
+ * read again, so the blocks are removed on read as well.
+ */
+function shownText(text: string): string {
+  return privateTagsOn() ? stripPrivate(text) : text;
+}
+
 function readTranscript(target: SessionTarget, roots: string[]): MemRow[] {
   const fallback = Math.floor(statSync(target.filePath).mtimeMs);
   const rows: MemRow[] = [];
@@ -171,8 +179,9 @@ export function openMemStore(projectRoot: string): FtsStore | null {
 }
 
 // The state of a reference: the size and modification time of the file, and whether OMC_PRIVATE_TAGS=1 was set when its rows were
-// read, so switching it on reads the rows again. The events database runs in WAL mode, where a write lands in the -wal file
-// until a checkpoint, so the -wal file is part of the state too.
+// read, so switching it on reads the rows again. The field is written only while the switch is on: a state without it, as stored
+// before the field existed, still matches while the switch is off, so no reference is read again for the upgrade. The events database
+// runs in WAL mode, where a write lands in the -wal file until a checkpoint, so the -wal file is part of the state too.
 function stateOf(ref: string, stat: Stats): string {
   let wal: Stats | null = null;
   try {
@@ -184,7 +193,7 @@ function stateOf(ref: string, stat: Stats): string {
     mtimeMs: stat.mtimeMs,
     size: stat.size,
     wal: wal ? { mtimeMs: wal.mtimeMs, size: wal.size } : null,
-    privateTags: privateTagsOn(),
+    ...(privateTagsOn() ? { privateTags: true } : {}),
   });
 }
 
@@ -327,7 +336,7 @@ export function titleOf(text: string): string {
 }
 
 function entryOf(row: Row): MemEntry {
-  return { id: row.key, kind: row.kind, created: row.created, session: row.session, text: row.text };
+  return { id: row.key, kind: row.kind, created: row.created, session: row.session, text: shownText(row.text) };
 }
 
 export interface MemSearchOptions {
@@ -368,7 +377,7 @@ export function searchMem(store: FtsStore | null, projectRoot: string, options: 
     seen.add(hit.key);
     const row = getRow(store, hit.key);
     if (!row || !kinds.includes(row.kind) || !ownRow(row)) continue;
-    out.push({ id: row.key, kind: row.kind, created: row.created, session: row.session, title: titleOf(row.text) });
+    out.push({ id: row.key, kind: row.kind, created: row.created, session: row.session, title: titleOf(shownText(row.text)) });
     if (out.length === limit) break;
   }
   return out;

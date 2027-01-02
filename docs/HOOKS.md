@@ -138,7 +138,7 @@ Separate hook names with commas to skip only those hooks.
 
 With `OMC_OFF_RECORD=1`, or `OMC_MEMORY=1` while `OMC_OFF_RECORD` is unset (default off), a prompt whose first line is one of these commands is handled by the hooks:
 
-- `omc: off-record` / `omc: on-record`: an off-record session sends nothing out (notifications, Jev) and writes no `<remember>` entry. The state is kept per session.
+- `omc: off-record` / `omc: on-record`: an off-record session sends nothing out (notifications, Jev, and the audio of media that a remote speech recognizer would get) and writes no `<remember>` entry. The state is kept per session.
 - `omc: no-recall <prompt>`: this prompt gets no learned skills, and the hook adds a note saying so. Project memory, the wiki index, auto-memory and CLAUDE.md still load for it. The rest of the prompt is handled as usual.
 - `omc: help`: blocks the prompt with the list of these forms and the session's state. The host keeps the prompt in its transcript.
 
@@ -1751,12 +1751,12 @@ Manages permanent project-level memory.
 - **Related hooks**:
   - `project-memory-session.mjs` (run by `session-start.mjs`): Rescans and saves project memory when session starts
   - `project-memory-posttool.mjs` (PostToolUse): Updates memory after tool use
-- **Reference frame (opt-in)**: With `OMC_PROJECT_MEMORY_FRAME=1` or `true`, the memory summary injected at SessionStart starts with a `[REFERENCE ONLY]` paragraph: the summary is heuristic and not current truth, and the current task and the user's latest instruction take precedence. The summary is built with its identifiers (hot paths, build commands) written exactly and its prose cleaned, as described under the opt-in text cleaning below, and the frame is added after that. This weakens the duty to keep user directives after compaction, which is why it is a separate switch. Without the variable, or with any other value, the summary is unchanged. SessionStart runs the built `dist` files. With a build that predates this change, it keeps the bare summary even with the frame on. A release build contains this path.
+- **Reference frame (opt-in)**: With `OMC_PROJECT_MEMORY_FRAME=1` or `true`, the project memory at SessionStart opens with a `[REFERENCE ONLY]` paragraph, once and never twice: the `[MEMORY RULES]` message opens with it when the start shows rules (under `OMC_MEMORY=1`), and otherwise the memory summary does. The paragraph says the summary is heuristic and not current truth, and that the current task and the user's latest instruction take precedence. When the summary carries the frame, its identifiers (hot paths, build commands) are written exactly and its prose is cleaned, as described under the opt-in text cleaning below, and the frame is added after that. This weakens the duty to keep user directives after compaction, which is why it is a separate switch. Without the variable, or with any other value, the summary is unchanged. SessionStart runs the built `dist` files. With a build that predates this change, it keeps the bare summary even with the frame on. A release build contains this path.
 - **Multi-session contract**: Both writers acquire `withProjectMemoryLock` (see `src/lib/file-lock.ts`) before reading or rewriting `project-memory.json`. Concurrent sessions in the same workspace serialize through this lock, so lost-update races between parallel Claude sessions are impossible. See `tests/integration/concurrent-project-memory.test.ts` for the regression guard.
 
 | Variable | Default | Description |
 |----------|---------|-------------|
-| `OMC_PROJECT_MEMORY_FRAME` | (unset, off) | `1` or `true` adds the `[REFERENCE ONLY]` frame to the memory summary. Unset or any other value leaves the summary unchanged. |
+| `OMC_PROJECT_MEMORY_FRAME` | (unset, off) | `1` or `true` adds the `[REFERENCE ONLY]` frame once to the project memory at SessionStart: in the `[MEMORY RULES]` message when the start shows rules, otherwise in the memory summary. The PreCompact message carries it in its summary. Unset or any other value leaves the memory unchanged. |
 | `OMC_START_STABLE_FIRST` | (unset) | `1` or `true` prints the start-context sections whose hash held for the last five runs before the others. It orders the sections the budget already selected, so the set of sections is the same either way. |
 | `OMC_START_FINGERPRINT` | (unset, off) | `1` or `true` turns on the recording described below. Unset, the file is not written, so `omc doctor cache` has no sections to report and `OMC_START_STABLE_FIRST` has no history to read. |
 

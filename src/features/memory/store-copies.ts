@@ -160,6 +160,9 @@ const READ_STORES: ReadonlySet<string> = new Set([
   'tuner-skills',
   'ralph-progress',
   'memory-palace',
+  'replan-hints',
+  'ultragoal-decisions',
+  'wishes',
 ]);
 
 /** The events database holds the session summaries in these tables. Only events-session-summaries searches them, so a copy in them is named once. */

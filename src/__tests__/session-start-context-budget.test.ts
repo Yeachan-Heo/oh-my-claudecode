@@ -531,6 +531,44 @@ describe("plugin session-start.mjs with OMC_MEMORY=1", () => {
     expect(context.slice(header, context.indexOf("FRAME-RULE-MARK"))).not.toContain("[REFERENCE ONLY]");
   }, 30_000);
 
+  // The same copy with a summary path: the project memory storage and the rules finder are stubs, so the fixture formatter builds the summary.
+  function scriptWithSummary(formatter: string): string {
+    const script = scriptWithFormatter(formatter);
+    const hooks = join(dirname(dirname(script)), "dist", "hooks");
+    writeFileSync(
+      join(hooks, "project-memory", "storage.js"),
+      "export async function loadProjectMemory() { return { version: '1.0.0', userDirectives: [], customNotes: [], hotPaths: [{ path: 'src/hot.ts', accessCount: 1, lastAccessed: 0, type: 'file' }] }; }\n",
+      "utf-8",
+    );
+    mkdirSync(join(hooks, "rules-injector"), { recursive: true });
+    writeFileSync(join(hooks, "rules-injector", "finder.js"), "export function findProjectRoot(directory) { return directory; }\n", "utf-8");
+    return script;
+  }
+
+  const FRAMED_SUMMARY = `${FRAME_FIXTURE}\n\nFRAMED-SUMMARY-MARK`;
+  const SUMMARY_FORMATTER =
+    `export const PROJECT_MEMORY_FRAME = ${JSON.stringify(FRAME_FIXTURE)};\n` +
+    "export function formatContextSummary() { return 'PLAIN-SUMMARY-MARK'; }\n" +
+    `export function formatContextSummaryWithFrame() { return ${JSON.stringify(FRAMED_SUMMARY)}; }\n`;
+
+  it("shows the frame once when the rules message carries it, and the summary after it stays plain", async () => {
+    await seedDirective("FRAME-ONCE-RULE-MARK");
+    const script = scriptWithSummary(SUMMARY_FORMATTER);
+    const context = runHook(script, project, home, { OMC_MEMORY: "1", OMC_PROJECT_MEMORY_FRAME: "1", CLAUDE_PLUGIN_ROOT: "" });
+    expect(context.split(FRAME_FIXTURE)).toHaveLength(2);
+    expect(context).toContain(`[MEMORY RULES]\n\n${FRAME_FIXTURE}\n\n`);
+    expect(context).toContain("PLAIN-SUMMARY-MARK");
+    expect(context).not.toContain("FRAMED-SUMMARY-MARK");
+  }, 30_000);
+
+  it("shows the frame once in the summary when the start shows no rules", async () => {
+    const script = scriptWithSummary(SUMMARY_FORMATTER);
+    const context = runHook(script, project, home, { OMC_MEMORY: "1", OMC_PROJECT_MEMORY_FRAME: "1", CLAUDE_PLUGIN_ROOT: "" });
+    expect(context.split(FRAME_FIXTURE)).toHaveLength(2);
+    expect(context).toContain("FRAMED-SUMMARY-MARK");
+    expect(context).not.toContain("PLAIN-SUMMARY-MARK");
+  }, 30_000);
+
   it("keeps the rules outside the untrusted-data envelope", async () => {
     await seedDirective("ENVELOPE-RULE-MARK");
     writeApprovedPage("deploy.md", "Deploy", "Deploy ships on Thursday");

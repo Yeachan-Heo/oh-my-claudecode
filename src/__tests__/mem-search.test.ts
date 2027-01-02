@@ -324,6 +324,31 @@ describe('mem-search: private blocks', () => {
     });
     closeStore(store);
   });
+
+  it('stores no privateTags in the state of a reference while OMC_PRIVATE_TAGS is not set', () => {
+    writeFileSync(join(transcriptDir, 'p-session.jsonl'), privateRow());
+    const store = openMemStore(projectRoot)!;
+    withPrivateTags(false, () => indexMemSources(store, projectRoot));
+    closeStore(store);
+    expect(storedFileBytes().includes(Buffer.from('privateTags'))).toBe(false);
+  });
+
+  it('hides the private block of a transcript that is gone once OMC_PRIVATE_TAGS is switched on', () => {
+    writeFileSync(join(transcriptDir, 'p-session.jsonl'), privateRow());
+    const store = openMemStore(projectRoot)!;
+    withPrivateTags(false, () => indexMemSources(store, projectRoot));
+    // Without OMC_MEMORY=1 the rows of a deleted transcript stay in the index, so the row is still found, without its private block.
+    rmSync(join(transcriptDir, 'p-session.jsonl'));
+    withPrivateTags(true, () => {
+      indexMemSources(store, projectRoot);
+      const [hit] = searchMem(store, projectRoot, { query: 'VISIBLEWORD' });
+      expect(hit.session).toBe('sess-p');
+      expect(hit.title).not.toContain('PRIVWORD');
+      expect(getMem(store, projectRoot, hit.id)?.text).toContain('then ship VISIBLEWORD');
+      expect(getMem(store, projectRoot, hit.id)?.text).not.toContain('PRIVWORD');
+    });
+    closeStore(store);
+  });
 });
 
 /** Runs `fn` with the off-record switch on and the Jev log directory (where the markers live) at `logDir`, then restores both. */
