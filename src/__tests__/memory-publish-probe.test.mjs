@@ -3,7 +3,7 @@
  * OMC_MEMORY_PUBLISH=1 is required, and a Notion database without Export Key fails when the property cannot be added on the first run.
  * Notion is answered by a fake fetch and gbrain by a fake command, so no test reaches the network.
  */
-import { chmodSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
@@ -18,7 +18,7 @@ let root;
 let gbrainBin;
 
 beforeEach(() => {
-  root = mkdtempSync(join(tmpdir(), 'omc-probe-'));
+  root = realpathSync.native(mkdtempSync(join(tmpdir(), 'omc-probe-')));
   gbrainBin = join(root, 'gbrain');
   writeFileSync(gbrainBin, "#!/bin/sh\necho '[]'\n");
   chmodSync(gbrainBin, 0o755);
@@ -77,6 +77,27 @@ describe('memory publish probe', () => {
     const { ok, lines } = await probe({ OMC_MEMORY_PUBLISH: '1', OMC_MEMORY_PUBLISH_GBRAIN: '1', OMC_GBRAIN_BIN: gbrainBin });
     expect(ok).toBe(true);
     expect(lines.some(line => line.startsWith('ok   gbrain:') && line.includes('answered with 0 row(s)'))).toBe(true);
+  });
+
+  it('starts no gbrain command when the project config sets security.disableExternalLLM', async () => {
+    const project = join(root, 'project');
+    mkdirSync(join(project, '.claude'), { recursive: true });
+    writeFileSync(join(project, '.claude', 'omc.jsonc'), JSON.stringify({ security: { disableExternalLLM: true } }));
+    const started = join(root, 'gbrain-started');
+    const spy = join(root, 'gbrain-spy');
+    writeFileSync(spy, `#!/bin/sh\necho started > '${started}'\necho '[]'\n`);
+    chmodSync(spy, 0o755);
+    const { ok, lines } = await probe({
+      OMC_MEMORY_PUBLISH: '1',
+      OMC_MEMORY_PUBLISH_GBRAIN: '1',
+      OMC_GBRAIN_BIN: spy,
+      CLAUDE_PROJECT_DIR: project,
+      XDG_CONFIG_HOME: join(root, 'config'),
+      APPDATA: join(root, 'config'),
+    });
+    expect(ok).toBe(true);
+    expect(lines).toContain('ok   gbrain: skipped: security.disableExternalLLM is set, so no gbrain command is started');
+    expect(existsSync(started)).toBe(false);
   });
 
   it('fails a Notion database without Export Key when the property cannot be added on the first run', async () => {

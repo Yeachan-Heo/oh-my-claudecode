@@ -486,8 +486,10 @@ export class CallManager implements LiveCallWriter {
   private speakable(callId: string): CallRecord {
     const record = this.get(callId);
     if (TERMINAL.includes(record.state)) throw new Error(`call ${callId} is ${record.state}`);
-    if (record.mode === 'realtime') throw new Error(`call ${callId} is realtime: its live session does the talking, so no line can be spoken on it`);
-    if (isLiveMode(record.mode)) throw new Error(`call ${callId} is ${record.mode}: its live session does the talking, so no line can be spoken on it`);
+    // A realtime call streams its media to the model, and a fast or stream call runs a live session: a single line would replace either.
+    if (record.mode === 'realtime' || isLiveMode(record.mode)) {
+      throw new Error(`call ${callId} is ${record.mode}: its live session does the talking, so no line can be spoken on it`);
+    }
     return record;
   }
 

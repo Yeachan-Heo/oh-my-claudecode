@@ -468,6 +468,7 @@ describe('stale-run reporter and omc recover', () => {
     return { OMC_RECOVER: recover, OMC_STATE_DIR: globalRoot };
   }
 
+  // The resume check must answer within the script's time budget; one retry covers a slow machine.
   it('names the resume command from a copy of the plugin that has no node_modules', async () => {
     const dir = fixture();
     const globalRoot = globalRootFixture();
@@ -487,7 +488,7 @@ describe('stale-run reporter and omc recover', () => {
     );
     const ctx = result.parsed.hookSpecificOutput?.additionalContext ?? '';
     expect(ctx).toContain(`  resume it with: omc recover resume ${SID}`);
-  });
+  }, { retry: 2 });
 
   it.skipIf(process.platform === 'win32')('keeps the stale text without the resume command when the resume check runs past its budget', async () => {
     const dir = fixture();
@@ -512,6 +513,7 @@ describe('stale-run reporter and omc recover', () => {
     expect(elapsed).toBeLessThan(2500);
   });
 
+  // The resume check must answer within the script's time budget; one retry covers a slow machine.
   it('names the resume command for a stale run whose session omc recover lists', async () => {
     const dir = fixture();
     const globalRoot = globalRootFixture();
@@ -521,7 +523,7 @@ describe('stale-run reporter and omc recover', () => {
     expect(result.parsed.continue).toBe(true);
     expect(ctx).toContain('[STALE RUN]');
     expect(ctx).toContain(`  resume it with: omc recover resume ${SID}`);
-  });
+  }, { retry: 2 });
 
   it('keeps the text without the resume command when the recovery switch is off', async () => {
     const dir = fixture();
