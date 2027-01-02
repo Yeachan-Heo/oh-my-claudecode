@@ -64,7 +64,15 @@ import {
   resolveSecret,
 } from "./outbox.js";
 import { renderBodyTemplate } from "./template-engine.js";
-import { httpRetry, networkRetry, slackRetry, type RetryHint } from "./send-failure.js";
+import {
+  httpRefusalScope,
+  httpRetry,
+  networkRetry,
+  slackRefusalScope,
+  slackRetry,
+  type RefusalScope,
+  type RetryHint,
+} from "./send-failure.js";
 
 /** Per-request timeout for individual platform sends */
 const SEND_TIMEOUT_MS = 10_000;
@@ -422,9 +430,12 @@ function validateWebhookUrl(url: string): boolean {
   return isAcceptedWebhookUrl(url);
 }
 
-/** The result with its retry hint, when the failure allows a retry. */
-function withRetry(result: NotificationResult, retry: RetryHint | undefined): NotificationResult {
-  return retry ? { ...result, retry } : result;
+/**
+ * The result with its retry hint, when the failure allows a retry. Otherwise the failure is a refusal for good, and the
+ * result carries the scope it covers.
+ */
+function withRetry(result: NotificationResult, retry: RetryHint | undefined, scope: RefusalScope = "part"): NotificationResult {
+  return retry ? { ...result, retry } : { ...result, refusal: scope };
 }
 
 /** A failed HTTP answer of a chat API, with the retry its status and body allow. */
@@ -433,6 +444,7 @@ async function httpFailure(platform: NotificationPlatform, response: Response): 
   return withRetry(
     { platform, success: false, error: `HTTP ${response.status}` },
     httpRetry(response.status, { retryAfter: response.headers.get("Retry-After"), body }),
+    httpRefusalScope(response.status),
   );
 }
 
@@ -632,6 +644,7 @@ function postTelegram(botToken: string, message: Record<string, unknown>, timeou
           result: withRetry(
             { platform: "telegram", success: false, error: `HTTP ${responseStatus}` },
             httpRetry(responseStatus, { retryAfter: responseRetryAfter, body: Buffer.concat(chunks).toString("utf-8") }),
+            httpRefusalScope(responseStatus),
           ),
           status: responseStatus,
         });
@@ -677,6 +690,7 @@ function postTelegram(botToken: string, message: Record<string, unknown>, timeou
                   retryAfter: typeof retryAfter === "string" ? retryAfter : undefined,
                   body: text,
                 }),
+                httpRefusalScope(res.statusCode ?? 0),
               ),
               status: res.statusCode,
               description,
@@ -729,10 +743,13 @@ function withinBudget(pending: Promise<NotificationResult>, ms: number): Promise
 }
 
 /**
- * Sends the parts of one text in order and stops at the first failure. The result lists the id of every part that went
- * out, also when a later part failed, so each one can be registered for reply correlation. The parts share one
- * CHUNK_SERIES_BUDGET_MS, so the series ends before the dispatch deadline. The parts carry no mention (the send adds
- * it), so the parts named in `retry.uncertain` and `retry.unsent` are the bare text.
+ * Sends the parts of one text in order. The result lists the id of every part that went out, also when a later part
+ * failed, so each one can be registered for reply correlation. The parts share one CHUNK_SERIES_BUDGET_MS, so the series
+ * ends before the dispatch deadline. The parts carry no mention (the send adds it), so the parts named in `retry.uncertain`
+ * and `retry.unsent` are the bare text.
+ *
+ * A part the platform refused for good is dropped: the series stops there, and the parts after it are the unsent ones, so
+ * a repeat sends them and never the dropped part. A refusal of the whole chat ends the series with nothing unsent.
  */
 async function sendChunks(
   platform: NotificationPlatform,
@@ -763,20 +780,23 @@ async function sendChunks(
       lastText = sent.lastText ?? text;
       continue;
     }
+    if (sent !== undefined && sent.retry === undefined) {
+      const failure = { platform, success: false, error: sent.error, messageId: messageIds[messageIds.length - 1], messageIds };
+      // Refused for the whole chat: the parts after it would be refused too, so none is unsent.
+      if (sent.refusal === "chat") return withRetry(failure, undefined, "chat");
+      // Refused for this part only: the part is dropped, and the parts after it are unsent. Without any, the refusal is final.
+      const after = chunks.slice(index + 1);
+      return withRetry(failure, after.length > 0 ? { delivered: "no", unsent: after } : undefined, "part");
+    }
     // A part that ran out of series time or failed with an unknown outcome may already be in the chat: it is the
-    // uncertain part, and only the parts after it are unsent. A part the platform refused outright is unsent too.
+    // uncertain part, and only the parts after it are unsent.
     const ambiguous = sent === undefined || sent.retry?.delivered === "unknown";
     const unsent = chunks.slice(index + (ambiguous ? 1 : 0));
     const fields: Pick<RetryHint, "uncertain" | "unsent"> = {
       ...(ambiguous && chunks.length > 1 ? { uncertain: chunks[index] } : {}),
       ...(unsent.length > 0 ? { unsent } : {}),
     };
-    // A part refused without a retry hint is refused for good. A single message then keeps no retry; a split series
-    // keeps the refused part and the parts after it as unsent, so the ones the chat did not take can still go out.
-    let retry: RetryHint | undefined;
-    if (sent?.retry) retry = { ...sent.retry, ...fields };
-    else if (sent === undefined) retry = { delivered: "unknown", ...fields };
-    else if (chunks.length > 1) retry = { delivered: "no", ...fields };
+    const retry: RetryHint = sent?.retry ? { ...sent.retry, ...fields } : { delivered: "unknown", ...fields };
     return withRetry(
       {
         platform,
@@ -1069,6 +1089,7 @@ async function uploadTelegramFile(
                 retryAfter: typeof retryAfter === "string" ? retryAfter : undefined,
                 body: text,
               }),
+              httpRefusalScope(res.statusCode ?? 0),
             ),
           );
         });
@@ -1102,6 +1123,7 @@ async function uploadTelegramFile(
         ? withRetry(
             fail(`HTTP ${responseStatus}`),
             httpRetry(responseStatus, { retryAfter: responseRetryAfter, body: Buffer.concat(chunks).toString("utf-8") }),
+            httpRefusalScope(responseStatus),
           )
         : undefined;
     req.on("socket", (s) => {
@@ -1307,6 +1329,7 @@ async function sendSlackBotText(
       return withRetry(
         { platform: "slack-bot", success: false, error: data.error || "Slack API error" },
         retry,
+        slackRefusalScope(data.error),
       );
     }
 

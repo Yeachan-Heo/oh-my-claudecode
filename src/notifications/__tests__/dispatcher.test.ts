@@ -1087,7 +1087,7 @@ describe("sendTelegram parse failures", () => {
 
     const result = await sendTelegram({ enabled: true, botToken: "123456:ABCdef", chatId: "999" }, basePayload);
 
-    expect(result).toEqual({ platform: "telegram", success: false, error: "HTTP 400" });
+    expect(result).toEqual({ platform: "telegram", success: false, error: "HTTP 400", refusal: "part" });
     expect(calls).toBe(1);
   });
 
@@ -1460,7 +1460,8 @@ describe("sendSlackBot ambiguous 2xx replies", () => {
 
     const result = await sendSlackBot({ enabled: true, botToken: "xoxb-test", channelId: "C1" }, basePayload);
 
-    expect(result).toStrictEqual({ platform: "slack-bot", success: false, error, ...(retry ? { retry } : {}) });
+    // Without a retry hint the only row is channel_not_found, which refuses the whole chat.
+    expect(result).toStrictEqual({ platform: "slack-bot", success: false, error, ...(retry ? { retry } : { refusal: "chat" }) });
   });
 });
 
@@ -1507,11 +1508,11 @@ describe("split message parts a failed series returns", () => {
     expect(JSON.stringify(result.retry)).not.toContain("1".repeat(40));
   });
 
-  it("keeps the unsent parts when a refused part carries no retry hint, and does not send the sent part again", async () => {
+  it("keeps the parts after a refused part as unsent, without the refused part, and does not send the sent part again", async () => {
     const fetchMock = vi
       .fn()
       .mockResolvedValueOnce(reply(200, { ok: true, ts: "1" }))
-      .mockResolvedValueOnce(reply(200, { ok: false, error: "channel_not_found" }));
+      .mockResolvedValueOnce(reply(200, { ok: false, error: "msg_too_long" }));
     vi.stubGlobal("fetch", fetchMock);
 
     const result = (await sendSlackBot(
@@ -1522,10 +1523,27 @@ describe("split message parts a failed series returns", () => {
     expect(fetchMock).toHaveBeenCalledTimes(2);
     expect(result.retry?.delivered).toBe("no");
     expect(result.retry?.uncertain).toBeUndefined();
-    expect(result.retry?.unsent).toHaveLength(2);
-    expect(result.retry?.unsent?.[0]).toContain("bbbb");
+    expect(result.retry?.unsent).toHaveLength(1);
+    expect(result.retry?.unsent?.[0]).toContain("cccc");
+    expect(result.retry?.unsent?.[0]).not.toContain("bbbb");
     expect(result.retry?.unsent?.[0]).not.toContain("aaaa");
-    expect(result.retry?.unsent?.[1]).toContain("xoxb-****");
+    expect(result.retry?.unsent?.[0]).toContain("xoxb-****");
+  });
+
+  it("ends the series when the chat refuses the whole chat, with no unsent part", async () => {
+    const fetchMock = vi
+      .fn()
+      .mockResolvedValueOnce(reply(200, { ok: true, ts: "1" }))
+      .mockResolvedValueOnce(reply(200, { ok: false, error: "channel_not_found" }));
+    vi.stubGlobal("fetch", fetchMock);
+
+    const result = (await sendSlackBot(
+      { enabled: true, botToken: "xoxb-test", channelId: "C1", textChunkLimit: 2000 },
+      { ...basePayload, message },
+    )) as { retry?: unknown };
+
+    expect(fetchMock).toHaveBeenCalledTimes(2);
+    expect(result.retry).toBeUndefined();
   });
 });
 
@@ -1562,7 +1580,8 @@ describe("retry hint of a non-2xx reply", () => {
         vi.fn().mockResolvedValue({ ok: false, status, headers: new Headers(headers as Record<string, string>), text: body }),
       );
 
-      expect(await send()).toStrictEqual({ platform, success: false, error: `HTTP ${status}`, ...(retry ? { retry } : {}) });
+      // Without a retry hint the only row is 403, which refuses the whole chat.
+      expect(await send()).toStrictEqual({ platform, success: false, error: `HTTP ${status}`, ...(retry ? { retry } : { refusal: "chat" }) });
     });
   });
 });
