@@ -10,6 +10,7 @@ import { chmodSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSyn
 import { tmpdir } from 'os';
 import { dirname, join, resolve } from 'path';
 import { fileURLToPath, pathToFileURL } from 'url';
+import { setOffRecord } from '../../scripts/lib/off-record-gate.mjs';
 import { buildOptInTools } from '../../src/tools/opt-in-tools.js';
 import { extractFrame } from '../../src/tools/media-frames.js';
 import { mediaFrameTool } from '../../src/tools/media-tools.js';
@@ -408,6 +409,27 @@ describe('media understanding hook: video speech', () => {
         expect(context).toContain('disableExternalLLM is set, so the recording is not sent');
       }
     }
+    expect(requests()).toBe(0);
+  });
+
+  it('sends no request in an off-record session, and the local recognizer still runs', () => {
+    fakeFfmpeg(WITH_AUDIO);
+    const env = { OMC_MEDIA_VIDEO_SPEECH: '1', OMC_VOICE_STT_URL: REMOTE, OMC_OFF_RECORD: '1', OMC_JEV_LOG_DIR: join(paths.dir, 'jev'), ...remoteStub('never sent') };
+    setOffRecord({ sessionId: 'media-test', offRecord: true }, env);
+    for (const file of [paths.audio, paths.video]) {
+      const context = contextOf(runHook(`mira ${file}`, env).stdout);
+      expect(context).toContain('this session is off-record, so the recording is not sent');
+      expect(contextOf(runHook(`mira ${file}`, { ...env, OMC_MEDIA_ASK_REMOTE: '1' }).stdout)).not.toContain('OMC_MEDIA_REMOTE');
+    }
+    fakeRecognizer('whisper', 'ala ma kota');
+    expect(contextOf(runHook(`mira ${paths.audio}`, env).stdout)).toContain('ala ma kota');
+    expect(requests()).toBe(0);
+  });
+
+  it('sends no request for the prompt that switches the session off, before any marker stands', () => {
+    const env = { OMC_VOICE_STT_URL: REMOTE, OMC_OFF_RECORD: '1', OMC_JEV_LOG_DIR: join(paths.dir, 'jev'), ...remoteStub('never sent') };
+    const context = contextOf(runHook(`omc: off-record\nprzeczytaj ${paths.audio}`, env).stdout);
+    expect(context).toContain('this session is off-record, so the recording is not sent');
     expect(requests()).toBe(0);
   });
 

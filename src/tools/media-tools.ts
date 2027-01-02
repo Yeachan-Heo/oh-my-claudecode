@@ -13,6 +13,7 @@ import { mkdirSync, mkdtempSync, rmSync } from 'fs';
 import { tmpdir } from 'os';
 import { join } from 'path';
 import { z } from 'zod';
+import { offRecordMarkedSync } from '../../scripts/lib/off-record-gate.mjs';
 import type { ToolDef } from '../mcp/tool-registry.js';
 import { projectOmcRoot, validateWorkingDirectory } from '../lib/worktree-paths.js';
 import { transcribeQueued } from '../voice/stt.js';
@@ -91,11 +92,13 @@ async function speechText(file: string, range: MediaRange | undefined, deadlineA
   const speech = speechEnv(process.env);
   const scratch = mkdtempSync(join(tmpdir(), 'omc-media-'));
   const wav = join(scratch, 'speech.wav');
+  const isOffRecord = () => offRecordMarkedSync(process.env.CLAUDE_CODE_SESSION_ID);
   try {
     const cut = await extractAudio(file, wav, deadlineAt, range);
     if (cut === null) return null;
     const transcript = await transcribeQueued(wav, {
       env: speech.env,
+      offRecord: isOffRecord(),
       maxBytes: settings.maxBytes,
       deadlineAt,
     });
@@ -111,7 +114,8 @@ async function speechText(file: string, range: MediaRange | undefined, deadlineA
     return frameUntrusted([...notes, text].join('\n'), { tool: 'media_read', source: 'audio-transcript' });
   } catch (error) {
     const reason = error instanceof Error ? error.message : String(error);
-    const hint = speech.blocked ? ' Remote recognition is off: set OMC_MEDIA_REMOTE=1 to send the audio to OMC_VOICE_STT_URL.' : '';
+    // In an off-record session OMC_MEDIA_REMOTE=1 would not help, so it is not named.
+    const hint = speech.blocked && !isOffRecord() ? ' Remote recognition is off: set OMC_MEDIA_REMOTE=1 to send the audio to OMC_VOICE_STT_URL.' : '';
     return `Speech was not transcribed: ${reason}.${hint}`;
   } finally {
     rmSync(scratch, { recursive: true, force: true });

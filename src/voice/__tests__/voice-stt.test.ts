@@ -451,6 +451,38 @@ describe("transcribeQueued order, empty text, limits and deadline", () => {
   });
 });
 
+describe("speech recognition for an off-record session", () => {
+  const REFUSED = "this session is off-record, so the recording is not sent to OMC_VOICE_STT_URL";
+  let dir: string;
+  let audio: string;
+  const fetchMock = vi.fn(async () => new Response(JSON.stringify({ text: "remote text" })));
+
+  beforeEach(() => {
+    dir = mkdtempSync(join(tmpdir(), "omc-stt-off-record-"));
+    audio = join(dir, "a.wav");
+    writeFileSync(audio, "RIFF");
+    fetchMock.mockClear();
+    vi.stubGlobal("fetch", fetchMock);
+  });
+
+  afterEach(() => {
+    vi.unstubAllGlobals();
+    rmSync(dir, { recursive: true, force: true });
+  });
+
+  const run = (url: string, offRecord: boolean) => transcribe(audio, { env: { OMC_VOICE_STT_URL: url }, projectDirs: [dir], offRecord });
+
+  it.each(["https://stt.example.com/v1/audio/transcriptions", "http://localhost:9000/v1/audio/transcriptions"])("sends no recording to %s", async (url) => {
+    await expect(run(url, true)).rejects.toThrow(REFUSED);
+    expect(fetchMock).not.toHaveBeenCalled();
+    await expect(run(url, false)).resolves.toEqual({ text: "remote text" });
+  });
+
+  it("still uses a loopback endpoint", async () => {
+    await expect(run("http://127.0.0.1:9000/v1/audio/transcriptions", true)).resolves.toEqual({ text: "remote text" });
+  });
+});
+
 describe("speech recognition with disableExternalLLM", () => {
   const REMOTE = "https://stt.example.com/v1/audio/transcriptions";
   const REFUSED = "disableExternalLLM is set, so the recording is not sent to OMC_VOICE_STT_URL";
