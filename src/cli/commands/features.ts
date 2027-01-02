@@ -146,7 +146,7 @@ function loadModel(): PanelModel | undefined {
 /** The view of one feature; prints an error and returns undefined when the id is not a feature. */
 function featureOf(model: PanelModel, id: string): FeatureView | undefined {
   const view = model.features.find((candidate) => candidate.id === id);
-  if (view === undefined) fail(`unknown feature: ${id}; list them with: omc features list`, 2);
+  if (view === undefined) fail('unknown feature; list them with: omc features list', 2);
   return view;
 }
 
@@ -460,8 +460,8 @@ function keeperLine(keeper: Keeper): string {
 function reportKeptBy(deps: PanelDeps, intent: Intent, after: SwitchView, wanted: 'on' | 'off'): void {
   const keepers = keepersOf(deps, intent.target, wanted);
   if (keepers.length === 0) {
-    const note = after.note === undefined ? '' : ` ${after.note}`;
-    say(`${intent.label}: the state is ${stateWord(after)}, from ${SOURCE_TEXT[after.source]}.${note}`);
+    const named = variableOfSwitch(intent.sw);
+    say(`${intent.label}: the state is ${stateWord(after)}, from ${SOURCE_TEXT[after.source]}${named && named !== intent.label ? ` (${named})` : ''}.${after.note === undefined ? '' : ` ${after.note}`}`);
     return;
   }
   say(`${intent.label} is still ${stateWord(after)} because of:`);

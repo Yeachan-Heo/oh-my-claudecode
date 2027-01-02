@@ -1,6 +1,6 @@
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import { execFileSync, spawnSync } from 'child_process';
-import { existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, utimesSync, writeFileSync } from 'fs';
+import { existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, symlinkSync, utimesSync, writeFileSync } from 'fs';
 import { tmpdir } from 'os';
 import { dirname, join } from 'path';
 import { fileURLToPath } from 'url';
@@ -42,10 +42,11 @@ describe('worker conversation', () => {
   let home: string;
   let codexHome: string;
   let savedHome: string | undefined;
+  let savedUserProfile: string | undefined;
   let savedCodexHome: string | undefined;
 
   beforeEach(() => {
-    root = mkdtempSync(join(tmpdir(), 'worker-conversation-'));
+    root = realpathSync.native(mkdtempSync(join(tmpdir(), 'worker-conversation-')));
     cwd = join(root, 'leader');
     home = join(root, 'home');
     codexHome = join(root, 'codex-leader');
@@ -53,14 +54,18 @@ describe('worker conversation', () => {
     mkdirSync(home);
     mkdirSync(codexHome);
     savedHome = process.env.HOME;
+    savedUserProfile = process.env.USERPROFILE;
     savedCodexHome = process.env.CODEX_HOME;
     process.env.HOME = home;
+    process.env.USERPROFILE = home;
     process.env.CODEX_HOME = codexHome;
   });
 
   afterEach(() => {
     if (savedHome === undefined) delete process.env.HOME;
     else process.env.HOME = savedHome;
+    if (savedUserProfile === undefined) delete process.env.USERPROFILE;
+    else process.env.USERPROFILE = savedUserProfile;
     if (savedCodexHome === undefined) delete process.env.CODEX_HOME;
     else process.env.CODEX_HOME = savedCodexHome;
     rmSync(root, { recursive: true, force: true });
@@ -188,6 +193,11 @@ describe('worker conversation', () => {
       return (JSON.parse(readFileSync(recordFileMjs, 'utf8')) as { session_id: unknown }).session_id;
     }
 
+    /** The pid of a process that has exited, so no host runs under it. */
+    function endedPid(): number {
+      return spawnSync(process.execPath, ['-e', '0']).pid;
+    }
+
     it('replaces the worker session with the session of a /clear run by another host of the same launch', () => {
       expect(start('s-1', 100, 'startup')).toBe(true);
       expect(start('s-2', 200, 'clear')).toBe(true);
@@ -195,10 +205,16 @@ describe('worker conversation', () => {
     });
 
     it('keeps the worker session against a start by another host of the same launch that is not a /clear', () => {
-      expect(start('s-1', 100, 'startup')).toBe(true);
+      expect(start('s-1', process.pid, 'startup')).toBe(true);
       expect(start('s-2', 200, 'startup')).toBe(false);
       expect(start('s-3', 200, 'resume')).toBe(false);
       expect(recordedSession()).toBe('s-1');
+    });
+
+    it('replaces the worker session of a host that has ended, with a start by another host of the same launch', () => {
+      expect(start('s-1', endedPid(), 'startup')).toBe(true);
+      expect(start('s-2', 200, 'startup')).toBe(true);
+      expect(recordedSession()).toBe('s-2');
     });
 
     it.skipIf(process.platform === 'win32')('does not read a record that is a named pipe, and replaces it', () => {
@@ -309,6 +325,13 @@ describe('worker conversation', () => {
       const lines = [meta, ...records].map((record) => JSON.stringify(record));
       writeFileSync(join(dir, `rollout-2026-12-31T04-00-00-${name}.jsonl`), `${lines.join('\n')}\n`);
     }
+
+    it('finds the rollout of a working directory that is reached through a link', async () => {
+      const link = join(root, 'leader-link');
+      symlinkSync(cwd, link, 'dir');
+      rollout(codexHome, 'linked-cwd', { message: MARKER });
+      expect((await findCodexWorkerConversation({ ...query(false), workerCwd: link }))?.sessionId).toBe('codex-linked-cwd');
+    });
 
     it('does not find the launch marker quoted in an agent message or a tool output', async () => {
       rolloutOf('quoted', [

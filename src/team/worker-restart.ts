@@ -9,6 +9,7 @@ import { resolveRuntimeCliPath } from './runtime-owner-client.js';
 import { scaleFenceBlocksTeamMutations } from './scaling.js';
 import type { TeamConfig, WorkerInfo, WorkerLaunchDescriptor } from './types.js';
 import { withTeamInstanceLifecycleLock } from './team-instance.js';
+import { isProcessIdentityDead } from './team-owner-epoch.js';
 import {
   loadWorkerLaunchAttempt,
   observeWorkerLaunchProvider,
@@ -53,12 +54,14 @@ function delay(ms: number): Promise<void> {
 
 /**
  * Reports why a team config forbids changing a worker's provider or launch record.
- * A recovery or scale-down record blocks while present. A scale-up blocks only while it is not committed and its owner
- * process is alive or unknown. A sleep blocks in every phase, because the sleep owns the workers' providers until the team wakes.
+ * A recovery record blocks while present. A scale-down blocks while its owner process is alive or unknown, and a scale-up blocks
+ * only while it is not committed and its owner process is alive or unknown. A sleep blocks in every phase, because the sleep owns
+ * the workers' providers until the team wakes.
  */
 export function teamMutationBlocker(config: TeamConfig): TeamMutationBlock | null {
+  const scaleDown = config.active_scale_down;
   const busy = Boolean(config.active_recovery)
-    || Boolean(config.active_scale_down)
+    || (scaleDown !== undefined && !isProcessIdentityDead(scaleDown))
     || scaleFenceBlocksTeamMutations(config)
     || config.sleep !== undefined;
   if (busy) return 'team_mutation_busy';

@@ -1477,6 +1477,19 @@ function removeEmptyDirectory(dir: string): void {
   }
 }
 
+/**
+ * The git commands that merge by hand the commits a worker worktree holds outside every other ref, run in gitRoot. A named
+ * worktree has its branch. A detached one has none, so its HEAD commit is named by its SHA.
+ */
+function mergeByHandCommands(gitRoot: string, wtPath: string, branch: string): string {
+  const branchExists = localBranchExists(gitRoot, branch);
+  const commands = branchExists ? [`\`git merge ${branch}\``] : [];
+  if (!branchExists || isDetached(wtPath)) {
+    commands.push(`\`git merge ${git(gitRoot, ['rev-parse', 'HEAD'], wtPath)}\``);
+  }
+  return commands.join(' and ');
+}
+
 /** Remove a worker's worktree and branch, preserving dirty worktrees and unmerged commits. */
 export function removeWorkerWorktree(
   teamName: string,
@@ -1507,7 +1520,7 @@ export function removeWorkerWorktree(
     }
     const baseCommit = entry?.baseCommit;
     if (hasCommitsOnlyOnWorkerRefs(gitRoot, wtPath, branch, baseCommit)) {
-      const error = new Error(`worktree_unmerged: preserving worker worktree at ${wtPath} and branch ${branch} because they hold commits that only worker branches have; nothing merges this branch at shutdown, so merge it by hand with \`git merge ${branch}\` run in ${gitRoot}, or discard the commits, then retry`);
+      const error = new Error(`worktree_unmerged: preserving worker worktree at ${wtPath} because it holds commits that only worker branches have; nothing merges them at shutdown, so merge them by hand with ${mergeByHandCommands(gitRoot, wtPath, branch)} run in ${gitRoot}, or discard the commits, then retry`);
       (error as Error & { code?: string }).code = 'worktree_unmerged';
       throw error;
     }

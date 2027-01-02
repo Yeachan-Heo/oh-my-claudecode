@@ -829,6 +829,28 @@ describe("a Slack route keeps the order of its messages", () => {
   });
 });
 
+describe("a Slack file on a chat route is saved to the project inbox", () => {
+  it("saves a file and names its path in the text sent to the pane", async () => {
+    process.env.OMC_REPLY_ROUTES = "1";
+    const route = { platform: "slack-bot", chat: "CH3", allowFrom: [SLACK_USER], target: { pane: "%7" }, activation: "always" };
+    const file = { id: "F10", name: "shot.png", mimetype: "image/png", size: PNG_FILE.length, url_private_download: "https://files.slack.com/files-pri/T1-F10/shot.png" };
+    const event = { type: "message", subtype: "file_share", channel: "CH3", user: SLACK_USER, ts: "1700000010.001000", text: "zobacz", files: [file] };
+
+    await withSlackLoop(
+      "CH3",
+      [event],
+      async () => {
+        await vi.waitFor(() => expect(sentTexts()).toHaveLength(1), { timeout: 10_000 });
+        const path = join(project, ".omc", "inbox", "1700000010.001000", "shot.png");
+        expect(sentTexts()[0]).toContain(`[attachment: ${path}]`);
+        expect(readFileSync(path)).toEqual(PNG_FILE);
+        expect(mockSendToPane.mock.calls[0][0]).toBe("%7");
+      },
+      [route],
+    );
+  });
+});
+
 // A queued or an in-memory routed message that fails is retried by its own limits. The clock is faked (Date only) so a
 // retry's delay passes at once, and the chat tasks live in the sandbox store.
 describe("a routed message that failed keeps the recipient of its first attempt", () => {

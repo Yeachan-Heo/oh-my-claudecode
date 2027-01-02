@@ -89,7 +89,9 @@ Reply listening is off by default. It is enabled by `OMC_REPLY_ENABLED=true` or 
   notification.
 - Other messages reach a session only through a chat route. Routes need `OMC_REPLY_ROUTES=1` and are configured in
   `notifications.reply.routes`. A route names the platform and chat it covers, the senders in its `allowFrom` (required),
-  and a target: a `session` or a `pane`.
+  and a target: a `session` or a `pane`. A message outside every route, and not a reply to a notification, gets no reply: it is
+  not injected and the bot does not answer it. Its files are the exception (`OMC_CHANNEL_MEDIA=1`): when the message names the
+  bot or replies to it, the sender gets the refusal `File not taken: reply to a message from OMC, or set up a chat route.` once.
 - Activation of a route is `mention` by default: only messages that mention the bot, or reply to its message, are
   injected. `always` injects every message. The first id in `allowFrom` changes the mode with `/activation mention` or
   `/activation always` until the daemon restarts.

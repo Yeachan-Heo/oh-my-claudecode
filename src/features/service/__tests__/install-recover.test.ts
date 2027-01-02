@@ -257,6 +257,35 @@ describe.runIf(process.platform === 'linux')('omc service unit file mode', () =>
   });
 });
 
+describe.runIf(process.platform === 'linux')('omc service plist file mode', () => {
+  // The launchd path is taken by presenting Linux as darwin; launchctl is a stand-in on PATH, as systemctl is for the unit.
+  let platform: PropertyDescriptor | undefined;
+
+  function plistPath(name: string): string {
+    return join(home, 'Library', 'LaunchAgents', `com.oh-my-claudecode.${name}.plist`);
+  }
+
+  beforeEach(() => {
+    platform = Object.getOwnPropertyDescriptor(process, 'platform');
+    Object.defineProperty(process, 'platform', { value: 'darwin', configurable: true });
+    fakeProgram('launchctl');
+  });
+
+  afterEach(() => {
+    if (platform) Object.defineProperty(process, 'platform', platform);
+  });
+
+  it('writes the plist as 0600 even when an earlier install left it 0644', async () => {
+    expect(await serviceCommand(['install', 'wait'])).toBe(0);
+    chmodSync(plistPath('wait'), 0o644);
+
+    const code = await serviceCommand(['install', 'wait']);
+
+    expect(code).toBe(0);
+    expect(statSync(plistPath('wait')).mode & 0o777).toBe(0o600);
+  });
+});
+
 describe.runIf(process.platform === 'linux')('omc service install in a Claude Code session', () => {
   it('does not refuse OMC_RECOVER=0 from the shell, and settings.json decides', async () => {
     // beforeEach sets OMC_STATE_DIR in the shell. settings.json holds the same value, so OMC_RECOVER is the only shell-only value here.

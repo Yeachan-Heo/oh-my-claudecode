@@ -330,6 +330,28 @@ describe('omc team api standard input', () => {
     expect(existsSync(mailboxPath('worker-1'))).toBe(false);
   }, SINGLE_RUN_TEST_TIMEOUT_MS);
 
+  it('delivers a broadcast given as a JSON object on standard input with --input -, to every other worker and not back to the sender', async () => {
+    const body = [
+      "  broadcast $(id) it's \"all\"   ",
+      '    second line   ',
+    ].join('\n');
+    initTeamState(['worker-1', 'worker-2', 'worker-3']);
+
+    const run = await runTeamApi(
+      ['broadcast', '--input', '-', '--json'],
+      { stdin: JSON.stringify({ team_name: TEAM, from_worker: 'worker-1', body }) },
+    );
+
+    expect(run.status, run.stderr).toBe(0);
+    expect(envelopeOf(run).ok).toBe(true);
+    for (const recipient of ['worker-2', 'worker-3']) {
+      const mailbox = JSON.parse(readFileSync(mailboxPath(recipient), 'utf-8')) as { messages: Array<{ body: string }> };
+      expect(mailbox.messages).toHaveLength(1);
+      expect(mailbox.messages[0].body).toBe(body);
+    }
+    expect(existsSync(mailboxPath('worker-1'))).toBe(false);
+  }, SINGLE_RUN_TEST_TIMEOUT_MS);
+
   it('stores a task result typed on standard input exactly', async () => {
     const result = '  result line one\n    result line two   ';
     const { taskId, claimToken } = await createClaimedTask();

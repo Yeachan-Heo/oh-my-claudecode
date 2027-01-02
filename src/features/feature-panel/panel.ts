@@ -1343,18 +1343,21 @@ function secondKeepers(registry: Registry, reader: AlsoOnReader, own: string | u
     if (found === undefined || typeof found.value !== 'string') continue;
     const list = isListVariable(registry, variable);
     // Only a list is split into items; any other value is read whole, as the code reads it.
-    const items = list ? listItemsOf(variable, found.value) : [found.value];
-    for (const item of items) {
-      const alone = read({
-        env: {},
-        lookup: (name) => (name === variable ? { value: item, source: found.source } : undefined),
-        cwd: ctx.deps.cwd,
-        home: ctx.deps.home,
-      });
-      if (alone?.on !== true) continue;
-      keepers.push(
-        keeperOf(registry, list ? `${item} in ${variable}` : `${variable}=${item}`, found, variable, list ? item : undefined),
-      );
+    const effective = list ? listItemsOf(variable, found.value) : [found.value];
+    // Every layer that holds an effective item counts, as in listKeepers and envKeepers. A layer whose item is overridden keeps nothing.
+    for (const layer of ctx.layers.all(variable)) {
+      if (typeof layer.value !== 'string') continue;
+      for (const item of list ? listItemsOf(variable, layer.value) : [layer.value]) {
+        if (!effective.includes(item)) continue;
+        const alone = read({
+          env: {},
+          lookup: (name) => (name === variable ? { value: item, source: layer.source } : undefined),
+          cwd: ctx.deps.cwd,
+          home: ctx.deps.home,
+        });
+        if (alone?.on !== true) continue;
+        keepers.push(keeperOf(registry, list ? `${item} in ${variable}` : `${variable}=${item}`, layer, variable, list ? item : undefined));
+      }
     }
   }
   return keepers;

@@ -437,5 +437,27 @@ describe('daemon handoff to newer installed code', () => {
       runningDefaultDaemon({ version: NEW_VERSION });
       expect(await statusOutput()).not.toContain('Version:');
     });
+
+    it('prints the monthly reset time while the monthly window is the limit', async () => {
+      const monthlyReset = new Date('2027-02-01T00:00:00Z');
+      mockCheckRateLimitStatus.mockResolvedValue({
+        fiveHourLimited: false,
+        weeklyLimited: false,
+        monthlyLimited: true,
+        isLimited: true,
+        fiveHourResetsAt: null,
+        weeklyResetsAt: null,
+        monthlyResetsAt: monthlyReset,
+        nextResetAt: monthlyReset,
+        timeUntilResetMs: 3600000,
+        monthlyPercent: 100,
+        lastCheckedAt: new Date('2027-01-02T08:00:00Z'),
+      });
+
+      const output = await statusOutput();
+
+      expect(output).toContain(`Monthly resets: ${monthlyReset.toLocaleString()}`);
+      expect(output).not.toContain('Weekly resets:');
+    });
   });
 });

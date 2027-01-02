@@ -215,11 +215,17 @@ describe('teamMutationBlocker', () => {
     }))).toBe('team_mutation_busy');
   });
 
-  it('blocks on a scale-down whose owner process is dead', () => {
+  it('does not block on a scale-down whose owner process is dead', () => {
     killSpy.mockImplementation(() => {
       throw processError('ESRCH');
     });
     const scaleDown = { phase: 'draining', pid: DEAD_PID, process_started_at: ownIdentity() } as TeamScaleDownAttempt;
+    expect(teamMutationBlocker(config({ active_scale_down: scaleDown }))).toBeNull();
+  });
+
+  it('blocks on a scale-down whose owner process is alive', () => {
+    killSpy.mockReturnValue(true);
+    const scaleDown = { phase: 'draining', pid: process.pid, process_started_at: ownIdentity() } as TeamScaleDownAttempt;
     expect(teamMutationBlocker(config({ active_scale_down: scaleDown }))).toBe('team_mutation_busy');
   });
 

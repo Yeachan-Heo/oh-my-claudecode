@@ -1328,6 +1328,29 @@ function exitIfHandoverAbandoned() {
   if (handoverAbandoned) process.stdout.write('', () => process.exit(0));
 }
 
+// The team-mail block of a top-level start, in a workspace and outside one (the same block as scripts/session-start.mjs). The leader
+// reader ships in the plugin build; without a plugin root a team led by another session stays unknown. A failure adds nothing.
+async function teamMailBlockOf(directory, sessionId, sessionStartDeadline) {
+  try {
+    const { teamMailStartBlock } = await import(pathToFileURL(join(__dirname, 'lib', 'team-mail-start.mjs')).href);
+    const pluginRoot = process.env.CLAUDE_PLUGIN_ROOT?.trim();
+    return teamMailStartBlock({
+      omcRoot: await resolveOmcStateRoot(directory),
+      sessionId,
+      now: Date.now(),
+      env: process.env,
+      leaderModule: pluginRoot ? join(pluginRoot, 'dist', 'team', 'team-leader.js') : null,
+      // The leader reading gets the hook time left, less the output reserve, up to the platform limit. It is at least 1 ms, since 0 means no limit.
+      observeBudgetMs: Math.max(
+        1,
+        Math.min(process.platform === 'win32' ? 3000 : 300, sessionStartDeadline - Date.now() - SESSION_START_OUTPUT_RESERVE_MS),
+      ),
+    });
+  } catch {
+    return null;
+  }
+}
+
 async function main() {
   const sessionStartDeadline = Date.now() + SESSION_START_HOOK_TIMEOUT_MS;
   try {
@@ -1377,6 +1400,10 @@ async function main() {
       }
     }
     const sessionId = data.sessionId || data.session_id || data.sessionid || '';
+    // The conditions are those of scripts/session-start.mjs: a top-level session (no agent, no team worker, no headless run) that
+    // starts, resumes or clears, and not a lean worker start.
+    const headlessRun = ['sdk-cli', 'sdk-ts', 'sdk-py', 'session-summary'].includes(process.env.CLAUDE_CODE_ENTRYPOINT);
+    const topLevelSession = !data.agent_id && !data.agentId && !process.env.OMC_TEAM_WORKER && !headlessRun;
     // The project's GitHub account goes to CLAUDE_ENV_FILE (lib/github-account.mjs). It runs before the no-workspace branch, so a
     // repository outside a workspace (its root is HOME) gets its account too. A directory outside git has none.
     const githubAccountWarning = ensureGithubAccountEnv(process.env.CLAUDE_ENV_FILE, directory ?? rawDirectory, process.env, process.platform);
@@ -1412,13 +1439,24 @@ ${noWorkspaceNotepadContext}
 
 ---
 ` : null;
-      const noWorkspaceMessages = [beadsContext, noWorkspaceNotepadMessage].filter(Boolean);
+      // The team mail line of a top-level start outside a workspace, as in the workspace path. It follows the beads and notepad lines and is
+      // kept only when the final context carries it.
+      const noWorkspaceBase = [beadsContext, noWorkspaceNotepadMessage].filter(Boolean);
+      const noWorkspaceTeamMail = topLevelSession && ['startup', 'resume', 'clear'].includes(data.source)
+        ? await teamMailBlockOf(rawDirectory, sessionId, sessionStartDeadline)
+        : null;
+      const noWorkspaceTeamText = noWorkspaceTeamMail
+        ? [noWorkspaceTeamMail.full, noWorkspaceTeamMail.short]
+          .find((text) => text && buildSessionStartAdditionalContext([...noWorkspaceBase, text]).includes(text)) ?? null
+        : null;
+      const noWorkspaceMessages = [...noWorkspaceBase, noWorkspaceTeamText].filter(Boolean);
       const additionalContext = noWorkspaceMessages.length > 0 ? buildSessionStartAdditionalContext(noWorkspaceMessages) : '';
       console.log(JSON.stringify({
         continue: true,
         ...(githubAccountWarning ? { systemMessage: githubAccountWarning } : {}),
         ...(additionalContext ? { hookSpecificOutput: { hookEventName: 'SessionStart', additionalContext } } : {}),
       }));
+      if (noWorkspaceTeamText && additionalContext.includes(noWorkspaceTeamText)) noWorkspaceTeamMail.commit(noWorkspaceTeamText);
       // Last, after the output: the context is already written, so a timeout here loses none of it.
       await recordMcpListAtStart(rawDirectory, sessionId, data.source, sessionStartDeadline, noWorkspaceOccupancy);
       return;
@@ -1582,10 +1620,6 @@ ${wishes}
     }
 
     // Open questions (OMC_WISHLIST=1): the person reads them as a system message, not the model. A failure adds nothing.
-    // The conditions are those of scripts/session-start.mjs: a top-level session (no agent, no team worker, no headless run) that
-    // starts, resumes or clears, and not a lean worker start.
-    const headlessRun = ['sdk-cli', 'sdk-ts', 'sdk-py', 'session-summary'].includes(process.env.CLAUDE_CODE_ENTRYPOINT);
-    const topLevelSession = !data.agent_id && !data.agentId && !process.env.OMC_TEAM_WORKER && !headlessRun;
     const leanWorkerStart = process.env.OMC_WORKER_LEAN_START === '1' && Boolean(process.env.OMC_TEAM_WORKER);
     if (process.env.OMC_WISHLIST === '1' && !leanWorkerStart && topLevelSession && ['startup', 'resume', 'clear'].includes(data.source)) {
       try {
@@ -1614,25 +1648,7 @@ ${wishes}
     let teamMailBlock = null;
     let teamMailText = null;
     if (topLevelSession && ['startup', 'resume', 'clear'].includes(data.source)) {
-      try {
-        const { teamMailStartBlock } = await import(pathToFileURL(join(__dirname, 'lib', 'team-mail-start.mjs')).href);
-        // The leader reader ships in the plugin build; without a plugin root a team led by another session stays unknown.
-        const pluginRoot = process.env.CLAUDE_PLUGIN_ROOT?.trim();
-        teamMailBlock = teamMailStartBlock({
-          omcRoot,
-          sessionId,
-          now: Date.now(),
-          env: process.env,
-          leaderModule: pluginRoot ? join(pluginRoot, 'dist', 'team', 'team-leader.js') : null,
-          // The leader reading gets the hook time left, less the output reserve, up to the platform limit. It is at least 1 ms, since 0 means no limit.
-          observeBudgetMs: Math.max(
-            1,
-            Math.min(process.platform === 'win32' ? 3000 : 300, sessionStartDeadline - Date.now() - SESSION_START_OUTPUT_RESERVE_MS),
-          ),
-        });
-      } catch {
-        // A failure of the team mail never breaks session start.
-      }
+      teamMailBlock = await teamMailBlockOf(directory, sessionId, sessionStartDeadline);
     }
     if (teamMailBlock) {
       teamMailText = [teamMailBlock.full, teamMailBlock.short]

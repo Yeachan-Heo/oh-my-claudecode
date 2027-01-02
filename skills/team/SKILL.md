@@ -205,6 +205,8 @@ state_write(mode="team", session_id="<current_session_id>", active=true, current
 ```
 
 > **Note:** The MCP `state_write` tool transports all values as strings. Consumers must coerce `agent_count`, `fix_loop_count`, `max_fix_loops` to numbers and `linked_ralph` to boolean when reading state.
+>
+> With `OMC_TEAM_PHASE_GUARD=1`, a `team-plan` write over an inactive or terminal state starts from `fix_loop_count` 0; over an active state the guard does not lower the count or raise the limit (reference.md, Gotchas item 12).
 
 **State schema fields:**
 
@@ -540,6 +542,8 @@ after it reports `Cleaned up team instance <id>.` Any other result, including
 `has no valid instance ID; no shutdown needed`, is not verification: preserve state
 and report the failure. Neither `state_clear` nor the orphan scan retires the native
 runtime tree.
+
+`omc team shutdown` waits one shared period for all its workers: 30 s by default, or the value of `--timeout-ms <ms>` or `team.ops.shutdownTimeoutMs`. The per-teammate wait of the Shutdown Protocol does not apply to it.
 
 Use `/oh-my-claudecode:cancel` for Team and linked-Ralph cleanup; its
 authoritative flow handles session identity, locks/ownership, graceful versus

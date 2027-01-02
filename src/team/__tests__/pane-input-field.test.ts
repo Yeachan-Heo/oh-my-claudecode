@@ -86,6 +86,27 @@ describe('readPaneInputField', () => {
       .toEqual({ kind: 'text', agent: 'codex', shell: false, text: 'first\n  second', styled: false });
   });
 
+  it('reads a Codex draft above a non-GPT footer that has a status segment before the directory', () => {
+    expect(readPaneInputField('› first\n  second\n\n  sonnet high · 80% left · ~/proj'))
+      .toEqual({ kind: 'text', agent: 'codex', shell: false, text: 'first\n  second', styled: false });
+  });
+
+  it('reads the recorded Codex draft with its footer model swapped for a non-GPT one', () => {
+    // The recorded frame is reused; only the model name in its footer row changes.
+    const recorded = frame('codex', '0.167.0', 'prompt-typed-unsubmitted.txt');
+    const model = 'GPT-6-Astra medium';
+    expect(recorded).toContain(model);
+    const plain = recorded.replace(model, 'sonnet high');
+    expect(inputFieldIsExactly(readPaneInputField(plain), 'Reply with exactly the word OK and nothing else.')).toBe(true);
+    const status = recorded.replace(model, 'sonnet high · 80% left');
+    expect(inputFieldIsExactly(readPaneInputField(status), 'Reply with exactly the word OK and nothing else.')).toBe(true);
+  });
+
+  it('does not take a two-word conversation row with a directory for a footer', () => {
+    // `Run tests · ~/work` has the shape of a footer row, but `tests` is not a Codex effort level.
+    expect(readPaneInputField('› look here\n\n  Run tests · ~/work')).toEqual({ kind: 'unknown' });
+  });
+
   it('reports Codex chooser screens as unknown instead of reading the selected row as text', () => {
     const frames: string[][] = [
       ['codex', '0.167.0', 'trust.txt'],

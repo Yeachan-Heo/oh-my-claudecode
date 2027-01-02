@@ -50,7 +50,7 @@ Optional settings live in `.claude/omc.jsonc` (project) or `~/.config/claude-omc
 - **ops.maxAgents** - Worker ceiling for `omc team`: an integer from 1 to 20 (default: 20). Any other value (0, a non-integer, or above 20) keeps 20 and prints a warning on stderr. A start with an explicit worker count above the limit fails before any pane, state or cost reservation is created. Without a count, the start uses 3 workers, or fewer when the limit is below 3.
 - **ops.defaultAgentType** - CLI provider when a `/team` invocation does not specify one (`claude` | `codex` | `gemini` | `antigravity` | `grok` | `cursor`, default: `claude`)
 - **ops.monitorIntervalMs** - How often the team skill reviews TodoWrite or the active task-list surface (default: 30s)
-- **ops.shutdownTimeoutMs** - How long the team skill waits for each shutdown response (default: 15s)
+- **ops.shutdownTimeoutMs** - How long the team skill waits for each native teammate's shutdown response (default: 15s). `omc team shutdown` reads the same key, as an integer from 1 to 600000, and waits one shared period for all its workers: 30s when the key is unset or invalid, and `--timeout-ms` overrides it.
 - **ops.costMode** - `normal` (default) or `downgrade`. `downgrade` makes the team skill use cheaper model tiers for its Claude agents (SKILL.md, Stage Agent Routing). It does not change the models of `omc team` CLI workers.
 - **guards.sentinel.enabled** - `true` makes the team skill run `omc factcheck readiness` before it reports success (SKILL.md, Phase 7). Default: `false`.
 

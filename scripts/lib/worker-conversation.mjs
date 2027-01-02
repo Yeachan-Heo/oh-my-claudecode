@@ -38,8 +38,19 @@ function isDirectory(path) {
   }
 }
 
-// The record of the same launch written by another host (a `claude -p` the worker runs under its own session) stays: the worker's
-// own session is the one to reopen. Any other existing record, or none, is replaced. A record that is not a regular file is not read.
+/** Whether a process with `pid` exists; one that belongs to another account exists too (EPERM). */
+function processAlive(pid) {
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch (error) {
+    return error?.code === 'EPERM';
+  }
+}
+
+// The record of the same launch written by another host stays while that host is alive: a `claude -p` the worker runs under its own
+// session is such a host, and the worker's own session is the one to reopen. A record whose host has ended is replaced, and so is any
+// other record of another launch, or none. A record that does not name its host is kept. A record that is not a regular file is not read.
 function holdsOtherHostOfSameLaunch(path, launchAttemptId, hostPid) {
   let existing;
   try {
@@ -47,7 +58,9 @@ function holdsOtherHostOfSameLaunch(path, launchAttemptId, hostPid) {
   } catch {
     return false;
   }
-  return launchAttemptId !== null && existing?.launch_attempt_id === launchAttemptId && existing?.host_pid !== hostPid;
+  if (launchAttemptId === null || existing?.launch_attempt_id !== launchAttemptId || existing?.host_pid === hostPid) return false;
+  const otherPid = existing?.host_pid;
+  return !(Number.isSafeInteger(otherPid) && otherPid > 0 && !processAlive(otherPid));
 }
 
 /**
@@ -69,7 +82,7 @@ export function recordWorkerConversation({ data, env = process.env, hostPid, now
     const launchAttemptId = nonEmptyString(env.OMC_WORKER_LAUNCH_ATTEMPT_ID);
     const pid = Number.isSafeInteger(hostPid) && hostPid > 0 ? hostPid : null;
     // A /clear starts a new session of the same launch, possibly on a new host, and replaces the record. Any other start by another
-    // host of this launch keeps it: a `claude -p` the worker runs is such a start.
+    // host of this launch keeps it while that host is alive: a `claude -p` the worker runs is such a start.
     if (data.source !== 'clear' && holdsOtherHostOfSameLaunch(path, launchAttemptId, pid)) return false;
 
     const record = {

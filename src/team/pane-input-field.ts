@@ -47,9 +47,10 @@ const CODEX_SELECTION_FOOTER = /^\s*(?:press enter to (?:continue|confirm)|enter
 // A hint ends its row or is followed by a gap or a dot: `esc to interrupt the run` is draft text.
 const CODEX_STATUS_HINT = /^\s*(?:←\s+for agents|\?\s+for shortcuts|⌃c quit|esc to interrupt)(?=\s*$|\s{2}|\s+·)/u;
 const CODEX_FOOTER = /^\s*(?:(?:←\s+for agents|\?\s+for shortcuts|⌃c quit|esc to interrupt)(?=\s*$|\s{2}|\s+·)|(?:GPT-|gpt-).*·|.*\s·\s(?:\/|~|<|[A-Za-z]:[\\/]))/u;
-// The footer's model and effort row, `<model> <effort> · <directory>`, is recognised by its shape, whatever the model is.
-// A GPT row is also recognised by its name, since a status segment such as `80% left` can sit between the effort and the directory.
-const CODEX_FOOTER_ANCHOR = /^\s*(?:(?:←\s+for agents|\?\s+for shortcuts|⌃c quit|esc to interrupt)(?=\s*$|\s{2}|\s+·)|(?:GPT-|gpt-).*·|\S+\s+\S+\s·\s(?:\/|~|<|[A-Za-z]:[\\/]))/u;
+// The footer's model and effort row, `<model> <effort> · <directory>`, is recognised for any model name, but only with a Codex
+// effort level after the name, so a two-word row such as `Run tests · ~/work` is not taken for a footer. A status segment such
+// as `80% left` may sit between the effort and the directory. A GPT row is also recognised by its name.
+const CODEX_FOOTER_ANCHOR = /^\s*(?:(?:←\s+for agents|\?\s+for shortcuts|⌃c quit|esc to interrupt)(?=\s*$|\s{2}|\s+·)|(?:GPT-|gpt-).*·|\S+\s+(?:none|minimal|low|medium|high|xhigh|default)\s·\s(?:[^·]*·\s)*(?:\/|~|<|[A-Za-z]:[\\/]))/u;
 // Codex closes the composer with a divider drawn flush left. A draft row is indented, so a flush divider is never draft text.
 const CODEX_DIVIDER = /^[─━]{10,}/u;
 const CODEX_MAX_LINES = 6;

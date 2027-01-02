@@ -582,7 +582,7 @@ async function programFindings(run: Run): Promise<Finding[]> {
     const probe = await probeVersion(hit.path, run.deps);
     const step = `Run \`${hit.name} --version\` in a terminal.`;
     if (probe.status === 'not-started') {
-      out.push(unknown(`The version of ${hit.name} could not be started.`, step));
+      out.push(unknown(`${hit.name} could not be started, so its version is unknown.`, step));
     } else if (probe.status === 'no-answer') {
       out.push(unknown(`The version of ${hit.name} did not answer within 3 seconds.`, step));
     } else if (probe.status === 'no-version') {
