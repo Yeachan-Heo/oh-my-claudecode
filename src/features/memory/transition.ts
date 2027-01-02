@@ -20,7 +20,7 @@ import { lockPathFor, withFileLockSync } from '../../lib/file-lock.js';
 import { arrayOf, isNonEmptyString, isRecord, isSha256 } from '../../lib/stored-shape.js';
 import { isDirectiveActive } from '../../hooks/project-memory/directive-lifecycle.js';
 import { loadProjectMemory, readableMemoryPath } from '../../hooks/project-memory/storage.js';
-import type { ProjectMemory } from '../../hooks/project-memory/types.js';
+import { isServedByPage, type ProjectMemory } from '../../hooks/project-memory/types.js';
 import { getGlobalOmcStatePath } from '../../utils/paths.js';
 import { approvableOf } from './approvable.js';
 import { approvedHashesUnder } from './approvals.js';
@@ -78,6 +78,8 @@ interface Snapshot {
   readonly live: ReadonlyMap<string, string>;
   /** The sha256 each entry of the project was approved with, by identifier. */
   readonly approved: ReadonlyMap<string, string>;
+  /** The identifiers of the notes a wiki page serves (isServedByPage). They stay on the list, but are not shown: the page shows them. */
+  readonly served: ReadonlySet<string>;
   /** The storage key of the project; null when the project is not registered, so it has no list. */
   readonly key: string | null;
 }
@@ -162,9 +164,10 @@ function storageKeyOf(root: string): string {
 
 /**
  * The project's directives and manual notes that the session start shows before consent: an active directive and a note with text,
- * conflicted or not. Automatic notes are left out, because they are shown without approval. No wiki page is read.
+ * conflicted or not. Automatic notes are left out, because they are shown without approval. A note that a wiki page serves is listed too,
+ * so the list keeps it while the page serves it and shows it again once the page is withdrawn; its identifier goes into `served`.
  */
-function recordItemsOf(root: string, memory: ProjectMemory | null, now: number): EligibleItem[] {
+function recordItemsOf(root: string, memory: ProjectMemory | null, now: number, served: Set<string>): EligibleItem[] {
   const out: EligibleItem[] = [];
   for (const { directive } of identifiedDirectivesOf(root, memory)) {
     if (!isDirectiveActive(directive, now)) continue;
@@ -177,7 +180,9 @@ function recordItemsOf(root: string, memory: ProjectMemory | null, now: number):
   }
   for (const { note } of identifiedNotesOf(root, memory)) {
     if (note.content.trim() === '' || isAutomaticNote(note)) continue;
-    out.push({ scope: 'project', title: '', text: note.content, approvable: approvableOf({ kind: 'note', note }) });
+    const approvable = approvableOf({ kind: 'note', note });
+    if (isServedByPage(root, note)) served.add(approvable.entryId);
+    out.push({ scope: 'project', title: '', text: note.content, approvable });
   }
   return out;
 }
@@ -195,11 +200,13 @@ async function snapshotOf(root: string, now: number, key: string | null, reads?:
     else if (reads === undefined) approved = approvedHashesUnder(key);
     else if (reads.approved === null) return null;
     else approved = reads.approved;
-    const records = recordItemsOf(root, memory, now);
+    const served = new Set<string>();
+    const records = recordItemsOf(root, memory, now, served);
     return {
       records,
       live: new Map(records.map((item) => [item.approvable.entryId, item.approvable.sha256] as const)),
       approved,
+      served,
       key,
     };
   } catch {
@@ -224,10 +231,10 @@ function nextPending(existing: readonly PendingEntry[] | undefined, snap: Snapsh
   });
 }
 
-/** The items of the call that the list holds, in the order of the project memory. */
+/** The items of the call that the list holds, in the order of the project memory. A note a wiki page serves is not shown. */
 function shownOf(snap: Snapshot, pending: readonly PendingEntry[]): EligibleItem[] {
   const listed = new Set(pending.map((entry) => `${entry.entryId}\n${entry.sha256}`));
-  return snap.records.filter((item) => listed.has(`${item.approvable.entryId}\n${item.approvable.sha256}`));
+  return snap.records.filter((item) => !snap.served.has(item.approvable.entryId) && listed.has(`${item.approvable.entryId}\n${item.approvable.sha256}`));
 }
 
 /**

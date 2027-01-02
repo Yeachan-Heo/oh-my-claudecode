@@ -8,23 +8,41 @@ import { memoryExportCommand, memoryImportCommand, memoryLintCommand } from '../
 import { memoryBackupRunCommand, memoryRestoreCommand } from '../../../cli/commands/memory-backup.js';
 import { parseBackup } from '../../backup/format.js';
 import { getOmcRoot } from '../../../lib/worktree-paths.js';
+import { setOffRecord } from '../../../../scripts/lib/off-record-gate.mjs';
 import {
   closeEvents,
+  deleteSessionSummary,
   insertObservation,
   insertSummary,
   observationRows,
   openEvents,
   openEventsFile,
   summaryRows,
+  upsertExtract,
 } from '../../../../scripts/lib/observation-store.mjs';
+import { collectElements } from '../collect.js';
+import { importMemoryBundle } from '../import.js';
 import { readBundleDir } from '../index.js';
 import { tempDir, writeProjectMemory, note } from './test-helpers.js';
+
+/** The connection behind an events database, for a bulk insert in one transaction. */
+type BulkDb = {
+  prepare(sql: string): { run(...params: unknown[]): unknown };
+  transaction(fn: () => void): () => void;
+};
 
 /** The events database of a project; the test fails when better-sqlite3 cannot open it. */
 function openTestEvents(root: string): NonNullable<ReturnType<typeof openEvents>> {
   const db = openEvents(getOmcRoot(root));
   if (!db) throw new Error('the observation store cannot be opened');
   return db;
+}
+
+/** The text of the observation and summary files of a bundle folder. */
+function observationTexts(bundle: string): string[] {
+  return [...readBundleDir(bundle)]
+    .filter(([path]) => path.startsWith('observations/') && path !== 'observations/index.md')
+    .map(([, text]) => text);
 }
 
 function seedEvents(root: string): void {
@@ -56,6 +74,7 @@ describe('observations in the memory bundle and the snapshots', () => {
   });
 
   afterEach(() => {
+    vi.unstubAllEnvs();
     vi.restoreAllMocks();
   });
 
@@ -185,5 +204,103 @@ describe('observations in the memory bundle and the snapshots', () => {
     logged.length = 0;
     expect(await memoryImportCommand(bundle, { project: dest })).toBe(0);
     expect(logged.join('\n')).toContain('unchanged 3');
+  });
+
+  it('leaves out a session switched off-record after its export, and the next export removes it from the bundle', async () => {
+    const jev = tempDir('omc-obs-off-jev-');
+    vi.stubEnv('OMC_JEV_LOG_DIR', jev);
+    const src = tempDir('omc-obs-off-src-');
+    seedEvents(src);
+    const db = openTestEvents(src);
+    try {
+      insertSummary(db, 'session-2', Date.UTC(2026, 11, 4), {
+        investigated: 'the deploy script', learned: 'the cache is shared', completed: 'documented it', notes: '',
+      });
+    } finally {
+      closeEvents(db);
+    }
+    const bundle = join(tempDir('omc-obs-off-out-'), 'B');
+    expect(await memoryExportCommand({ project: src, out: bundle })).toBe(0);
+    expect(observationTexts(bundle).join('\n')).toContain('Found a flaky test');
+
+    setOffRecord({ sessionId: 'session-1', offRecord: true }, { OMC_OFF_RECORD: '1', OMC_JEV_LOG_DIR: jev });
+    expect(await memoryExportCommand({ project: src, out: bundle })).toBe(0);
+    const after = observationTexts(bundle);
+    expect(after.join('\n')).not.toContain('Found a flaky test');
+    expect(after.join('\n')).not.toContain('retries hide failures');
+    expect(after).toHaveLength(1);
+    expect(after[0]).toContain('the cache is shared');
+  });
+
+  it('does not let the rows of an off-record session use up the row limit of the export', async () => {
+    const jev = tempDir('omc-obs-limit-jev-');
+    vi.stubEnv('OMC_JEV_LOG_DIR', jev);
+    setOffRecord({ sessionId: 'session-off', offRecord: true }, { OMC_OFF_RECORD: '1', OMC_JEV_LOG_DIR: jev });
+    const src = tempDir('omc-obs-limit-src-');
+    const db = openTestEvents(src);
+    try {
+      // The oldest row is on record. The 100 thousand off-record rows after it fill the limit of the export if they are counted.
+      insertObservation(db, 'session-on', Date.UTC(2026, 0, 1), {
+        type: 'change', title: 'Oldest on-record row', narrative: 'Kept.', files: '', concepts: '',
+      });
+      const raw = db as unknown as BulkDb;
+      const insert = raw.prepare('INSERT INTO observations (session, ts, type, title, narrative, files, concepts) VALUES (?, ?, ?, ?, ?, ?, ?)');
+      raw.transaction(() => {
+        for (let i = 0; i < 100_000; i++) insert.run('session-off', Date.UTC(2026, 0, 2) + i, 'change', 'Off-record row', 'Off-record.', '', '');
+      })();
+    } finally {
+      closeEvents(db);
+    }
+    const elements = await collectElements(src, { masked: false });
+    expect(elements.filter((element) => element.kind === 'observation').map((element) => element.meta.session)).toEqual(['session-on']);
+  }, 30_000);
+
+  it('keeps the extract of a session on this computer: an export does not carry it', async () => {
+    const src = tempDir('omc-obs-extract-src-');
+    const db = openTestEvents(src);
+    try {
+      insertObservation(db, 'session-1', Date.UTC(2026, 11, 3), {
+        type: 'change', title: 'Kept observation', narrative: 'Exported.', files: '', concepts: '',
+      });
+      expect(upsertExtract(db, 'session-extract', Date.UTC(2026, 11, 5), '/work/project', 'Raw extract text that stays local.')).toBe(true);
+    } finally {
+      closeEvents(db);
+    }
+    const bundle = join(tempDir('omc-obs-extract-out-'), 'B');
+    expect(await memoryExportCommand({ project: src, out: bundle })).toBe(0);
+    const exported = observationTexts(bundle).join('\n');
+    expect(exported).toContain('Exported.');
+    expect(exported).not.toContain('Raw extract text');
+  });
+
+  it('does not restore the summary of a deleted session on import, and counts and names the refusal', async () => {
+    const src = tempDir('omc-obs-deleted-src-');
+    seedEvents(src);
+    const bundle = join(tempDir('omc-obs-deleted-out-'), 'B');
+    expect(await memoryExportCommand({ project: src, out: bundle })).toBe(0);
+
+    const dest = tempDir('omc-obs-deleted-dest-');
+    const db = openTestEvents(dest);
+    try {
+      insertSummary(db, 'session-1', Date.UTC(2026, 11, 3, 2), {
+        investigated: 'the test suite', learned: 'retries hide failures', completed: 'pinned the clock', notes: '',
+      });
+      deleteSessionSummary(db, 'session-1');
+    } finally {
+      closeEvents(db);
+    }
+
+    const report = await importMemoryBundle({ projectRoot: dest, files: readBundleDir(bundle) });
+    expect(report.written).toBe(2);
+    expect(report.unchanged).toBe(0);
+    expect(report.warnings.join('\n')).toContain('1 summaries were not imported');
+    expect(report.warnings.join('\n')).toContain('session-1');
+    const after = openTestEvents(dest);
+    try {
+      expect(summaryRows(after, 10)).toHaveLength(0);
+      expect(observationRows(after, 10)).toHaveLength(2);
+    } finally {
+      closeEvents(after);
+    }
   });
 });

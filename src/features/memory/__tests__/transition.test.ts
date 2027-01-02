@@ -1,4 +1,5 @@
 import { execFileSync } from 'node:child_process';
+import { createHash } from 'node:crypto';
 import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
@@ -33,10 +34,11 @@ vi.mock('../../../hooks/wiki/storage.js', async (importOriginal) => {
   };
 });
 
-const SAVED_KEYS = ['HOME', 'USERPROFILE', 'OMC_HOME', 'OMC_STATE_DIR'] as const;
+const SAVED_KEYS = ['HOME', 'USERPROFILE', 'OMC_HOME', 'OMC_STATE_DIR', 'OMC_MEMORY'] as const;
 const THURSDAYS = 'Deploy only on Thursdays';
 const FRIDAYS = 'Deploy never on Fridays';
 const MONDAYS = 'Deploy on Mondays only';
+const MOVED_NOTE = 'Deploy notes moved to a page';
 
 let base = '';
 let root = '';
@@ -212,6 +214,35 @@ describe('notReviewedItemsOf', () => {
       content: '\nBody of the page.\n',
     });
     expect(await notReviewed()).toEqual([]);
+  });
+
+  it('a note a wiki page serves is not shown, and is shown again when the page is withdrawn', async () => {
+    process.env.OMC_MEMORY = '1';
+    const page = (lifecycle?: 'withdrawn') => ({
+      filename: 'deploy.md',
+      frontmatter: {
+        title: 'Deploy',
+        tags: [],
+        created: '2026-01-02T00:00:00.000Z',
+        updated: '2026-01-02T00:00:00.000Z',
+        sources: [],
+        links: [],
+        category: 'reference',
+        confidence: 'medium',
+        schemaVersion: WIKI_SCHEMA_VERSION,
+        ...(lifecycle === undefined ? {} : { lifecycle }),
+      },
+      content: `\n${MOVED_NOTE}\n`,
+    });
+    const moved = { ...manualNote(MOVED_NOTE), moved: { page: 'deploy.md', sha256: createHash('sha256').update(MOVED_NOTE).digest('hex') } };
+    writePage(root, page());
+    await saveProjectMemory(root, projectMemory({ customNotes: [moved] }));
+
+    // The first take happens while the page serves the note: the list keeps it, the start does not show it.
+    expect(await notReviewed()).toEqual([]);
+
+    writePage(root, page('withdrawn'));
+    expect(await notReviewed()).toEqual([MOVED_NOTE]);
   });
 
   it('a second computer: its own first start takes its own list, and a rule that arrives later stays hidden', async () => {

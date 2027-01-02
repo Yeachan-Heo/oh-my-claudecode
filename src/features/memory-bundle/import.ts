@@ -40,6 +40,7 @@ import {
   observationRows,
   observationStoreUnavailableReason,
   openEvents,
+  sessionSummaryAccess,
   summaryRows,
 } from '../../../scripts/lib/observation-store.mjs';
 import {
@@ -649,8 +650,9 @@ function importFileElements(
 }
 
 /**
- * The observations and summaries: a row is added unless the store already has one with the same fields. Without an observation store
- * they are skipped with a warning; a dry run with no events database yet plans them into an empty store.
+ * The observations and summaries: a row is added unless the store already has one with the same fields. A summary counts only when the store
+ * wrote it: a session that was deleted or belongs to another producer refuses it, and the warning counts and names those sessions. Without an
+ * observation store they are skipped with a warning; a dry run with no events database yet plans them into an empty store.
  */
 function importEventElements(omcRoot: string, elements: BundleElement[], dryRun: boolean, warnings: string[]): Map<string, Outcome> {
   const outcome = new Map<string, Outcome>();
@@ -672,8 +674,11 @@ function importEventElements(omcRoot: string, elements: BundleElement[], dryRun:
       ...observationRows(db, EVENT_ROW_LIMIT).map((row) => rowKey('observation', [row.session, row.ts, row.type, row.title, row.narrative])),
       ...summaryRows(db, EVENT_ROW_LIMIT).map((row) => rowKey('summary', [row.session, row.ts, row.investigated, row.learned, row.completed, row.notes])),
     ]);
+    // The sessions of the summaries the store refused. They are counted and named in one warning; they are not written and not counted.
+    const refused: string[] = [];
     for (const element of elements) {
       const meta = element.meta;
+      const session = String(meta.session);
       const fields = element.kind === 'observation'
         ? [meta.session, meta.ts, meta.type, meta.title, element.body]
         : [meta.session, meta.ts, meta.investigated, meta.learned, meta.completed, meta.notes];
@@ -681,25 +686,37 @@ function importEventElements(omcRoot: string, elements: BundleElement[], dryRun:
         outcome.set(keyOf(element), 'unchanged');
         continue;
       }
-      outcome.set(keyOf(element), 'created');
-      if (dryRun) continue;
       if (element.kind === 'observation') {
-        insertObservation(db, String(meta.session), Number(meta.ts), {
-          type: String(meta.type ?? ''),
-          title: String(meta.title ?? ''),
-          narrative: element.body,
-          files: String(meta.files ?? ''),
-          concepts: String(meta.concepts ?? ''),
-        });
+        if (!dryRun) {
+          insertObservation(db, session, Number(meta.ts), {
+            type: String(meta.type ?? ''),
+            title: String(meta.title ?? ''),
+            narrative: element.body,
+            files: String(meta.files ?? ''),
+            concepts: String(meta.concepts ?? ''),
+          });
+        }
       } else {
-        insertSummary(db, String(meta.session), Number(meta.ts), {
-          investigated: String(meta.investigated ?? ''),
-          learned: String(meta.learned ?? ''),
-          completed: String(meta.completed ?? ''),
-          notes: String(meta.notes ?? ''),
-        });
+        // A dry run asks the question the write asks: whether the session takes an observer summary.
+        const written = dryRun
+          ? sessionSummaryAccess(db, session, 'observer').allowed
+          : insertSummary(db, session, Number(meta.ts), {
+            investigated: String(meta.investigated ?? ''),
+            learned: String(meta.learned ?? ''),
+            completed: String(meta.completed ?? ''),
+            notes: String(meta.notes ?? ''),
+          }) !== null;
+        if (!written) {
+          refused.push(session);
+          continue;
+        }
       }
+      outcome.set(keyOf(element), 'created');
       live.add(rowKey(element.kind, fields));
+    }
+    if (refused.length > 0) {
+      const sessions = [...new Set(refused)].join(', ');
+      warnings.push(`${refused.length} summaries were not imported: their session was deleted or belongs to another producer (${sessions})`);
     }
   } finally {
     closeEvents(db);

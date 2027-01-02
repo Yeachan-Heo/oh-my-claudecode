@@ -22,11 +22,12 @@ import { getOmcRoot, OmcPaths } from '../../lib/worktree-paths.js';
 import {
   closeEvents,
   eventsDbPath,
-  observationRows,
+  observationRowsOnRecord,
   observationStoreUnavailableReason,
   openEvents,
-  summaryRows,
+  sessionSummaryRows,
 } from '../../../scripts/lib/observation-store.mjs';
+import { offRecordEverSync } from '../../../scripts/lib/off-record-gate.mjs';
 import { memorySwitch } from '../../../scripts/lib/memory-switch.cjs';
 import { stripPrivate } from '../../../scripts/lib/private-tags.mjs';
 import { providerLib } from '../../../scripts/lib/provider-lib.mjs';
@@ -351,14 +352,23 @@ function observationElements(omcRoot: string): BundleElement[] {
   const db = openEvents(omcRoot, { create: false });
   if (!db) throw new Error(`the observations cannot be read: ${observationStoreUnavailableReason() ?? 'unknown reason'}`);
   try {
-    const observations: BundleElement[] = observationRows(db, EVENT_ROW_LIMIT).map((row) => ({
+    // A session that was ever off-record leaves the export before the row limit, so its rows neither go out nor use the limit up.
+    const isOff = (session: string): boolean => offRecordEverSync(session);
+    const observations: BundleElement[] = observationRowsOnRecord(db, EVENT_ROW_LIMIT, isOff).map((row) => ({
       kind: 'observation' as const,
       id: `obs-${row.id}`,
       updated: isoOf(row.ts),
       body: row.narrative,
       meta: { session: row.session, ts: row.ts, type: row.type, title: row.title, files: row.files, concepts: row.concepts },
     }));
-    const summaries: BundleElement[] = summaryRows(db, EVENT_ROW_LIMIT).map((row) => ({
+    // The observer batches of the sessions on record, newest first, at most EVENT_ROW_LIMIT. Each batch keeps its element id and fields, so an
+    // older version reads it as before. The extract of a session is not a batch and never leaves the computer. The sessions are not cut
+    // short here: the limit applies to the batches.
+    const batches = sessionSummaryRows(db, { limit: Number.POSITIVE_INFINITY, isOff })
+      .flatMap((session) => session.batches.map((batch) => ({ ...batch, session: session.session })))
+      .sort((a, b) => b.ts - a.ts || b.id - a.id)
+      .slice(0, EVENT_ROW_LIMIT);
+    const summaries: BundleElement[] = batches.map((row) => ({
       kind: 'summary' as const,
       id: `sum-${row.id}`,
       updated: isoOf(row.ts),

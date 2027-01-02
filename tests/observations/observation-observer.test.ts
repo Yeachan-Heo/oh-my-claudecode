@@ -1,10 +1,11 @@
 import { execFileSync } from 'node:child_process';
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { acquireLease } from '../../scripts/lib/auto-memory-store.mjs';
 import { closeStore } from '../../scripts/lib/fts-store.mjs';
+import { memoryOmcRoot } from '../../scripts/lib/memory-root.mjs';
 import { parseObserverOutput, runObserver } from '../../scripts/lib/observer.mjs';
 import {
   appendEvent,
@@ -16,7 +17,9 @@ import {
   observationRows,
   openEvents,
   pendingEvents,
+  sessionSummaryRows,
   summaryRows,
+  upsertExtract,
 } from '../../scripts/lib/observation-store.mjs';
 import { getMem, indexMemSources, openMemStore, searchMem } from '../../src/features/mem-search/index.js';
 import { encodeProjectPath } from '../../src/utils/encode-project-path.js';
@@ -87,7 +90,7 @@ describe('observer run', () => {
 
   // Each test has its own state root and Claude config dir, so no test sees another test's events, calls or leases.
   beforeEach(() => {
-    root = mkdtempSync(join(tmpdir(), 'omc-observer-'));
+    root = realpathSync.native(mkdtempSync(join(tmpdir(), 'omc-observer-')));
     execFileSync('git', ['init', '-q'], { cwd: root, stdio: 'ignore' });
     savedClaudeConfigDir = process.env.CLAUDE_CONFIG_DIR;
     savedStateDir = process.env.OMC_STATE_DIR;
@@ -499,5 +502,175 @@ describe('observer run', () => {
     expect(log).toContain('missing_progress_content');
     expect(log).not.toContain('only a title');
     expect(existsSync(join(omcRoot, 'state', 'observations', 'lease.json'))).toBe(false);
+  });
+
+  describe('under OMC_MEMORY=1', () => {
+    const MEMORY = { ...ON, OMC_MEMORY: '1' };
+    let queueRoot: string;
+
+    // The memory location of the repository is its own .omc (not the state root), so the summaries live apart from the event queue.
+    beforeEach(() => {
+      delete process.env.OMC_STATE_DIR;
+      queueRoot = join(root, 'queue');
+    });
+
+    function seedQueue(omc: string, session: string, count: number, ts = 1000) {
+      const db = openEvents(omc)!;
+      try {
+        for (let i = 0; i < count; i += 1) {
+          appendEvent(db, { session, ts: ts + i, tool: 'Bash', paths: null, command: `cmd ${i}`, exit_code: 0, result_tail: '' });
+        }
+      } finally {
+        closeEvents(db);
+      }
+    }
+
+    async function storedRecord(session: string) {
+      const store = openEvents((await memoryOmcRoot(root))!, { create: false })!;
+      try {
+        return sessionSummaryRows(store, { sessions: [session] })[0];
+      } finally {
+        closeEvents(store);
+      }
+    }
+
+    async function storedBatches(session: string) {
+      return (await storedRecord(session))?.batches ?? [];
+    }
+
+    function addWorktree(): string {
+      execFileSync('git', ['commit', '--allow-empty', '-q', '-m', 'init'], {
+        cwd: root,
+        stdio: 'ignore',
+        env: { ...process.env, GIT_AUTHOR_NAME: 'omc test', GIT_AUTHOR_EMAIL: 'omc-test@example.invalid', GIT_COMMITTER_NAME: 'omc test', GIT_COMMITTER_EMAIL: 'omc-test@example.invalid' },
+      });
+      const worktree = join(root, 'checkout');
+      execFileSync('git', ['worktree', 'add', '-q', '--detach', worktree], { cwd: root, stdio: 'ignore' });
+      return worktree;
+    }
+
+    it('keeps the summaries of a worktree after the worktree is removed', async () => {
+      const worktree = addWorktree();
+      const worktreeRoot = join(worktree, '.omc');
+      seedQueue(worktreeRoot, 's1', 2);
+      expect(await memoryOmcRoot(worktree)).toBe(await memoryOmcRoot(root));
+
+      const result = await runObserver({
+        omcRoot: worktreeRoot,
+        directory: worktree,
+        env: MEMORY,
+        isOff: noOff,
+        runModel: vi.fn(async () => answer(`${observationXml(2)}<summary><learned>kept after removal</learned></summary>`)),
+      });
+
+      expect(result).toMatchObject({ status: 'done', summaries: 1 });
+      rmSync(worktree, { recursive: true, force: true });
+      execFileSync('git', ['worktree', 'prune'], { cwd: root, stdio: 'ignore' });
+      expect(existsSync(worktreeRoot)).toBe(false);
+      expect((await storedBatches('s1')).map((batch) => batch.learned)).toEqual(['kept after removal']);
+    });
+
+    it('asks for observations only when an extract owns the session, and stores no summary of the model', async () => {
+      const store = openEvents((await memoryOmcRoot(root))!)!;
+      try {
+        upsertExtract(store, 's1', 500, root, 'the extract text');
+      } finally {
+        closeEvents(store);
+      }
+      seedQueue(queueRoot, 's1', 2);
+      const runModel = vi.fn(async (_input: { role: string }) => answer(`${observationXml(2)}<summary><learned>model summary</learned></summary>`));
+
+      const result = await runObserver({ omcRoot: queueRoot, directory: root, env: MEMORY, runModel, isOff: noOff });
+
+      expect(runModel.mock.calls[0][0].role).toContain('Do not write a summary element');
+      expect(result).toMatchObject({ status: 'done', summaries: 0, observations: 2 });
+      expect(await storedRecord('s1')).toMatchObject({ producer: 'extract', extract: 'the extract text', batches: [] });
+      const queue = openEvents(queueRoot, { create: false })!;
+      try {
+        expect(observationRows(queue, 50)).toHaveLength(2);
+      } finally {
+        closeEvents(queue);
+      }
+    });
+
+    it('refuses the answer of a model call during which the session went off-record', async () => {
+      seedQueue(queueRoot, 's1', 2);
+      let off = false;
+      const runModel = vi.fn(async () => {
+        off = true;
+        return answer(`${observationXml(2)}<summary><learned>late</learned></summary>`);
+      });
+
+      const result = await runObserver({ omcRoot: queueRoot, directory: root, env: MEMORY, runModel, isOff: async () => off });
+
+      expect(runModel).toHaveBeenCalledTimes(1);
+      expect(result).toMatchObject({ status: 'done', summaries: 0, observations: 0 });
+      expect(await storedBatches('s1')).toEqual([]);
+      const queue = openEvents(queueRoot, { create: false })!;
+      try {
+        expect(observationRows(queue, 50)).toHaveLength(0);
+        expect(pendingEvents(queue, 's1', 50)).toHaveLength(0);
+      } finally {
+        closeEvents(queue);
+      }
+      expect(readFileSync(join(queueRoot, 'state', 'observations', 'observer.log'), 'utf8')).toContain('off_record_refused');
+    });
+
+    it('stores a batch once when the run is interrupted between the summary and the processed mark', async () => {
+      seedQueue(queueRoot, 's1', 2);
+      const text = `${observationXml(2)}<summary><learned>once</learned></summary>`;
+      const trigger = openEvents(queueRoot)!;
+      try {
+        trigger.prepare("CREATE TRIGGER interrupt_mark BEFORE UPDATE OF processed ON events BEGIN SELECT RAISE(ABORT, 'interrupted'); END;").run();
+      } finally {
+        closeEvents(trigger);
+      }
+
+      await expect(runObserver({ omcRoot: queueRoot, directory: root, env: MEMORY, runModel: vi.fn(async () => answer(text)), isOff: noOff })).rejects.toThrow('interrupted');
+
+      expect((await storedBatches('s1')).map((batch) => batch.learned)).toEqual(['once']);
+      const interrupted = openEvents(queueRoot, { create: false })!;
+      try {
+        expect(pendingEvents(interrupted, 's1', 50)).toHaveLength(2);
+        expect(observationRows(interrupted, 50)).toHaveLength(0);
+        interrupted.prepare('DROP TRIGGER interrupt_mark').run();
+      } finally {
+        closeEvents(interrupted);
+      }
+
+      const runModel = vi.fn(async () => answer(text));
+      const result = await runObserver({ omcRoot: queueRoot, directory: root, env: MEMORY, runModel, isOff: noOff });
+
+      expect(runModel).toHaveBeenCalledTimes(1);
+      expect(result).toMatchObject({ status: 'done', summaries: 0 });
+      expect((await storedBatches('s1')).map((batch) => batch.learned)).toEqual(['once']);
+      const queue = openEvents(queueRoot, { create: false })!;
+      try {
+        expect(observationRows(queue, 50)).toHaveLength(2);
+        expect(pendingEvents(queue, 's1', 50)).toHaveLength(0);
+      } finally {
+        closeEvents(queue);
+      }
+    });
+
+    it('copies the batches of an old worktree once, and a second import writes nothing', async () => {
+      const queue = openEvents(queueRoot)!;
+      try {
+        const insert = queue.prepare('INSERT INTO summaries (session, ts, investigated, learned, completed, notes) VALUES (?, ?, ?, ?, ?, ?)');
+        insert.run('s1', 100, '', 'first', '', '');
+        insert.run('s1', 200, '', 'second', '', '');
+      } finally {
+        closeEvents(queue);
+      }
+      const runModel = vi.fn();
+
+      await runObserver({ omcRoot: queueRoot, directory: root, env: MEMORY, runModel, isOff: noOff });
+      expect((await storedBatches('s1')).map((batch) => batch.learned)).toEqual(['first', 'second']);
+
+      const again = await runObserver({ omcRoot: queueRoot, directory: root, env: MEMORY, runModel, isOff: noOff });
+      expect(again.status).toBe('done');
+      expect((await storedBatches('s1')).map((batch) => batch.learned)).toEqual(['first', 'second']);
+      expect(runModel).not.toHaveBeenCalled();
+    });
   });
 });
