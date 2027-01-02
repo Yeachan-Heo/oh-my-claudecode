@@ -63,6 +63,7 @@ vi.mock('child_process', async (importOriginal) => {
     const socket = commandArgs[0] === '-S' ? commandArgs[1] : undefined;
     const tmuxArgs = commandArgs[0] === '-S' ? commandArgs.slice(2) : commandArgs;
 
+    if (tmuxArgs.at(-1) === '#{session_name}') return { stdout: `${mockedCalls.freshSessionInventory[0] ?? ''}\n`, stderr: '' };
     if (tmuxArgs[0] === 'if-shell') {
       const commandText = tmuxArgs.join(' ');
       const marker = commandText.match(/OMC_TMUX_GUARD_OK_[A-Za-z0-9_]+/)?.[0];
@@ -858,9 +859,15 @@ describe('createTeamSession context resolution', () => {
       server_pid: process.pid,
       process_started_at: 'win32:638878752000000000',
     });
-    expect(mockedCalls.execFileArgs.some((args) =>
-      /\bnew-session\b/.test(args.join(' ')),
-    )).toBe(true);
+    // psmux finds a server by the name of its session (#6619): none before the session exists, its own name after that.
+    const name = session.sessionName.split(':')[0];
+    const guards = mockedCalls.execFileArgs.filter((args) => args.includes('if-shell'));
+    const created = guards.filter((args) => /\bnew-session\b/.test(args.join(' ')));
+    expect(created).toHaveLength(1);
+    expect(created[0]![created[0]!.indexOf('if-shell') + 1]).not.toBe('-t');
+    const later = guards.slice(guards.indexOf(created[0]!) + 1).map((args) => args.slice(args.indexOf('if-shell') + 1).slice(0, 2));
+    expect(later.length).toBeGreaterThan(0);
+    expect(later).toEqual(later.map(() => ['-t', name]));
   });
 
   it('repairs the macOS contained-fs addon before the strict identity check can refuse', async () => {
