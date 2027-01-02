@@ -4,6 +4,7 @@
  * so a wait of seconds takes no real time.
  */
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { spawnSync } from "node:child_process";
 import { createHash } from "node:crypto";
 import {
   existsSync,
@@ -750,17 +751,51 @@ describe("chat outbox entry files", () => {
     expect(logs.lines).toContain("chat outbox: discord-bot target skipped for this run, ENOSPC");
   });
 
-  it("stops the run when chat/expired is a plain file, without looping, and keeps the entry", async () => {
+  it("skips the target when its expired copy is a directory, without looping, and keeps the entry", async () => {
     writeConfig({ "discord-bot": discordBot("chan-1", "tok-1") });
     writeEntry({ id: "old-reply", queuedAt: iso(clock - DAY_MS - HOUR_MS), dueAt: iso(clock - DAY_MS - HOUR_MS) });
-    writeFileSync(join(chatDir, "expired"), "not a directory");
+    mkdirSync(join(chatDir, "expired", "old-reply.json"), { recursive: true });
 
-    await expect(run()).rejects.toThrow();
+    const report = await run();
 
     expect(calls).toHaveLength(0);
     expect(sleeps).toEqual([]);
     expect(queueFiles()).toEqual(["old-reply.json"]);
     expect(lockFiles()).toEqual([]);
+    expect(report.dropped).toBe(0);
+    expect(logs.lines.some((line) => line.startsWith("chat outbox: discord-bot target skipped for this run, "))).toBe(true);
+  });
+
+  it("removes the leftovers of a dead process, and keeps a fresh temp file and the lock of a live process", async () => {
+    writeConfig({ "discord-bot": discordBot("chan-1", "tok-1") });
+    mkdirSync(join(chatDir, "expired"), { recursive: true });
+    const uuid = "1b4e28ba-2fa1-4d3e-9c7a-5f0e8d6c4b21";
+    const old = new Date(clock - 10 * 60_000);
+    const dead = spawnSync(process.execPath, ["-e", ""]).pid ?? 0;
+    const files = {
+      oldTemp: join(chatDir, `.old-reply.json.tmp.${uuid}`),
+      oldRollback: join(chatDir, `old-reply.json.rollback.${uuid}`),
+      oldExpiredTemp: join(chatDir, "expired", `.old-reply.json.tmp.${uuid}`),
+      freshTemp: join(chatDir, `.fresh.json.tmp.${uuid}`),
+      deadLock: join(chatDir, "dead.json.lock"),
+      liveLock: join(chatDir, "live.json.lock"),
+    };
+    writeFileSync(files.oldTemp, "{}");
+    writeFileSync(files.oldRollback, "{}");
+    writeFileSync(files.oldExpiredTemp, "{}");
+    writeFileSync(files.freshTemp, "{}");
+    writeFileSync(files.deadLock, JSON.stringify({ pid: dead, timestamp: old.getTime() }));
+    writeFileSync(files.liveLock, JSON.stringify({ pid: process.pid, timestamp: old.getTime() }));
+    for (const name of ["oldTemp", "oldRollback", "oldExpiredTemp", "deadLock", "liveLock"] as const) utimesSync(files[name], old, old);
+
+    await run({ once: true });
+
+    expect(existsSync(files.oldTemp)).toBe(false);
+    expect(existsSync(files.oldRollback)).toBe(false);
+    expect(existsSync(files.oldExpiredTemp)).toBe(false);
+    expect(existsSync(files.deadLock)).toBe(false);
+    expect(existsSync(files.freshTemp)).toBe(true);
+    expect(existsSync(files.liveLock)).toBe(true);
   });
 });
 
@@ -811,6 +846,17 @@ describe("chat outbox switch and queue files", () => {
     expect(chatQueueStatus().queued).toBe(1);
     expect(calls).toHaveLength(0);
   });
+
+  it("leaves an entry whose lock is held past the wait, and removes the other entries of the session", () => {
+    writeConfig({ "discord-bot": discordBot("chan-1", "tok-1") });
+    queue("chan-1", ["held"]);
+    queue("chan-1", ["free"]);
+    const held = queueFiles().find((name) => readEntry(chatDir, name).parts[0] === "held") ?? "";
+    writeFileSync(`${join(chatDir, held)}.lock`, JSON.stringify({ pid: process.pid, timestamp: Date.now() }));
+
+    expect(dropQueuedChats("s1")).toBe(1);
+    expect(queueFiles()).toEqual([held]);
+  }, 10_000);
 
   it("moves unreadable JSON to corrupt/", async () => {
     writeConfig({ "discord-bot": discordBot("chan-1", "tok-1") });

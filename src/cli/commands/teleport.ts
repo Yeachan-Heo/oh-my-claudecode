@@ -827,7 +827,7 @@ export async function teleportCommand(
 
     if (!info) {
       const cli = provider.getRequiredCLI();
-      const error = `Could not fetch info for #${parsed.number} from ${provider.displayName}. ${cli ? `Make sure ${cli} CLI is installed and authenticated.` : 'Check your authentication credentials and network connection.'}`;
+      const error = `Could not fetch info for #${parsed.number} in ${located.owner}/${located.repo} from ${provider.displayName}. ${cli ? `Make sure ${cli} CLI is installed and authenticated.` : 'Check your authentication credentials and network connection.'}`;
       if (!options.json) {
         console.error(chalk.red(error));
       }

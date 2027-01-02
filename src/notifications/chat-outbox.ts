@@ -360,6 +360,30 @@ function sweepExpired(at: number): void {
   }
 }
 
+/** The names of the temp file and the rollback link that an atomic write leaves behind when its process dies. */
+const LEFTOVER_NAME = /\.(tmp|rollback)\.[0-9a-f-]{36}$/;
+
+/**
+ * Removes temp files and rollback links older than LOCK_STALE_MS, and the locks whose owner is dead, that a dead process left in
+ * a queue folder. A lock is taken with the owner rule of acquireFileLockSync: a lock held by a live owner is not taken.
+ */
+function sweepLeftovers(dir: string, at: number): void {
+  if (!existsSync(dir)) return;
+  for (const name of readdirSync(dir)) {
+    const file = join(dir, name);
+    try {
+      if (LEFTOVER_NAME.test(name)) {
+        if (Math.max(0, at - statSync(file).mtimeMs) > LOCK_STALE_MS) unlinkSync(file);
+      } else if (name.endsWith(".lock")) {
+        const handle = acquireFileLockSync(file, { timeoutMs: 0, staleLockMs: LOCK_STALE_MS });
+        if (handle !== null) releaseFileLockSync(handle);
+      }
+    } catch {
+      // Gone already, or held by a live owner.
+    }
+  }
+}
+
 /** Milliseconds for a new entry: strictly later than the previous entry this process queued. */
 function nextQueuedMs(clock: () => number): number {
   const ms = Math.max(clock(), lastQueuedMs + 1);
@@ -489,7 +513,11 @@ export function dropQueuedChats(sessionId: string): number {
     const read = readEntryFile(file);
     if (read.kind !== "entry" || read.entry.ownerSessionId !== sessionId) continue;
     if (read.entry.event !== "ask-user-question" && read.entry.event !== "session-idle") continue;
-    if (withFileLockSync(lockPathFor(file), () => removeFile(file), { timeoutMs: ENTRY_LOCK_WAIT_MS })) removed += 1;
+    try {
+      if (withFileLockSync(lockPathFor(file), () => removeFile(file), { timeoutMs: ENTRY_LOCK_WAIT_MS })) removed += 1;
+    } catch {
+      // Locked past the wait: this entry stays, and the other entries are still removed.
+    }
   }
   return removed;
 }
@@ -1087,6 +1115,8 @@ function reasonOf(error: unknown): string {
 async function runPass(held: Map<string, HeldGroup>, ctx: Context): Promise<PassResult> {
   const at = ctx.now();
   sweepExpired(at);
+  sweepLeftovers(chatDir(), at);
+  sweepLeftovers(join(chatDir(), EXPIRED_DIR), at);
   const groups = new Map<string, Stored[]>();
   for (const stored of readQueue()) {
     const key = groupKey(stored.entry.platform, stored.entry.target);
