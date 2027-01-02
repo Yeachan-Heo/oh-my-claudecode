@@ -13,7 +13,8 @@ import { homedir, tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { closeStore, openStore, search, upsert } from '../../scripts/lib/fts-store.mjs';
 import { setOffRecord } from '../../scripts/lib/off-record-gate.mjs';
-import { closeEvents, insertSummary, openEvents, upsertExtract } from '../../scripts/lib/observation-store.mjs';
+import { memoryOmcRoot } from '../../scripts/lib/memory-root.mjs';
+import { closeEvents, eventsDbPath, insertObservation, insertSummary, memRowId, openEvents, upsertExtract } from '../../scripts/lib/observation-store.mjs';
 import {
   getMem,
   indexMemSources,
@@ -24,6 +25,7 @@ import {
 import { archiveTranscripts, listTranscripts } from '../features/session-archive/store.js';
 import { AUTO_EXTRACT_LABEL } from '../features/session-history-search/index.js';
 import { createMemTools } from '../tools/mem-tools.js';
+import { resolveMemoryLocation } from '../lib/memory-location.js';
 import { getOmcRoot, resolveToWorktreeRoot } from '../lib/worktree-paths.js';
 import { encodeProjectPath } from '../utils/encode-project-path.js';
 
@@ -339,6 +341,13 @@ function withOffRecordSwitch(logDir: string, fn: () => void): void {
   }
 }
 
+/** The events database of the memory location of `dir`: where the observer writes the events under OMC_MEMORY=1. */
+function memoryEventsRootOf(dir: string): string {
+  const location = resolveMemoryLocation(dir, process.env);
+  if (!location.ok) throw new Error(location.reason);
+  return location.omcRoot;
+}
+
 /** Runs `fn` with OMC_MEMORY set to `value`, or unset when `value` is undefined, then restores it. */
 function withMemorySwitch(value: string | undefined, fn: () => void): void {
   const saved = process.env.OMC_MEMORY;
@@ -354,7 +363,7 @@ function withMemorySwitch(value: string | undefined, fn: () => void): void {
 
 describe('mem-search: summaries under OMC_MEMORY=1', () => {
   beforeEach(() => {
-    const db = openEvents(getOmcRoot(projectRoot), { create: true });
+    const db = openEvents(memoryEventsRootOf(projectRoot), { create: true });
     try {
       insertSummary(db!, 'sess-a', Date.parse('2026-12-04T08:00:00.000Z'), {
         investigated: '',
@@ -406,7 +415,7 @@ describe('mem-search: summaries under OMC_MEMORY=1', () => {
   });
 
   it('leaves out a summary of a session written in another folder, and one with no checkout in a shared database', () => {
-    const db = openEvents(getOmcRoot(projectRoot), { create: true });
+    const db = openEvents(memoryEventsRootOf(projectRoot), { create: true });
     try {
       insertSummary(db!, 'sess-other', Date.parse('2026-12-04T09:00:00.000Z'), {
         investigated: '',
@@ -432,7 +441,7 @@ describe('mem-search: summaries under OMC_MEMORY=1', () => {
   });
 
   it('finds an extract only while the autonomous memory is on, labelled as generated automatically', () => {
-    const db = openEvents(getOmcRoot(projectRoot), { create: true });
+    const db = openEvents(memoryEventsRootOf(projectRoot), { create: true });
     try {
       upsertExtract(db!, 'sess-ext', Date.parse('2026-12-04T10:00:00.000Z'), projectRoot, 'SUMMARYWORD extract of the session');
     } finally {
@@ -802,5 +811,101 @@ describe('mem tools through the server bound to a directory', () => {
     writeFileSync(join(transcriptDir, 'long.jsonl'), [long, ...shorts].join('\n') + '\n');
     const found = await memTools(projectRoot).mem_search.handler({ query: 'needle', limit: 3 }, {});
     expect(idsOf(found.content[0].text)).toHaveLength(3);
+  });
+});
+
+describe('mem-search: the events of the memory location under OMC_MEMORY=1', () => {
+  beforeEach(() => {
+    // The memory location of a repository is its own .omc, where the observer writes the events: no state directory is set.
+    vi.stubEnv('OMC_MEMORY', '1');
+    vi.stubEnv('OMC_OBSERVATIONS', '1');
+    vi.stubEnv('OMC_STATE_DIR', '');
+  });
+
+  afterEach(() => {
+    vi.unstubAllEnvs();
+  });
+
+  /** Stores one observation in the events database under `omcRoot`, as the observer does, and returns its row id. */
+  function storeObservation(omcRoot: string, title: string): number {
+    const db = openEvents(omcRoot, { create: true })!;
+    try {
+      return insertObservation(db, 'sess-obs', Date.UTC(2026, 11, 21, 9), { type: 'decision', title, narrative: 'n', files: 'src/x.ts', concepts: 'x' });
+    } finally {
+      closeEvents(db);
+    }
+  }
+
+  /** A git repository with one linked worktree. */
+  function repositoryWithWorktree(): { main: string; worktree: string } {
+    const main = tempDirUnderHome('omc-mem-obs-main-');
+    execFileSync('git', ['init', '-q', main]);
+    execFileSync('git', ['-C', main, '-c', 'user.name=omc', '-c', 'user.email=omc@example.invalid', 'commit', '-q', '--allow-empty', '-m', 'init']);
+    const worktree = tempDirUnderHome('omc-mem-obs-linked-');
+    execFileSync('git', ['-C', main, 'worktree', 'add', '-q', worktree, '-b', 'omc-mem-obs-linked']);
+    return { main, worktree };
+  }
+
+  it('finds an observation of the repository memory from a linked worktree, under the row id the hooks write', async () => {
+    const { main, worktree } = repositoryWithWorktree();
+    // The observer writes to the memory location of the main worktree; the hook names each row from that same database path.
+    const root = await memoryOmcRoot(main);
+    const rowId = storeObservation(root!, 'OBSWORD chosen for the cache');
+
+    expect(await memoryOmcRoot(worktree)).toBe(root);
+    const found = await memTools(worktree).mem_search.handler({ query: 'OBSWORD', layer: 'observation' }, {});
+    expect(found.isError).toBeFalsy();
+    expect(found.content[0].text).toContain('OBSWORD chosen for the cache');
+    expect(idsOf(found.content[0].text)).toEqual([memRowId('observation', eventsDbPath(root!), rowId)]);
+  });
+
+  it('names the same row id through a symlink to the linked worktree', async () => {
+    const { main, worktree } = repositoryWithWorktree();
+    const link = join(tempDirUnderHome('omc-mem-obs-link-'), 'worktree');
+    symlinkSync(worktree, link);
+    const root = await memoryOmcRoot(main);
+    const rowId = storeObservation(root!, 'LINKWORD observed through a link');
+
+    expect(await memoryOmcRoot(link)).toBe(root);
+    const found = await memTools(link).mem_search.handler({ query: 'LINKWORD', layer: 'observation' }, {});
+    expect(idsOf(found.content[0].text)).toEqual([memRowId('observation', eventsDbPath(root!), rowId)]);
+  });
+
+  it('finds a summary of the repository memory from a linked worktree, when its checkout is the worktree', async () => {
+    const { main, worktree } = repositoryWithWorktree();
+    const db = openEvents((await memoryOmcRoot(main))!, { create: true })!;
+    try {
+      insertSummary(db, 'sess-sum', Date.parse('2026-12-04T08:00:00.000Z'), {
+        investigated: '',
+        learned: '',
+        completed: '',
+        notes: 'SUMWORD of the linked worktree',
+      }, realpathSync.native(worktree));
+    } finally {
+      closeEvents(db);
+    }
+
+    const found = await memTools(worktree).mem_search.handler({ query: 'SUMWORD', layer: 'summary' }, {});
+    expect(found.content[0].text).toContain('SUMWORD of the linked worktree');
+  });
+
+  it('reads no events from a directory whose memory location is refused', async () => {
+    const home = realpathSync.native(mkdtempSync(join(tmpdir(), 'omc-mem-refused-')));
+    createdDirs.push(home);
+    vi.stubEnv('HOME', home);
+    vi.stubEnv('USERPROFILE', home);
+    // The events of the home directory sit in its default state root, which a refused memory location does not read.
+    storeObservation(getOmcRoot(home), 'REFUSEDWORD observed in the home directory');
+    expect(await memoryOmcRoot(home)).toBeNull();
+
+    const store = openMemStore(home)!;
+    try {
+      indexMemSources(store, home);
+      expect(searchMem(store, home, { query: 'REFUSEDWORD', kind: 'observation' })).toEqual([]);
+    } finally {
+      closeStore(store);
+    }
+    const found = await memTools(home).mem_search.handler({ query: 'REFUSEDWORD', layer: 'observation' }, {});
+    expect(found.content[0].text).toContain('no rows match');
   });
 });
