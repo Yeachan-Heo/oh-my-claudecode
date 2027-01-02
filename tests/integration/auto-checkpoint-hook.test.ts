@@ -980,6 +980,38 @@ exec '${realGit}' "$@"
       expect(await saveWork(call)).toBeUndefined();
     });
 
+    it('keeps the filter notice when the flag cannot be saved, and says it again until it is saved', async () => {
+      const { dir, call } = dirtyRepo();
+      git(dir, ['config', 'filter.f.clean', 'cat']);
+      // A directory at the temporary path of the state file makes every write of that file fail in this process.
+      const blocker = `${join(call.stateDir, 'sessions', 's1', 'auto-checkpoint.json')}.${process.pid}.tmp`;
+      mkdirSync(blocker, { recursive: true });
+      expect(await saveWork(call)).toBe(AUTO_CHECKPOINT_FILTER_NOTICE);
+      rmSync(blocker, { recursive: true, force: true });
+      expect(await saveWork(call)).toBe(AUTO_CHECKPOINT_FILTER_NOTICE);
+      expect(await saveWork(call)).toBeUndefined();
+      expect(listCheckpoints(dir)).toHaveLength(0);
+    });
+
+    it.skipIf(process.platform === 'win32')('gives the filter search its own short time limit, so a slow search does not use up the call', async () => {
+      const { dir, call } = dirtyRepo();
+      await onTurn({ sessionId: 's1', prompt: 'fix bug', cwd: dir, stateDir: call.stateDir });
+      const bin = tempDir('omc-auto-bin-');
+      const path = process.env.PATH ?? '';
+      const realGit = execFileSync('sh', ['-c', 'command -v git'], { encoding: 'utf8' }).trim();
+      // Every filter search is slow. The call has 8 s, the search has its own 2 s: each call gives up on the search well before the limit of the call.
+      writeFileSync(join(bin, 'git'), `#!/bin/sh\ncase " $* " in *" config --includes "*) sleep 20 >/dev/null 2>&1 ;; esac\nexec '${realGit}' "$@"\n`, { mode: 0o755 });
+      vi.stubEnv('PATH', `${bin}:${path}`);
+      let started = Date.now();
+      expect(await onPreTool({ ...call, timeoutMs: 8000 })).toBe(AUTO_CHECKPOINT_TIMEOUT_NOTICE);
+      expect(Date.now() - started).toBeLessThan(6_000);
+      started = Date.now();
+      expect(await saveWork({ ...call, timeoutMs: 8000 })).toContain(WORK_POINT_FAILED_NOTICE);
+      expect(Date.now() - started).toBeLessThan(6_000);
+      vi.unstubAllEnvs();
+      expect(listCheckpoints(dir)).toHaveLength(0);
+    }, 30_000);
+
     it.skipIf(process.platform === 'win32')('gives a failure with little time left the short notice, and sets no pause', async () => {
       const { dir, call } = dirtyRepo();
       const other = gitRepo();
@@ -987,13 +1019,14 @@ exec '${realGit}' "$@"
       const path = process.env.PATH ?? '';
       const bin = tempDir('omc-auto-bin-');
       const realGit = execFileSync('sh', ['-c', 'command -v git'], { encoding: 'utf8' }).trim();
-      // The program's repository takes 4.2 s of the 8 s limit and then saves, which leaves 3.8 s, under half of the limit. The filter search
-      // of the other one fails at once, so its failure gets the short notice and no pause. The test timeout is 30 s (vitest.config.ts).
+      // The program's repository takes 4.2 s of the 8 s limit in its snapshot, then saves, which leaves 3.8 s, under half of the limit. The
+      // filter search of the other one fails at once, so its failure gets the short notice and no pause. The filter search has its own
+      // shorter limit, so the slow part is the snapshot. The test timeout is 30 s (vitest.config.ts).
       writeFileSync(join(bin, 'git'), `#!/bin/sh
 case " $* " in
+  *" write-tree "*) sleep 4.2 ;;
   *" config --includes "*)
     case "$(pwd -P)" in
-      '${realpathSync(dir)}') sleep 4.2 ;;
       '${realpathSync(other)}') exit 2 ;;
     esac ;;
 esac

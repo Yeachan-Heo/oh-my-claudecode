@@ -32,9 +32,9 @@ export interface EventRef {
 export type RunEnd = 'ok' | 'failed' | 'stopped' | 'unknown' | 'not-started' | 'cancelled';
 
 /**
- * A row of rule-runs.jsonl. `waiting`, `expired` and `delivered` concern an event; `delivered` is written after the event's message is in the
- * inbox of its session. The others concern a run, named by `run`. `copying` is written
- * before the copy of a session is made. `spawning` is written right before claude is started, and `started` once it has spawned, with
+ * A row of rule-runs.jsonl. `waiting`, `expired`, `delivered` and `undelivered` concern an event; `delivered` is written after the event's
+ * message is in the inbox of its session, and `undelivered` after each failed try to write it. The others concern a run, named by `run`.
+ * `copying` is written before the copy of a session is made. `spawning` is written right before claude is started, and `started` once it has spawned, with
  * its pid and start identity. `done` closes a run. `truncated` and `gap` concern a repository. Rule rows carry `ruleId`, which the
  * rules are compared by; `rule` is the name, and `subject` (such as `#12`) is the pull request or commit, for display.
  */
@@ -56,6 +56,7 @@ export type RuleRow =
   | { type: 'done'; at: string; run: string; end: RunEnd; reason: string | null; costUsd?: number }
   | ({ type: 'expired'; at: string } & EventRef)
   | ({ type: 'delivered'; at: string } & EventRef)
+  | ({ type: 'undelivered'; at: string; reason: string } & EventRef)
   | { type: 'truncated'; at: string; repo: string; kind: RuleEvent }
   | { type: 'gap'; at: string; repo: string; from: string; to: string };
 
@@ -85,6 +86,8 @@ export interface RuleState {
   readonly expired: Set<string>;
   /** The events whose message was written to a session's inbox, by eventId. */
   readonly delivered: Set<string>;
+  /** The failed tries to write each event's message to its session's inbox, by eventId. */
+  readonly undelivered: Map<string, number>;
 }
 
 export type Admission = 'start' | 'open' | 'closed' | 'limit' | 'full';
@@ -130,6 +133,7 @@ export function foldRows(rows: readonly RuleRow[]): RuleState {
   const waiting = new Map<string, Extract<RuleRow, { type: 'waiting' }>>();
   const expired = new Set<string>();
   const delivered = new Set<string>();
+  const undelivered = new Map<string, number>();
   for (const row of rows) {
     if (row.type === 'waiting') {
       waiting.set(eventId(row), row);
@@ -137,6 +141,8 @@ export function foldRows(rows: readonly RuleRow[]): RuleState {
       expired.add(eventId(row));
     } else if (row.type === 'delivered') {
       delivered.add(eventId(row));
+    } else if (row.type === 'undelivered') {
+      undelivered.set(eventId(row), (undelivered.get(eventId(row)) ?? 0) + 1);
     } else if (row.type === 'done') {
       const run = runs.get(row.run);
       if (run !== undefined && run.done === null) runs.set(row.run, { ...run, done: row });
@@ -144,7 +150,7 @@ export function foldRows(rows: readonly RuleRow[]): RuleState {
       runs.set(row.run, advance(runs.get(row.run), row));
     }
   }
-  return { runs, waiting, expired, delivered };
+  return { runs, waiting, expired, delivered, undelivered };
 }
 
 function advance(prev: RuleRun | undefined, row: PhaseRow): RuleRun {
@@ -186,10 +192,19 @@ export function failedStarts(state: RuleState, ref: Pick<EventRef, 'ruleId' | 'k
   return runsOf(state, ref).filter((run) => run.done?.end === 'not-started').length;
 }
 
-/** `closed`: the event expired, its message was delivered, a run ran, or it failed to start {@link START_TRIES} times. `open`: a run has no end yet. `free`: otherwise. */
+/** The failed tries to write the event's message to its session's inbox. */
+export function failedDeliveries(state: RuleState, ref: Pick<EventRef, 'ruleId' | 'key'>): number {
+  return state.undelivered.get(eventId(ref)) ?? 0;
+}
+
+/**
+ * `closed`: the event expired, its message was delivered, a run ran, it failed to start {@link START_TRIES} times, or its message failed to
+ * be written {@link START_TRIES} times. `open`: a run has no end yet. `free`: otherwise.
+ */
 export function eventState(state: RuleState, ref: Pick<EventRef, 'ruleId' | 'key'>): 'free' | 'open' | 'closed' {
   if (state.expired.has(eventId(ref)) || state.delivered.has(eventId(ref))) return 'closed';
   if (failedStarts(state, ref) >= START_TRIES) return 'closed';
+  if (failedDeliveries(state, ref) >= START_TRIES) return 'closed';
   const runs = runsOf(state, ref);
   if (runs.some((run) => run.done !== null && RAN.has(run.done.end))) return 'closed';
   return runs.some((run) => run.done === null) ? 'open' : 'free';

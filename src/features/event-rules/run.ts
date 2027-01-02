@@ -26,6 +26,7 @@ import {
   type EventRef,
   eventId,
   eventState,
+  failedDeliveries,
   failedStarts,
   needsNotice,
   openRuns,
@@ -115,6 +116,13 @@ interface Active extends Watch {
 
 interface Queued {
   readonly active: Active;
+  readonly event: RepoEvent;
+}
+
+/** A message for a session whose write failed. It waits for the next tick, and is not written again from a read meanwhile. */
+interface Undelivered {
+  readonly watch: Watch;
+  readonly sessionId: string;
   readonly event: RepoEvent;
 }
 
@@ -377,6 +385,8 @@ export function createRuleRunner(options: RuleRunnerOptions): RuleRunner {
   const repoStates = new Map<string, { events: EventsState; lastOkMs?: number }>();
   /** The events waiting for a session, oldest first when started. */
   const queue: Queued[] = [];
+  /** The messages for sessions whose write failed, by event id. Each is tried again on the next tick, until its tries run out. */
+  const undelivered = new Map<string, Undelivered>();
   /** The runs this process holds, by run id: a null session is a copy that has not started claude yet. */
   const mine = new Map<string, Session | null>();
   /** The sessions still running, by run id. */
@@ -550,19 +560,48 @@ export function createRuleRunner(options: RuleRunnerOptions): RuleRunner {
   }
 
   /**
-   * Writes an event that matches a rule which resumes a session to the inbox of that session, then the delivered row. The message id is
-   * the event id, so a repeated write after a failure adds nothing. An event that the journal already holds as delivered is left alone.
+   * One try to write an event that matches a rule which resumes a session to the inbox of that session, then the delivered row. The message
+   * id is the event id, so a repeated write after a failure adds nothing. An event the journal holds as delivered or closed is left alone.
+   * A failed try writes an undelivered row and waits for the next tick; the last try that fails ends the event with a notice.
    */
-  function deliver(rule: EventRule, sessionId: string, event: RepoEvent, state: RuleState): void {
-    const ref: EventRef = { ruleId: rule.id, rule: rule.name, key: event.key, subject: subjectOf(event) };
-    if (eventState(state, ref) !== 'free') return;
-    try {
-      addMessage(sessionId, { id: eventId(ref), rule: rule.name, prompt: rule.prompt, event: eventTextOf(event) }, stateDir);
-    } catch (error) {
-      log(`[event-rules] ${rule.name}: cannot write the message for session ${sessionId}: ${messageOf(error)}`);
+  async function deliver(item: Undelivered, state: RuleState): Promise<void> {
+    const { watch, sessionId, event } = item;
+    const ref: EventRef = { ruleId: watch.rule.id, rule: watch.rule.name, key: event.key, subject: subjectOf(event) };
+    const id = eventId(ref);
+    if (eventState(state, ref) !== 'free') {
+      undelivered.delete(id);
       return;
     }
+    try {
+      addMessage(sessionId, { id, rule: watch.rule.name, prompt: watch.rule.prompt, event: eventTextOf(event) }, stateDir);
+    } catch (error) {
+      const reason = messageOf(error);
+      log(`[event-rules] ${watch.rule.name}: cannot write the message for session ${sessionId}: ${reason}`);
+      writeEventRows([{ type: 'undelivered', at: iso(clock()), reason, ...ref }]);
+      if (failedDeliveries(state, ref) + 1 < START_TRIES) {
+        undelivered.set(id, item);
+        return;
+      }
+      undelivered.delete(id);
+      await tell(`Rule ${ref.rule} failed for ${ref.subject}: the message for session ${sessionId} was not written: ${reason}. Details: omc event-rules runs`);
+      return;
+    }
+    undelivered.delete(id);
     writeEventRows([{ type: 'delivered', at: iso(clock()), ...ref }]);
+  }
+
+  /** Tries again the messages whose write failed. A message of a rule that is off or was removed is dropped. */
+  async function retryUndelivered(active: Map<string, Watch>): Promise<void> {
+    for (const [id, item] of [...undelivered]) {
+      if (closed) return;
+      if (active.get(item.watch.rule.id)?.enabledMs !== item.watch.enabledMs) {
+        undelivered.delete(id);
+        continue;
+      }
+      const state = readState();
+      if (state === null) return;
+      await deliver(item, state);
+    }
   }
 
   /**
@@ -620,7 +659,9 @@ export function createRuleRunner(options: RuleRunnerOptions): RuleRunner {
         if (at < enabledMs || at < floor) continue;
         if (mismatch(rule, event) !== null) continue;
         if (target.kind === 'session') {
-          if (journalState !== null) deliver(rule, target.sessionId, event, journalState);
+          if (journalState !== null && !undelivered.has(eventId({ ruleId: rule.id, key: event.key }))) {
+            await deliver({ watch, sessionId: target.sessionId, event }, journalState);
+          }
           continue;
         }
         if (queue.some((item) => item.active.rule.id === rule.id && item.event.key === event.key)) continue;
@@ -974,6 +1015,7 @@ export function createRuleRunner(options: RuleRunnerOptions): RuleRunner {
       const current = active.get(item.active.rule.id);
       if (current?.enabledMs !== item.active.enabledMs) removeItem(item);
     }
+    if (!closed) await retryUndelivered(active);
     const byRepo = new Map<string, Watch[]>();
     for (const entry of active.values()) {
       const list = byRepo.get(entry.rule.repo) ?? [];

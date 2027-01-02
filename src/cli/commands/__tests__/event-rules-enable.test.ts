@@ -5,7 +5,7 @@ import { dirname, join } from 'node:path';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { runningDaemon, startBackground } from '../../../features/event-watch/daemon.js';
 import { ruleRunsFile } from '../../../features/event-rules/journal.js';
-import { addMessage } from '../../../features/event-rules/inbox.js';
+import { addMessage, peekMessages } from '../../../features/event-rules/inbox.js';
 import { ruleRunOutputFile } from '../../../features/event-rules/run.js';
 import { addRule, listRules, enableRule } from '../../../features/event-rules/rules.js';
 import type { GhResult, GhRunner } from '../../../features/pr-watch/gh.js';
@@ -163,6 +163,21 @@ describe('omc event-rules enable', () => {
     expect(logs).toContain('  session is not listening; it gets this at its next prompt');
   });
 
+  it('remove clears the messages of that rule from every session inbox; disable keeps them', async () => {
+    addSessionRule('session-rule', 'sess-6');
+    addRule({ name: 'other-rule', repo: 'acme/shop', on: 'pr-merged', filter: {}, prompt: 'Other.', target: { kind: 'session', sessionId: 'sess-6' }, maxRunsPerDay: 10 }, file);
+    addMessage('sess-6', { id: 'e1', rule: 'session-rule', prompt: 'Review the change.', event: '#7 pr-merged: Fix' });
+    addMessage('sess-6', { id: 'e2', rule: 'other-rule', prompt: 'Other.', event: '#8 pr-merged: Fix' });
+    addMessage('sess-7', { id: 'e3', rule: 'session-rule', prompt: 'Review the change.', event: '#9 pr-merged: Fix' });
+
+    expect(await runEventRules({ action: 'disable', name: 'session-rule' }, deps())).toBe(0);
+    expect(peekMessages('sess-6').map((message) => message.id)).toEqual(['e1', 'e2']);
+
+    expect(await runEventRules({ action: 'remove', name: 'session-rule' }, deps())).toBe(0);
+    expect(peekMessages('sess-6').map((message) => message.id)).toEqual(['e2']);
+    expect(peekMessages('sess-7')).toEqual([]);
+  });
+
   it('leaves a running service that runs rules alone, and starts no second process', async () => {
     startBackground(['event-watch'], () => livePid, { rules: 'with-watch' });
     expect(await runEventRules({ action: 'enable', name: 'pr-rule' }, deps())).toBe(0);
@@ -201,6 +216,17 @@ describe('omc event-rules enable', () => {
     expect(logs).toContain('  Looks fine.');
     expect(logs).toContain("  cd '/tmp/wt' && claude --resume sess-9");
     expect(logs).toContain('  More events than one read can hold; older ones were skipped.');
+  });
+
+  it('runs shows a message that was not written to its session, with the reason', async () => {
+    const at = new Date().toISOString();
+    const row = { type: 'undelivered', at, ruleId, rule: 'pr-rule', key: 'k3', subject: '#12', reason: 'inbox is not valid JSON' };
+    mkdirSync(dirname(ruleRunsFile()), { recursive: true });
+    writeFileSync(ruleRunsFile(), `${JSON.stringify(row)}\n`);
+
+    expect(await runEventRules({ action: 'runs', name: 'pr-rule' }, deps({ platform: 'linux' }))).toBe(0);
+    expect(logs.some((line) => line.includes('pr-rule  #12  message not written to its session'))).toBe(true);
+    expect(logs).toContain('  inbox is not valid JSON');
   });
 
   it('runs quotes a single quote in the directory for a POSIX shell', async () => {

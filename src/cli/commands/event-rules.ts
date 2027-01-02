@@ -11,7 +11,7 @@ import {
   stopBackground,
 } from '../../features/event-watch/daemon.js';
 import { createEventsState, readRepoEvents } from '../../features/event-rules/github-events.js';
-import { peekMessages, sessionListening } from '../../features/event-rules/inbox.js';
+import { peekMessages, removeRuleMessages, sessionListening } from '../../features/event-rules/inbox.js';
 import { RUN_OPEN_LIMIT_MS, type RuleRow, type RuleRun, type RuleState, createJournal, foldRows, ruleRunsFile, runsToday } from '../../features/event-rules/journal.js';
 import { mismatch } from '../../features/event-rules/match.js';
 import { type RuleStatus, ruleStatusFile } from '../../features/event-rules/repo-status.js';
@@ -81,12 +81,13 @@ export type EventRulesRequest =
   | { action: 'runs'; name?: string }
   | { action: 'list' };
 
-/** One line of `runs` with its time: a rule run, or an event that expired, or a read gap or truncation of a repository. */
+/** One line of `runs` with its time: a rule run, or an event that expired, a message that was not written, or a read gap or truncation of a repository. */
 type RunEntry =
   | { at: number; kind: 'run'; run: RuleRun }
   | { at: number; kind: 'expired'; row: Extract<RuleRow, { type: 'expired' }> }
   | { at: number; kind: 'gap'; row: Extract<RuleRow, { type: 'gap' }> }
-  | { at: number; kind: 'truncated'; row: Extract<RuleRow, { type: 'truncated' }> };
+  | { at: number; kind: 'truncated'; row: Extract<RuleRow, { type: 'truncated' }> }
+  | { at: number; kind: 'undelivered'; row: Extract<RuleRow, { type: 'undelivered' }> };
 
 /** `runs` shows at most this many entries, the newest last. */
 const RUNS_SHOWN = 20;
@@ -208,6 +209,7 @@ export async function runEventRules(request: EventRulesRequest, deps: EventRules
       }
       case 'remove':
         removeRule(request.name, file);
+        removeRuleMessages(request.name);
         console.log(`rule ${request.name} removed`);
         stopIdleRulesWatcher(file, platform);
         return 0;
@@ -633,7 +635,7 @@ function runsCommand(name: string | undefined, file: string, platform: NodeJS.Pl
 
 /**
  * The lines of `runs` in time order, for every rule or only for `rule`. A cancelled run is left out: nothing happened to show.
- * A rule shows its own runs and expiries; a read gap or truncation belongs to the repository of the rule.
+ * A rule shows its own runs, expiries and unwritten messages; a read gap or truncation belongs to the repository of the rule.
  */
 function runEntries(rows: readonly RuleRow[], state: RuleState, rule: EventRule | undefined): RunEntry[] {
   const entries: RunEntry[] = [];
@@ -649,6 +651,8 @@ function runEntries(rows: readonly RuleRow[], state: RuleState, rule: EventRule 
       entries.push({ at, kind: 'gap', row });
     } else if (row.type === 'truncated' && (rule === undefined || row.repo === rule.repo)) {
       entries.push({ at, kind: 'truncated', row });
+    } else if (row.type === 'undelivered' && (rule === undefined || row.ruleId === rule.id)) {
+      entries.push({ at, kind: 'undelivered', row });
     }
   }
   return entries.sort((a, b) => a.at - b.at);
@@ -667,6 +671,11 @@ function printEntry(entry: RunEntry, now: number, platform: NodeJS.Platform): vo
   }
   if (entry.kind === 'expired') {
     console.log(`${localStamp(entry.row.at)}  ${terminalText(entry.row.rule)}  ${terminalText(entry.row.subject)}  expired after 24 h without a session`);
+    return;
+  }
+  if (entry.kind === 'undelivered') {
+    console.log(`${localStamp(entry.row.at)}  ${terminalText(entry.row.rule)}  ${terminalText(entry.row.subject)}  message not written to its session`);
+    console.log(`  ${terminalText(entry.row.reason)}`);
     return;
   }
   printRun(entry.run, now, platform);

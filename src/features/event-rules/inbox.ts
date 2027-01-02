@@ -4,7 +4,7 @@
  * message and a claim hands a message out once. Readers take no lock: the file is replaced by rename, so a reader sees the old
  * file or the new one.
  */
-import { existsSync, mkdirSync, readFileSync } from 'node:fs';
+import { existsSync, mkdirSync, readdirSync, readFileSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import { atomicWriteJsonSync } from '../../lib/atomic-write.js';
 import { lockPathFor, withFileLockSync } from '../../lib/file-lock.js';
@@ -104,6 +104,23 @@ export function confirmMessages(sessionId: string, ids: readonly string[], dir: 
       if (drop.has(messages[index].id)) messages.splice(index, 1);
     }
   });
+}
+
+/**
+ * Removes the messages of a rule from the inbox of every session. The rule's name is the only link a message keeps to its rule, and
+ * a rule may be unreadable, so the inboxes are scanned rather than the rule's target.
+ */
+export function removeRuleMessages(rule: string, dir: string = eventWatchStateDir()): void {
+  const inbox = join(dir, 'inbox');
+  if (!existsSync(inbox)) return;
+  for (const name of readdirSync(inbox)) {
+    if (!name.endsWith('.json')) continue;
+    mutate(join(inbox, name), (messages) => {
+      for (let index = messages.length - 1; index >= 0; index--) {
+        if (messages[index].rule === rule) messages.splice(index, 1);
+      }
+    });
+  }
 }
 
 /**
