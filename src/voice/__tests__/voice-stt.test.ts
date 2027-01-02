@@ -468,6 +468,7 @@ describe("speech recognition with disableExternalLLM", () => {
   });
 
   afterEach(() => {
+    vi.restoreAllMocks();
     vi.unstubAllEnvs();
     vi.unstubAllGlobals();
     rmSync(dir, { recursive: true, force: true });
@@ -486,27 +487,48 @@ describe("speech recognition with disableExternalLLM", () => {
   );
 
   it("uses a remote endpoint until the project file sets the switch", async () => {
-    await expect(transcribe(audio, { env: { OMC_VOICE_STT_URL: REMOTE }, projectDir: dir })).resolves.toEqual({ text: "remote text" });
+    await expect(transcribe(audio, { env: { OMC_VOICE_STT_URL: REMOTE }, projectDirs: [dir] })).resolves.toEqual({ text: "remote text" });
 
     mkdirSync(join(dir, ".claude"));
     writeFileSync(join(dir, ".claude", "omc.jsonc"), '{ "security": { "disableExternalLLM": true } }');
-    await expect(transcribe(audio, { env: { OMC_VOICE_STT_URL: REMOTE }, projectDir: dir })).rejects.toMatchObject({
+    await expect(transcribe(audio, { env: { OMC_VOICE_STT_URL: REMOTE }, projectDirs: [dir] })).rejects.toMatchObject({
       message: REFUSED,
       code: "EXTERNAL_LLM_DISABLED",
     });
     expect(fetchMock).toHaveBeenCalledTimes(1);
   });
 
-  it("reads the switch of the repository for the directory of the session, also through a link to a subfolder", async () => {
+  it("reads the switch of the repository for the directory of the session, also through a link into or out of it", async () => {
     const repo = join(dir, "repo");
-    for (const folder of [".git", ".claude", "sub"]) mkdirSync(join(repo, folder), { recursive: true });
+    for (const folder of [".claude", "sub"]) mkdirSync(join(repo, folder), { recursive: true });
     writeFileSync(join(repo, ".claude", "omc.jsonc"), '{ "security": { "disableExternalLLM": true } }');
+    mkdirSync(join(dir, "outside"));
     symlinkSync(join(repo, "sub"), join(dir, "link"));
-    for (const session of [join(repo, "sub"), join(dir, "link")]) {
+    symlinkSync(join(dir, "outside"), join(repo, "workspace"));
+    for (const session of [join(repo, "sub"), join(dir, "link"), join(repo, "workspace")]) {
       const attempt = withWriteOrigin(session, () => transcribe(audio, { env: { OMC_VOICE_STT_URL: REMOTE } }));
       await expect(attempt).rejects.toThrow(REFUSED);
     }
     expect(fetchMock).not.toHaveBeenCalled();
+  });
+
+  it("reads the project file of the process directory when the session names another directory", async () => {
+    mkdirSync(join(dir, ".claude"));
+    writeFileSync(join(dir, ".claude", "omc.jsonc"), '{ "security": { "disableExternalLLM": true } }');
+    vi.spyOn(process, "cwd").mockReturnValue(dir);
+    const attempt = withWriteOrigin(tmpdir(), () => transcribe(audio, { env: { OMC_VOICE_STT_URL: REMOTE } }));
+    await expect(attempt).rejects.toThrow(REFUSED);
+  });
+
+  it("does not read the project file of the process directory for a recording of another project", async () => {
+    mkdirSync(join(dir, "listener", ".claude"), { recursive: true });
+    writeFileSync(join(dir, "listener", ".claude", "omc.jsonc"), '{ "security": { "disableExternalLLM": true } }');
+    vi.stubEnv("CLAUDE_PROJECT_DIR", join(dir, "listener"));
+    vi.spyOn(process, "cwd").mockReturnValue(join(dir, "listener"));
+    const env = { ...process.env, OMC_VOICE_STT_URL: REMOTE };
+    mkdirSync(join(dir, "other"));
+    await expect(transcribe(audio, { env, projectDirs: [join(dir, "other")] })).resolves.toEqual({ text: "remote text" });
+    await expect(transcribe(audio, { env })).rejects.toThrow(REFUSED);
   });
 
   it("goes on to a local recognizer in the queue", async () => {

@@ -450,9 +450,9 @@ describe('media deps', () => {
     mkdirSync(join(pkg, 'dist', 'hooks', 'memory-recall'), { recursive: true });
     writeFileSync(join(pkg, 'package.json'), '{"type":"module"}\n');
     writeFileSync(join(pkg, 'scripts', 'provider', 'lib', 'redact.cjs'), 'module.exports = {};\n');
-    writeFileSync(join(pkg, 'dist', 'voice', 'stt.js'), 'export const transcribe = async (audioPath, { projectDir }) => ({ text: `from bridge ${audioPath} ${projectDir}` });\n');
+    writeFileSync(join(pkg, 'dist', 'voice', 'stt.js'), 'export const transcribe = async (audioPath, { projectDirs }) => ({ text: `from bridge ${audioPath} ${projectDirs}` });\n');
     writeFileSync(join(pkg, 'dist', 'hooks', 'memory-recall', 'selector.js'), "export const selectWithModel = async () => ({ ok: true, ids: ['x'] });\n");
-    const deps = await loadMediaDeps({ OMC_VOICE_STT_CMD: 'recognizer {audio_path}' }, join(pkg, 'bridge'), '/project');
+    const deps = await loadMediaDeps({ OMC_VOICE_STT_CMD: 'recognizer {audio_path}' }, join(pkg, 'bridge'), ['/project']);
     expect(await deps.transcribe('talk.mp3', {})).toEqual({ text: 'from bridge talk.mp3 /project' });
     expect(await deps.select('question', [], { timeoutMs: 1_000 })).toEqual({ ok: true, ids: ['x'] });
   });

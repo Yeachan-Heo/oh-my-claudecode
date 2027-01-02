@@ -525,7 +525,7 @@ async function runSelectorModel(prompt, timeoutMs = SELECTOR_TIMEOUT_MS) {
  * The speech function and the selector of the built product (dist/). Speech is available only when the speech recognizer is
  * configured (OMC_VOICE_STT_CMD or OMC_VOICE_STT_URL); each one is null when it cannot be loaded.
  */
-export async function loadMediaDeps(env = process.env, moduleDir = dirname(fileURLToPath(import.meta.url)), projectDir = undefined) {
+export async function loadMediaDeps(env = process.env, moduleDir = dirname(fileURLToPath(import.meta.url)), projectDirs = undefined) {
   // Literal dist paths, checked by scripts/plugin-shipping-surface.mjs.
   let packageRoot;
   try {
@@ -538,7 +538,7 @@ export async function loadMediaDeps(env = process.env, moduleDir = dirname(fileU
   if (env.OMC_VOICE_STT_CMD?.trim() || env.OMC_VOICE_STT_URL?.trim()) {
     try {
       const stt = await import(pathToFileURL(join(packageRoot, 'dist', 'voice', 'stt.js')).href);
-      transcribe = (audioPath, options) => stt.transcribe(audioPath, { ...options, env, projectDir });
+      transcribe = (audioPath, options) => stt.transcribe(audioPath, { ...options, env, projectDirs });
     } catch {
       transcribe = null;
     }

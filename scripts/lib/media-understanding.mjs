@@ -128,7 +128,7 @@ async function describeAudio(item, { settings, speech, deadlineAt, omcRoot, room
       const built = await loadBuilt();
       if (typeof built?.transcribeQueued !== 'function') throw new Error('the plugin build is missing');
       recognizing = true;
-      const transcript = await built.transcribeQueued(item.path, { maxBytes: settings.maxBytes, deadlineAt, env: speech.env, projectDir: speech.projectDir });
+      const transcript = await built.transcribeQueued(item.path, { maxBytes: settings.maxBytes, deadlineAt, env: speech.env, projectDirs: speech.projectDirs });
       text = transcript.text;
       truncated = transcript.truncated === true;
       // Empty text is not cached, so a later prompt tries the recognizers again. A cut transcript is not cached either: the
@@ -195,7 +195,7 @@ async function videoTranscript(item, { media, settings, speech, deadlineAt, omcR
     const audioCut = await media.extractAudio(item.path, wav, deadlineAt);
     if (audioCut === null) return { silent: true };
     recognizing = true;
-    const transcript = await media.transcribeQueued(wav, { maxBytes: settings.maxBytes, deadlineAt, env: speech.env, projectDir: speech.projectDir });
+    const transcript = await media.transcribeQueued(wav, { maxBytes: settings.maxBytes, deadlineAt, env: speech.env, projectDirs: speech.projectDirs });
     const notes = [];
     if (audioCut) notes.push(AUDIO_CUT_NOTE);
     if (transcript.truncated === true) notes.push(TRUNCATED_NOTE);
@@ -244,7 +244,7 @@ export async function mediaContext(data, maxChars = Infinity) {
     }
     const settings = media.mediaSettings(process.env);
     // The speech environment is the process one unless OMC_MEDIA_ASK_REMOTE=1 holds back a remote recognizer without OMC_MEDIA_REMOTE=1.
-    const speech = { ...media.speechEnv(process.env), projectDir: project };
+    const speech = { ...media.speechEnv(process.env), projectDirs: [project, process.env.CLAUDE_PROJECT_DIR] };
     const videoSpeech = process.env.OMC_MEDIA_VIDEO_SPEECH === '1';
     // The .omc of the repository or workspace, or of the project outside git (never the home directory).
     const omcRoot = await projectOmcRoot(project);

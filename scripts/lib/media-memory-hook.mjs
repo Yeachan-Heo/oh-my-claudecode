@@ -34,7 +34,7 @@ export async function mediaReadContext(data, env = process.env) {
       omcRoot: await resolveOmcStateRoot(cwd),
       sessionId,
       filePath: resolve(cwd, filePath),
-      loadDeps: () => loadMediaDeps(env, undefined, cwd),
+      loadDeps: () => loadMediaDeps(env, undefined, [cwd, env.CLAUDE_PROJECT_DIR]),
       side,
       deadline,
     });

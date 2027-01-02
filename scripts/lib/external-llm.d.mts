@@ -6,3 +6,6 @@ export type ExternalLlmEnvironment = Record<string, string | undefined>;
  * disables external use is enough.
  */
 export declare function externalLlmDisabled(cwd: string | undefined, env?: ExternalLlmEnvironment): boolean;
+
+/** The same check with the project config read from `projectDirs` only, for a caller whose process serves more than one project. */
+export declare function externalLlmDisabledIn(projectDirs: string[], env?: ExternalLlmEnvironment): boolean;

@@ -24,11 +24,15 @@ function hasDisabledExternalLlm(path) {
  * disables external use is enough.
  */
 export function externalLlmDisabled(cwd, env = process.env) {
+  return externalLlmDisabledIn([env.CLAUDE_PROJECT_DIR, cwd, process.cwd()].filter(Boolean), env);
+}
+
+/** The same check with the project config read from `projectDirs` only, for a caller whose process serves more than one project. */
+export function externalLlmDisabledIn(projectDirs, env = process.env) {
   if (env.OMC_SECURITY === 'strict') return true;
   const configDir = process.platform === 'win32'
     ? env.APPDATA || join(homedir(), 'AppData', 'Roaming')
     : env.XDG_CONFIG_HOME || join(homedir(), '.config');
-  const projectDirs = [env.CLAUDE_PROJECT_DIR, cwd, process.cwd()].filter(Boolean);
   const files = [join(configDir, 'claude-omc', 'config.jsonc'), ...projectDirs.map((dir) => join(dir, '.claude', 'omc.jsonc'))];
   return files.some(hasDisabledExternalLlm);
 }

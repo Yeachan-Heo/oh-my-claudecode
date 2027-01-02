@@ -92,7 +92,7 @@ export function locateMediaSession(args: {
 }): { dir: string } | { error: string };
 
 /** The speech and selector functions of the built product, or null for each one that is not there. */
-export function loadMediaDeps(env?: NodeJS.ProcessEnv, moduleDir?: string, projectDir?: string): Promise<{
+export function loadMediaDeps(env?: NodeJS.ProcessEnv, moduleDir?: string, projectDirs?: Array<string | undefined>): Promise<{
   transcribe: Transcribe | null;
   select: Select | null;
 }>;
