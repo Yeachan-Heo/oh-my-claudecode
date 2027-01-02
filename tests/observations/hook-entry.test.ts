@@ -57,9 +57,8 @@ function observerPrompts(root: string): string {
   return readFileSync(log, 'utf8').split('\n').filter(Boolean).map((line) => JSON.parse(line).prompt as string).join('\n');
 }
 
-// The observer holds the lease file of the observation directory from its start until its last write to the events database:
-// it gives the lease up right after that, and closes the database only then. A test that has seen an observation waits for the
-// release, so the observer does not write into the home folder while the test removes it.
+// The observer holds the lease file until its last write to the events database. After the release it only closes the database;
+// the session-end worker may still write under home, which is why afterEach retries the whole removal.
 async function waitForObserverRelease(omcRoot: string): Promise<void> {
   const lease = join(observationsDir(omcRoot), 'lease.json');
   await vi.waitFor(() => expect(existsSync(lease)).toBe(false), { timeout: 20_000, interval: 250 });
@@ -97,15 +96,15 @@ describe('observation hooks as processes', () => {
     process.env.USERPROFILE = home;
   });
 
-  afterEach(() => {
+  afterEach(async () => {
     if (savedStateDir === undefined) delete process.env.OMC_STATE_DIR;
     else process.env.OMC_STATE_DIR = savedStateDir;
     if (savedHome === undefined) delete process.env.HOME;
     else process.env.HOME = savedHome;
     if (savedUserProfile === undefined) delete process.env.USERPROFILE;
     else process.env.USERPROFILE = savedUserProfile;
-    // Retries ENOTEMPTY, EBUSY and EPERM: a detached observer may still be closing its database in the folder.
-    rmSync(root, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 });
+    // The session-end worker may still write under home (ENOTEMPTY); maxRetries repeats only rmdir, so retry the whole removal.
+    await vi.waitFor(() => rmSync(root, { recursive: true, force: true }), { timeout: 8_000, interval: 250 });
   });
 
   it('capture stores the row of a Bash call in the events database of the project', async () => {
