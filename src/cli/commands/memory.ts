@@ -45,7 +45,8 @@ import { isLoopbackJevEndpoint } from '../../../scripts/lib/jev-endpoint.mjs';
 import { memorySwitch } from '../../../scripts/lib/memory-switch.cjs';
 import { resolveSessionMemoryRoot } from '../../hooks/project-memory/root.js';
 import { globalWikiOf } from '../../features/memory/global.js';
-import { memoryStatus, type MemoryStatus } from '../../features/memory/status.js';
+import { memoryStatus, type MemoryStatus, type MemoryStoreState, type StoreContent } from '../../features/memory/status.js';
+import type { Rule } from '../../features/memory/stores.js';
 import { stripAnsi } from '../../utils/string-width.js';
 
 /** Longest title or file name printed on one line. */
@@ -124,9 +125,35 @@ function embedderBlockedByPolicy(root: string): boolean {
   return URL.canParse(url);
 }
 
+/** What a store holds, as `omc memory status` prints it: its items and their places, or why it is empty, unreadable or has no location. */
+function contentText(content: StoreContent): string {
+  switch (content.kind) {
+    case 'present':
+      return `${content.items} items (files and folders) at ${content.places.map(terminalText).join(', ')}`;
+    case 'empty':
+      return content.places.length === 0 ? 'empty, no folder of its own' : `empty, at ${content.places.map(terminalText).join(', ')}`;
+    case 'no-location':
+      return `no memory location: ${terminalText(content.reason)}`;
+    case 'unreadable':
+      return `unreadable: ${terminalText(content.reason)}`;
+  }
+}
+
+/** One line of a store in `omc memory status`: what it holds, and for a store whose switch is off, the switch and what it still holds. */
+function storeStateText(state: MemoryStoreState): string {
+  if (state.kind === 'disabled') return `disabled: ${state.switch} is not 1; ${contentText(state.content)}`;
+  return contentText(state);
+}
+
+/** A store's consent rule, or none with its reason, as `omc memory status` prints it. */
+function consentText(consent: Rule): string {
+  return 'rule' in consent ? consent.rule : `none (${consent.none})`;
+}
+
 /**
- * The lines `omc memory status` adds after its first lines: the switches, the places, the counts and the gaps with their
- * effect. Names and paths go through terminalText, since an entry file name comes from the wiki.
+ * The lines `omc memory status` adds after its first lines: the switches, the places, the counts, the stores of the register
+ * under OMC_MEMORY=1, and the gaps with their effect. Names and paths go through terminalText, since an entry file name comes
+ * from the wiki.
  */
 function memoryStatusLines(status: MemoryStatus): string[] {
   const lines: string[] = ['switches:'];
@@ -159,6 +186,14 @@ function memoryStatusLines(status: MemoryStatus): string[] {
     } else {
       lines.push(`  global library waiting for consent: ${counts.waitingForConsentGlobal.length}`);
       for (const id of counts.waitingForConsentGlobal) lines.push(`    ${terminalText(id)}`);
+    }
+  }
+  // The stores of the register are listed under OMC_MEMORY=1 only, as the library is: without the switch the status output is unchanged.
+  if (status.switches.some(sw => sw.name === 'memory' && sw.value === true)) {
+    lines.push('stores:');
+    for (const store of status.stores) {
+      lines.push(`  ${terminalText(store.id)} (${store.scope}): ${storeStateText(store.state)}`);
+      lines.push(`    consent: ${consentText(store.consent)}`);
     }
   }
   if (status.gaps.length === 0) {

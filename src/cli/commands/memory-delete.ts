@@ -1,12 +1,16 @@
 /**
- * `omc memory delete <id>`: deletes one entry with every stored copy of its text. It shows the entry, the backup copies and the
- * copies outside OMC first, then asks. Without a terminal it needs --yes. --global deletes the entry of the global library instead
+ * `omc memory delete <id>`: deletes one entry from the places OMC can change. It shows the entry, the backup copies, the copies in
+ * other stores and the stores not checked, then asks. Without a terminal it needs --yes. The other stores are only read: a copy
+ * found there is listed and never changed. --global deletes the entry of the global library instead
  * of the project's entry; when both have the id, the command says which one it deletes. With --global the memory of the other
  * registered projects is checked too: a project that cannot be read is listed and the command does not say the entry is gone from
- * everywhere. --also-backups also removes the text from the backup copies OMC can change; the other copies are only listed. Exit
- * codes: 0 done, 1 not confirmed, no such entry, refused, failed part way, or a project or team folder whose memory was not checked or not changed
- * (what is still there is listed), 2 no terminal and no --yes. A page whose superseded_by named the deleted entry is listed: it stays
- * superseded, with no replacement, and no decision applies to it.
+ * everywhere. --also-backups also removes the text from the backup copies OMC can change; the other copies are only listed. A link
+ * where a store keeps its memory is not followed: it is listed under Stores not checked, so the exit code is 1. Exit
+ * codes: 0 done, 1 not confirmed, no such entry, refused, failed part way, or a place that was not checked or not changed (listed under
+ * Projects not checked, Projects where the change failed, Copies without a key, Unreadable files, Stores not checked, or Copies in
+ * other stores; what is still there is listed),
+ * 2 no terminal and no --yes. A page whose superseded_by named the deleted entry is listed: it stays superseded, with no replacement,
+ * and no decision applies to it.
  */
 import { basename, resolve, sep } from 'node:path';
 import { createInterface } from 'node:readline/promises';
@@ -19,7 +23,14 @@ import {
   type PurgeResult,
   type PurgeScope,
   type PurgeSkip,
+  type PurgeSkipKind,
 } from '../../features/memory/purge.js';
+import {
+  findEntryCopies,
+  type StoreCopy,
+  type StoreCopyList,
+  storeSearchEnabled,
+} from '../../features/memory/store-copies.js';
 import {
   type CopyList,
   type OutOfReachCopy,
@@ -87,7 +98,7 @@ function missingMessage(plan: PurgePlan, otherHolds: boolean): string {
   return plan.scope === 'project' && otherHolds ? `${base} It is in the global library: use --global to delete it.` : base;
 }
 
-function printPlan(plan: PurgePlan, copies: CopyList, alsoBackups: boolean): void {
+function printPlan(plan: PurgePlan, copies: CopyList, storeCopies: StoreCopyList, alsoBackups: boolean): void {
   console.log(`Entry ${terminalText(plan.id)} in ${whereOf(plan)}.`);
   const memory = plan.items.filter(item => item.kind !== 'predecessor');
   if (memory.length === 0) {
@@ -101,10 +112,9 @@ function printPlan(plan: PurgePlan, copies: CopyList, alsoBackups: boolean): voi
     console.log('Pages superseded by this entry, left without a replacement; no decision applies to them after the delete:');
     for (const item of predecessors) console.log(`  ${terminalText(basename(item.path))}`);
   }
-  if (plan.skipped.length > 0) {
-    console.log('Not checked, the entry may still be there:');
-    for (const skip of plan.skipped) console.log(`  ${terminalText(skip.path)}: ${terminalText(skip.reason)}`);
-  }
+  printNotChecked(plan.skipped, line => console.log(line));
+  if (plan.items.some(holdsEntry) && storeSearchEnabled()) console.log(STORE_SEARCH_LIMIT);
+  printStoreCopies(storeCopies);
   if (copies.removable.length > 0) {
     console.log(
       alsoBackups
@@ -128,10 +138,69 @@ function remainingEntry(project: string, id: string, scope: PurgeScope): string[
   }
 }
 
-/** Each other registered project whose memory could not be changed, with the reason: the entry may still be in it. */
-function reportSkipped(skipped: readonly PurgeSkip[]): void {
-  for (const skip of skipped) console.error(`Project memory not changed: ${terminalText(skip.path)}: ${terminalText(skip.reason)}`);
-  if (skipped.length > 0) console.error('Not every project was changed: the entry may still be in the projects listed above.');
+/** What the search of the other stores can miss: it finds the whole text and its lines, not a summary or a reworded text. */
+const STORE_SEARCH_LIMIT =
+  'The other stores were searched for the whole text and for its lines, in the checkouts the project registry lists; ' +
+  'a summary or a reworded text is not found, and a worktree the registry does not know was not searched.';
+
+function describeStoreCopy(copy: StoreCopy): string {
+  const kind = copy.match === 'exact' ? 'copy of the whole text' : 'possible copy: a line of the text';
+  return `${terminalText(copy.storeId)}: ${kind} in ${terminalText(copy.path)}`;
+}
+
+/** The copies in the other stores and the stores that were not checked: listed here, and never changed by this command. */
+function printStoreCopies(found: StoreCopyList): void {
+  if (found.copies.length > 0) {
+    console.log('Copies in other stores, not changed by this command:');
+    for (const copy of found.copies) console.log(`  ${describeStoreCopy(copy)}`);
+  }
+  if (found.unchecked.length > 0) {
+    console.log('Stores not checked:');
+    for (const place of found.unchecked) {
+      console.log(`  ${terminalText(place.storeId)} ${terminalText(place.path)}: ${terminalText(place.reason)}`);
+    }
+  }
+}
+
+/** The groups of places that were not checked or not changed, in the order they are printed, with the heading of each group. */
+const NOT_CHECKED: ReadonlyArray<{ kind: PurgeSkipKind; heading: string }> = [
+  { kind: 'project', heading: 'Projects not checked:' },
+  { kind: 'failed', heading: 'Projects where the change failed:' },
+  { kind: 'without-keys', heading: 'Copies without a key, not checked:' },
+  { kind: 'unreadable', heading: 'Unreadable files, not checked:' },
+];
+
+/** Prints each group of places that were not checked and has any, with the reason for each place. */
+function printNotChecked(skipped: readonly PurgeSkip[], write: (line: string) => void): void {
+  for (const group of NOT_CHECKED) {
+    const places = skipped.filter(skip => skip.kind === group.kind);
+    if (places.length === 0) continue;
+    write(group.heading);
+    for (const skip of places) write(`  ${terminalText(skip.path)}: ${terminalText(skip.reason)}`);
+  }
+}
+
+/** After a run: the places that were not checked or not changed, and what that means for the entry. */
+function reportSkipped(plan: PurgePlan, skipped: readonly PurgeSkip[]): void {
+  printNotChecked(skipped, line => console.error(line));
+  if (skipped.some(skip => skip.kind === 'failed')) {
+    console.error('The change failed in the places listed above: the entry is still in them.');
+  }
+  if (plan.skipped.length > 0 || skipped.some(skip => skip.kind !== 'failed')) {
+    console.error('Not everything was checked: the entry may still be in the places listed above.');
+  }
+}
+
+/** Lines for what a run removed: a removed team copy must be committed, or the repository keeps its text. */
+function printRemoved(removed: readonly PurgeItem[]): void {
+  for (const item of removed) {
+    if (item.kind === 'shared') {
+      console.log(`Removed the team copy ${terminalText(item.path)}. Commit that removal, or the repository keeps the text.`);
+    }
+    if (item.kind === 'predecessor') {
+      console.log(`Left without a replacement, no decision applies: ${terminalText(basename(item.path))}.`);
+    }
+  }
 }
 
 /** Whether the item lies in a project whose memory could not be changed: reportSkipped names that project. */
@@ -139,7 +208,10 @@ function inSkipped(item: PurgeItem, skipped: readonly PurgeSkip[]): boolean {
   return skipped.some(skip => item.path === skip.path || item.path.startsWith(skip.path + sep));
 }
 
-function failed(message: string, remaining: readonly string[]): number {
+/** A run that stopped: what it removed before the stop is still listed, with the commit reminder for the team copies it removed. */
+function failed(message: string, remaining: readonly string[], removed: readonly PurgeItem[] = []): number {
+  if (removed.length > 0) console.log(`Removed ${removed.length} item(s) before the stop.`);
+  printRemoved(removed);
   console.error(`memory delete failed: ${message}`);
   if (remaining.length > 0) {
     console.error('Still there:');
@@ -212,7 +284,11 @@ export async function memoryDeleteCommand(
   }
 
   const holds = plan.items.some(holdsEntry);
-  printPlan(plan, copies, alsoBackups);
+  // Read before the question, while the text is still in the wiki: the search changes nothing.
+  const storeCopies: StoreCopyList = holds
+    ? findEntryCopies(project, id, scope, plan.items.map(item => item.path))
+    : { copies: [], unchecked: [] };
+  printPlan(plan, copies, storeCopies, alsoBackups);
   if (holds && otherHolds) {
     console.log(
       scope === 'global'
@@ -249,34 +325,33 @@ export async function memoryDeleteCommand(
     copiesToRemove = copies.removable;
   }
 
+  // What the entry removal removed, also when it stops part way: the team copies among them still need a commit.
+  let removed: PurgeItem[] = [];
   let result: PurgeResult;
   try {
     result = purgeEntry(plan);
   } catch (error) {
+    reportSkipped(plan, []);
     return failed(errorMessage(error), remainingEntry(project, id, scope));
   }
-  reportSkipped(result.skipped);
+  removed = result.done;
+  reportSkipped(plan, result.skipped);
+  if (result.error !== undefined) {
+    return failed(result.error, result.remaining.map(describeItem), removed);
+  }
   // What stays in a project whose memory could not be changed is named by reportSkipped; the rest of the run still goes on.
   const stuck = result.remaining.filter(item => !inSkipped(item, result.skipped));
   if (stuck.length > 0) {
-    return failed('the entry is not fully removed', stuck.map(describeItem));
+    return failed('the entry is not fully removed', stuck.map(describeItem), removed);
   }
-  const done = result.done;
-  const memoryDone = done.filter(item => item.kind !== 'predecessor');
+  const memoryDone = removed.filter(item => item.kind !== 'predecessor');
   if (holds) {
     const reach = plan.skipped.length > 0 || result.skipped.length > 0 ? ' in the places that could be read' : '';
     console.log(`Deleted entry ${terminalText(plan.id)}: ${memoryDone.length} item(s) of memory${reach}.`);
-  } else if (done.length > 0) {
-    console.log(`Removed ${done.length} leftover item(s) of ${terminalText(plan.id)}.`);
+  } else if (removed.length > 0) {
+    console.log(`Removed ${removed.length} leftover item(s) of ${terminalText(plan.id)}.`);
   }
-  for (const item of done) {
-    if (item.kind === 'shared') {
-      console.log(`Removed the team copy ${terminalText(item.path)}. Commit that removal, or the repository keeps the text.`);
-    }
-    if (item.kind === 'predecessor') {
-      console.log(`Left without a replacement, no decision applies: ${terminalText(basename(item.path))}.`);
-    }
-  }
+  printRemoved(removed);
 
   if (copiesToRemove.length > 0) {
     let copyResult: PurgeCopiesResult;
@@ -286,6 +361,7 @@ export async function memoryDeleteCommand(
       return failed(errorMessage(error), copiesToRemove.map(describeCopy));
     }
     if (copyResult.error !== undefined || copyResult.remaining.length > 0) {
+      if (copyResult.done.length > 0) console.log(`Removed the text from ${copyResult.done.length} backup copy(ies) before the stop.`);
       return failed(copyResult.error ?? 'some backup copies were not changed', copyResult.remaining.map(describeCopy));
     }
     console.log(`Removed the text from ${copyResult.done.length} backup copy(ies).`);
@@ -295,17 +371,18 @@ export async function memoryDeleteCommand(
     console.log('Copies outside OMC, not touched:');
     for (const copy of copies.outOfReach) console.log(`  ${describeCopy(copy)}`);
   }
-  if (plan.skipped.length > 0) {
-    console.error('Not everything was checked: the entry may still be in the places listed above.');
+  if (storeCopies.copies.length > 0 || storeCopies.unchecked.length > 0) {
+    console.log('Not promised gone: the places listed above were not changed or not checked.');
   }
-  return (holds || copiesToRemove.length > 0) && plan.skipped.length === 0 && result.skipped.length === 0 ? 0 : 1;
+  const storesClean = storeCopies.copies.length === 0 && storeCopies.unchecked.length === 0;
+  return (holds || copiesToRemove.length > 0) && plan.skipped.length === 0 && result.skipped.length === 0 && storesClean ? 0 : 1;
 }
 
 /** Registers `omc memory delete <id>` under the memory command. */
 export function registerMemoryDeleteCommand(memoryCmd: Command): void {
   memoryCmd
     .command('delete <id>')
-    .description('Delete an entry with every stored copy of its text; shows the plan first and asks (--yes skips the question)')
+    .description('Delete an entry from the places OMC can change; lists the copies in other stores and asks (--yes skips the question)')
     .option('--project <dir>', 'Project directory (default: the current one)')
     .option('--yes', 'Delete without asking; needed when there is no terminal')
     .option('--also-backups', 'Also remove the text from the backup copies OMC can change; the other copies are only listed')

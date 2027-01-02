@@ -45,6 +45,12 @@ export type Rule = { readonly rule: string } | { readonly none: string };
 
 export type StoreScope = 'checkout' | 'project' | 'computer';
 
+/** The switch that turns a store on: its variable, and the reading of its value that the writers of the store accept. */
+export interface StoreSwitch {
+  readonly variable: string;
+  readonly on: (value: string | undefined) => boolean;
+}
+
 export interface MemoryStore {
   readonly id: string;
   readonly role: string;
@@ -52,6 +58,8 @@ export interface MemoryStore {
   /** False for a store that keeps no memory text: consents, markers, the register of projects, the shown-list. */
   readonly content: boolean;
   readonly locate: (project: string) => readonly string[];
+  /** The switch of a store that has one: a store with no switch is never reported as off. */
+  readonly switch?: StoreSwitch;
   /** Tools, commands, hooks and modules that write the store, named as tests/integration/memory-stores.test.ts names them. */
   readonly writers: readonly string[];
   readonly consent: Rule;
@@ -68,6 +76,10 @@ const DERIVED: Answer = { kind: 'derived' };
 const no = (reason: string): Answer => ({ kind: 'no', reason });
 const rule = (text: string): Rule => ({ rule: text });
 const none = (reason: string): Rule => ({ none: reason });
+/** A switch that is on when its variable is exactly `1`, as the writers of its store read it. */
+const exactSwitch = (variable: string): StoreSwitch => ({ variable, on: (value) => value === '1' });
+/** A switch that is on when its variable, without surrounding spaces, is `1`. */
+const trimmedSwitch = (variable: string): StoreSwitch => ({ variable, on: (value) => (value ?? '').trim() === '1' });
 
 /** The OMC state root of a project: `.omc` or the state directory that OMC_STATE_DIR names. */
 const stateOf = (project: string): string => join(getOmcRoot(project), 'state');
@@ -258,6 +270,7 @@ export const MEMORY_STORES: readonly MemoryStore[] = [
     content: true,
     locate: (project) => [eventsDbPath(getOmcRoot(project)), join(stateOf(project), 'observations')],
     writers: ['hook:observer'],
+    switch: trimmedSwitch('OMC_OBSERVATIONS'),
     consent: rule('the observations switch (OMC_OBSERVATIONS=1)'),
     offRecord: rule('the observer checks the current off-record marker before it writes'),
     expiry: rule('events are kept for 7 days'),
@@ -356,6 +369,7 @@ export const MEMORY_STORES: readonly MemoryStore[] = [
       join(stateOf(project), 'fts', 'output.db-shm'),
     ],
     writers: ['script:post-tool-verifier.mjs'],
+    switch: exactSwitch('OMC_OUTPUT_INDEX'),
     consent: rule('the OMC_OUTPUT_INDEX=1 switch'),
     offRecord: none('indexOriginal takes no off-record check'),
     expiry: rule('kept for 7 days'),
@@ -509,6 +523,7 @@ export const MEMORY_STORES: readonly MemoryStore[] = [
     content: false,
     locate: (project) => [join(memoryStateRoot(project), 'memory', 'utility')],
     writers: ['tool:memory_feedback', 'script:memory-utility-posttool.mjs', 'script:memory-recall.mjs'],
+    switch: exactSwitch('OMC_MEMORY_UTILITY'),
     consent: rule('the owner verdict comes from memory_feedback, which the host asks the user about before each call; the hooks record observations (post-tool results and owner corrections) with OMC_MEMORY_UTILITY=1 alone, without asking'),
     offRecord: rule(`${OFF_RECORD_WRITE} for memory_feedback; the observation hooks record nothing for an off-record session (bridge.ts)`),
     expiry: none('no expiry found in the code; the rows are kept'),
@@ -615,6 +630,7 @@ export const MEMORY_STORES: readonly MemoryStore[] = [
       return [inbox, `${inbox}.lock`];
     },
     writers: ['hook:memory-capture'],
+    switch: exactSwitch('OMC_MEMORY_CAPTURE'),
     consent: none('captured candidates wait for the owner review; nothing here is approved'),
     offRecord: rule('capture.ts keeps nothing of an off-record session and passes over its lines (capture.ts:141-177)'),
     expiry: none('no expiry found in the code'),
@@ -630,6 +646,7 @@ export const MEMORY_STORES: readonly MemoryStore[] = [
     content: true,
     locate: (project) => [publishQueueDir(project)],
     writers: ['module:memory-publish/queue'],
+    switch: exactSwitch('OMC_MEMORY_PUBLISH'),
     consent: none('the queue holds copies of entries; it is not an approval'),
     offRecord: rule('the publish guard refuses an entry while this session, or a source of the entry, is off-record (memory-publish/guard.ts)'),
     expiry: none('no expiry found in the code'),
@@ -645,6 +662,7 @@ export const MEMORY_STORES: readonly MemoryStore[] = [
     content: true,
     locate: (project) => [join(getOmcRoot(project), 'state', 'session-journal')],
     writers: ['module:session-journal'],
+    switch: trimmedSwitch('OMC_COMPACT_STATE'),
     consent: none('a journal of the session, not an approval'),
     offRecord: rule('recordPrompt and recordToolEvent write no row of an off-record session (session-journal.mjs)'),
     expiry: rule('pruneSessionJournals removes the journals of old sessions (session-journal.mjs)'),
@@ -679,6 +697,7 @@ export const MEMORY_STORES: readonly MemoryStore[] = [
     content: true,
     locate: () => [getGlobalOmcStatePath('claude-memory-history')],
     writers: ['module:memory-history', 'script:keyword-detector.mjs', 'script:session-start.mjs', 'script:post-tool-verifier.mjs', 'cli:omc memory changes', 'cli:omc memory relocate'],
+    switch: exactSwitch('OMC_MEMORY_HISTORY'),
     consent: rule('the OMC_MEMORY_HISTORY=1 switch; nothing is recorded without it'),
     offRecord: none('the prompt hook records the changes without an off-record check (keyword-detector.mjs, recordMemoryHistoryAtPrompt)'),
     expiry: rule('change rows older than 90 days are pruned at most once a day; at most 1000 rows and 5 MiB are kept; the last known texts (texts.json) have no expiry'),
@@ -724,6 +743,7 @@ export const MEMORY_STORES: readonly MemoryStore[] = [
     content: true,
     locate: (project) => [join(memoryOmcRootOf(project), 'corpora')],
     writers: ['cli:omc memory corpus'],
+    switch: trimmedSwitch('OMC_OBSERVATIONS'),
     consent: rule('the OMC_OBSERVATIONS=1 switch, which the observation store needs'),
     offRecord: rule('observationRowsOnRecord leaves out the rows of a session that was ever off-record (observation-corpus.mjs)'),
     expiry: none('no expiry found in the code'),
@@ -739,6 +759,7 @@ export const MEMORY_STORES: readonly MemoryStore[] = [
     content: true,
     locate: () => [skillCuratorPaths().root],
     writers: ['module:learner/curator'],
+    switch: exactSwitch('OMC_SKILL_CURATOR'),
     consent: rule('the OMC_SKILL_CURATOR=1 switch, off by default (curator.ts)'),
     offRecord: none('not checked in curator.ts'),
     expiry: none('no expiry found in the code'),
@@ -784,6 +805,7 @@ export const MEMORY_STORES: readonly MemoryStore[] = [
     content: true,
     locate: (project) => [join(memoryStateRoot(project), 'memory', 'palace')],
     writers: ['cli:omc memory palace'],
+    switch: exactSwitch('OMC_MEMORY_PALACE'),
     consent: rule('the OMC_MEMORY_PALACE=1 switch; a page is written only when the user runs omc memory palace'),
     offRecord: none('not checked in memory-palace.ts'),
     expiry: none('no expiry found in the code'),

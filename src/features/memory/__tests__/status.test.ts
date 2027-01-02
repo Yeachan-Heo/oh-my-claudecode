@@ -4,18 +4,23 @@ import { tmpdir } from 'node:os';
 import { dirname, join, relative } from 'node:path';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import { sha256Of } from '../../../hooks/memory-recall/candidates.js';
+import { inboxPathOf } from '../../../hooks/memory-capture/inbox.js';
 import { saveProjectMemory } from '../../../hooks/project-memory/storage.js';
 import { refreshIndex, memoryIndexPath } from '../../../hooks/wiki/memory-index.js';
 import { WIKI_SCHEMA_VERSION } from '../../../hooks/wiki/types.js';
 import { writePage, type WikiRoot } from '../../../hooks/wiki/storage.js';
 import { memoryEgress } from '../../../lib/external-policy.js';
-import { getProjectOmcDir } from '../../../lib/worktree-paths.js';
+import { memoryStateRoot } from '../../../lib/memory-location.js';
+import { getOmcRoot, getProjectOmcDir } from '../../../lib/worktree-paths.js';
+import { projectMemoryRootOf } from '../../memory-bundle/collect.js';
+import { publishQueueDir } from '../../memory-publish/queue.js';
 import { approvableOf } from '../approvable.js';
 import { approvalStorePath, approveEntry, approveGlobalEntry } from '../approvals.js';
 import { readEntry } from '../entries.js';
 import { globalWikiOf } from '../global.js';
 import { listProjects, projectRegistryPath, projectStorageKey, resolveProject } from '../projects.js';
 import { memoryStatus, type MemoryStatus } from '../status.js';
+import { MEMORY_STORES, type MemoryStore } from '../stores.js';
 import { transitionStorePath } from '../transition.js';
 
 // The variables the helpers read from the process environment. Each test starts without them and gets the old values back.
@@ -427,5 +432,203 @@ describe('memoryStatus', () => {
     expect(status.counts.projects).toBe(listProjects().length);
     expect(status.counts.projects).toBe(1);
     expect(status.counts.consentedProjects).toBe(0);
+  });
+});
+
+describe('memoryStatus: the state of each store', () => {
+  /** Adds a store to the register for one test; the returned function takes it out again. */
+  function registerStore(store: MemoryStore): () => void {
+    const register = MEMORY_STORES as MemoryStore[];
+    register.push(store);
+    return () => {
+      register.splice(register.indexOf(store), 1);
+    };
+  }
+
+  /** A store with the given places. Its rules are left out: only the places and the state matter to the status. */
+  function storeAt(id: string, locate: (project: string) => string[]): MemoryStore {
+    return {
+      id,
+      role: 'test store',
+      scope: 'project',
+      content: true,
+      locate,
+      writers: [],
+      consent: { none: 'test store' },
+      offRecord: { none: 'test store' },
+      expiry: { none: 'test store' },
+      recall: { kind: 'no', reason: 'test store' },
+      purge: { kind: 'no', reason: 'test store' },
+      backup: { kind: 'no', reason: 'test store' },
+      sync: { kind: 'no', reason: 'test store' },
+    };
+  }
+
+  function stateOf(status: MemoryStatus, id: string) {
+    return status.stores.find((store) => store.id === id)?.state;
+  }
+
+  it('gives every store of the register a state, in the register order and with its scope', async () => {
+    const status = await memoryStatus(root, FULL_ENV);
+
+    expect(status.stores.map((store) => store.id)).toEqual(MEMORY_STORES.map((store) => store.id));
+    expect(status.stores.map((store) => store.scope)).toEqual(MEMORY_STORES.map((store) => store.scope));
+  });
+
+  it('shows a store added to the register, with the entries of its folder, without a change to the status code', async () => {
+    const folder = join(root, 'test-items');
+    mkdirSync(folder);
+    writeFileSync(join(folder, 'a.md'), 'first');
+    writeFileSync(join(folder, 'b.md'), 'second');
+    const unregister = registerStore(storeAt('test-items', () => [folder]));
+    try {
+      const status = await memoryStatus(root, FULL_ENV);
+
+      expect(stateOf(status, 'test-items')).toEqual({ kind: 'present', items: 2, places: [folder] });
+      expect(status.stores.length).toBe(MEMORY_STORES.length);
+    } finally {
+      unregister();
+    }
+    expect(stateOf(await memoryStatus(root, FULL_ENV), 'test-items')).toBeUndefined();
+  });
+
+  it('reports a store whose folder is empty, or whose place does not exist, as empty with its places', async () => {
+    const folder = join(root, 'test-empty');
+    const missing = join(root, 'test-missing');
+    mkdirSync(folder);
+    const unregister = registerStore(storeAt('test-empty', () => [folder, missing]));
+    try {
+      const status = await memoryStatus(root, FULL_ENV);
+
+      expect(stateOf(status, 'test-empty')).toEqual({ kind: 'empty', places: [folder, missing] });
+    } finally {
+      unregister();
+    }
+  });
+
+  it('names the reason a store cannot be read, and still reports the other stores', async () => {
+    const unregister = registerStore(storeAt('test-damaged', () => {
+      throw new Error('damaged store header');
+    }));
+    try {
+      const status = await memoryStatus(root, FULL_ENV);
+
+      expect(stateOf(status, 'test-damaged')).toEqual({ kind: 'unreadable', reason: 'damaged store header' });
+      expect(stateOf(status, 'wiki')).toBeDefined();
+    } finally {
+      unregister();
+    }
+  });
+
+  it('names the switch of a store that is off, and reads it only when the switch is 1', async () => {
+    expect(stateOf(await memoryStatus(root, { ...FULL_ENV, OMC_MEMORY_HISTORY: undefined }), 'claude-memory-history'))
+      .toMatchObject({ kind: 'disabled', switch: 'OMC_MEMORY_HISTORY', content: { kind: 'empty' } });
+    expect(stateOf(await memoryStatus(root, { ...FULL_ENV, OMC_MEMORY_HISTORY: 'true' }), 'claude-memory-history'))
+      .toMatchObject({ kind: 'disabled', switch: 'OMC_MEMORY_HISTORY' });
+    expect(stateOf(await memoryStatus(root, { ...FULL_ENV, OMC_MEMORY_HISTORY: '1' }), 'claude-memory-history')?.kind)
+      .not.toBe('disabled');
+  });
+
+  it('names the OMC_MEMORY_UTILITY switch of the memory-utility store when it is off', async () => {
+    expect(stateOf(await memoryStatus(root, { ...FULL_ENV, OMC_MEMORY_UTILITY: undefined }), 'memory-utility'))
+      .toMatchObject({ kind: 'disabled', switch: 'OMC_MEMORY_UTILITY' });
+    expect(stateOf(await memoryStatus(root, { ...FULL_ENV, OMC_MEMORY_UTILITY: '1' }), 'memory-utility')?.kind)
+      .not.toBe('disabled');
+  });
+
+  it('a store whose switch is off names the switch and still reports the items it holds and where they are', async () => {
+    const queue = publishQueueDir(root);
+    mkdirSync(queue, { recursive: true });
+    writeFileSync(join(queue, 'queued.md'), 'queued text');
+
+    expect(stateOf(await memoryStatus(root, FULL_ENV), 'publish-queue')).toEqual({
+      kind: 'disabled', switch: 'OMC_MEMORY_PUBLISH', content: { kind: 'present', items: 1, places: [queue] },
+    });
+    expect(stateOf(await memoryStatus(root, { ...FULL_ENV, OMC_MEMORY_PUBLISH: '1' }), 'publish-queue'))
+      .toEqual({ kind: 'present', items: 1, places: [queue] });
+  });
+
+  it('a damaged approvals.json is unreadable with its path, and its text is not part of the reason', async () => {
+    const approvals = approvalStorePath();
+    mkdirSync(dirname(approvals), { recursive: true });
+    writeFileSync(approvals, '{"entryId": "private-entry-text"');
+
+    const state = stateOf(await memoryStatus(root, FULL_ENV), 'approvals');
+
+    expect(state).toEqual({ kind: 'unreadable', reason: `not valid JSON: ${approvals}` });
+    expect(JSON.stringify(state)).not.toContain('private-entry-text');
+  });
+
+  it('a damaged memory.db is unreadable with its path, and a memory.db written by the index is present as one file', async () => {
+    const db = memoryIndexPath(root);
+    mkdirSync(dirname(db), { recursive: true });
+    writeFileSync(db, 'not a database');
+
+    expect(stateOf(await memoryStatus(root, FULL_ENV), 'memory-index'))
+      .toEqual({ kind: 'unreadable', reason: `not a SQLite database: ${db}` });
+
+    rmSync(db);
+    page('deploy.md', true, SUMMARY);
+    await refreshIndex(root, memoryEgress(root, root));
+
+    expect(stateOf(await memoryStatus(root, FULL_ENV), 'memory-index'))
+      .toEqual({ kind: 'present', items: 1, places: [db] });
+  });
+
+  it('an inbox.jsonl with a torn last line is present, since the readers pass over that line', async () => {
+    const inbox = inboxPathOf(projectMemoryRootOf(root));
+    mkdirSync(dirname(inbox), { recursive: true });
+    writeFileSync(inbox, '{"text":"a"}\n{"text":"private-capture');
+
+    expect(stateOf(await memoryStatus(root, { ...FULL_ENV, OMC_MEMORY_CAPTURE: '1' }), 'memory-inbox'))
+      .toMatchObject({ kind: 'present', items: 1 });
+  });
+
+  it('an inbox.jsonl with one bad line in the middle is present, since the readers pass over that line', async () => {
+    const inbox = inboxPathOf(projectMemoryRootOf(root));
+    mkdirSync(dirname(inbox), { recursive: true });
+    writeFileSync(inbox, '{"text":"a"}\n{"text":"private-capture"\n{"text":"c"}\n');
+
+    expect(stateOf(await memoryStatus(root, { ...FULL_ENV, OMC_MEMORY_CAPTURE: '1' }), 'memory-inbox'))
+      .toMatchObject({ kind: 'present', items: 1 });
+  });
+
+  it('a damaged inbox.jsonl with no valid line is unreadable with its path, and its lines are not quoted', async () => {
+    const inbox = inboxPathOf(projectMemoryRootOf(root));
+    mkdirSync(dirname(inbox), { recursive: true });
+    writeFileSync(inbox, '{"text":"private-capture"\n{"text":"private-capture\n');
+
+    expect(stateOf(await memoryStatus(root, { ...FULL_ENV, OMC_MEMORY_CAPTURE: '1' }), 'memory-inbox'))
+      .toEqual({ kind: 'unreadable', reason: `not valid JSON lines: ${inbox}` });
+  });
+
+  it('an empty recall state file and an empty session summary are not reported as damaged', async () => {
+    const recall = join(memoryStateRoot(root), 'state', 'memory-recall.json');
+    const summary = join(getOmcRoot(root), 'state', 'session-summary-session-1.json');
+    mkdirSync(dirname(recall), { recursive: true });
+    mkdirSync(dirname(summary), { recursive: true });
+    writeFileSync(recall, '');
+    writeFileSync(summary, '');
+    const status = await memoryStatus(root, FULL_ENV);
+
+    expect(stateOf(status, 'recall-state')?.kind).not.toBe('unreadable');
+    expect(stateOf(status, 'session-summaries')?.kind).not.toBe('unreadable');
+  });
+
+  it('a directory with no memory location has no place for its project stores, and they are not reported as unreadable', async () => {
+    process.env.OMC_MEMORY = '1';
+
+    const status = await memoryStatus(home, FULL_ENV);
+
+    for (const id of ['wiki', 'notepad', 'project-memory']) {
+      expect(stateOf(status, id)?.kind, id).toBe('no-location');
+    }
+    expect(stateOf(status, 'wiki')).toEqual({ kind: 'no-location', reason: expect.stringMatching(/^Memory location refused: /) });
+  });
+
+  it('gives each store its consent rule, or none with its reason, as the register has it', async () => {
+    const status = await memoryStatus(root, FULL_ENV);
+
+    expect(status.stores.map((store) => store.consent)).toEqual(MEMORY_STORES.map((store) => store.consent));
   });
 });
