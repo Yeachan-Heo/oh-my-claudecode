@@ -65,7 +65,7 @@ import { formatMergeConflictForLeader, formatRebaseConflictForWorker } from './c
 import { copiesLinesOf, keepsEditedLinesOf } from './copied-lines.js';
 import { atomicWriteJson, validateResolvedPath } from './fs-utils.js';
 import { getBranchName, getWorktreePath, keptCommitRefs, listKeptCommits, listTeamWorktrees, untrustedWorktreeGit } from './git-worktree.js';
-import { keepsRemovalOf } from './kept-removals.js';
+import { keepsModeChangeOf, keepsRemovalOf } from './kept-removals.js';
 import { appendToLeaderInbox, ensureLeaderInbox } from './leader-inbox.js';
 import {
   autoMergeCommandDirectoryHint, configKey, conversionArgs, effectiveGpgFormat, leaderConfigContext, leaderHookSource, readMergeConfig,
@@ -1589,7 +1589,7 @@ export async function startMergeOrchestrator(
     if (saved === undefined || !isAncestor(sha, saved) || isAncestor(sha, workerSha)) return false;
     const tip = carryingTipAt(config.repoRoot, saved, workerSha);
     return keepsOpaqueFileOf(config.repoRoot, sha, leaderSha, tip) || keepsRemovalOf(config.repoRoot, sha, tip, bases, leaderSha)
-      || keepsEditedLinesOf(config.repoRoot, sha, tip, bases, leaderSha, workerSha);
+      || keepsModeChangeOf(config.repoRoot, sha, tip, bases, leaderSha) || keepsEditedLinesOf(config.repoRoot, sha, tip, bases, leaderSha, workerSha);
   }
 
   /**
