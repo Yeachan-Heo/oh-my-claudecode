@@ -1625,7 +1625,8 @@ describe('omc memory backup of every store the registry takes', () => {
   });
 
   it('refuses to restore a file under a link inside a store folder, and writes nothing through it', async () => {
-    const outsideDir = realpathSync.native(tempDir('omc-outside-restore-'));
+    // A plain folder: tempDir would make it a git repository, and its `.git` would be an entry of the folder before the restore.
+    const outsideDir = realpathSync.native(mkdtempSync(join(tmpdir(), 'omc-outside-restore-')));
     writeText(join(project, '.omc', 'skills', 'own.md'), 'own\n');
     symlinkSync(outsideDir, join(project, '.omc', 'skills', 'linked'));
     mkdirSync(snapshotDir(omc), { recursive: true });

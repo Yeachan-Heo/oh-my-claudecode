@@ -6,7 +6,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { loadProjectMemory } from '../../../hooks/project-memory/storage.js';
 import { getOmcRoot } from '../../../lib/worktree-paths.js';
 import { memorySyncStatus, type MemoryGitSyncOptions, syncMemoryGit } from '../git-transport.js';
-import { buildMemoryBundle } from '../collect.js';
+import { buildMemoryBundle, memoryOmcRootOf } from '../collect.js';
 import { writeBundleDir } from '../bundle.js';
 import { deviceIdOf, syncMemory } from '../sync.js';
 import { writePage } from '../../../hooks/wiki/storage.js';
@@ -524,14 +524,15 @@ describe('omc memory git transport', () => {
       expect(report.held).toEqual([]);
     });
 
-    it('keeps the observations of a linked worktree in the events database of that worktree', async () => {
+    it('keeps the observations of a linked worktree in the events database of its memory location, and exports them from its folder', async () => {
       const main = repoAt(join(base, 'main'));
       const linked = join(base, 'linked');
       git(main, 'worktree', 'add', '-q', '-b', 'linked', linked);
-      expect(getOmcRoot(linked)).not.toBe(getOmcRoot(main));
+      // Under OMC_MEMORY=1 the memory of a linked worktree, and with it its observations, is in the .omc of the main worktree.
+      expect(memoryOmcRootOf(linked)).toBe(memoryOmcRootOf(main));
       const shared = join(base, 'shared');
 
-      const linkedDb = openEvents(getOmcRoot(linked));
+      const linkedDb = openEvents(memoryOmcRootOf(linked));
       if (!linkedDb) throw new Error('the observation store cannot be opened');
       try {
         insertObservation(linkedDb, 'session-linked', Date.UTC(2026, 11, 3), {
@@ -545,10 +546,11 @@ describe('omc memory git transport', () => {
 
       await syncMemory({ projectRoot: main, dir: shared, push: true, pull: true });
 
-      const mainDb = openEvents(getOmcRoot(main));
+      // Both worktrees read the same database: the row of the folder is there once, as the import skips a row the store already has.
+      const mainDb = openEvents(memoryOmcRootOf(main));
       if (!mainDb) throw new Error('the observation store cannot be opened');
       try {
-        expect(observationRows(mainDb, 10).map((row) => row.narrative)).not.toContain('Only linked.');
+        expect(observationRows(mainDb, 10).filter((row) => row.narrative === 'Only linked.')).toHaveLength(1);
       } finally {
         closeEvents(mainDb);
       }

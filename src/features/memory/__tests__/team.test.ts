@@ -501,10 +501,10 @@ describe('team entries', () => {
     expect(readdirSync(sharedFolder(dir))).toEqual([after.id]);
   });
 
-  it('shares one title twice into one file, and on a system that ignores case also under a lower-case name', () => {
+  it('shares one title twice into one file, and refuses a lower-case name of the file on disk', () => {
     const dir = project('case-name');
     const ref = createEntry(dir, { title: 'JWT', body: BODY, decidedOn: '2027-01-10' });
-    // The page is named as a manual file would name it, JWT.md: on a system that ignores case, jwt.md names the same file.
+    // The page is named as a manual file would name it, JWT.md.
     renameSync(ref.path, join(ref.path, '..', 'JWT.md'));
     const first = shareEntry(dir, 'JWT.md');
 
@@ -514,10 +514,8 @@ describe('team entries', () => {
     expect(readdirSync(sharedFolder(dir))).toEqual([first.id]);
     expect(readFileSync(again.path, 'utf-8')).toContain(BODY);
     expect(readTeamEntries(dir).map(entry => entry.id)).toEqual([again.id]);
-    // The lower-case name reaches the same file only where the file system ignores case; elsewhere it names no entry.
-    const ignoresCase = existsSync(join(getWikiDir(dir), 'jwt.md'));
-    if (ignoresCase) expect(shareEntry(dir, 'jwt.md').id).toBe(first.id);
-    else expect(() => shareEntry(dir, 'jwt.md')).toThrow('the entry is named JWT.md on disk');
+    // The name is matched as written, so a lower-case name is refused on every system, and the name on disk is given.
+    expect(() => shareEntry(dir, 'jwt.md')).toThrow('the entry is named JWT.md on disk');
   });
 
   it('refuses to replace a file under the copy name that has no tag of this entry, and leaves it unchanged', () => {

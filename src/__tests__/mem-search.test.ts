@@ -194,8 +194,8 @@ describe('mem-search: indexing and the three layers', () => {
   it('searches transcript rows only', () => {
     const store = openMemStore(projectRoot)!;
     indexMemSources(store, projectRoot);
-    upsert(store, 'observation', 'obs-ref', [
-      { key: 'obsrow0001', pos: 1, text: 'ECONNREFUSED was observed twice', created: Date.now() },
+    upsert(store, 'observation', eventsRefOf(projectRoot), [
+      { key: 'obsrow0001', pos: 1, text: 'ECONNREFUSED was observed twice', created: Date.now(), session: 'sess-a' },
     ]);
     const hits = searchMem(store, projectRoot, { query: 'ECONNREFUSED' });
     expect(hits).toHaveLength(1);

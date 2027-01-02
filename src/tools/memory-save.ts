@@ -329,11 +329,9 @@ function isActive(target: WikiRoot, found: Found[], id: string): boolean {
 }
 
 /**
- * The store of the place other than the target that holds the named entry as active, or null: a replacement there is not taken. A target
- * that holds the id has its own entry under it, active or not, so a library entry of the same id is another entry and is not named.
+ * The store of the place other than the target that holds the named entry as active, or null: a replacement there is not taken.
  */
 function otherLibraryOf(place: Place, found: Found[], id: string): WikiRoot | null {
-  if (readEntry(place.target, id) !== null) return null;
   const similar = found.find(f => !sameStore(f.root, place.target) && f.entry.id === id);
   if (similar !== undefined) return similar.root;
   return place.stores.find(root => !sameStore(root, place.target) && readEntry(root, id)?.lifecycle === 'active') ?? null;
@@ -568,7 +566,9 @@ function save(place: Place, args: MemorySaveArgs, mirror: string | undefined, li
           `the text is already active as ${identical.entry.id}, so nothing was written. To retire ${args.replaces} too, ${retireWayOf(place, found, args.replaces)}`,
         );
       }
-      const other = otherLibraryOf(place, found, args.replaces);
+      // A project entry that this text already superseded is retired: the entry of its id in the library is another one, not named.
+      const retired = readEntry(place.target, args.replaces)?.supersededBy === identical.entry.id;
+      const other = retired ? null : otherLibraryOf(place, found, args.replaces);
       if (other !== null) {
         throw new Error(
           `the text is already active as ${identical.entry.id}, so nothing was written; ${args.replaces} is in ${storeNameOf(other)}, and this save does not retire it`,

@@ -887,6 +887,23 @@ describe('memory_save', () => {
     expect(again.isError).toBe(false);
     expect(again.body).toMatchObject({ status: 'saved', id: first.body?.id, unchanged: true });
   });
+
+  it('replaces names an entry that the project holds as superseded and the library as active: it is refused with the reason and writes nothing', async () => {
+    const library = createEntry(globalWikiOf(project), { title: 'Payment terms', body: 'Net 30', decidedOn: '2027-01-10' });
+    const old = createEntry(project, { title: 'Payment terms', body: 'Net 14', decidedOn: '2027-01-10' });
+    expect(library.id).toBe(old.id);
+    const first = await call({ title: 'Payment fees', content: 'Net 30', decided_at: '2027-01-15', replaces: old.id, expected_revision: 1 });
+    expect(first.body).toMatchObject({ status: 'saved' });
+    expect(readEntry(project, old.id)?.lifecycle).toBe('superseded');
+    const before = wikiFiles();
+
+    const outcome = await call({ title: 'Payment rates', content: 'Net 20', decided_at: '2027-01-16', replaces: old.id, expected_revision: 1 });
+
+    expect(outcome.isError).toBe(true);
+    expect(outcome.text).toContain(`${library.id} is in the global library: save with keep_both`);
+    expect(wikiFiles()).toEqual(before);
+    expect(readEntry(project, old.id)?.lifecycle).toBe('superseded');
+  });
 });
 
 describe('memory_save mirrors a file of the project', () => {

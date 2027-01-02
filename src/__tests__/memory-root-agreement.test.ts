@@ -186,7 +186,8 @@ describe('memory root agreement under OMC_MEMORY=1', () => {
     const { lines, logger } = captureLogger();
     expect((await memoryInboxListCommand({ json: true, workingDirectory: session }, logger)).map(row => row.id)).toEqual([CANDIDATE.id]);
     expect(await memoryInboxAcceptCommand(CANDIDATE.id, { as: 'note', workingDirectory: session }, logger)).toBe(0);
-    expect(lines.join('\n')).toContain(`Accepted ${CANDIDATE.id} as note.`);
+    // With OMC_MEMORY=1 an accept is the user's consent: the note is approved in the place it was stored.
+    expect(lines.join('\n')).toContain(`Accepted ${CANDIDATE.id} as note in ${getWorktreeProjectMemoryPath(session)}. Approved: yes.`);
 
     expect(readInbox(root)).toEqual([]);
     expect(existsSync(getWorktreeProjectMemoryPath(app))).toBe(false);
