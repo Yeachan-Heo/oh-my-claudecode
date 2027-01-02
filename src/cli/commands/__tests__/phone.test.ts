@@ -1131,8 +1131,9 @@ describe('omc phone incoming-call', () => {
     writeFileSync(
       venvPythonOf(versionDir()),
       `#!/bin/sh\nprintf '%s %s\\n' "$LIVEKIT_API_KEY" "$LIVEKIT_API_SECRET" > '${pairFile}'\ncp "$OMC_PHONE_RUNTIME" '${runtimeCopy}'\n`,
-      { mode: 0o700 },
     );
+    // writeFileSync keeps the mode of the file it overwrites, and installVenv made this one without the execute bit.
+    chmodSync(venvPythonOf(versionDir()), 0o700);
     return {
       pair: () => readFileSync(pairFile, 'utf8'),
       runtime: () => JSON.parse(readFileSync(runtimeCopy, 'utf8')) as unknown,
@@ -1221,6 +1222,16 @@ describe('omc phone incoming-call', () => {
     expect(deps.livekit.ensure).not.toHaveBeenCalled();
     expect(readPhoneConfig().incomingCall).toBe(false);
     expect(stopVoice).not.toHaveBeenCalled();
+  });
+
+  it('refuses the on and leaves runtime.json as it is, when calls.json names another LiveKit address', async () => {
+    writeRuntimeFile(readPhoneConfig());
+    const before = readFileSync(phonePaths().runtimeFile, 'utf8');
+    writePhoneConfig({ missedCall: true, livekitUrl: 'ws://127.0.0.1:7880' });
+    expect(await runPhone('incoming-call', 'on')).toBe(3);
+    expect(errors.join('\n')).toContain('The missed call is on');
+    expect(readFileSync(phonePaths().runtimeFile, 'utf8')).toBe(before);
+    expect(deps.livekit.ensure).not.toHaveBeenCalled();
   });
 
   it('refuses the on with the agent model, with exit 3, and names the direct model', async () => {

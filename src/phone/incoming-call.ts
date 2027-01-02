@@ -16,7 +16,7 @@ import { readPhoneConfig, writePhoneConfig } from './config.js';
 import { keysForLivekit } from './livekit.js';
 import { phonePaths } from './paths.js';
 import { phoneUnitInstalled } from './process.js';
-import { runProgram } from './python-env.js';
+import { runProgram, writeRuntimeFile } from './python-env.js';
 import { INCOMING_PIN_NAME, INCOMING_PIN_RULE, readSecrets } from './secrets.js';
 
 const TWILIO_API = 'https://api.twilio.com';
@@ -218,6 +218,9 @@ export async function enableIncomingCall(deps: IncomingCallDeps): Promise<Incomi
 
   let step: IncomingCallRefusal = 'livekit';
   try {
+    // The LiveKit step connects to the address runtime.json names, so runtime.json follows calls.json first. Without a trunk the
+    // runtime file may belong to an unfinished setup, which setup and remove read as it is, so it is left alone then.
+    if (before.trunkId !== undefined) writeRuntimeFile(before);
     await deps.livekit.ensure(before.ownerNumber, before.from);
     step = 'twilio';
     await deps.twilio.route(trunk, sipUrl);
@@ -465,13 +468,14 @@ function runtimeLivekitUrl(): string | undefined {
 
 function livekitRule(python: string, dir: string): IncomingLiveKit {
   // The Twilio token and the PIN stay out: the LiveKit step reads neither. The Python step connects to the address of runtime.json,
-  // so the keys are chosen for that address. calls.json is the fallback when the runtime file names none.
-  const livekitUrl = runtimeLivekitUrl() ?? readPhoneConfig().livekitUrl;
-  const secrets = keysForLivekit(livekitUrl, { ...readSecrets() });
-  delete secrets.OMC_TWILIO_AUTH_TOKEN;
-  delete secrets[INCOMING_PIN_NAME];
-  const env = { PATH: process.env.PATH, HOME: process.env.HOME, OMC_PHONE_RUNTIME: phonePaths().runtimeFile, ...secrets };
+  // so the address and the keys are chosen each time the step runs, after runtime.json names it. calls.json is the fallback when the
+  // runtime file names none.
   const run = async (script: string, args: string[]): Promise<void> => {
+    const livekitUrl = runtimeLivekitUrl() ?? readPhoneConfig().livekitUrl;
+    const secrets = keysForLivekit(livekitUrl, { ...readSecrets() });
+    delete secrets.OMC_TWILIO_AUTH_TOKEN;
+    delete secrets[INCOMING_PIN_NAME];
+    const env = { PATH: process.env.PATH, HOME: process.env.HOME, OMC_PHONE_RUNTIME: phonePaths().runtimeFile, ...secrets };
     const result = await runProgram(python, ['-c', script, ...args], { cwd: dir, env });
     if (result.code !== 0) throw new Error(result.stderr.trim() || 'the LiveKit step failed');
   };

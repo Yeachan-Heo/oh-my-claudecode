@@ -534,9 +534,6 @@ async function incomingCallOn(io: SetupIo): Promise<number> {
     return EXIT_REFUSED;
   }
   const config = readPhoneConfig();
-  // The LiveKit step connects to the address runtime.json names, so runtime.json follows calls.json first. Without a trunk the
-  // runtime file may belong to an unfinished setup, which setup and remove read as it is, so it is left alone then.
-  if (config.trunkId !== undefined) writeRuntimeFile(config);
   const deps = incomingCallDeps(config.accountId, token, venvPythonOf(dir), dir);
   const outcome = await enableIncomingCall(deps);
   if (!outcome.ok) {
