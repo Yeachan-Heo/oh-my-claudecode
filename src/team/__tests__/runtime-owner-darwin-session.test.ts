@@ -249,18 +249,23 @@ describe.skipIf(process.platform !== 'linux' && process.platform !== 'darwin')('
     expect(inspectServiceOwnerGroup(pid, startedAt, startedAt)).toEqual({ status: 'unknown' });
   });
 
-  it('ends a hook that moves out of the team paths while its owner and Git are ended', async () => {
+  it.each(['no child', 'a child', 'a detached child'] as const)('ends a hook that moves out of the team paths while its owner and Git are ended, with %s', async (kind) => {
     const root = tempDir('omc-darwin-moving-hook-');
     const env = markedEnv('darwin-moving-hook');
     delete env.GIT_PREFIX;
-    const { owner: child, helperPid, hasMoved } = startOwnerWithMovingHook(root, tempDir('omc-darwin-moving-outside-'), env);
+    const { owner: child, helperPid, childPid, hasMoved } = startOwnerWithMovingHook(root, tempDir('omc-darwin-moving-outside-'), env, kind);
     owner = child;
     await vi.waitFor(() => expect(helperPid()).toBeGreaterThan(0), { timeout: 10_000 });
     hookPid = helperPid();
     asDarwin();
     const startedAt = strictProcessStartIdentityForPlatform(child.pid!, 'darwin')!;
     await expect(terminateServiceOwnerProcessGroup(child.pid!, startedAt, startedAt, 10_000, [root], 'darwin-moving-hook')).resolves.toBe('terminated');
-    await vi.waitFor(() => expect(isAlive(hookPid), `moved: ${hasMoved()}`).toBe(false), { timeout: 5_000 });
+    try {
+      await vi.waitFor(() => expect(isAlive(hookPid), `moved: ${hasMoved()}`).toBe(false), { timeout: 5_000 });
+      if (childPid() > 0) await vi.waitFor(() => expect(isAlive(childPid())).toBe(false), { timeout: 5_000 });
+    } finally {
+      if (childPid() > 0 && isAlive(childPid())) process.kill(childPid(), 'SIGKILL');
+    }
   }, 30_000);
 
   it('does not end a hook found before if it has a terminal below it or is an agent by now', async () => {

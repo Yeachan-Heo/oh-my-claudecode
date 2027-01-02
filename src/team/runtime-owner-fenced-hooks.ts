@@ -398,6 +398,48 @@ export function linuxFencedHookContextFor(
 }
 
 /**
+ * The processes that these hooks started and that still run: the ones below a hook, and the ones in a session that a hook leads, also once that
+ * hook has ended. A scan does not know one that works outside the team paths. Agents serve other repositories and are left out.
+ */
+export function hookDescendants(members: readonly OwnerGroupMember[]): OwnerGroupMember[] {
+  if (members.length === 0) return [];
+  const stats = new Map<number, NonNullable<ReturnType<typeof readLinuxProcStat>>>();
+  for (const entry of readdirSync('/proc')) {
+    if (!/^\d+$/.test(entry)) continue;
+    try {
+      const stat = readLinuxProcStat(Number(entry));
+      if (stat) stats.set(Number(entry), stat);
+    } catch {
+      // Another user can hide it.
+    }
+  }
+  const isLive = (stat: { state: string }): boolean => stat.state !== 'Z' && stat.state !== 'X';
+  // A live process with the PID and another start time is not the hook, and neither are its children.
+  const known = new Map(members.filter(({ pid, startTicks }) => {
+    const stat = stats.get(pid);
+    return !stat || !isLive(stat) || stat.startTicks === startTicks;
+  }).map((member) => [member.pid, member]));
+  const found: OwnerGroupMember[] = [];
+  for (let size = -1; size !== known.size;) {
+    size = known.size;
+    for (const [pid, stat] of stats) {
+      if (pid === process.pid || known.has(pid) || !isLive(stat)) continue;
+      const from = known.get(stat.ppid) ?? known.get(stat.session);
+      if (!from || stat.startTicks < from.startTicks) continue;
+      try {
+        if (isAgent(readFileSync(linuxProcPath(pid, 'cmdline'), 'utf8').split('\0'))) continue;
+      } catch (error) {
+        if (procErrorRead(error).kind === 'gone') continue;
+      }
+      const member = { pid, session: stat.session, startTicks: stat.startTicks, hookMarker: from.hookMarker, startedByGit: true };
+      known.set(pid, member);
+      found.push(member);
+    }
+  }
+  return found;
+}
+
+/**
  * Ends the hooks of the owner that an earlier scan found and that still run, also where a scan no longer knows them: one that lost its Git can
  * move out of the team paths. One that has a terminal by now, or is above one, is not ended, as in a scan, and one that became an agent is not a hook.
  */

@@ -14,6 +14,7 @@ import {
   linuxFencedHookContextFor,
   killOwnerFencedHooks,
   endVerifiedHooks,
+  hookDescendants,
 } from './runtime-owner-fenced-hooks.js';
 import { currentProcessStartIdentity, isProcessIdentityDead, isValidProcessStartIdentity, isValidStrictProcessStartIdentity, observeProcessIdentity } from './team-owner-epoch.js';
 import {
@@ -22,6 +23,7 @@ import {
   inspectDarwinFencedHooks,
   killOwnerDarwinFencedHooks,
   endVerifiedDarwinHooks,
+  darwinHookDescendants,
 } from './runtime-owner-darwin-fenced-hooks.js';
 import {
   ownerTeamTreePaths,
@@ -664,6 +666,12 @@ export async function terminateServiceOwnerProcessGroup(
   while (true) {
     const current = inspectServiceOwnerTree(pid, processStartedAt, serviceOwnerStartedAt, teamPaths, instanceId);
     if (current.status === 'unknown') return 'unknown';
+    try {
+      const hooks = Array.from(ownHooks.values());
+      remember(process.platform === 'darwin' ? darwinHookDescendants(hooks) : hookDescendants(hooks));
+    } catch {
+      return 'unknown';
+    }
     if (current.status === 'stopped') {
       const left = Array.from(ownHooks.values());
       const hooks = process.platform === 'darwin' ? endVerifiedDarwinHooks(left) : endVerifiedHooks(left);

@@ -1,11 +1,14 @@
 // An owner whose Git runs a hook. A helper of that hook has its own session and no GIT_PREFIX, and works in the repository until the owner,
-// its Git and the hook have ended. Then it moves to another directory, so nothing but the earlier look at it shows whose it is.
+// its Git and the hook have ended. Then it moves to another directory, so nothing but the earlier look at it shows whose it is. There it can
+// start a child, in its own session or in a new one.
 import { execFileSync, spawn, type ChildProcess } from 'node:child_process';
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 
-export function startOwnerWithMovingHook(root: string, outside: string, env: NodeJS.ProcessEnv): { owner: ChildProcess; helperPid: () => number; hasMoved: () => boolean } {
-  const files = { pid: join(outside, 'helper.pid'), moved: join(outside, 'moved') };
+export function startOwnerWithMovingHook(
+  root: string, outside: string, env: NodeJS.ProcessEnv, child: 'no child' | 'a child' | 'a detached child' = 'no child',
+): { owner: ChildProcess; helperPid: () => number; childPid: () => number; hasMoved: () => boolean } {
+  const files = { pid: join(outside, 'helper.pid'), moved: join(outside, 'moved'), child: join(outside, 'child.pid') };
   const script = join(root, 'hook.cjs');
   writeFileSync(script, `
     const fs = require('node:fs');
@@ -19,6 +22,12 @@ export function startOwnerWithMovingHook(root: string, outside: string, env: Nod
         if (process.ppid === parent) return;
         clearInterval(timer);
         process.chdir(${JSON.stringify(outside)});
+        if (${child !== 'no child'}) {
+          const started = require('node:child_process').spawn(process.execPath, ['-e', 'setInterval(() => {}, 1000)'], {
+            detached: ${child === 'a detached child'}, stdio: 'ignore',
+          });
+          fs.writeFileSync(${JSON.stringify(files.child)}, String(started.pid));
+        }
         fs.writeFileSync(${JSON.stringify(files.moved)}, '');
         setInterval(() => {}, 1000);
       }, 1);
@@ -33,9 +42,11 @@ export function startOwnerWithMovingHook(root: string, outside: string, env: Nod
     require('node:child_process').spawn('git', ['checkout', '-b', 'next'], { stdio: 'ignore' });
     setInterval(() => {}, 1000);
   `], { cwd: root, env, detached: true, stdio: 'ignore' });
+  const readPid = (file: string): number => (existsSync(file) ? Number(readFileSync(file, 'utf8').trim()) : 0);
   return {
     owner,
-    helperPid: () => (existsSync(files.pid) ? Number(readFileSync(files.pid, 'utf8').trim()) : 0),
+    helperPid: () => readPid(files.pid),
+    childPid: () => readPid(files.child),
     hasMoved: () => existsSync(files.moved),
   };
 }

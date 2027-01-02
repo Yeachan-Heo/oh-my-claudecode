@@ -468,6 +468,39 @@ export function inspectDarwinFencedHooks(context: DarwinFencedHookContext, exclu
   return { status: 'unknown' };
 }
 
+/** As hookDescendants() on Linux: the processes that these hooks started and that still run. Throws when macOS cannot tell. */
+export function darwinHookDescendants(members: readonly OwnerGroupMember[]): OwnerGroupMember[] {
+  if (members.length === 0) return [];
+  const native = darwinProcessReader();
+  const listing = readDarwinProcessListing();
+  if (!native || !listing) throw new Error('The processes cannot be read');
+  const identityOf = (pid: number): string | null => {
+    const started = native.processStartTime(pid);
+    return validStart(started) ? formatDarwinStart(started) : null;
+  };
+  // A live process with the PID and another start time is not the hook, and neither are its children.
+  const known = new Map(members.filter(({ pid, startIdentity }) => {
+    const entry = listing.entries.get(pid);
+    return !entry || /^[ZX]/.test(entry.stat) || identityOf(pid) === startIdentity;
+  }).map((member) => [member.pid, member]));
+  const sessions = new Map(Array.from(listing.entries.keys(), (pid) => [pid, native.processSession?.(pid) ?? 0]));
+  const found: OwnerGroupMember[] = [];
+  for (let size = -1; size !== known.size;) {
+    size = known.size;
+    for (const { pid, ppid, stat } of listing.entries.values()) {
+      if (pid === process.pid || pid === listing.psPid || known.has(pid) || /^[ZX]/.test(stat)) continue;
+      const from = known.get(ppid) ?? known.get(sessions.get(pid)!);
+      if (!from) continue;
+      const [startIdentity, command] = [identityOf(pid), readDarwinCommand(pid)];
+      if (startIdentity === null || command === null || isAgent(command)) continue;
+      const member = { pid, session: sessions.get(pid)!, startTicks: 0, hookMarker: from.hookMarker, startedByGit: true, startIdentity };
+      known.set(pid, member);
+      found.push(member);
+    }
+  }
+  return found;
+}
+
 /** As endVerifiedHooks() on Linux: ends the hooks of the owner that an earlier scan found, also where a scan no longer knows them. */
 export function endVerifiedDarwinHooks(members: readonly OwnerGroupMember[]): 'killed' | 'none' | 'unknown' {
   const native = darwinProcessReader();
