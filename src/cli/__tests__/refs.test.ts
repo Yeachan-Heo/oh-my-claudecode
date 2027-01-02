@@ -1,5 +1,5 @@
 import { type ChildProcess, spawn } from 'node:child_process';
-import { mkdirSync, mkdtempSync, readdirSync, rmSync, writeFileSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, readdirSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
@@ -40,7 +40,7 @@ function capture(run: () => number): { code: number; out: string[] } {
 }
 
 beforeEach(() => {
-  home = mkdtempSync(join(tmpdir(), 'omc-refs-'));
+  home = realpathSync.native(mkdtempSync(join(tmpdir(), 'omc-refs-')));
   savedOmcHome = process.env.OMC_HOME;
   savedPath = process.env.PATH;
   savedSessionPr = process.env.OMC_SESSION_PR;
@@ -68,7 +68,7 @@ describe('omc refs', () => {
     const worktree = join(home, 'Workspace', 'omc-worktrees', 'pr', 'shop-45');
     mkdirSync(repoDir);
     mkdirSync(worktree, { recursive: true });
-    recordWorktreeRef({ cwd: worktree, number: 45, repo: 'shop' });
+    recordWorktreeRef({ cwd: worktree, number: 45, repo: repoDir });
 
     const { code, out } = capture(() => refsCommand('45', { cwd: repoDir }));
 
@@ -88,13 +88,13 @@ describe('omc refs', () => {
       sessionId: 'checkout-fix',
       cwd: workDir,
       pid: livePid(),
-      ref: { number: 45, repo: 'shop', intent: 'work', source: 'prompt' },
+      ref: { number: 45, repo: repoDir, intent: 'work', source: 'prompt' },
     });
     recordWorkRef({
       sessionId: 'docs-chat',
       cwd: repoDir,
       pid: livePid(),
-      ref: { number: 45, repo: 'shop', intent: 'mention', source: 'prompt' },
+      ref: { number: 45, repo: repoDir, intent: 'mention', source: 'prompt' },
     });
 
     const { code, out } = capture(() => refsCommand('45', { cwd: repoDir }));
@@ -120,6 +120,57 @@ describe('omc refs', () => {
     expect(out).toEqual(['Nobody is working on #999.']);
   });
 
+  it('keeps two projects of one name and no origin apart, and shows a number only for its own project', () => {
+    const first = join(home, 'first', 'shop');
+    const second = join(home, 'second', 'shop');
+    mkdirSync(first, { recursive: true });
+    mkdirSync(second, { recursive: true });
+    recordWorkRef({
+      sessionId: 'sess-first',
+      cwd: first,
+      pid: livePid(),
+      ref: { number: 45, repo: null, intent: 'work', source: 'prompt' },
+    });
+
+    const fromFirst = capture(() => refsCommand('45', { cwd: first }));
+    expect(fromFirst.code).toBe(0);
+    expect(fromFirst.out).toHaveLength(2);
+    expect(fromFirst.out[0]).toBe('#45  shop');
+    expect(fromFirst.out[1]).toContain('sess-first');
+    expect(fromFirst.out[1]).toContain(first);
+
+    const fromSecond = capture(() => refsCommand('45', { cwd: second }));
+    expect(fromSecond.code).toBe(0);
+    expect(fromSecond.out).toEqual(['Nobody is working on #45.']);
+  });
+
+  it('shows the full path in the header only when two projects of one name are listed', () => {
+    const first = join(home, 'first', 'shop');
+    const second = join(home, 'second', 'shop');
+    mkdirSync(first, { recursive: true });
+    mkdirSync(second, { recursive: true });
+    recordWorkRef({
+      sessionId: 'sess-first',
+      cwd: first,
+      pid: livePid(),
+      ref: { number: 45, repo: null, intent: 'work', source: 'prompt' },
+    });
+    recordWorkRef({
+      sessionId: 'sess-second',
+      cwd: second,
+      pid: livePid(),
+      ref: { number: 45, repo: null, intent: 'work', source: 'prompt' },
+    });
+
+    const { code, out } = capture(() => refsCommand('45', { all: true, cwd: first }));
+
+    expect(code).toBe(0);
+    expect(out).toHaveLength(4);
+    const headerOf = (session: string) => out[out.findIndex((line) => line.includes(session)) - 1];
+    expect(headerOf('sess-first')).toBe(`#45  ${first}`);
+    expect(headerOf('sess-second')).toBe(`#45  ${second}`);
+  });
+
   it('writes the control characters of a session name as escapes in the text output', () => {
     const repoDir = join(home, 'shop');
     mkdirSync(repoDir);
@@ -127,7 +178,7 @@ describe('omc refs', () => {
       sessionId: 'checkout-fix',
       cwd: repoDir,
       pid: livePid(),
-      ref: { number: 45, repo: 'shop', intent: 'work', source: 'prompt' },
+      ref: { number: 45, repo: repoDir, intent: 'work', source: 'prompt' },
     });
     vi.mocked(readClaudeAgents).mockReturnValueOnce({
       agents: [{ sessionId: 'checkout-fix', name: 'fix\x1b[2Jnow' }],

@@ -56,7 +56,7 @@ vi.mock('../leader-inbox.js', async importOriginal => {
     },
   };
 });
-import { mergedTipRef as mergedTipRefFor } from '../merge-tip-refs.js';
+import { mergedTipRef as mergedTipRefFor, pinWithdrawnCommits } from '../merge-tip-refs.js';
 vi.mock('../fs-utils.js', async importOriginal => {
   const actual = await importOriginal<typeof import('../fs-utils.js')>();
   return {
@@ -634,6 +634,150 @@ describe('M6: restart recovery', () => {
     expect(await drain(handle)).toEqual({
       unmerged: [{ workerName: worker.name, reason: 'leader-blocked' }],
     });
+  });
+
+  it('logs a held worker record that could not be written and still tells the leader', async () => {
+    const worker = fixture.workers[0];
+    const reset = fixture.getBranchSha(config.leaderBranch);
+    const initial = await start();
+    await initial.registerWorker(worker.name, reset);
+    await fixture.commitFile(worker.name, 'merged.txt', 'accepted work\n');
+    await initial.pollOnce();
+    expect(await drain(initial)).toEqual({ unmerged: [] });
+
+    git(config.repoRoot, 'reset', '--hard', reset);
+    await fixture.commitFile(worker.name, 'newer.txt', 'follow-up work\n');
+
+    const restarted = await start();
+    heldPinFailure.fail = true;
+    await restarted.registerWorker(worker.name, reset);
+    expect(heldPinFailure.fail).toBe(false);
+    expect(JSON.stringify(events())).toContain('held_ref_write_failed');
+
+    await restarted.pollOnce();
+    expect(leaderInbox()).toContain('## Auto-merge held:');
+    expect(await drain(restarted)).toEqual({
+      unmerged: [{ workerName: worker.name, reason: 'worker-base-unknown' }],
+    });
+  });
+
+  it('keeps the leader tip a hold began with, and follows the held tip across a rebase', async () => {
+    const worker = fixture.workers[0];
+    const base = fixture.getBranchSha(config.leaderBranch);
+    const heldNotice = (name: string) => (JSON.parse(readFileSync(persistedPath, 'utf-8')) as {
+      heldNotices?: Record<string, { withdrawnBaseSha?: string; tipSha?: string }>;
+    }).heldNotices?.[name];
+    const initial = await start();
+    await initial.registerWorker(worker.name, base);
+    expect(await drain(initial)).toEqual({ unmerged: [] });
+
+    await fixture.commitFile(worker.name, 'worker.txt', 'worker own work\n');
+    commit(config.repoRoot, 'removed.txt', 'leader work later dropped\n');
+    git(worker.worktreePath, 'rebase', config.leaderBranch);
+    git(worker.worktreePath, 'reset', '--soft', base);
+    git(worker.worktreePath, 'commit', '-m', 'worker commit keeping removed.txt');
+    git(config.repoRoot, 'reset', '--hard', base);
+
+    const held = await start();
+    await held.registerWorker(worker.name, base);
+    await held.pollOnce();
+    expect(heldNotice(worker.name)?.withdrawnBaseSha).toBe(base);
+    expect(heldNotice(worker.name)?.tipSha).toBe(fixture.getBranchSha(worker.branch));
+    expect(await drain(held)).toEqual({
+      unmerged: [{ workerName: worker.name, reason: 'worker-base-unknown' }],
+    });
+
+    // The leader moves on: the hold keeps the tip it began with, also after a restart.
+    commit(config.repoRoot, 'later.txt', 'later leader work\n');
+    const restarted = await start();
+    await restarted.registerWorker(worker.name, base);
+    expect(heldNotice(worker.name)?.withdrawnBaseSha).toBe(base);
+
+    // A rebase rewrites the held branch, so the held tip follows it.
+    git(worker.worktreePath, 'commit', '--amend', '-m', 'worker commit keeping removed.txt, amended');
+    await restarted.pollOnce();
+    expect(heldNotice(worker.name)?.tipSha).toBe(fixture.getBranchSha(worker.branch));
+    expect(await drain(restarted)).toEqual({
+      unmerged: [{ workerName: worker.name, reason: 'worker-base-unknown' }],
+    });
+  });
+
+  it('does not repeat the rewrite notice when a restart does not know the worker base', async () => {
+    const worker = fixture.workers[0];
+    commit(config.repoRoot, 'leader-own.txt', 'leader own work\n');
+    git(worker.worktreePath, 'merge', '--ff-only', config.leaderBranch);
+    const reset = fixture.getBranchSha(config.leaderBranch);
+    const initial = await start();
+    await initial.registerWorker(worker.name, reset);
+    expect(await drain(initial)).toEqual({ unmerged: [] });
+
+    git(config.repoRoot, 'commit', '--amend', '-m', 'leader own work, amended');
+    await fixture.commitFile(worker.name, 'worker.txt', 'worker work\n');
+    const rebaseCommand = `git rebase --onto ${config.leaderBranch} ${reset} ${worker.branch}`;
+
+    const restarted = await start();
+    await restarted.registerWorker(worker.name, reset);
+    expect(leaderInbox().split(rebaseCommand).length - 1).toBe(1);
+    expect(await drain(restarted)).toEqual({
+      unmerged: [{ workerName: worker.name, reason: 'worker-base-unknown' }],
+    });
+
+    // The same state after a restart that has no base for the worker: the notice is not written again.
+    const withoutBase = await start();
+    await withoutBase.registerWorker(worker.name);
+    await withoutBase.pollOnce();
+    expect(leaderInbox().split(rebaseCommand).length - 1).toBe(1);
+    expect(await drain(withoutBase)).toEqual({
+      unmerged: [{ workerName: worker.name, reason: 'worker-base-unknown' }],
+    });
+  });
+
+  it('holds a worker that carries a former leader tip when Git finds no single fork point', async () => {
+    const worker = fixture.workers[0];
+    const base = fixture.getBranchSha(config.leaderBranch);
+    const initial = await start();
+    await initial.registerWorker(worker.name, base);
+    expect(await drain(initial)).toEqual({ unmerged: [] });
+
+    // Two former leader tips that neither contains the other: the leader was reset to each in turn.
+    const first = commit(config.repoRoot, 'first.txt', 'first former tip\n');
+    git(config.repoRoot, 'reset', '--hard', base);
+    const second = commit(config.repoRoot, 'second.txt', 'second former tip\n');
+    git(config.repoRoot, 'reset', '--hard', base);
+    const current = commit(config.repoRoot, 'current.txt', 'current leader work\n');
+
+    // The worker carries both former tips, so it has two merge bases with the leader.
+    git(worker.worktreePath, 'reset', '--hard', first);
+    git(worker.worktreePath, 'merge', '--no-ff', '-m', 'merge second former tip', second);
+
+    const handle = await start();
+    await handle.registerWorker(worker.name, base);
+    await handle.pollOnce();
+    expect(fixture.getBranchSha(config.leaderBranch)).toBe(current);
+    expect(refHasFile(config.leaderBranch, 'first.txt')).toBe(false);
+    expect(refHasFile(config.leaderBranch, 'second.txt')).toBe(false);
+    expect(await drain(handle)).toEqual({
+      unmerged: [{ workerName: worker.name, reason: 'worker-base-unknown' }],
+    });
+  });
+
+  it('drops the withdrawn record of a commit once the leader has its change again', async () => {
+    const worker = fixture.workers[0];
+    const reset = fixture.getBranchSha(config.leaderBranch);
+    const restored = commit(config.repoRoot, 'restored.txt', 'restored work\n');
+    // The record is a ref under the merged-tip prefix; the prefix is the ref of the restored commit minus its sha.
+    const withdrawnRef = `${mergedTipRefFor(config.repoRoot, config.teamName, restored).slice(0, -restored.length)}withdrawn/${restored}`;
+    const refExists = (): boolean => spawnSync('git', ['show-ref', '--verify', '--quiet', withdrawnRef], {
+      cwd: config.repoRoot,
+    }).status === 0;
+    pinWithdrawnCommits(config.repoRoot, config.teamName, [restored]);
+    expect(refExists()).toBe(true);
+
+    await fixture.commitFile(worker.name, 'worker.txt', 'worker work\n');
+    const handle = await start();
+    await handle.registerWorker(worker.name, reset);
+    expect(refExists()).toBe(false);
+    expect(await drain(handle)).toEqual({ unmerged: [] });
   });
 
   it('tells the leader about a held worker whose registration could not finish', async () => {
