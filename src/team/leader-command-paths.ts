@@ -587,6 +587,8 @@ export function leaderConfigPath(
         return undefined;
       }
     }
+    // Where a symlink on the path leads follows the merge result, and this strategy keeps all files of the leader.
+    if (kind === 'hooks-path' && incomingTree && leaderMergeStrategy(cwd).names[0] === 'ours') incomingTree = 'HEAD';
     const merged = kind === 'hooks-path' ? mergedHooksPath(cwd, path, incomingTree, symlinksEnabled) : undefined;
     if (merged !== undefined) return `${optional}${merged}`;
     const privatePath = absoluteLeaderPrivatePath(cwd, path);

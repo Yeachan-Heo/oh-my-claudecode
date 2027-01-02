@@ -309,6 +309,41 @@ describe('auto-merge leader hooksPath', () => {
   );
 
   it.skipIf(process.platform === 'win32').each([
+    ['the leader when its strategy keeps all leader files', 'mergeOptions', '-s ours', 'leader'],
+    ['the leader when that strategy is the default one', 'pull.twohead', 'ours', 'leader'],
+    ['the worker when the default strategy takes its link', 'mergeOptions', '-s ort', 'worker'],
+  ])('runs the private hooks that a relative symlink leads to in %s', async (_label, setting, value, side) => {
+    const { repoRoot, leaderBranch } = config;
+    const worker = fixture.workers[0];
+    const log = join(repoRoot, '..', 'strategy-symlink.log');
+    for (const name of ['leader', 'worker']) {
+      mkdirSync(join(repoRoot, '.git', `${name}-hooks`));
+      writeFileSync(join(repoRoot, '.git', `${name}-hooks`, 'pre-merge-commit'),
+        `#!/bin/sh\necho ${name} >> ${JSON.stringify(log)}\nexit ${name === 'leader' ? 1 : 0}\n`, { mode: 0o755 });
+    }
+    const link = (root: string, name: string): void => {
+      rmSync(join(root, '.hooks'), { force: true });
+      symlinkSync(`.git/${name}-hooks`, join(root, '.hooks'));
+      git(root, 'add', '--', '.hooks');
+      git(root, 'commit', '-m', `${name} hooks`);
+    };
+    link(repoRoot, 'leader');
+    const base = fixture.getBranchSha(leaderBranch);
+    git(worker.worktreePath, 'merge', '--ff-only', leaderBranch);
+    link(worker.worktreePath, 'worker');
+    const sha = fixture.getBranchSha(worker.branch);
+    git(repoRoot, 'config', '--file', leaderPolicy(), 'core.hooksPath', '.hooks');
+    git(repoRoot, 'config', '--file', leaderPolicy(), setting === 'mergeOptions' ? `branch.${leaderBranch}.mergeOptions` : setting, value);
+    const handle = await start();
+    await handle.registerWorker(worker.name, base);
+
+    await handle.pollOnce();
+
+    expect(readFileSync(log, 'utf8')).toBe(`${side}\n`);
+    expect(ancestryStatus(sha)).toBe(side === 'leader' ? 1 : 0);
+  });
+
+  it.skipIf(process.platform === 'win32').each([
     ['as written', () => 'link/../.hooks'],
     ['with a leading dot', () => './link/../.hooks'],
     ['as an absolute path', () => `${config.repoRoot}/link/../.hooks`],
