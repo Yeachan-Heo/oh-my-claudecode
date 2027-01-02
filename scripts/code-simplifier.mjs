@@ -60,9 +60,10 @@ function pathHasSymbolicLink(base, filePath) {
   return false;
 }
 
+// Unquoted paths keep non-ASCII names matching the extension filter, and --diff-filter=d drops deleted files.
 function getModifiedFiles(cwd, extensions, maxFiles) {
   try {
-    const output = execFileSync('git', ['-c', 'core.fsmonitor=false', 'diff', 'HEAD', '--name-only'], {
+    const output = execFileSync('git', ['-c', 'core.fsmonitor=false', '-c', 'core.quotepath=false', 'diff', 'HEAD', '--name-only', '--diff-filter=d'], {
       cwd,
       encoding: 'utf-8',
       stdio: ['ignore', 'pipe', 'ignore'],
