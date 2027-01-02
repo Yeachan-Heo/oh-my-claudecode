@@ -162,6 +162,11 @@ export const hasCall = (line: string): boolean => {
     || Array.from(code.matchAll(SPACED_CALL)).some(([, first, name]) => !KEYWORDS.has(first ?? name!) && !/^(?:foreach|with|catch)$/.test(first ?? name!));
 };
 
+/** Whether two adjacent lines call together, as `enableSlow` and `();` of a call split over two lines. */
+const callsAcrossLines = (line: string, next: string | undefined): boolean => (
+  next !== undefined && !hasCall(line) && !hasCall(next) && hasCall(`${line}\n${next}`)
+);
+
 /** Whether a line has a name, also one of a single letter, or calls something. Signs, numbers and keywords alone are in many places by chance. */
 const hasName = (line: string): boolean => (
   (line.match(/[\p{L}_$][\p{L}\p{N}_$]*/gu) ?? []).some((word) => !KEYWORDS.has(word)) || hasCall(line)
@@ -217,7 +222,8 @@ const signsOf = (line: string): string => (/[()[\]{}]/.test(line) ? Array.from(n
 
 function indexLines(lines: ReadonlyArray<readonly [number, string]>): NewLines {
   const index: NewLines = { equal: new Map(), topics: new Map(), defined: new Map(), markers: new Map(), forms: new Map(), calls: [], signs: new Map() };
-  for (const [place, line] of lines) {
+  for (let i = 0; i < lines.length; i += 1) {
+    const [place, line] = lines[i]!;
     addTo(index.equal, line, place);
     if (areWordless([line])) addTo(index.signs, signsOf(line), place);
     // A line without a name is similar to none.
@@ -226,7 +232,8 @@ function indexLines(lines: ReadonlyArray<readonly [number, string]>): NewLines {
     index.defined.set(place, definedIn(line));
     addTo(index.markers, markerOf(line), place);
     if (!isNaming(line)) addTo(index.forms, formOf(line), place);
-    if (hasCall(line)) index.calls.push(place);
+    const next = lines[i + 1];
+    if (hasCall(line) || (next?.[0] === place + 1 && callsAcrossLines(line, next[1]))) index.calls.push(place);
   }
   return index;
 }
