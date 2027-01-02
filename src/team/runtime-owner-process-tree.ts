@@ -676,6 +676,8 @@ export async function terminateServiceOwnerProcessGroup(
   const stopped: KnownHooks = new Map();
   let groupStopped = false;
   try {
+    // First the hooks outside the group: one that sees the group stop could start a child and end itself before the next look.
+    if (!await stopHooks(ownHooks, remember, stopped)) return 'unknown';
     if (marker !== undefined) {
       if (initial.leaderAlive && process.platform === 'linux' && currentProcessStartIdentity(pid) !== processStartedAt) return 'identity-mismatch';
       groupStopped = true;
@@ -685,7 +687,7 @@ export async function terminateServiceOwnerProcessGroup(
       });
       if (started === 'unknown' || !remember(started)) return 'unknown';
     }
-    // A hook that sees the owner end could start a child and end itself before the next look.
+    // Then those found with the group stopped, before the owner ends.
     if (!await stopHooks(ownHooks, remember, stopped)) return 'unknown';
     if (initial.pidReused) {
       // A reused PID now names an unrelated process: never signal it, its group, or its session.
