@@ -601,6 +601,18 @@ export function isPosixTmuxSession(): boolean {
 }
 
 /**
+ * Whether the `tmux` that OMC calls is native psmux. MSYS tmux runs POSIX
+ * commands; psmux uses PowerShell even when the parent process has MSYS
+ * variables and psmux sets a valid TMUX value.
+ */
+function isNativePsmux(): boolean {
+  return (
+    process.platform === "win32" &&
+    (!isUnixLikeOnWindows() || !isPosixTmuxSession())
+  );
+}
+
+/**
  * Generate the tmux server identity guard condition for the native shell.
  * On native Windows and native psmux, generates PowerShell syntax even when
  * OMC's parent process runs under MSYS/Git Bash; psmux independently chooses
@@ -613,22 +625,7 @@ export function tmuxServerGuardCondition(identity: TmuxServerIdentity): string {
   const nodePath = tmuxFormatEscape(runtime.nodePath);
   const encodedIdentity = tmuxFormatEscape(encodeTmuxServerIdentity(identity));
 
-  // Detect native Windows (not MSYS2/Cygwin)
-  if (process.platform === "win32" && !isUnixLikeOnWindows()) {
-    return tmuxServerGuardConditionPowerShell(
-      nodePath,
-      runtimePath,
-      encodedIdentity,
-    );
-  }
-
-  // MSYS tmux runs POSIX commands; native psmux uses PowerShell even when
-  // the parent process has MSYS variables and psmux sets a valid TMUX value.
-  if (
-    process.platform === "win32" &&
-    isUnixLikeOnWindows() &&
-    !isPosixTmuxSession()
-  ) {
+  if (isNativePsmux()) {
     return tmuxServerGuardConditionPowerShell(
       nodePath,
       runtimePath,
@@ -725,9 +722,47 @@ function randomGuardMarker(): string {
   return `${process.pid}_${Date.now().toString(36)}_${guardMarkerCounter.toString(36)}`;
 }
 
+/**
+ * `-t <session>` for the `if-shell` of psmux, which runs one server per session
+ * and expands the `#{pid}` of the guard only on a server it can find (#6619).
+ * For `if-shell`, psmux 3.4.0 finds it by a session name, not by a pane or
+ * window id, so the name is looked up for an id. Without a name the command
+ * goes out as before. tmux needs no target here and gets none.
+ */
+async function psmuxGuardTarget(
+  identity: TmuxServerIdentity,
+  target: string | undefined,
+): Promise<string[]> {
+  if (target === undefined || !isNativePsmux()) return [];
+  if (!/^[%@$]/.test(target)) {
+    const session = target.replace(/^=/, "").split(":")[0];
+    return session ? ["-t", session] : [];
+  }
+  try {
+    const { stdout, stderr } = await tmuxCmdAsync(
+      tmuxArgsForIdentity(identity, [
+        "display-message",
+        "-p",
+        "-t",
+        target,
+        "#{session_name}",
+      ]),
+      { timeout: 5_000, stripTmux: true },
+    );
+    const session = stdout.trim();
+    return !stderr.trim() && /^[^:%@$#=][^:\r\n]*$/.test(session)
+      ? ["-t", session]
+      : [];
+  } catch {
+    return [];
+  }
+}
+
+/** `target` names an existing session, window or pane that the command works on; undefined while there is none yet. */
 async function runGuardedNativeTmuxCommand(
   identity: TmuxServerIdentity,
   nativeCommand: string,
+  target: string | undefined,
 ): Promise<{
   outcome: "executed" | "not_executed" | "unknown";
   stdout: string;
@@ -735,11 +770,13 @@ async function runGuardedNativeTmuxCommand(
 }> {
   if (!isValidTmuxServerIdentity(identity))
     return { outcome: "unknown", stdout: "", stderr: "" };
+  const guardTarget = await psmuxGuardTarget(identity, target);
   const guarded = tmuxGuardedNativeCommand(identity, nativeCommand);
   try {
     const result = await tmuxCmdAsync(
       tmuxArgsForIdentity(identity, [
         "if-shell",
+        ...guardTarget,
         guarded.condition,
         guarded.success,
         guarded.failure,
@@ -786,9 +823,14 @@ async function runGuardedNativeTmuxCommand(
 async function runGuardedNativeTmuxCreationCommand(
   identity: TmuxServerIdentity,
   nativeCommand: string,
+  target: string | undefined,
   resourceFields: 3 | 4,
 ): ReturnType<typeof runGuardedNativeTmuxCommand> {
-  const result = await runGuardedNativeTmuxCommand(identity, nativeCommand);
+  const result = await runGuardedNativeTmuxCommand(
+    identity,
+    nativeCommand,
+    target,
+  );
   if (result.outcome !== "unknown" || result.stderr.trim()) return result;
 
   // psmux can return a successful `-P -F` creation record while omitting a
@@ -880,6 +922,7 @@ export async function applyMainVerticalLayout(
     const result = await runGuardedNativeTmuxCommand(
       identity,
       tmuxCommandString(setArgs),
+      teamTarget,
     );
     if (result.outcome !== "executed")
       throw new Error("team_layout_server_guard_failed");
@@ -893,6 +936,7 @@ export async function applyMainVerticalLayout(
     const result = await runGuardedNativeTmuxCommand(
       identity,
       tmuxCommandString(selectArgs),
+      teamTarget,
     );
     if (result.outcome !== "executed")
       throw new Error("team_layout_server_guard_failed");
@@ -909,6 +953,7 @@ async function configureTmuxClipboardAtIdentity(
     const result = await runGuardedNativeTmuxCommand(
       identity,
       tmuxCommandString(args),
+      sessionTarget,
     );
     if (result.outcome !== "executed")
       throw new Error("tmux_server_guard_failed");
@@ -2263,6 +2308,7 @@ export function workerPaneShellCommand(): WorkerPaneShell {
 async function runPaneCreationCommand(
   identity: TmuxServerIdentity,
   nativeCommand: string,
+  target: string | undefined,
   paneShell: WorkerPaneShell,
   resourceFields: 3 | 4,
 ): ReturnType<typeof runGuardedNativeTmuxCommand> {
@@ -2271,6 +2317,7 @@ async function runPaneCreationCommand(
     result = await runGuardedNativeTmuxCreationCommand(
       identity,
       nativeCommand,
+      target,
       resourceFields,
     );
   } catch (error) {
@@ -2913,6 +2960,7 @@ export async function splitTeamWorkerPaneWithEvidence(
     const splitResult = await runPaneCreationCommand(
       identity,
       tmuxCommandString(splitArgs),
+      splitTarget,
       splitPaneShell,
       3,
     );
@@ -3125,6 +3173,7 @@ export async function createTeamSession(
       const result = await runGuardedNativeTmuxCommand(
         freshDetachedServerIdentity,
         "kill-server",
+        detachedCreationKnown ? detachedSessionName : bootstrapSession,
       ).catch(() => ({ outcome: "unknown" as const }));
       if (result.outcome === "executed") return true;
       return (
@@ -3154,6 +3203,7 @@ export async function createTeamSession(
         detachedResult = await runPaneCreationCommand(
           existingDetachedIdentity,
           tmuxCommandString(detachedArgs),
+          undefined,
           detachedPaneShell,
           4,
         );
@@ -3222,6 +3272,7 @@ export async function createTeamSession(
         detachedResult = await runPaneCreationCommand(
           tmuxServerIdentity,
           tmuxCommandString(detachedArgs),
+          bootstrapSession,
           detachedPaneShell,
           4,
         );
@@ -3341,6 +3392,7 @@ export async function createTeamSession(
         tmuxCommandString(bootstrapSession
           ? ["kill-session", "-t", `=${bootstrapSession}`]
           : ["set-option", "-g", "exit-empty", "on"]),
+        bootstrapSession ? `=${bootstrapSession}` : detachedSessionName,
       );
       if (restored.outcome !== "executed") {
         const cleaned = await cleanupDetachedSession();
@@ -3451,6 +3503,7 @@ export async function createTeamSession(
       newWindowResult = await runPaneCreationCommand(
         tmuxServerIdentity!,
         tmuxCommandString(newWindowArgs),
+        `=${targetSession}`,
         newWindowPaneShell,
         4,
       );
@@ -3607,6 +3660,7 @@ export async function createTeamSession(
             "mouse",
             "on",
           ]),
+          `=${resolvedSessionName}:`,
         );
         if (result.outcome !== "executed")
           throw new Error("tmux_server_guard_failed");
@@ -3619,6 +3673,7 @@ export async function createTeamSession(
           const result = await runGuardedNativeTmuxCommand(
             tmuxServerIdentity,
             tmuxCommandString(["select-pane", "-t", leaderPaneId]),
+            leaderPaneId,
           );
           if (result.outcome !== "executed")
             throw new Error("tmux_server_guard_failed");
@@ -3707,6 +3762,7 @@ export async function createTeamSession(
       const splitResult = await runPaneCreationCommand(
         tmuxServerIdentity!,
         tmuxCommandString(splitArgs),
+        splitTarget,
         splitPaneShell,
         3,
       );
@@ -3776,6 +3832,7 @@ export async function createTeamSession(
             "mouse",
             "on",
           ]),
+          `=${resolvedSessionName}:`,
         );
         if (result.outcome !== "executed")
           throw new Error("tmux_server_guard_failed");
@@ -3789,6 +3846,7 @@ export async function createTeamSession(
           const result = await runGuardedNativeTmuxCommand(
             tmuxServerIdentity!,
             tmuxCommandString(["select-pane", "-t", leaderPaneId]),
+            leaderPaneId,
           );
           if (result.outcome !== "executed")
             throw new Error("tmux_server_guard_failed");
@@ -3998,6 +4056,7 @@ export async function spawnWorkerInPane(
       const result = await runGuardedNativeTmuxCommand(
         ownedTmuxIdentity!,
         tmuxCommandString(sendArgs),
+        paneId,
       );
       if (result.outcome !== "executed")
         throw new Error("worker_start_tmux_server_guard_failed");
@@ -4027,6 +4086,7 @@ export async function spawnWorkerInPane(
       const result = await runGuardedNativeTmuxCommand(
         ownedTmuxIdentity!,
         tmuxCommandString(enterArgs),
+        paneId,
       );
       if (result.outcome !== "executed")
         throw new Error("worker_start_tmux_server_guard_failed");
@@ -4410,6 +4470,7 @@ export async function sendTeamPaneKey(
   const result = await runGuardedNativeTmuxCommand(
     tmuxServerIdentity,
     tmuxCommandString(["send-keys", "-t", paneId, key]),
+    paneId,
   );
   if (result.outcome !== "executed")
     throw new Error("tmux_server_guard_failed");
@@ -4626,6 +4687,7 @@ async function submitTypedText(
     const enter = await runGuardedNativeTmuxCommand(
       identity,
       tmuxCommandString(["send-keys", "-t", paneId, "Enter"]),
+      paneId,
     );
     if (enter.outcome === "unknown") return { kind: "uncertain", cause: "threw" };
     if (enter.outcome === "not_executed") return { kind: "held" };
@@ -4734,6 +4796,7 @@ async function typeAndSubmitSteps(
   const literal = await runGuardedNativeTmuxCommand(
     identity,
     tmuxCommandString(["send-keys", "-t", paneId, "-l", "--", text]),
+    paneId,
   );
   if (literal.outcome === "not_executed") {
     setTypedHash(identity, paneId, undefined);
@@ -4929,6 +4992,7 @@ export async function capturePaneProcessTree(
           paneId,
           "#{pane_pid} #{pane_dead}",
         ]),
+        paneId,
       );
       if (result.outcome !== "executed") return null;
       for (const line of result.stdout.split(/\r?\n/)) {
@@ -5205,6 +5269,7 @@ export async function killOwnedWorkerPane(
   const result = await runGuardedNativeTmuxCommand(
     ownership.tmuxServerIdentity!,
     tmuxCommandString(["kill-pane", "-t", ownership.paneId]),
+    ownership.paneId,
   );
   if (result.outcome !== "executed") {
     // The tree is already terminated and the pane is still there: its survivors are reported here, since the caller gets no result.
@@ -5385,6 +5450,7 @@ async function sendLiteralPaneText(
   const result = await runGuardedNativeTmuxCommand(
     tmuxServerIdentity,
     tmuxCommandString(["send-keys", "-t", paneId, "-l", "--", text]),
+    paneId,
   );
   if (result.outcome !== "executed")
     throw new Error("tmux_server_guard_failed");
@@ -6772,6 +6838,7 @@ export async function killTeamSession(
           const result = await runGuardedNativeTmuxCommand(
             identity!,
             tmuxCommandString(["kill-pane", "-t", id]),
+            id,
           );
           if (result.outcome !== "executed") {
             const state = await observeTmuxServerIdentity(identity!);
@@ -6845,6 +6912,7 @@ export async function killTeamSession(
     const result = await runGuardedNativeTmuxCommand(
       identity!,
       tmuxCommandString(["kill-window", "-t", window.id]),
+      window.id,
     );
     if (result.outcome === "executed") return true;
     // A failed guard may race with original-server death; only that positive
@@ -6903,6 +6971,7 @@ export async function killTeamSession(
   const result = await runGuardedNativeTmuxCommand(
     identity!,
     tmuxCommandString(["kill-session", "-t", session.id]),
+    session.id,
   );
   if (result.outcome === "executed") return true;
   return (await observeTmuxServerIdentity(identity!)) === "dead";
