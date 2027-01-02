@@ -7,7 +7,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
 import { requestOwnerShutdown } from '../runtime-owner-shutdown.js';
 import { startServiceOwner } from '../runtime-owner-client.js';
-import { createTeamInstanceBinding, disposeTeamInstance } from '../team-instance.js';
+import { createTeamInstanceBinding, disposeTeamInstance, withTeamInstanceLifecycleLock } from '../team-instance.js';
 import { absPath, TeamPaths } from '../state-paths.js';
 import { currentProcessStartIdentity, isProcessIdentityDead, publishOwnerEpoch } from '../team-owner-epoch.js';
 import { readRevisionedTeamConfig } from '../monitor.js';
@@ -358,9 +358,10 @@ setsid sh -c 'echo $$ > hook.pid; sleep 6; echo ran > hook-ran.txt' >/dev/null 2
   );
 
   it.skipIf(process.platform !== 'linux' && process.platform !== 'darwin').each([
-    ['waits for the reply of an owner that has disposed the team', true],
-    ['finishes locally for an owner that ended after it disposed the team', false],
-  ])('%s', async (_name, replies) => {
+    ['waits for the reply of an owner that has disposed the team', true, 0],
+    ['waits for the reply of an owner that holds the lifecycle lock for long', true, 17_000],
+    ['finishes locally for an owner that ended after it disposed the team', false, 0],
+  ])('%s', async (_name, replies, lockedMs) => {
     const cwd = mkdtempSync(join(tmpdir(), 'omc-owner-disposed-'));
     dirs.push(cwd);
     seedServiceTeam(cwd);
@@ -386,6 +387,8 @@ setsid sh -c 'echo $$ > hook.pid; sleep 6; echo ran > hook-ran.txt' >/dev/null 2
       process.kill(owner.pid, 'SIGKILL');
       await waitFor(() => isProcessIdentityDead(owner));
     }
+    const locked = lockedMs > 0
+      ? withTeamInstanceLifecycleLock(cwd, TEAM, () => new Promise<void>((resolve) => setTimeout(resolve, lockedMs))) : Promise.resolve();
     const result = wait();
     // The owner is asked to end after five seconds without a reply.
     const reply = replies ? new Promise<void>((resolve, reject) => setTimeout(() => {
@@ -396,11 +399,11 @@ setsid sh -c 'echo $$ > hook.pid; sleep 6; echo ran > hook-ran.txt' >/dev/null 2
       } catch (error) {
         reject(error);
       }
-    }, 7_000)) : Promise.resolve();
-    await expect(Promise.all([result, reply])).resolves.toEqual([{ outcome: 'cleaned' }, undefined]);
+    }, Math.max(7_000, lockedMs - 500))) : Promise.resolve();
+    await expect(Promise.all([result, reply, locked])).resolves.toEqual([{ outcome: 'cleaned' }, undefined, undefined]);
     expect(retryLocally).toHaveBeenCalledTimes(replies ? 0 : 1);
     expect(isProcessIdentityDead(owner)).toBe(!replies);
-  }, 30_000);
+  }, 45_000);
 
   it('allows local cleanup for a dead owner without a strict identity when its group is empty', async () => {
     const cwd = mkdtempSync(join(tmpdir(), 'omc-owner-no-strict-'));

@@ -366,14 +366,20 @@ export async function retireServiceOwnerGroupUnderLock(
 
 async function retireStalledServiceOwner(
   binding: TeamInstanceBinding, owner: TeamRuntimeOwnerEpoch, path: string, id: string, allowDrain: boolean,
-): Promise<boolean | 'recovering'> {
+): Promise<boolean | 'recovering' | 'locked'> {
   const { cwd, team_name: teamName } = binding;
+  let entered = false;
   return withTeamInstanceLifecycleLock(cwd, teamName, async () => {
+    entered = true;
     const message = readShutdownMessage(cwd, path);
     if (message?.id !== id || !message.options) return false;
     // The owner disposed the team and replies soon. If it ended before that, the local shutdown finishes the disposal.
     if (await isTeamInstanceDisposalRecorded(binding)) return isProcessIdentityDead(owner);
     return retireServiceOwnerGroupUnderLock(binding, owner, allowDrain, message.options.force === true);
+  }, 1_000).catch((error: unknown) => {
+    // A healthy owner holds the lock while it cleans up, and replies after that.
+    if (!entered && error instanceof Error && error.message === 'process_identity_lock_timeout') return 'locked' as const;
+    throw error;
   });
 }
 
@@ -410,7 +416,7 @@ export function requestOwnerShutdown(
             if (retired === 'recovering') {
               // Keep the request alive without consuming the owner's drain allowance.
               forceAt = Date.now() + 5_000;
-            } else if (!dead) {
+            } else if (!dead && retired !== 'locked') {
               allowDrain = false;
               forceAt = Date.now() + 30_000 + Math.max(0, options.timeoutMs ?? 15_000);
             }
