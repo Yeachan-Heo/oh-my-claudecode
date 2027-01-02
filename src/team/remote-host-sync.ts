@@ -553,7 +553,8 @@ class HostSync {
 
   /**
    * Announces a refusal the host stored earlier, when this connection skips its file. The connection that stored it may have ended before
-   * its state line, so each connection names it once. A refusal of the leader is not announced.
+   * its state line, so each connection names it once. The stored entry keeps no launch attempt, so a refusal is named again on each later
+   * connection that skips the file: this is intended, since the leader may have missed it. A refusal of the leader is not announced.
    */
   private announceStoredRefusal(rel: string): void {
     const entry = this.delivered[rel];
@@ -588,6 +589,7 @@ class HostSync {
     try {
       const real = resolveInside(this.stateRoot, path);
       refuseOtherNames(this.stateRoot, path);
+      if (linkOnPath(this.stateRoot, path)) throw new RemoteError('bad_request', 'a part of the path is a link, which a write does not follow');
       if (kind === 'startup' && existsSync(real)) throw new RemoteError('already_present', 'the host already has this file');
       if (existsSync(real) && statSync(real).isDirectory()) throw new RemoteError('not_a_file', 'the path is a directory');
       mkdirSync(dirname(real), { recursive: true, mode: DIR_MODE });

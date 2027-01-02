@@ -492,6 +492,37 @@ describe('leader files', () => {
     conn.close();
   });
 
+  it.skipIf(!LINKS)('refuses a leader file written through a link in files/in, and writes nothing into files/out', async () => {
+    const { id, stateRoot } = prepare();
+    const base = join(stateRoot, 'workers', WORKER, 'files');
+    mkdirSync(join(base, 'in'), { recursive: true });
+    mkdirSync(join(base, 'out'), { recursive: true });
+    symlinkSync('../out', join(base, 'in', 'link'));
+    const conn = connect(id);
+
+    sendFile(conn, `workers/${WORKER}/files/in/link/x.txt`, Buffer.from('x'));
+    await waitUntil(() => storedLines(conn).length === 1);
+    expect(storedLines(conn)[0].rejected).toEqual(expect.any(String));
+    expect(existsSync(join(base, 'out', 'x.txt'))).toBe(false);
+    conn.close();
+  });
+
+  it.skipIf(!LINKS)('refuses a gone file that reaches a file of files/out through a link in files/in, and keeps that file', async () => {
+    const { id, stateRoot } = prepare();
+    const base = join(stateRoot, 'workers', WORKER, 'files');
+    mkdirSync(join(base, 'in'), { recursive: true });
+    mkdirSync(join(base, 'out'), { recursive: true });
+    writeFileSync(join(base, 'out', 'x.txt'), 'x');
+    symlinkSync('../out', join(base, 'in', 'link'));
+    const conn = connect(id);
+
+    conn.send({ event: 'gone', path: `workers/${WORKER}/files/in/link/x.txt` });
+    await waitUntil(() => storedLines(conn).length === 1);
+    expect(storedLines(conn)[0].rejected).toEqual(expect.any(String));
+    expect(readFileSync(join(base, 'out', 'x.txt'), 'utf8')).toBe('x');
+    conn.close();
+  });
+
   it.each(['ENOTEMPTY', 'EPERM', 'EBUSY', 'EACCES'])('stores a gone file without a refusal when rmdir fails with %s, and keeps the connection', async (code) => {
     const { id, stateRoot } = prepare();
     const inbox = `workers/${WORKER}/files/in/d/x.txt`;

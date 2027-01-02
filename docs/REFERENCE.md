@@ -1123,7 +1123,7 @@ omc team release review-auth-flow worker-2
 omc team api claim-task --input '{"team_name":"auth-review","task_id":"1","worker":"worker-1"}' --json
 ```
 
-Supported entrypoints: direct start (`omc team [N:agent] "<task>"`), `status`, `wait`, `shutdown`, `retry`, `hooks`, `api`, and `release <team-name> <worker> [--force]`. `release` removes one worker while the other workers keep running: its unfinished tasks go back to the queue, and its worktree stays when it has unsaved work. With `OMC_PRESERVE_DIRTY` set, those changes are first copied into `<git common dir>/omc-preserve/` and the worktree is removed; with `OMC_PRESERVE_DIRTY=require`, the worktree stays when that copy is incomplete.
+Supported entrypoints: direct start (`omc team [N:agent] "<task>"`), `status`, `wait`, `shutdown`, `retry`, `hooks`, `api`, and `release <team-name> <worker> [--force]`. `release` removes one worker while the other workers keep running: its unfinished tasks go back to the queue, and its worktree stays when it has unsaved work. With `OMC_PRESERVE_DIRTY=1`, those changes are first copied into `<git common dir>/omc-preserve/` and the worktree is removed even when that copy is incomplete (a file over `OMC_PRESERVE_MAX_BYTES`, or a step that failed); with `OMC_PRESERVE_DIRTY=require`, the worktree stays when that copy is incomplete.
 
 Startup reserves the team name for an immutable instance. Shutdown and job cleanup
 require matching instance and worker-launch evidence; `--force` skips graceful

@@ -940,7 +940,8 @@ async function readTeamApiStdin(): Promise<string> {
   // reading it before the writer is done then fails with EAGAIN.
   const chunks: Buffer[] = [];
   for await (const chunk of process.stdin) chunks.push(Buffer.from(chunk));
-  return Buffer.concat(chunks).toString('utf8');
+  // A leading byte order mark (U+FEFF) is not JSON whitespace, so JSON.parse would reject the input that carries it.
+  return Buffer.concat(chunks).toString('utf8').replace(/^\uFEFF/, '');
 }
 
 function parseTeamApiInputJson(raw: string): Record<string, unknown> {
@@ -2632,20 +2633,29 @@ async function handleTeamShutdown(teamName: string, cwd: string, force: boolean)
 }
 
 /**
+ * The `omc team api` command for a person at a terminal. The CLI cannot know that terminal's shell, so on Windows both forms are
+ * given, each named by its shell, as recoverWorkerInstruction does. Elsewhere the bash form is the only one.
+ */
+function terminalTeamApiCommand(operation: string, input: Record<string, unknown>): string {
+  const bash = formatOmcTeamApiCommand(operation, input, 'bash');
+  if (process.platform !== 'win32') return bash;
+  return `in bash: ${bash}; in PowerShell: ${formatOmcTeamApiCommand(operation, input, 'powershell')}`;
+}
+
+/**
  * The next step when the task gate refuses a shutdown while a remote worker still holds an in_progress task. Its panel may have stopped,
  * so recover-worker comes first and --force is not suggested. Empty for any other refusal and for a team with no such worker.
  */
 async function blockedShutdownAdvice(message: string, config: TeamConfig, teamName: string, cwd: string): Promise<string> {
   if (!message.startsWith('shutdown_gate_blocked:')) return '';
-  const remoteWorkers = config.workers.flatMap((worker) => worker.remote === undefined ? [] : [{ name: worker.name, host: worker.remote.host, agentType: worker.worker_cli }]);
+  const remoteWorkers = config.workers.flatMap((worker) => worker.remote === undefined ? [] : [{ name: worker.name, host: worker.remote.host }]);
   if (remoteWorkers.length === 0) return '';
   const { teamListTasks } = await import('../../team/team-ops.js');
-  const { workerCommandShell } = await import('../../team/worker-bootstrap.js');
   const tasks = await teamListTasks(teamName, cwd);
   const steps = remoteWorkers.flatMap((worker) => {
     const ids = tasks.filter((task) => task.owner === worker.name && task.status === 'in_progress').map((task) => task.id);
     if (ids.length === 0) return [];
-    const recover = formatOmcTeamApiCommand('recover-worker', { team_name: teamName, worker: worker.name }, workerCommandShell(worker.agentType));
+    const recover = terminalTeamApiCommand('recover-worker', { team_name: teamName, worker: worker.name });
     return [`Remote worker ${worker.name} on ${worker.host} still has in_progress task(s) ${ids.join(', ')}. `
       + `If its panel is not running, run: ${recover}, then run omc team shutdown ${teamName} again.`];
   });
