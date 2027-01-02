@@ -69,6 +69,7 @@ _REFUSAL_KEYS = {
     "session_busy": "send_busy",
     "waiting_for_input": "send_blocked",
     "session_not_running": "send_refused_not_running",
+    "background_idle": "send_refused_background_idle",
     "root_not_allowed": "send_refused_root_not_allowed",
     "host_read_failed": "send_refused_check_failed",
     "check_failed": "send_refused_check_failed",
@@ -355,7 +356,7 @@ class Commands:
 
     def current(self, folder: str, sentence: str) -> bool:
         """Whether the folder still holds this sentence as its outcome. A folder removed or changed since collect() is
-        not said."""
+        not said. It writes nothing."""
         path = self._root / folder
         meta = _read_json(path / send.META_FILE)
         status = _read_json(path / send.STATUS_FILE)
@@ -381,6 +382,7 @@ class Commands:
             outcome = self._outcome(folder, status)
             if outcome is None:
                 continue
+            self._write_hang_up(folder, status, outcome)
             if outcome[0] in _WAITING_STATES and self._waited_too_long(meta):
                 self._procs.pop(folder.name, None)
                 shutil.rmtree(folder, ignore_errors=True)
@@ -407,8 +409,12 @@ class Commands:
         if not path.is_dir():
             return
         send.write_private(path / send.SAID_FILE, sentence)
-        outcome = self._outcome(path, _read_json(path / send.STATUS_FILE) or {})
-        if outcome is None or outcome[0] in _WAITING_STATES:
+        status = _read_json(path / send.STATUS_FILE) or {}
+        outcome = self._outcome(path, status)
+        if outcome is None:
+            return
+        self._write_hang_up(path, status, outcome)
+        if outcome[0] in _WAITING_STATES:
             return
         meta = _read_json(path / send.META_FILE) or {}
         name = meta.get("name")
@@ -432,10 +438,16 @@ class Commands:
         sent_at = meta.get("sent_at")
         return _is_number(sent_at) and self._clock() - float(sent_at) >= RESULT_WAIT_S
 
+    def _write_hang_up(self, folder: Path, status: dict, outcome: tuple[str, str | None]) -> None:
+        """Writes the hang-up of a question whose call is gone, so it stays the outcome after the call ends."""
+        if outcome == ("rozlaczono", None) and status.get("state") == "czeka":
+            send.write_private(folder / send.STATUS_FILE, json.dumps({"state": "rozlaczono"}))
+
     def _outcome(self, folder: Path, status: dict) -> tuple[str, str | None] | None:
         """The state of one command as (state, detail), or None while the sender still runs or another call is asking.
 
         The detail is the result for "wynik" and the reason for "odmowa"; it is None for the other states.
+        Reads only: it writes nothing. A question whose call is gone reads as "rozlaczono"; the caller writes that.
         """
         result = send.read_result(folder / send.RESULT_FILE)
         if result is not None:
@@ -445,8 +457,7 @@ class Commands:
             if _other_live_owner(status.get("owner")):
                 return None
             # The asking call is gone, or it is this process and its question is no longer open: the call ended.
-            send.write_private(folder / send.STATUS_FILE, json.dumps({"state": "rozlaczono"}))
-            state = "rozlaczono"
+            return "rozlaczono", None
         if state == "odmowa":
             return "odmowa", status.get("reason")
         if state == "wyslane":

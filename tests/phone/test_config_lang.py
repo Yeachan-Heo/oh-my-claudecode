@@ -131,6 +131,7 @@ class LangTest(unittest.TestCase):
         keys = (
             "trial_questions",
             "command_description",
+            "underscore",
             "send_started",
             "send_busy",
             "send_duplicate",
@@ -145,6 +146,7 @@ class LangTest(unittest.TestCase):
             "send_not_sent",
             "send_refused_not_background",
             "send_refused_not_running",
+            "send_refused_background_idle",
             "send_refused_hooks_not_enabled",
             "send_refused_root_not_allowed",
             "send_refused_not_listed",

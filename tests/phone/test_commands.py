@@ -185,6 +185,7 @@ class CommandsTest(unittest.TestCase):
             "session_busy": "send_busy",
             "waiting_for_input": "send_blocked",
             "session_not_running": "send_refused_not_running",
+            "background_idle": "send_refused_background_idle",
             "root_not_allowed": "send_refused_root_not_allowed",
             "host_read_failed": "send_refused_check_failed",
             "check_failed": "send_refused_check_failed",
@@ -547,6 +548,14 @@ class CommandsTest(unittest.TestCase):
         with mock.patch.object(commands, "pid_alive", return_value=False):
             self.assertEqual(self.spoken(self.fresh()), [self.texts.text("send_hangup", name=NAME)])
         self.assertEqual(self.folders(), [])
+
+    def test_current_reads_a_question_whose_call_ended_and_writes_nothing(self):
+        self.ask()
+        self.set_owner({"pid": OTHER_PID, "start": "other-start"})
+        (folder,) = self.folders()
+        with mock.patch.object(commands, "pid_alive", return_value=False):
+            self.assertTrue(self.commands.current(folder, self.texts.text("send_hangup", name=NAME)))
+        self.assertEqual(self.status_of()["state"], "czeka")
 
     def test_recycled_pid_is_another_process_and_does_not_keep_a_question_open(self):
         self.ask()
