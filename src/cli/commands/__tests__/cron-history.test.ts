@@ -293,10 +293,22 @@ describe('run history of omc cron run', () => {
 
   it('a start with no finish row is interrupted once its time limit has passed', () => {
     addJob('stuck', 'true\n');
+    // The job was registered before the run it started, so its addedAt precedes the run's start row.
+    const registry = JSON.parse(readFileSync(jobsPath(), 'utf8')) as { jobs: Array<Record<string, unknown>> };
+    registry.jobs[0].addedAt = new Date(Date.now() - 2 * DAY_MS).toISOString();
+    writeFileSync(jobsPath(), JSON.stringify(registry));
     const at = new Date(Date.now() - DAY_MS).toISOString();
     writeFileSync(historyPath('stuck'), `${JSON.stringify({ event: 'started', run: 'dead', at })}\n`);
 
     expect(cron.cronJobReports(cwd)[0].lastRun).toEqual({ at, status: 'interrupted' });
+  });
+
+  it('an interrupted start of an earlier job with this name is not reported for the job added again', () => {
+    addJob('reborn', 'true\n');
+    const before = new Date(Date.now() - 2 * DAY_MS).toISOString();
+    writeFileSync(historyPath('reborn'), `${JSON.stringify({ event: 'started', run: 'old', at: before })}\n`);
+
+    expect(cron.cronJobReports(cwd)[0].lastRun).toBeNull();
   });
 
   it('keeps the last 400 run rows and every missed row younger than 7 days', () => {

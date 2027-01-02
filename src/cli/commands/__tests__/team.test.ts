@@ -1678,6 +1678,7 @@ describe('omc team shutdown graceful wait', () => {
 
   /** Runs `omc team shutdown` with the given arguments after the team name, and returns the wait it passed to the shutdown. */
   async function shutdownTimeoutOf(args: string[]): Promise<number | undefined> {
+    vi.mocked(shutdownTeamV2).mockClear();
     vi.mocked(readTeamConfig).mockResolvedValueOnce({ name: SHUTDOWN_TEAM, instance_id: INSTANCE_ID, workers: [] } as never);
     vi.mocked(shutdownTeamV2).mockResolvedValueOnce({ outcome: 'cleaned' } as never);
     await teamCommand(['shutdown', ...args]);
@@ -1688,6 +1689,9 @@ describe('omc team shutdown graceful wait', () => {
   beforeEach(async () => {
     cwd = realpathSync.native(await mkdtemp(join(tmpdir(), 'omc-team-shutdown-cwd-')));
     xdg = realpathSync.native(await mkdtemp(join(tmpdir(), 'omc-team-shutdown-xdg-')));
+    vi.stubEnv('CLAUDE_CODE_SESSION_ID', '');
+    vi.stubEnv('CLAUDE_SESSION_ID', '');
+    vi.stubEnv('CLAUDECODE_SESSION_ID', '');
     vi.stubEnv('XDG_CONFIG_HOME', xdg);
     vi.stubEnv('OMC_STATE_DIR', realpathSync.native(await mkdtemp(join(tmpdir(), 'omc-team-shutdown-state-'))));
     vi.spyOn(process, 'cwd').mockReturnValue(cwd);
@@ -1716,6 +1720,28 @@ describe('omc team shutdown graceful wait', () => {
     expect(await shutdownTimeoutOf(['--timeout-ms', '7000', SHUTDOWN_TEAM])).toBe(7000);
   });
 
+  it('reads --timeout-ms=<ms> the same as the form with a space', async () => {
+    await writeUserConfig({ team: { ops: { shutdownTimeoutMs: 5000 } } });
+    expect(await shutdownTimeoutOf([SHUTDOWN_TEAM, '--timeout-ms=7000'])).toBe(7000);
+    expect(await shutdownTimeoutOf(['--timeout-ms=7000', SHUTDOWN_TEAM])).toBe(7000);
+    expect(await shutdownTimeoutOf([SHUTDOWN_TEAM, '--timeout-ms=soon'])).toBe(30_000);
+    expect(errorSpy).toHaveBeenCalledWith(expect.stringContaining('--timeout-ms: invalid value "soon"'));
+  });
+
+  it('does not read the config when --timeout-ms is given, so a config that does not load does not block', async () => {
+    await writeUserConfig({ autopilot: { execution: 'no-such-backend' } });
+    expect(await shutdownTimeoutOf([SHUTDOWN_TEAM, '--timeout-ms', '7000'])).toBe(7000);
+    expect(errorSpy).not.toHaveBeenCalledWith(expect.stringContaining('did not load'));
+  });
+
+  it('waits 30000 and warns when the config does not load and no flag is given', async () => {
+    await writeUserConfig({ autopilot: { execution: 'no-such-backend' } });
+    expect(await shutdownTimeoutOf([SHUTDOWN_TEAM])).toBe(30_000);
+    expect(errorSpy).toHaveBeenCalledWith(expect.stringContaining('The user config did not load'));
+    expect(errorSpy).toHaveBeenCalledWith(expect.stringContaining('autopilot.execution'));
+    expect(process.exitCode).toBe(0);
+  });
+
   it('keeps 30000 when neither the flag nor the key is set', async () => {
     expect(await shutdownTimeoutOf([SHUTDOWN_TEAM])).toBe(30_000);
   });
@@ -1738,6 +1764,9 @@ describe('omc team shutdown graceful wait', () => {
 
     vi.mocked(shutdownTeamV2).mockClear();
     await expect(teamCommand(['shutdown', SHUTDOWN_TEAM, '--force', '--timeout-ms', '7000'])).rejects.toThrow(
+      '--timeout-ms cannot be combined with --force',
+    );
+    await expect(teamCommand(['shutdown', SHUTDOWN_TEAM, '--force', '--timeout-ms=7000'])).rejects.toThrow(
       '--timeout-ms cannot be combined with --force',
     );
     expect(shutdownTeamV2).not.toHaveBeenCalled();

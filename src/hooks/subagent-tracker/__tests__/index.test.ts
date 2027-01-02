@@ -913,8 +913,8 @@ describe("subagent-tracker", () => {
       started.agents.find((a) => a.agent_id === "agent-late")!.started_at = new Date(
         Date.now() - 31 * 60 * 1000,
       ).toISOString();
-      writeTrackingState(testDir, started, sid);
-      flushPendingWrites();
+      // Write the cut-back start straight to disk: a pending write would be merged with the newer disk entry and keep its started_at.
+      writeFileSync(getStateFilePath(testDir, sid), JSON.stringify(started));
 
       // An unmatched stop reaps agent-late: it has been running for more than 30 minutes.
       processSubagentStop({

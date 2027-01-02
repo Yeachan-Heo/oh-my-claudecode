@@ -146,9 +146,16 @@ function remergeTree(repoRoot: string, base: string, commit: string, leaderSha: 
     if (conflicted.size === 0) return { altered: diffNames(ours, first.tree).length > 0, conflicts: [] };
     // With our side favored in each conflict, the clean parts of the change show up in the conflicted files too. Such a
     // file counts only where that merge changes it: a content conflict, beside which a part of the change came back.
-    const favored = mergeTrees('-X', 'ours')!.tree;
-    const settled = new Set(diffNames(first.tree, favored));
-    const altered = diffNames(ours, favored).some((path) => !conflicted.has(path) || settled.has(path));
+    // Git older than 2.43 has no -X option, so there any file that the change changes outside the conflicts counts.
+    const favored = mergeTrees('-X', 'ours');
+    if (!favored) {
+      return {
+        altered: diffNames(ours, first.tree).some((path) => !conflicted.has(path)),
+        conflicts: [...conflicted],
+      };
+    }
+    const settled = new Set(diffNames(first.tree, favored.tree));
+    const altered = diffNames(ours, favored.tree).some((path) => !conflicted.has(path) || settled.has(path));
     return { altered, conflicts: [...conflicted] };
   } finally {
     rmSync(dir, { recursive: true, force: true });
@@ -216,15 +223,15 @@ function remergeChange(repoRoot: string, base: string, commit: string, ontoSha: 
 }
 
 /**
- * The lines a diff adds, without surrounding space, as a list of files with their hunks. Binary files add no lines, since
- * Git shows them without content. A renamed file adds all its lines. Hunks with at most `gap` unchanged lines between
- * them count as one.
+ * The lines a diff adds, without surrounding space, as a list of files with their hunks. Files that Git would show without
+ * content, such as binary files or files with the `-diff` attribute, are read as text. A renamed file adds all its lines.
+ * Hunks with at most `gap` unchanged lines between them count as one.
  */
 function addedLines(repoRoot: string, from: string, to: string, gap = 0): string[][][] {
   const files: string[][][] = [];
   let inHunk = false;
   for (const line of git(
-    repoRoot, 'diff-tree', '-r', '-p', '--unified=0', `--inter-hunk-context=${gap}`, '--no-renames', '--no-ext-diff', '--no-textconv',
+    repoRoot, 'diff-tree', '-r', '-p', '--text', '--unified=0', `--inter-hunk-context=${gap}`, '--no-renames', '--no-ext-diff', '--no-textconv',
     '--no-color', '--ignore-submodules=none', from, to,
   ).toString('utf-8').split('\n')) {
     if (line.startsWith('@@')) {
@@ -248,6 +255,12 @@ const MOVED_RUN_LENGTH = 3;
 /** Git splits a moved block where the new place already has one of its lines, such as an empty one or `}`. */
 const MOVED_BLOCK_GAP = 3;
 
+/**
+ * Git compiles each search text as a pattern, and a very long one is too large for that. A prefix of a text finds every line
+ * that has the text, and the lines found are then compared whole.
+ */
+const SEARCH_TEXT_LENGTH = 1000;
+
 /** Whether the change `base..tip` adds, in any file, a line that one of these commits added. */
 export function addsLinesOf(repoRoot: string, commits: string[], base: string, tip: string): boolean {
   const added = new Set(addedLines(repoRoot, base, tip).flat(2));
@@ -257,9 +270,13 @@ export function addsLinesOf(repoRoot: string, commits: string[], base: string, t
   });
 }
 
-/** The longest part of a line without NUL bytes or bytes that were not UTF-8, the only part a search can take. */
+/**
+ * The longest part of a line without NUL bytes or bytes that were not UTF-8, the only part a search can take. The search
+ * takes at most SEARCH_TEXT_LENGTH characters of it; each line it finds is then compared whole.
+ */
 function searchPart(line: string): string {
-  return line.split(/[\0\uFFFD]/).reduce((longest, next) => (next.length > longest.length ? next : longest));
+  const part = line.split(/[\0\uFFFD]/).reduce((longest, next) => (next.length > longest.length ? next : longest));
+  return part.slice(0, SEARCH_TEXT_LENGTH).replace(/[\uD800-\uDBFF]$/, '');
 }
 
 /**

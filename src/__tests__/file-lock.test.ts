@@ -952,7 +952,7 @@ describe('file-lock', () => {
       }
     });
 
-    it('should rethrow EPERM when a stale regular file that cannot be read cannot be removed', () => {
+    it.skipIf(process.platform === 'win32')('should rethrow EPERM when a stale regular file that cannot be read cannot be removed', () => {
       const lockPath = join(testDir, 'test.lock');
       writeFileSync(lockPath, JSON.stringify({ pid: 999999999, timestamp: Date.now() - 60_000 }));
       const oldTime = new Date(Date.now() - 60_000);

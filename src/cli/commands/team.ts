@@ -2441,7 +2441,16 @@ async function handleTeamShutdown(teamName: string, cwd: string, force: boolean,
   
   let timeoutMs = 0;
   if (!force) {
-    const resolved = resolveTeamShutdownTimeoutMs(timeoutMsFlag, loadConfig().team?.ops?.shutdownTimeoutMs);
+    // The config is read only when no flag is given, and a config that does not load never blocks a graceful shutdown.
+    let configuredTimeoutMs: unknown;
+    if (timeoutMsFlag === undefined) {
+      try {
+        configuredTimeoutMs = loadConfig().team?.ops?.shutdownTimeoutMs;
+      } catch (error) {
+        console.error(`[OMC] The user config did not load, so the shutdown waits ${SHUTDOWN_TIMEOUT_MS_DEFAULT} ms: ${error instanceof Error ? error.message : String(error)}`);
+      }
+    }
+    const resolved = resolveTeamShutdownTimeoutMs(timeoutMsFlag, configuredTimeoutMs);
     if (resolved.warning) console.error(resolved.warning);
     timeoutMs = resolved.timeoutMs;
   }
@@ -2463,14 +2472,14 @@ async function handleTeamShutdown(teamName: string, cwd: string, force: boolean,
 
 const TEAM_SHUTDOWN_USAGE = 'Usage: omc team shutdown <team-name> [--force] [--timeout-ms <ms>]';
 
-/** Reads `omc team shutdown` arguments; args[0] is the subcommand. Flags other than --timeout-ms are ignored, as before. */
+/** Reads `omc team shutdown` arguments; args[0] is the subcommand. --timeout-ms takes its value after a space or after `=`. Flags other than these are ignored, as before. */
 function parseTeamShutdownArgs(args: string[]): { typed: string | undefined; force: boolean; timeoutMsFlag: string | undefined } {
   let typed: string | undefined;
   let timeoutMsFlag: string | undefined;
   for (let index = 1; index < args.length; index++) {
     const arg = args[index];
-    if (arg === '--timeout-ms') {
-      timeoutMsFlag = args[++index];
+    if (arg === '--timeout-ms' || arg.startsWith('--timeout-ms=')) {
+      timeoutMsFlag = arg === '--timeout-ms' ? args[++index] : arg.slice('--timeout-ms='.length);
       if (timeoutMsFlag === undefined || timeoutMsFlag.startsWith('--')) throw new Error(TEAM_SHUTDOWN_USAGE);
     } else if (typed === undefined && !arg.startsWith('--')) {
       typed = arg;

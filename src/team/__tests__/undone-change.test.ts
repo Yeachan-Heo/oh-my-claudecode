@@ -7,14 +7,20 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
 import { movesLinesOf, remerge } from '../undone-change.js';
 
-/** The git calls the module makes. With `oldGit`, merge-tree fails the way Git older than 2.38 does. */
-const calls = vi.hoisted(() => ({ list: [] as string[][], oldGit: false }));
+/**
+ * The git calls the module makes. With `oldGit`, merge-tree fails the way Git older than 2.38 does; with `noFavor`, only the
+ * merge that favors our side fails the way Git older than 2.43 does.
+ */
+const calls = vi.hoisted(() => ({ list: [] as string[][], oldGit: false, noFavor: false }));
 
 vi.mock('node:child_process', async (importOriginal) => {
   const actual = await importOriginal<typeof import('node:child_process')>();
   const execFileSync = (file: string, args: readonly string[], options: ExecFileSyncOptions) => {
     calls.list.push([...args]);
     if (calls.oldGit && args.includes('merge-tree')) throw Object.assign(new Error('usage'), { status: 129 });
+    if (calls.noFavor && args.includes('merge-tree') && args.includes('-X')) {
+      throw Object.assign(new Error('usage'), { status: 129 });
+    }
     return actual.execFileSync(file, args, options);
   };
   return { ...actual, execFileSync };
@@ -73,6 +79,7 @@ describe('remerge', () => {
     base = commit({ 'src/a.txt': text(), 'src/other.txt': 'other\n' });
     calls.list.length = 0;
     calls.oldGit = false;
+    calls.noFavor = false;
   });
 
   afterEach(() => {
@@ -296,6 +303,22 @@ describe('remerge', () => {
     }
   });
 
+  it.each<[string, Record<string, string>, string]>([
+    ['a conflict alone', {}, 'conflict'],
+    ['a conflict beside a clean addition', { 'src/new.txt': 'new\n' }, 'altered'],
+  ])('answers %s on Git older than 2.43, which cannot favor our side', (_name, extra, expected) => {
+    git('checkout', '-q', '-b', 'worker', base);
+    const work = commit({ 'src/a.txt': text({ 14: 'WORKER' }), ...extra });
+    git('checkout', '-q', 'lead');
+    commit({ 'src/a.txt': text({ 14: 'LEADER' }) });
+    calls.noFavor = true;
+    try {
+      expect(remerge(repo, base, work, git('rev-parse', 'lead'))).toBe(expected);
+    } finally {
+      calls.noFavor = false;
+    }
+  });
+
   it('explains a partial clone that lacks objects of the change', () => {
     const work = copied(() => commit({ 'src/a.txt': text({ 14: 'WORKER' }) }));
     const leader = commit({ 'src/a.txt': text({ 2: 'LEADER', 14: 'WORKER' }) });
@@ -343,12 +366,20 @@ describe('remerge', () => {
       expect(moved([line], { 5: line }, known)).toBe(expected);
     });
 
-    it('does not count the lines of a binary file', () => {
+    it('counts the lines of a binary file', () => {
       base = commit({ 'src/b.txt': text(), 'src/other.txt': 'other\n' });
       const work = commit({ 'src/bin.dat': Buffer.from(`\0\n${block.join('\n')}\n`) });
       git('checkout', '-q', '--detach', base);
       const tip = commit({ 'src/b.txt': text({ 5: block.join('\n') }) });
-      expect(movesLinesOf(repo, work, base, tip)).toBe(false);
+      expect(movesLinesOf(repo, work, base, tip)).toBe(true);
+    });
+
+    it('counts the lines of a file with the -diff attribute', () => {
+      base = commit({ '.gitattributes': '*.lock -diff\n', 'src/b.txt': text(), 'src/other.txt': 'other\n' });
+      const work = commit({ 'src/deps.lock': `${block.join('\n')}\n` });
+      git('checkout', '-q', '--detach', base);
+      const tip = commit({ 'src/b.txt': text({ 5: block.join('\n') }) });
+      expect(movesLinesOf(repo, work, base, tip)).toBe(true);
     });
 
     it('asks Git once for the lines that a commit has', () => {

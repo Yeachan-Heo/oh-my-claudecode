@@ -573,7 +573,8 @@ describe('team worker provider-failure message to the leader', () => {
    */
   const workerFixture = (name, { tasks = [] } = {}) => {
     const dir = laneOf(name);
-    const project = realpathSync.native(join(dir, 'project'));
+    // laneOf creates the lane directory, so it exists before it is resolved; project is made below.
+    const project = join(realpathSync.native(dir), 'project');
     const home = join(dir, 'home');
     mkdirSync(project, { recursive: true });
     mkdirSync(home, { recursive: true });

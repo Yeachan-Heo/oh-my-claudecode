@@ -488,6 +488,8 @@ describe('worktree-paths', () => {
         env: { ...process.env, ...GIT_IDENTITY_ENV },
       });
       const submodule = join(parent, 'mysub');
+      // `submodule add` clones the source with origin set; remove it so the identifier hashes the submodule root, as the helper expects.
+      execFileSync('git', ['remote', 'remove', 'origin'], { cwd: submodule, stdio: 'pipe' });
       const expected = identifierFromAbsoluteCommonDir(submodule);
       useGitWithoutPathFormat();
       expect(getProjectIdentifier(submodule)).toBe(expected);

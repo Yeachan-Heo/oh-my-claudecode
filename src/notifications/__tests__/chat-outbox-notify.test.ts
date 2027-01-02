@@ -381,6 +381,8 @@ type Answer = { status: number; body: string };
 
 const PLATFORMS: Platform[] = ["telegram", "discord-bot", "slack-bot"];
 const TARGET: Record<Platform, string> = { telegram: "chat-1", "discord-bot": "chan-d", "slack-bot": "chan-s" };
+// The target a queued chat carries, as chatTarget gives it: "<bot id>:<chat id>" for Telegram, the channel id for the others.
+const QUEUE_TARGET: Record<Platform, string> = { ...TARGET, telegram: `123456:${TARGET.telegram}` };
 // Text length of one part, so that a message of three lines splits in three under each platform's limit.
 const PART_SIZE: Record<Platform, number> = { telegram: 3000, "discord-bot": 1500, "slack-bot": 5000 };
 const SENT: Record<Platform, Answer> = {
@@ -439,7 +441,7 @@ function queueParts(platform: Platform, parts: string[]): void {
     enqueueChat({
       purpose: "alert",
       platform,
-      target: TARGET[platform],
+      target: QUEUE_TARGET[platform],
       event: "ask-user-question",
       ownerSessionId: "s1",
       sessionIds: ["s1"],

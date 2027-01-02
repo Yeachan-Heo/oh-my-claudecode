@@ -1441,10 +1441,11 @@ describe('team wait: monitor failures, state and errors', () => {
   });
 
   // Fails on the previous code: --timeout was not checked while the state could not be read, so the wait ran to monitor_failed.
+  // Twelve failed rounds span 55 seconds, so a limit of one minute would end on monitor_failed first. The limit here is 30 seconds.
   it('ends with timeout when the monitor keeps failing and --timeout has passed', async () => {
-    const result = await runWait(cwd, { workers: ['worker-1'], snapshot: () => new Error('boom'), timeoutMinutes: 1 });
+    const result = await runWait(cwd, { workers: ['worker-1'], snapshot: () => new Error('boom'), timeoutMinutes: 0.5 });
 
-    expect(result).toMatchObject({ ok: true, reason: 'timeout', waited_ms: MINUTE });
+    expect(result).toMatchObject({ ok: true, reason: 'timeout', waited_ms: MINUTE / 2 });
   });
 
   it('ends with timeout when the team state cannot be read and --timeout has passed', async () => {
@@ -1455,10 +1456,10 @@ describe('team wait: monitor failures, state and errors', () => {
         if (at > T0) throw new Error('state gone');
         return config(['worker-1']);
       },
-      timeoutMinutes: 1,
+      timeoutMinutes: 0.5,
     });
 
-    expect(result).toMatchObject({ ok: true, reason: 'timeout', waited_ms: MINUTE });
+    expect(result).toMatchObject({ ok: true, reason: 'timeout', waited_ms: MINUTE / 2 });
   });
 
   // Fails on the previous code: an unreadable screen had no attention entry, so only --timeout could end the wait.

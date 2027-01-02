@@ -10,7 +10,7 @@ import { execFileSync, spawn, spawnSync, type ChildProcess } from 'child_process
 import { createHash } from 'crypto';
 import { copyFileSync, cpSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'fs';
 import { once } from 'events';
-import { tmpdir } from 'os';
+import { homedir, tmpdir } from 'os';
 import { delimiter, join } from 'path';
 
 const REMOTE_SERVE = join(import.meta.dirname, '../../scripts/remote-serve.mjs');
@@ -37,6 +37,7 @@ let home: string;
 let repo: string;
 let base: string;
 let tmuxDir: string;
+let agentBin: string;
 
 function git(cwd: string, args: string[]): string {
   return execFileSync('git', args, { cwd, encoding: 'utf8', env: { ...process.env, ...GIT_IDENTITY } });
@@ -150,8 +151,6 @@ function stagedFiles(): string[] {
 
 /** The PATH of the runner with a fake `claude` first: it answers --version, and otherwise shows the idle prompt and runs until stopped. */
 function fakeAgentPath(): string {
-  const bin = join(root, 'agent-bin');
-  mkdirSync(bin, { recursive: true });
   const script = [
     '#!/bin/sh',
     'case "$1" in --version) echo 1.0.0; exit 0 ;; esac',
@@ -159,8 +158,8 @@ function fakeAgentPath(): string {
     'exec sleep 3600',
     '',
   ].join('\n');
-  writeFileSync(join(bin, 'claude'), script, { mode: 0o755 });
-  return [bin, process.env.PATH ?? ''].join(delimiter);
+  writeFileSync(join(agentBin, 'claude'), script, { mode: 0o755 });
+  return [agentBin, process.env.PATH ?? ''].join(delimiter);
 }
 
 /** Ends the tmux server of this test, which ends its agents. A missing tmux or server is not an error here. */
@@ -175,6 +174,8 @@ function endTmuxServer(): void {
 beforeEach(() => {
   root = realpathSync.native(mkdtempSync(join(tmpdir(), 'omc-remote-worker-host-')));
   tmuxDir = realpathSync.native(mkdtempSync(join(tmpdir(), 'omc-tmux-')));
+  // The host refuses a CLI binary under a temporary directory (/tmp, /var/tmp), so the fake agent lives under the test home.
+  agentBin = realpathSync.native(mkdtempSync(join(homedir(), 'omc-agent-bin-')));
   home = join(root, 'home');
   repo = join(root, 'repo');
   mkdirSync(home);
@@ -199,7 +200,7 @@ beforeEach(() => {
 
 afterEach(async () => {
   // The directories are kept in locals: this hook may still run when the next test has assigned the globals.
-  const dirs = [root, tmuxDir];
+  const dirs = [root, tmuxDir, agentBin];
   endTmuxServer();
   try {
     // Ending the tmux server stops the agent; the host writes its exit record once the agent has ended.
