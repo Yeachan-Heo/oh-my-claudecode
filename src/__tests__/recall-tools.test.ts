@@ -532,7 +532,7 @@ describe('recall_search: summaries and archived sessions under OMC_MEMORY=1', ()
     expect(await sessionsOfEntries(QUERY, worktree)).toEqual({ recall: ['session-main'], history: ['session-main'], mem: ['session-main'] });
   });
 
-  it('keeps the summary of an off-record session in a read that does not skip off-record sessions, as it keeps the transcript', async () => {
+  it('never shows the summary of an off-record session, and shows its transcript only without skipOffRecord', async () => {
     const jevDir = join(tempRoot, 'jev');
     process.env.OMC_MEMORY = '1';
     process.env.OMC_OFF_RECORD = '1';
@@ -541,9 +541,9 @@ describe('recall_search: summaries and archived sessions under OMC_MEMORY=1', ()
     saveSummary('session-off', 'The blue green deploy budget is secret too.');
     expect(setOffRecord({ sessionId: 'session-off', offRecord: true }, { OMC_OFF_RECORD: '1', OMC_JEV_LOG_DIR: jevDir })).toBe(true);
 
-    const kept = await searchSessionHistory({ query: QUERY, workingDirectory: root });
-    expect(kept.totalMatches).toBe(2);
-    expect(kept.results.map((hit) => hit.sourceType).sort()).toEqual(['omc-session-summary', 'project-transcript']);
+    const read = await searchSessionHistory({ query: QUERY, workingDirectory: root });
+    expect(read.totalMatches).toBe(1);
+    expect(read.results.map((hit) => hit.sourceType)).toEqual(['project-transcript']);
     expect((await searchSessionHistory({ query: QUERY, workingDirectory: root, skipOffRecord: true })).totalMatches).toBe(0);
   });
 

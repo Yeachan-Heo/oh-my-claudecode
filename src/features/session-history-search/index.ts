@@ -976,11 +976,12 @@ export async function searchSessionHistory(
   }
 
   // Under OMC_MEMORY=1 the observer's summaries and the extracts of the project are matches too, also when their transcript is gone: a
-  // record belongs to the project by its checkout (projectSummaryRowsOf). Same query, the same off-record rule as the transcripts
-  // (skipOffRecord), same limit. An extract is shown only while the autonomous memory is on for the project, and its excerpt carries the
-  // label that it was generated automatically.
+  // record belongs to the project by its checkout (projectSummaryRowsOf). A summary of an off-record session is always left out, with or
+  // without skipOffRecord: it is kept in the events database and outlives the transcript, so the flag that governs transcripts does not
+  // apply to it. Transcripts still follow skipOffRecord (isLeftOut above), as they did before. Same limit. An extract is shown only while
+  // the autonomous memory is on for the project, and its excerpt carries the label that it was generated automatically.
   if (scopeMode === 'current' && memorySwitch('memory', process.env)) {
-    const { file, rows } = projectSummaryRowsOf(currentProjectRoot, currentProjectRoots, leftOut ?? (() => false));
+    const { file, rows } = projectSummaryRowsOf(currentProjectRoot, currentProjectRoots, offRecordChecker());
     const extractsOn = autoMemoryEnabled(process.env, currentProjectRoot);
     for (const record of rows) {
       if (rawOptions.sessionId && record.session !== rawOptions.sessionId) continue;
