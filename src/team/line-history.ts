@@ -172,8 +172,8 @@ const hasName = (line: string): boolean => (
   (line.match(/[\p{L}_$][\p{L}\p{N}_$]*/gu) ?? []).some((word) => !KEYWORDS.has(word)) || hasCall(line)
 );
 
-/** A line with its words left out: lines such as `<Fast />` and `<Slow />` have the same form. */
-const formOf = (line: string): string => line.replace(/[\p{L}\p{N}_$]+/gu, 'x');
+/** A line with its words left out: lines such as `<Fast />` and `<Slow />` have the same form. So have `run(1)` and `run (1)`: only a space between words counts. */
+const formOf = (line: string): string => line.replace(/[\p{L}\p{N}_$]+/gu, 'x').replace(/\s+/g, ' ').replace(/ ?([^x ]) ?/g, '$1');
 
 /** A shorter line can be anywhere, such as `return;`, so an equal one in another place says nothing unless the line names something or is an entry. */
 const TELLING_LENGTH = 8;

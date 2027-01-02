@@ -594,6 +594,8 @@ function tookBack(repoRoot: string, commit: string, tip: string, name: string, c
     const [parents, subject] = git(repoRoot, 'log', '-1', '--no-show-signature', '--format=%P%n%s', at).toString('utf-8').split('\n');
     const [saved, later] = parents!.split(' ');
     if (subject !== JOINED_HISTORY || !saved || !later) return gaveBack(`${commit}..${at}`);
+    // The worker got the commit after the earlier history, which cannot have given anything of it back.
+    if (git(repoRoot, 'rev-list', '--max-count=1', commit, `^${saved}`).length > 0) return gaveBack(`${commit}..${later}`);
     if (gaveBack(`${saved}..${later}`)) return true;
     at = saved;
   }
