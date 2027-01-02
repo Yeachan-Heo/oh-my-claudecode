@@ -1,12 +1,12 @@
 import { execFileSync, spawnSync } from 'node:child_process';
-import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { startObserverInBackground } from '../../scripts/lib/observer-launch.mjs';
 import { setOffRecord } from '../../scripts/lib/off-record-gate.mjs';
-import { appendEvent, closeEvents, eventSessions, eventsDbPath, insertObservation, isSessionEnded, markSessionEnded, memRowId, observationRows, openEvents, pendingEvents } from '../../scripts/lib/observation-store.mjs';
+import { appendEvent, closeEvents, eventSessions, eventsDbPath, insertObservation, isSessionEnded, markSessionEnded, memRowId, observationRows, observationsDir, openEvents, pendingEvents } from '../../scripts/lib/observation-store.mjs';
 import { resolveOmcStateRoot } from '../../scripts/lib/state-root.mjs';
 
 // The hook scripts run as real processes, with a payload on stdin and the environment of the test: the sandbox home and
@@ -57,6 +57,14 @@ function observerPrompts(root: string): string {
   return readFileSync(log, 'utf8').split('\n').filter(Boolean).map((line) => JSON.parse(line).prompt as string).join('\n');
 }
 
+// The observer holds the lease file of the observation directory from its start until its last write to the events database:
+// it gives the lease up right after that, and closes the database only then. A test that has seen an observation waits for the
+// release, so the observer does not write into the home folder while the test removes it.
+async function waitForObserverRelease(omcRoot: string): Promise<void> {
+  const lease = join(observationsDir(omcRoot), 'lease.json');
+  await vi.waitFor(() => expect(existsSync(lease)).toBe(false), { timeout: 20_000, interval: 250 });
+}
+
 // The observations of one session in the events database of a project.
 function observationsOf(omcRoot: string, session: string) {
   const db = openEvents(omcRoot, { create: false });
@@ -78,7 +86,7 @@ describe('observation hooks as processes', () => {
 
   beforeEach(() => {
     delete process.env.OMC_STATE_DIR;
-    root = mkdtempSync(join(tmpdir(), 'omc-hook-entry-'));
+    root = realpathSync.native(mkdtempSync(join(tmpdir(), 'omc-hook-entry-')));
     home = join(root, 'home');
     proj = join(root, 'proj');
     mkdirSync(home);
@@ -96,7 +104,8 @@ describe('observation hooks as processes', () => {
     else process.env.HOME = savedHome;
     if (savedUserProfile === undefined) delete process.env.USERPROFILE;
     else process.env.USERPROFILE = savedUserProfile;
-    rmSync(root, { recursive: true, force: true });
+    // Retries ENOTEMPTY, EBUSY and EPERM: a detached observer may still be closing its database in the folder.
+    rmSync(root, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 });
   });
 
   it('capture stores the row of a Bash call in the events database of the project', async () => {
@@ -290,6 +299,7 @@ describe('observation hooks as processes', () => {
     runHook('session-end.mjs', { hook_event_name: 'SessionEnd', session_id: 's-end', cwd: proj }, env);
 
     await vi.waitFor(() => expect(observationsOf(omcRoot, 's-end')).toHaveLength(1), { timeout: 20_000, interval: 250 });
+    await waitForObserverRelease(omcRoot);
     expect(observerPrompts(root)).toContain('npm run lint');
   });
 
@@ -311,6 +321,7 @@ describe('observation hooks as processes', () => {
     runHook('session-end.mjs', { hook_event_name: 'SessionEnd', session_id: 's-on', cwd: proj }, env);
 
     await vi.waitFor(() => expect(observationsOf(omcRoot, 's-on')).toHaveLength(1), { timeout: 20_000, interval: 250 });
+    await waitForObserverRelease(omcRoot);
     expect(observationsOf(omcRoot, 's-off')).toHaveLength(0);
     expect(observerPrompts(root)).not.toContain('off-cmd');
     const after = openEvents(omcRoot, { create: false })!;
@@ -338,6 +349,7 @@ describe('observation hooks as processes', () => {
     runHook('session-start.mjs', { hook_event_name: 'SessionStart', source: 'startup', session_id: 's-current', cwd: proj }, observerEnv(home, root));
 
     await vi.waitFor(() => expect(observationsOf(omcRoot, 's-idle')).toHaveLength(1), { timeout: 20_000, interval: 250 });
+    await waitForObserverRelease(omcRoot);
     const after = openEvents(omcRoot, { create: false })!;
     try {
       expect(pendingEvents(after, 's-live', 50)).toHaveLength(3);
