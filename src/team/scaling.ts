@@ -310,6 +310,19 @@ function returnedTaskIdsOf(error: unknown): string[] | undefined {
   return error.returnedTaskIds.map(String);
 }
 
+/** A scale-down attempt as persisted: the fields beyond TeamScaleDownAttempt that a release records. */
+type PersistedScaleDownAttempt = TeamScaleDownAttempt & {
+  /** Set on the attempt of a release. Only a release finishes a failed release. */
+  release?: true;
+  /** The tasks an interrupted release already returned to the queue; its resumption reports them and never returns them again. */
+  returned_task_ids?: string[];
+};
+
+/** The ids in `earlier`, then the ids of `later` that `earlier` does not hold. */
+function unionTaskIds(earlier: readonly string[], later: readonly string[]): string[] {
+  return [...earlier, ...later.filter((id) => !earlier.includes(id))];
+}
+
 /**
  * The explicit role every owned task of the worker names (task.role), normalized as the start path reads it; undefined unless they all name the same role. A role that the task
  * text routed is never returned, so a scale-up worker gets no OMC_TEAM_ROLE from it.
@@ -2454,10 +2467,8 @@ export async function scaleDownOwned(
                 // Effects of a dead owner are resumed like a failed attempt: each of them is checked again before it is repeated.
                 resumeFailed = existingScaleDown;
               } else if (existingScaleDown.phase === "draining" && ownerDead) {
-                // A release replaces the drain of a dead owner only for the worker it names: the other workers of that drain stay unreleased.
-                const unfinished = options.release
-                  ? existingScaleDown.workers.find((worker) => !selectedNames.includes(worker.name))
-                  : undefined;
+                // A dead owner's drain is replaced only for the workers it names: a worker of that drain that is not selected stays unreleased, and its drain is not lost.
+                const unfinished = existingScaleDown.workers.find((worker) => !selectedNames.includes(worker.name));
                 if (unfinished) throw new Error(`release_unfinished:${unfinished.name}`);
                 // fall through to new reservation over dead draining
               } else {
@@ -2474,9 +2485,13 @@ export async function scaleDownOwned(
               // Resume exact failed transaction — same operation_id and worker set.
               const resumeWorkers = resumeFailed.workers;
               // A release never retargets an unfinished attempt: the attempt's other workers must be released first.
+              // A failed release is finished by a release only: a plain scale-down must not drop its worker without returning its tasks.
+              const resumedRelease = (resumeFailed as PersistedScaleDownAttempt).release === true;
               const unfinished = options.release
                 ? resumeWorkers.find((worker) => !selectedNames.includes(worker.name))
-                : undefined;
+                : resumedRelease
+                  ? resumeWorkers[0]
+                  : undefined;
               if (unfinished) throw new Error(`release_unfinished:${unfinished.name}`);
               const selected = resumeWorkers.map((w) =>
                 current.config.workers.find((worker) => worker.name === w.name),
@@ -2558,6 +2573,7 @@ export async function scaleDownOwned(
                 state_revision: nextRevision,
                 created_at: now,
                 updated_at: now,
+                ...(options.release ? { release: true as const } : {}),
               },
             };
             // New install or reclaim over dead draining.
@@ -2610,6 +2626,8 @@ export async function scaleDownOwned(
       if (options.release && targetWorkers.length !== 1) {
         return { ok: false, error: "release_requires_one_worker" };
       }
+      // The tasks an earlier run of this release returned before it was interrupted: they stay in the result and the record.
+      let releasedTaskIds: string[] = (activeFence as PersistedScaleDownAttempt).returned_task_ids ?? [];
 
       const markScaleDownFailed = async (reason: string): Promise<void> => {
         let configMarkError: string | undefined;
@@ -2670,6 +2688,7 @@ export async function scaleDownOwned(
                       failure_reason: reason,
                       state_revision: nextRevision,
                       updated_at: new Date().toISOString(),
+                      ...(releasedTaskIds.length > 0 ? { returned_task_ids: [...releasedTaskIds] } : {}),
                     },
                   },
                   current.stateRevision,
@@ -3337,15 +3356,16 @@ export async function scaleDownOwned(
       let releaseOutcome: { returnedTaskIds: string[]; releaseRecordPath: string } | undefined;
       if (options.release) {
         const released = targetWorkers[0]!;
-        let returnedTaskIds: string[];
         try {
-          returnedTaskIds = await teamReturnTasksOfReleasedWorker(sanitized, released.name, leaderCwd);
+          const returnedNow = await teamReturnTasksOfReleasedWorker(sanitized, released.name, leaderCwd);
+          releasedTaskIds = unionTaskIds(releasedTaskIds, returnedNow);
         } catch (error) {
           const taskId = error instanceof Error && "taskId" in error ? String(error.taskId) : "unknown";
           const reason = `task_release_failed:${taskId}`;
-          await markScaleDownFailed(reason);
           const returned = returnedTaskIdsOf(error);
-          return { ok: false, error: reason, ...(returned ? { returnedTaskIds: returned } : {}) };
+          if (returned) releasedTaskIds = unionTaskIds(releasedTaskIds, returned);
+          await markScaleDownFailed(reason);
+          return { ok: false, error: reason, ...(returned || releasedTaskIds.length > 0 ? { returnedTaskIds: [...releasedTaskIds] } : {}) };
         }
         const keptWorktree = keptWorktrees.find((kept) => kept.worker === released.name);
         let releaseRecordPath: string;
@@ -3359,14 +3379,14 @@ export async function scaleDownOwned(
             worktree_path: released.worktree_path ?? null,
             worktree_branch: released.worktree_branch ?? null,
             worktree_kept_reason: keptWorktree?.reason ?? null,
-            returned_task_ids: returnedTaskIds,
+            returned_task_ids: releasedTaskIds,
           }, null, 2));
         } catch {
           const reason = `release_record_failed:${released.name}`;
           await markScaleDownFailed(reason);
-          return { ok: false, error: reason };
+          return { ok: false, error: reason, ...(releasedTaskIds.length > 0 ? { returnedTaskIds: [...releasedTaskIds] } : {}) };
         }
-        releaseOutcome = { returnedTaskIds, releaseRecordPath };
+        releaseOutcome = { returnedTaskIds: [...releasedTaskIds], releaseRecordPath };
       }
 
       // Phase 5: Update config and release the durable scale-down reservation.
@@ -3461,6 +3481,7 @@ export async function scaleDownOwned(
         return {
           ok: false,
           error: "scale_down_config_commit_failed_after_effects",
+          ...(releasedTaskIds.length > 0 ? { returnedTaskIds: [...releasedTaskIds] } : {}),
         };
       }
 

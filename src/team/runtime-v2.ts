@@ -7445,7 +7445,7 @@ async function runRecoverDeadWorkerV2OwnerAttempt(
       // A remote panel is built above from this leader's own CLI and checked by isRemoteLaunch. No container launch record
       // belongs to it, and a team with container workers would refuse it.
       if (worker.remote === undefined)
-        assertHostRecordedLaunch(launchDescriptor, input.teamName, worker.name, input.cwd);
+        assertHostRecordedLaunch(launchDescriptor, input.teamName, worker.name, owner.config.leader_cwd ?? input.cwd);
     } catch {
       return finalizeBoundRecoveryOwnerTerminal(
         input,
