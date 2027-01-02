@@ -233,7 +233,7 @@ For configurable skill reviews in deep-interview, ralplan, and omc-review, see [
 | `OMC_CURSOR_DEFAULT_MODEL` | _(unset)_ | Legacy fallback for the default Cursor model of the external-model defaults, read only when `OMC_EXTERNAL_MODELS_DEFAULT_CURSOR_MODEL` is unset. |
 | `OMC_DAILY_CHAIN_LIMIT` | `10` | Chain links allowed per intent per local calendar day. Fractions are floored; values below 1 use the default. |
 | `OMC_DEBUG_HOOKS` | _(unset)_ | Set to `1` (or `OMC_DEBUG=1` or `true`) to have `scripts/run.cjs` print the timeout notice of a `UserPromptSubmit` hook, which it otherwise keeps silent. Other hooks always print it. |
-| `OMC_DELEGATE` | _(unset)_ | Set to `1` to turn on the delegate guard in the pre-tool enforcer, which denies some tool calls. |
+| `OMC_DELEGATE` | _(unset)_ | Set to `1` to turn on the delegate guard in the pre-tool enforcer, which denies some tool calls. Plugin only: a standalone install has no such guard and denies nothing. |
 | `OMC_DISCORD_MENTION` | _(unset)_ | Mention text added to Discord notifications. The value is validated before use. |
 | `OMC_DISCORD_NOTIFIER_BOT_TOKEN` | _(unset)_ | Discord bot token for notifications. Alternative to `OMC_DISCORD_WEBHOOK_URL`. |
 | `OMC_DISCORD_NOTIFIER_CHANNEL` | _(unset)_ | Discord channel ID for the bot notifier. |
