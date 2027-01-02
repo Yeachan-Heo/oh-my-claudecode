@@ -57,8 +57,8 @@ function observerPrompts(root: string): string {
   return readFileSync(log, 'utf8').split('\n').filter(Boolean).map((line) => JSON.parse(line).prompt as string).join('\n');
 }
 
-// The observer holds the lease file until its last write to the events database. After the release it only closes the database;
-// the session-end worker may still write under home, which is why afterEach retries the whole removal.
+// The observer releases the lease file after its last observation write. After the release it only closes the events database
+// (WAL checkpoint). Waiting for the release does not cover other writers under home.
 async function waitForObserverRelease(omcRoot: string): Promise<void> {
   const lease = join(observationsDir(omcRoot), 'lease.json');
   await vi.waitFor(() => expect(existsSync(lease)).toBe(false), { timeout: 20_000, interval: 250 });
@@ -97,14 +97,20 @@ describe('observation hooks as processes', () => {
   });
 
   afterEach(async () => {
-    if (savedStateDir === undefined) delete process.env.OMC_STATE_DIR;
-    else process.env.OMC_STATE_DIR = savedStateDir;
-    if (savedHome === undefined) delete process.env.HOME;
-    else process.env.HOME = savedHome;
-    if (savedUserProfile === undefined) delete process.env.USERPROFILE;
-    else process.env.USERPROFILE = savedUserProfile;
-    // The session-end worker may still write under home (ENOTEMPTY); maxRetries repeats only rmdir, so retry the whole removal.
-    await vi.waitFor(() => rmSync(root, { recursive: true, force: true }), { timeout: 8_000, interval: 250 });
+    try {
+      // A detached session-end worker may also write under home while the tree is removed, and it may recreate its provenance key
+      // there. Each attempt lists the tree again, so the whole removal is retried until it succeeds.
+      await vi.waitFor(() => {
+        rmSync(root, { recursive: true, force: true });
+      }, { timeout: 8_000, interval: 250 });
+    } finally {
+      if (savedStateDir === undefined) delete process.env.OMC_STATE_DIR;
+      else process.env.OMC_STATE_DIR = savedStateDir;
+      if (savedHome === undefined) delete process.env.HOME;
+      else process.env.HOME = savedHome;
+      if (savedUserProfile === undefined) delete process.env.USERPROFILE;
+      else process.env.USERPROFILE = savedUserProfile;
+    }
   });
 
   it('capture stores the row of a Bash call in the events database of the project', async () => {
