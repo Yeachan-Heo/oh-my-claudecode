@@ -924,3 +924,61 @@ describe('Claude Code notes folders', () => {
     expect(listProjects()).toEqual([]);
   });
 });
+
+describe('registry document shape', () => {
+  const identity = { ino: '11', birthNs: '22' };
+
+  // An entry the registry reads as valid. Its storage and its checkout share one identity, unless a row gives another one.
+  function entryAt(dir: string, name = 'one', anchor: Record<string, unknown> = identity): Record<string, unknown> {
+    return { id: `id-${name}`, name, consent: false, anchor: { ...anchor, path: dir }, paths: [{ ...identity, path: dir }] };
+  }
+
+  function writeRegistryText(text: string): void {
+    mkdirSync(dirname(projectRegistryPath()), { recursive: true });
+    writeFileSync(projectRegistryPath(), text);
+  }
+
+  const BROKEN_REGISTRIES: Array<[string, (root: string) => unknown]> = [
+    ['a wrong schemaVersion', () => ({ schemaVersion: 2, projects: [], notes: [] })],
+    ['no projects list', () => ({ schemaVersion: 1, notes: [] })],
+    ['a projects object instead of a list', () => ({ schemaVersion: 1, projects: {}, notes: [] })],
+    ['a list instead of the document', () => []],
+    ['a notes object instead of a list', () => ({ schemaVersion: 1, projects: [], notes: {} })],
+    ['an empty project identifier', (root) => ({ schemaVersion: 1, projects: [{ ...entryAt(root), id: '' }], notes: [] })],
+    ['an empty project name', (root) => ({ schemaVersion: 1, projects: [{ ...entryAt(root), name: '' }], notes: [] })],
+    ['an inode of 0', (root) => ({ schemaVersion: 1, projects: [entryAt(root, 'one', { ino: '0', birthNs: '22' })], notes: [] })],
+    ['a birth time with a leading zero', (root) => ({ schemaVersion: 1, projects: [entryAt(root, 'one', { ino: '11', birthNs: '022' })], notes: [] })],
+    ['an inode given as a number', (root) => ({ schemaVersion: 1, projects: [entryAt(root, 'one', { ino: 11, birthNs: '22' })], notes: [] })],
+    ['a relative storage path', (root) => ({ schemaVersion: 1, projects: [{ ...entryAt(root), anchor: { ...identity, path: 'relative/repo' } }], notes: [] })],
+    ['a relative checkout path', (root) => ({ schemaVersion: 1, projects: [{ ...entryAt(root), paths: [{ ...identity, path: 'relative/checkout' }] }], notes: [] })],
+    ['a relative notes folder', () => ({ schemaVersion: 1, projects: [], notes: [{ ...identity, path: 'relative/memory' }] })],
+    ['two entries of one storage', (root) => ({ schemaVersion: 1, projects: [entryAt(root, 'one'), entryAt(join(root, 'other'), 'two')], notes: [] })],
+    ['notes set to null', () => ({ schemaVersion: 1, projects: [], notes: null })],
+    ['a consent given as text', (root) => ({ schemaVersion: 1, projects: [{ ...entryAt(root), consent: 'true' }], notes: [] })],
+  ];
+
+  it.each(BROKEN_REGISTRIES)('grants nothing and does not overwrite a registry with %s', (_label, build) => {
+    const dir = plainDir('zeta');
+    const path = projectRegistryPath();
+    const damaged = JSON.stringify(build(base));
+    writeRegistryText(damaged);
+
+    expect(() => registerProject(dir)).toThrow(ProjectRegistryError);
+    expect(() => resolveProject(dir)).toThrow(ProjectRegistryError);
+    expect(() => listProjects()).toThrow(ProjectRegistryError);
+    expect(() => grantProjectConsent(dir)).toThrow(ProjectRegistryError);
+    expect(readFileSync(path)).toEqual(Buffer.from(damaged));
+  });
+
+  it('reads a registry with unknown keys, and keeps only the fields it knows', () => {
+    writeRegistryText(JSON.stringify({ schemaVersion: 1, note: 'kept', projects: [{ ...entryAt(base), note: 'kept' }], notes: [] }));
+
+    expect(listProjects()).toEqual([entryAt(base)]);
+  });
+
+  it('reads a registry with a project and no notes key, as having no notes allowed', () => {
+    writeRegistryText(JSON.stringify({ schemaVersion: 1, projects: [entryAt(base)] }));
+
+    expect(listProjects()).toEqual([entryAt(base)]);
+  });
+});

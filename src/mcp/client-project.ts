@@ -18,7 +18,7 @@ export type CallDirectory = { readonly ok: true; readonly directory: string } | 
  * The directory of a call, settled once when the call starts. `startDirectory` is the directory the server started in; without
  * OMC_MEMORY_PROJECT it must still exist, or the call is refused with the reason.
  */
-export function callDirectoryOf(env: Readonly<Record<string, string | undefined>>, startDirectory: string): CallDirectory {
+export function callDirectoryOf(env: NodeJS.ProcessEnv, startDirectory: string): CallDirectory {
   if (env.OMC_MEMORY_PROJECT === undefined) {
     if (isDirectory(startDirectory)) return { ok: true, directory: startDirectory };
     return { ok: false, reason: `the folder the server started in does not exist or cannot be read: ${startDirectory}. Restart the server.` };

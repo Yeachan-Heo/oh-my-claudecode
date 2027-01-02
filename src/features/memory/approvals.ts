@@ -8,9 +8,9 @@
  */
 import { mkdirSync, readFileSync } from 'node:fs';
 import { dirname } from 'node:path';
-import { z } from 'zod';
 import { atomicWriteJsonSync } from '../../lib/atomic-write.js';
 import { lockPathFor, withFileLockSync } from '../../lib/file-lock.js';
+import { arrayOf, isNonEmptyString, isRecord, isSha256, SHA256_PATTERN } from '../../lib/stored-shape.js';
 import { getGlobalOmcStatePath } from '../../utils/paths.js';
 import { isApprovableEntryId } from './approvable.js';
 import { listProjects, projectStorageKey, registerProject, removeProject, resolveProject } from './projects.js';
@@ -38,21 +38,22 @@ export class ApprovalError extends Error {
   }
 }
 
-const SHA256_PATTERN = /^[0-9a-f]{64}$/;
+// Hooks load this module from an install without node_modules, so it checks by hand instead of with zod.
+function approvalOf(value: unknown): Approval | null {
+  if (!isRecord(value)) return null;
+  const { storageKey, entryId, sha256, approvedAt } = value;
+  if (!isNonEmptyString(storageKey) || !isNonEmptyString(entryId) || !isSha256(sha256) || !isNonEmptyString(approvedAt)) return null;
+  return { storageKey, entryId, sha256, approvedAt };
+}
 
-const approvalSchema = z.object({
-  storageKey: z.string().min(1),
-  entryId: z.string().min(1),
-  sha256: z.string().regex(SHA256_PATTERN),
-  approvedAt: z.string().min(1),
-});
-
-const storeSchema = z
-  .object({ schemaVersion: z.literal(1), approvals: z.array(approvalSchema) })
-  .refine(
-    (store) => new Set(store.approvals.map((a) => `${a.storageKey}\n${a.entryId}`)).size === store.approvals.length,
-    'approvals must be unique per project and entry',
-  );
+// Hooks load this module from an install without node_modules, so it checks by hand instead of with zod.
+function storeOf(value: unknown): ApprovalStore | null {
+  if (!isRecord(value) || value.schemaVersion !== 1) return null;
+  const approvals = arrayOf(value.approvals, approvalOf);
+  // One approval per project and entry.
+  if (approvals === null || new Set(approvals.map((a) => `${a.storageKey}\n${a.entryId}`)).size !== approvals.length) return null;
+  return { schemaVersion: 1, approvals };
+}
 
 const STORE_FILE = 'approvals.json';
 const STORE_LOCK_TIMEOUT_MS = 5000;
@@ -79,9 +80,9 @@ function readStore(): ApprovalStore {
   } catch {
     throw damaged;
   }
-  const parsed = storeSchema.safeParse(json);
-  if (!parsed.success) throw damaged;
-  return parsed.data;
+  const store = storeOf(json);
+  if (store === null) throw damaged;
+  return store;
 }
 
 // Runs mutate on the store under the file lock and writes the store back. A throw from mutate writes nothing.
