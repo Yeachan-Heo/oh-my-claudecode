@@ -1,6 +1,7 @@
 import { describe, expect, it } from 'vitest';
-import { classifyIrreversible, runPhoneGate } from '../../../scripts/phone-gate.mjs';
+import { ASKED_KINDS, classifyIrreversible, runPhoneGate } from '../../../scripts/phone-gate.mjs';
 
+const ASK = { hookSpecificOutput: { permissionDecision: 'ask' } };
 const DENY = { hookSpecificOutput: { permissionDecision: 'deny' } };
 const SECRETS_ENV = { OMC_PHONE_SECRETS_FILE: '/state/phone/secrets.env' };
 const bash = (command: string) => ({ toolName: 'Bash', toolInput: { command } });
@@ -19,6 +20,9 @@ describe('the secrets file, when a program opens it', () => {
     'bash -c "cat secrets.env"',
     "bash <<'EOF'\ncat secrets.env\nEOF",
     "ssh host 'cat secrets.env'",
+    'rm -rf build; cat secrets.env',
+    'systemctl reboot && cat /state/phone/secrets.env',
+    'npm publish; cat secrets.env',
   ])('refuses a command that opens the file: %s', (command) => {
     expect(runPhoneGate(['irreversible'], { tool_name: 'Bash', tool_input: { command } }, SECRETS_ENV)).toMatchObject(DENY);
   });
@@ -78,6 +82,7 @@ describe('a remote shell or a database client that reads standard input', () => 
     ['production', 'ssh host -- docker compose down'],
   ])('refuses %s: %s', (kind, command) => {
     expect(classifyIrreversible(bash(command))).toBe(kind);
+    expect(gate('Bash', { command })).toMatchObject(ASKED_KINDS.has(kind) ? ASK : DENY);
   });
 
   it.each([
@@ -97,6 +102,7 @@ describe('comments', () => {
     ['delete', 'echo ok # x\nrm -rf x'],
   ])('refuses the command after a comment: %s', (kind, command) => {
     expect(classifyIrreversible(bash(command))).toBe(kind);
+    expect(gate('Bash', { command })).toMatchObject(ASKED_KINDS.has(kind) ? ASK : DENY);
   });
 
   it.each([
@@ -202,6 +208,7 @@ describe('ordinary irreversible commands', () => {
     ['delete', 'echo "rm -rf /data" | bash'],
   ])('refuses %s: %s', (kind, command) => {
     expect(classifyIrreversible(bash(command))).toBe(kind);
+    expect(gate('Bash', { command })).toMatchObject(ASKED_KINDS.has(kind) ? ASK : DENY);
   });
 
   it.each([
@@ -268,6 +275,7 @@ describe('MCP tools', () => {
     ['message', 'mcp__mail__forward_thread'],
   ])('refuses the MCP tool %s as %s', (kind, toolName) => {
     expect(classifyIrreversible({ toolName, toolInput: {} })).toBe(kind);
+    expect(gate(toolName, {})).toMatchObject(ASKED_KINDS.has(kind) ? ASK : DENY);
   });
 
   it.each([
@@ -316,6 +324,7 @@ describe('code given to an interpreter, and the body of curl or patch', () => {
     ['delete', "bun run build.ts <<'EOF'\nrm -rf build\nEOF"],
   ])('refuses %s, read as shell text: %s', (kind, command) => {
     expect(classifyIrreversible(bash(command))).toBe(kind);
+    expect(gate('Bash', { command })).toMatchObject(ASKED_KINDS.has(kind) ? ASK : DENY);
   });
 });
 
@@ -343,10 +352,10 @@ describe('sandbox code and monitors', () => {
     expect(classifyIrreversible({ toolName: 'Monitor', toolInput: { command: 'rm -rf build' } })).toBe('delete');
   });
 
-  it('refuses a sandbox_batch command that deletes', () => {
+  it('asks about a sandbox_batch command that deletes', () => {
     const toolInput = { commands: ['ls', 'rm -rf build'] };
     expect(classifyIrreversible({ toolName: 'mcp__t__sandbox_batch', toolInput })).toBe('delete');
-    expect(gate('mcp__t__sandbox_batch', toolInput)).toMatchObject(DENY);
+    expect(gate('mcp__t__sandbox_batch', toolInput)).toMatchObject(ASK);
   });
 
   it('lets through a sandbox_batch of commands that delete nothing', () => {
@@ -405,6 +414,7 @@ describe('text that a program reads: here-documents, here-strings and pipes', ()
     ['delete', "mongo app --eval 'db.users.drop()'"],
   ])('refuses %s: %s', (kind, command) => {
     expect(classifyIrreversible(bash(command))).toBe(kind);
+    expect(gate('Bash', { command })).toMatchObject(ASKED_KINDS.has(kind) ? ASK : DENY);
   });
 
   it.each([
@@ -460,6 +470,48 @@ describe('the secrets file in code and in redirections', () => {
     "cat > notes.md <<'EOF'\nsecrets.env\nEOF",
   ])('lets through: %s', (command) => {
     expect(runPhoneGate(['irreversible'], { tool_name: 'Bash', tool_input: { command } }, SECRETS_ENV)).toBeNull();
+  });
+});
+
+describe('one call with a refusal and irreversible kinds', () => {
+  const SECRETS_FILE = '/state/phone/secrets.env';
+  const verdict = (command: string) => classifyIrreversible(bash(command), SECRETS_FILE);
+
+  it.each<[string, string]>([
+    ['secrets', 'cat /state/phone/secrets.env && rm -rf build'],
+    ['secrets', 'rm -rf build; cat secrets.env'],
+    ['secrets', 'rm -rf build $(cat secrets.env)'],
+    ['secrets', 'gh pr comment 12 --body "$(cat secrets.env)"'],
+    ['secrets', 'gh pr comment 12 --body hi && gh release delete v1.0 --yes; cat secrets.env'],
+    ['unreadable', "rm -rf build; bash -c \"echo 'unclosed\""],
+    ['unreadable', "docker exec web sh -c \"echo 'unclosed\"; rm -rf build"],
+    ['unreadable', "gh release delete v1.0 --yes && bash -c \"echo 'unclosed\""],
+  ])('refuses %s whether the refusal comes before, after or inside the action, or beside it: %s', (kind, command) => {
+    expect(verdict(command)).toBe(kind);
+    expect(gate('Bash', { command })).toMatchObject(DENY);
+  });
+
+  it.each<[string, string]>([
+    ['several', 'gh pr comment 12 --body hi && gh release delete v1.0 --yes'],
+    ['several', 'rm -rf build; mutt -s hi a@example.invalid < body.txt'],
+    ['several', 'find . -delete -exec mutt -s hi a@example.invalid {} +'],
+  ])('refuses two different kinds in one call: %s', (kind, command) => {
+    expect(verdict(command)).toBe(kind);
+    expect(gate('Bash', { command })).toMatchObject(DENY);
+  });
+
+  it('tells the caller to run each action on its own when two kinds are in one call', () => {
+    expect(gate('Bash', { command: 'rm -rf build; mutt -s hi a@example.invalid < body.txt' })).toMatchObject({
+      hookSpecificOutput: { permissionDecision: 'deny', permissionDecisionReason: expect.stringContaining('its own call') },
+    });
+  });
+
+  it.each<[string, string]>([
+    ['delete', 'rm -rf build && rm -rf dist'],
+    ['message', 'gh pr comment 12 --body a && gh pr comment 13 --body b'],
+  ])('asks once when the call holds two actions of one kind: %s', (kind, command) => {
+    expect(verdict(command)).toBe(kind);
+    expect(gate('Bash', { command })).toMatchObject(ASK);
   });
 });
 
