@@ -315,6 +315,35 @@ describe.each(HOOKS)('autopilot.maxIterations in the Stop hook: %s', (_label, ho
     expect(out.reason).toContain('[TEAM - Phase: team-exec]');
     expect(out.reason).not.toContain('maxIterations reached');
   }, TIMEOUT);
+
+  it('the cap message says how to continue and what the resumption count does then', async () => {
+    const world = makeWorld({ project: '{ "autopilot": { "maxIterations": 1 } }' });
+    const sid = 'cap-message';
+    await startAutopilot(world, sid);
+    expectResumed(stop(hook(), world, sid), 'Iteration 1 of 1');
+    const released = stop(hook(), world, sid);
+    expectReleased(released, 1);
+    expect(released.systemMessage).toContain('then send the next message in this session');
+    expect(released.systemMessage).toContain('within 2 hours of its last resumption');
+    expect(released.systemMessage).toContain('/autopilot starts a new run and its resumption count starts at 0');
+  }, TIMEOUT);
+
+  it('at the cap last_checked_at is not refreshed, so the state turns stale two hours after its last counted resumption', async () => {
+    const world = makeWorld({ project: '{ "autopilot": { "maxIterations": 1 } }' });
+    const sid = 'cap-no-heartbeat';
+    const file = await startAutopilot(world, sid);
+    expectResumed(stop(hook(), world, sid), 'Iteration 1 of 1');
+    const lastResumption = new Date(Date.now() - 60 * 60_000).toISOString();
+    setAutopilotField(file, { started_at: lastResumption, updated_at: lastResumption, last_checked_at: lastResumption });
+    expectReleased(stop(hook(), world, sid), 1);
+    expectReleased(stop(hook(), world, sid), 1);
+    expect((JSON.parse(readFileSync(file, 'utf-8')) as { last_checked_at?: string }).last_checked_at).toBe(lastResumption);
+    const threeHoursAgo = new Date(Date.now() - 3 * 60 * 60_000).toISOString();
+    setAutopilotField(file, { started_at: threeHoursAgo, updated_at: threeHoursAgo, last_checked_at: threeHoursAgo });
+    const aged = stop(hook(), world, sid);
+    expect(aged.decision).toBeUndefined();
+    expect(aged.systemMessage ?? '').not.toContain('maxIterations');
+  }, TIMEOUT);
 });
 
 // The autopilot skill writes paused_at before a pause and null on resume. Merges the given fields into the run's state file.
