@@ -7,6 +7,8 @@ import { readWindowsProcessTableSync } from '../platform/windows-process-table.j
 import { WINDOWS_AGENT_ROW, isWindowsAgent } from './git-agents.js';
 import { uniquePids } from './scale-up-descendants.js';
 import { teamOmcRoot } from './state-paths.js';
+import type { ServiceOwnerGroupTermination } from './runtime-owner-process-tree.js';
+import type { unfinishedProcessesOf } from './runtime-owner-unfinished-hooks.js';
 import { isValidStrictProcessStartIdentity } from './team-owner-epoch.js';
 import { sanitizeName } from './team-name.js';
 
@@ -513,5 +515,69 @@ export async function runWindowsOwnerTreeTermination(
     if (status === 5) return 'deadline-exceeded';
     if (Date.now() >= deadline) return 'deadline-exceeded';
     return 'unknown';
+  }
+}
+
+type UnfinishedProcesses = ReturnType<typeof unfinishedProcessesOf>;
+
+const identitiesOf = (members: readonly WindowsOwnerTreeMember[]): string[] => members.map(member => `${member.pid}:${member.startTicks}`);
+
+/** The owner tree with the processes that an unfinished shutdown knew, which can have lost the parent that tied them to the owner. */
+export function inspectWindowsOwnerTree(pid: number, rootStartTicks: string, teamPaths: readonly string[], unfinished: UnfinishedProcesses): WindowsOwnerTree {
+  try {
+    const known = new Set(unfinished.read().keys());
+    const tree = readWindowsOwnerTree(pid, rootStartTicks, teamPaths, known);
+    // A child found now is known later only from here: its parent can end before the next shutdown.
+    if (known.size > 0 && tree.status === 'ours-running') unfinished.add(identitiesOf(tree.members));
+    return tree;
+  } catch {
+    return { status: 'unknown' };
+  }
+}
+
+/** Ends the owner tree. What it knows of the tree is recorded before anything is ended, so that the next shutdown can go on with it. */
+export async function terminateWindowsOwnerTree(
+  pid: number, rootStartTicks: string, deadlineMs: number, teamPaths: readonly string[], unfinished: UnfinishedProcesses,
+): Promise<ServiceOwnerGroupTermination> {
+  const deadline = Date.now() + deadlineMs;
+  let result: ServiceOwnerGroupTermination = 'already-dead';
+  let verified: Set<string>;
+  try {
+    verified = new Set(unfinished.read().keys());
+  } catch {
+    return 'unknown';
+  }
+  while (true) {
+    const tree = readWindowsOwnerTree(pid, rootStartTicks, teamPaths, verified);
+    if (tree.status === 'unknown') return 'unknown';
+    if (tree.status === 'stopped') {
+      try {
+        unfinished.clear();
+      } catch {
+        // Its processes have ended, so what is left of the record blocks nothing.
+      }
+      return result;
+    }
+    // A hook of the owner runs this shutdown, which would end itself with the tree.
+    if (tree.members.some(member => member.pid === process.pid)) return 'unknown';
+    for (const identity of identitiesOf(tree.members)) verified.add(identity);
+    try {
+      if (tree.members.length > 0) unfinished.add(identitiesOf(tree.members));
+    } catch {
+      return 'unknown';
+    }
+    const remaining = deadline - Date.now();
+    if (remaining <= 0) return 'deadline-exceeded';
+    const targets = (tree.leaderAlive
+      ? [{ pid, startTicks: rootStartTicks }, ...tree.members]
+      : tree.members)
+      .filter(target => target.pid > 1 && target.pid !== process.pid)
+      .map(target => ({ pid: target.pid, startTicks: target.startTicks }));
+    if (targets.length === 0) return 'unknown';
+    const termination = await runWindowsOwnerTreeTermination(targets, remaining);
+    if (termination === 'unknown') return 'unknown';
+    if (termination === 'deadline-exceeded') return 'deadline-exceeded';
+    if (termination === 'terminated') result = 'terminated';
+    await new Promise(resolve => setTimeout(resolve, 25));
   }
 }

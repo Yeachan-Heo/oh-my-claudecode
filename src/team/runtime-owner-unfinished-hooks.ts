@@ -1,4 +1,4 @@
-// The Git hooks that an unfinished shutdown of an owner knew. A later scan can miss one: it can have left the team paths, or cleared its
+// The Git hooks, or on Windows the processes, that an unfinished shutdown of an owner knew. A later scan can miss one: it can have left the team paths, or cleared its
 // marker. The next shutdown can be another process, so they are kept in a file beside the other records that outlive the team's state.
 import { createHash } from 'node:crypto';
 import { readFileSync, unlinkSync } from 'node:fs';
@@ -11,14 +11,6 @@ import { assertTeamStatePathSafeSync, canonicalTeamStatePath, TeamPaths } from '
 /** Hooks by PID. */
 export type KnownHooks = Map<number, OwnerGroupMember>;
 
-export interface UnfinishedHooks {
-  /** Throws if the record cannot be read: nobody knows then what still runs. */
-  read: () => KnownHooks;
-  /** Adds these to the record. Throws if that fails. */
-  add: (hooks: Iterable<OwnerGroupMember>) => void;
-  clear: () => void;
-}
-
 const isOptional = (value: unknown, type: 'string' | 'boolean'): boolean => value === undefined || typeof value === type;
 
 /** Checked by hand: the plugin loads this code without node_modules, so it cannot import zod. */
@@ -30,7 +22,7 @@ function isMember(value: unknown): value is OwnerGroupMember {
     && isOptional(member.startIdentity, 'string');
 }
 
-/** The boot that the start ticks count from. A start identity on macOS is a time, which no reboot repeats. */
+/** The boot that the start ticks count from. A start identity elsewhere is a time, which no reboot repeats. */
 function currentBoot(): string | null {
   if (process.platform !== 'linux') return null;
   const boot = readLinuxBootId();
@@ -38,14 +30,26 @@ function currentBoot(): string | null {
   return boot;
 }
 
-/** The record for this owner. Without a team path or an instance there is none, and no scan finds a hook then either. */
-export function unfinishedHooksOf(pid: number, processStartedAt: string, teamPaths: readonly string[], instanceId: string | undefined): UnfinishedHooks {
+/** What a record holds of one owner: these entries, each under its key. */
+interface UnfinishedRecord<Key, Entry> {
+  /** Throws if the record cannot be read: nobody knows then what still runs. */
+  read: () => Map<Key, Entry>;
+  /** Adds these to the record. Throws if that fails. */
+  add: (entries: Iterable<Entry>) => void;
+  clear: () => void;
+}
+
+/** The record for this owner. Without a team path or an instance there is none. */
+function recordOf<Key, Entry>(
+  field: 'hooks' | 'processes', owner: { pid: number; processStartedAt: string; teamPaths: readonly string[]; instanceId: string | undefined },
+  isEntry: (value: unknown) => value is Entry, keyOf: (entry: Entry) => Key,
+): UnfinishedRecord<Key, Entry> {
   // The first path is the working directory of the team, see ownerTeamTreePaths().
-  const cwd = teamPaths[0];
-  if (cwd === undefined || !instanceId) return { read: () => new Map(), add: () => {}, clear: () => {} };
-  const key = createHash('sha256').update(JSON.stringify([instanceId, pid, processStartedAt])).digest('hex');
+  const cwd = owner.teamPaths[0];
+  if (cwd === undefined || !owner.instanceId) return { read: () => new Map(), add: () => {}, clear: () => {} };
+  const key = createHash('sha256').update(JSON.stringify([owner.instanceId, owner.pid, owner.processStartedAt])).digest('hex');
   const path = canonicalTeamStatePath(cwd, TeamPaths.unfinishedHooks(key));
-  const read = (): KnownHooks => {
+  const read = (): Map<Key, Entry> => {
     assertTeamStatePathSafeSync(cwd, path);
     let content: string;
     try {
@@ -54,19 +58,20 @@ export function unfinishedHooksOf(pid: number, processStartedAt: string, teamPat
       if ((error as NodeJS.ErrnoException).code === 'ENOENT') return new Map();
       throw error;
     }
-    const record = JSON.parse(content) as { boot?: unknown; hooks?: unknown } | null;
-    if (!Array.isArray(record?.hooks) || !record.hooks.every(isMember)) throw new Error('The record of unfinished hooks is invalid');
+    const record = JSON.parse(content) as Record<string, unknown> | null;
+    const entries = record?.[field];
+    if (!Array.isArray(entries) || !entries.every(isEntry)) throw new Error(`The record of unfinished ${field} is invalid`);
     // No process of an earlier boot runs, and its start ticks can be those of another one now.
-    return new Map(record.boot === currentBoot() ? record.hooks.map((member) => [member.pid, member]) : []);
+    return new Map(record!.boot === currentBoot() ? entries.map((entry) => [keyOf(entry), entry]) : []);
   };
   return {
     read,
-    add: (hooks) => {
+    add: (entries) => {
       const known = read();
       const before = JSON.stringify(Array.from(known.values()));
-      for (const member of hooks) known.set(member.pid, member);
+      for (const entry of entries) known.set(keyOf(entry), entry);
       const all = Array.from(known.values());
-      if (JSON.stringify(all) !== before) atomicWriteJson(path, { boot: currentBoot(), hooks: all });
+      if (JSON.stringify(all) !== before) atomicWriteJson(path, { boot: currentBoot(), [field]: all });
     },
     clear: () => {
       try {
@@ -76,4 +81,21 @@ export function unfinishedHooksOf(pid: number, processStartedAt: string, teamPat
       }
     },
   };
+}
+
+/** The hooks of this owner. Without a team path or an instance no scan finds one either. */
+export function unfinishedHooksOf(
+  pid: number, processStartedAt: string, teamPaths: readonly string[], instanceId: string | undefined,
+): UnfinishedRecord<number, OwnerGroupMember> {
+  return recordOf('hooks', { pid, processStartedAt, teamPaths, instanceId }, isMember, (member) => member.pid);
+}
+
+/** A process on Windows as `pid:startTicks`. The ticks are a date, which no reboot repeats. */
+const isIdentity = (value: unknown): value is string => typeof value === 'string' && /^[1-9]\d*:[1-9]\d*$/.test(value);
+
+/** The processes of this owner on Windows, where a hook has no marker: once its parent has ended, only the record ties it to the owner. */
+export function unfinishedProcessesOf(
+  pid: number, processStartedAt: string, teamPaths: readonly string[], instanceId: string | undefined,
+): UnfinishedRecord<string, string> {
+  return recordOf('processes', { pid, processStartedAt, teamPaths, instanceId }, isIdentity, (identity) => identity);
 }

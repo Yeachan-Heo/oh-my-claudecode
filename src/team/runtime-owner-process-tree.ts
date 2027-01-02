@@ -30,13 +30,13 @@ import {
 } from './runtime-owner-darwin-fenced-hooks.js';
 import {
   ownerTeamTreePaths,
-  readWindowsOwnerTree,
-  runWindowsOwnerTreeTermination,
+  inspectWindowsOwnerTree,
+  terminateWindowsOwnerTree,
   windowsOwnerStartTicks,
   windowsOwnerTreeTerminationScript,
 } from './runtime-owner-process-tree-windows.js';
 import { resumeHooks, stopHooks } from './runtime-owner-stop-hooks.js';
-import { type KnownHooks, unfinishedHooksOf } from './runtime-owner-unfinished-hooks.js';
+import { type KnownHooks, unfinishedHooksOf, unfinishedProcessesOf } from './runtime-owner-unfinished-hooks.js';
 
 export { ownerTeamTreePaths, windowsOwnerTreeTerminationScript };
 
@@ -356,7 +356,7 @@ function inspectServiceOwnerTree(
         : { status: 'stopped' };
     }
     if (!rootStartTicks) return { status: 'unknown', pids: [pid] };
-    const tree = readWindowsOwnerTree(pid, rootStartTicks, teamPaths);
+    const tree = inspectWindowsOwnerTree(pid, rootStartTicks, teamPaths, unfinishedProcessesOf(pid, processStartedAt, teamPaths, instanceId));
     if (tree.status === 'unknown') return tree.pids && tree.pids.length > 0
       ? { status: 'unknown', pids: tree.pids }
       : { status: 'unknown' };
@@ -514,6 +514,7 @@ function inspectServiceOwnerTree(
 
 /** What is left of an owner that a scan no longer finds: hooks that an unfinished shutdown knew. */
 function inspectUnfinishedHooks(pid: number, processStartedAt: string, teamPaths: readonly string[], instanceId?: string): ServiceOwnerGroupState {
+  // The tree on Windows was read with them.
   if (process.platform === 'win32') return { status: 'stopped' };
   let running: RunningHooks | 'unknown';
   try {
@@ -612,33 +613,7 @@ export async function terminateServiceOwnerProcessGroup(
     if (pid <= 1 || pid === process.pid) return 'identity-mismatch';
     const rootStartTicks = windowsOwnerStartTicks(serviceOwnerStartedAt, processStartedAt);
     if (!rootStartTicks) return 'unknown';
-    const initial = readWindowsOwnerTree(pid, rootStartTicks, teamPaths);
-    if (initial.status === 'stopped') return 'already-dead';
-    if (initial.status === 'unknown') return 'unknown';
-    const deadline = Date.now() + deadlineMs;
-    let result: ServiceOwnerGroupTermination = 'already-dead';
-    const verified = new Set(initial.members.map(member => `${member.pid}:${member.startTicks}`));
-    while (true) {
-      const tree = readWindowsOwnerTree(pid, rootStartTicks, teamPaths, verified);
-      if (tree.status === 'unknown') return 'unknown';
-      if (tree.status === 'stopped') return result;
-      // A hook of the owner runs this shutdown, which would end itself with the tree.
-      if (tree.members.some(member => member.pid === process.pid)) return 'unknown';
-      for (const member of tree.members) verified.add(`${member.pid}:${member.startTicks}`);
-      const remaining = deadline - Date.now();
-      if (remaining <= 0) return 'deadline-exceeded';
-      const targets = (tree.leaderAlive
-        ? [{ pid, startTicks: rootStartTicks }, ...tree.members]
-        : tree.members)
-        .filter(target => target.pid > 1 && target.pid !== process.pid)
-        .map(target => ({ pid: target.pid, startTicks: target.startTicks }));
-      if (targets.length === 0) return 'unknown';
-      const termination = await runWindowsOwnerTreeTermination(targets, remaining);
-      if (termination === 'unknown') return 'unknown';
-      if (termination === 'deadline-exceeded') return 'deadline-exceeded';
-      if (termination === 'terminated') result = 'terminated';
-      await new Promise(resolve => setTimeout(resolve, 25));
-    }
+    return terminateWindowsOwnerTree(pid, rootStartTicks, deadlineMs, teamPaths, unfinishedProcessesOf(pid, processStartedAt, teamPaths, instanceId));
   }
   if (pid <= 1 || pid === process.pid) return 'identity-mismatch';
   const ownGroup = captureOwnedProcessGroup(process.pid)?.processGroupId;

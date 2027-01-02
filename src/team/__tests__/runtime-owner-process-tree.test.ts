@@ -1,11 +1,11 @@
 import { execFileSync } from 'node:child_process';
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
-import { delimiter, join } from 'node:path';
+import { delimiter, dirname, join } from 'node:path';
 import { afterEach, describe, expect, it } from 'vitest';
 
 import { inspectServiceOwnerGroup, ownerTeamTreePaths, terminateServiceOwnerProcessGroup } from '../runtime-owner-process-tree.js';
-import { teamOmcRoot } from '../state-paths.js';
+import { canonicalTeamStatePath, TeamPaths, teamOmcRoot } from '../state-paths.js';
 import { sanitizeName } from '../tmux-session.js';
 
 function installFakeWindowsPowerShell(table: string, termination = 'exit 6'): () => void {
@@ -201,6 +201,82 @@ describe('owner process tree path detection', () => {
       const helper = `${leaving(calls, table(child.replace('|2000|2000|', '|2500|2500|')))}; exit 2`;
       expect(await onWindows(table(ownerRow, child), helper, terminate)).toBe('unknown');
       expect(readFileSync(calls, 'utf8')).toBe('call\n');
+    });
+
+    describe('after a shutdown that did not end them all', () => {
+      const git = `2147483640|${owner}|2000|2000|git.exe|git merge`;
+      const helper = '2147483641|2147483640|2001|2001|node.exe|node helper.js';
+      const left = { status: 'ours-running', pids: [2_147_483_641], leaderAlive: false };
+
+      /** The records are read from disk each time, as another process would. */
+      async function run(termination: (calls: string) => string, steps: (team: {
+        calls: string; records: string; look: () => ReturnType<typeof inspectServiceOwnerGroup>; end: () => Promise<string>; show: (...rows: string[]) => void;
+      }) => Promise<void>): Promise<void> {
+        const cwd = tempDir('omc-owner-unfinished-tree-');
+        // Without a repository the state is in the home directory, which these tests share.
+        execFileSync('git', ['init', '-q', cwd]);
+        const calls = join(cwd, 'calls');
+        await onWindows(table(ownerRow, git, helper), termination(calls), () => steps({
+          calls,
+          records: dirname(canonicalTeamStatePath(cwd, TeamPaths.unfinishedHooks('any'))),
+          look: () => inspectServiceOwnerGroup(owner, 'win32:1000', 'win32:1000', [cwd], 'unfinished-tree'),
+          end: () => terminateServiceOwnerProcessGroup(owner, 'win32:1000', 'win32:1000', 10_000, [cwd], 'unfinished-tree'),
+          show: (...rows) => writeFileSync(join(process.env.PATH!.split(delimiter)[0]!, 'table.txt'), table(...rows)),
+        }));
+      }
+      const interrupted = (calls: string): string => `if [ -e '${calls}' ]; then ${leaving(calls, table())}; else ${leaving(calls, table(helper))}; exit 5; fi`;
+
+      it('still knows a helper that names no team path, and the next shutdown ends it', async () => {
+        await run(interrupted, async ({ calls, records, look, end }) => {
+          expect(await end()).toBe('deadline-exceeded');
+          expect(look()).toEqual(left);
+          expect(await end()).toBe('terminated');
+          expect(readFileSync(calls, 'utf8')).toBe('call\ncall\n');
+          expect(look()).toEqual({ status: 'stopped' });
+          expect(readdirSync(records)).toEqual([]);
+        });
+      });
+
+      it('knows a child of that helper that only an inspection saw', async () => {
+        await run(interrupted, async ({ look, end, show }) => {
+          await end();
+          const child = '2147483642|2147483641|2002|2002|node.exe|node child.js';
+          show(helper, child);
+          expect(look()).toEqual({ ...left, pids: [2_147_483_641, 2_147_483_642] });
+          show(child);
+          expect(look()).toEqual({ ...left, pids: [2_147_483_642] });
+        });
+      });
+
+      it('does not take another process with the PID of that helper for it', async () => {
+        await run(interrupted, async ({ calls, records, look, end, show }) => {
+          await end();
+          show(helper.replace('|2001|2001|', '|2500|2500|'));
+          expect(look()).toEqual({ status: 'stopped' });
+          expect(await end()).toBe('already-dead');
+          expect(readFileSync(calls, 'utf8')).toBe('call\n');
+          expect(readdirSync(records)).toEqual([]);
+        });
+      });
+
+      it.each(['{', '{"boot":null,"processes":["2147483641"]}', '{"boot":null,"hooks":[]}'])('answers unknown with the record %s', async (content) => {
+        await run(interrupted, async ({ calls, records, look, end }) => {
+          await end();
+          writeFileSync(join(records, readdirSync(records)[0]!), content);
+          expect(look()).toEqual({ status: 'unknown' });
+          expect(await end()).toBe('unknown');
+          expect(readFileSync(calls, 'utf8')).toBe('call\n');
+        });
+      });
+
+      it('ends nothing when it cannot write the record', async () => {
+        await run(interrupted, async ({ calls, records, end }) => {
+          mkdirSync(join(records, '..'), { recursive: true });
+          writeFileSync(records, '');
+          expect(await end()).toBe('unknown');
+          expect(existsSync(calls)).toBe(false);
+        });
+      });
     });
 
     it('ignores the shutdown process when its parent had the PID of the owner', async () => {
