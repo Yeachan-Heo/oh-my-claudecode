@@ -10,7 +10,7 @@ on only when you want it.
 ## What it needs
 
 - **Accounts:** a paid Twilio account with a voice-capable phone number, an OpenAI API key (speech recognition), a Fish
-  Audio API key and the id of a voice, and a LiveKit Cloud project (its address, API key and API secret).
+  Audio API key and the id of a voice, and a LiveKit Cloud project (its address, API key and API secret). With the model `claude-api` you also need an Anthropic API key (see [Models](#models)).
 - **Twilio geographic permissions:** the country of your phone must be on in the Geo permissions of your Twilio account.
   A trial account may call only verified numbers.
 - **Python 3.12 to 3.14** on the `PATH`. Setup looks for `python3.14`, `python3.13`, `python3.12` and `python3`.
@@ -38,6 +38,7 @@ Setup asks for what it cannot find. A value from the environment is used without
 | LiveKit server address (`wss://...`) | `LIVEKIT_URL` |
 | LiveKit API key and secret (typed hidden) | `LIVEKIT_API_KEY`, `LIVEKIT_API_SECRET` |
 | OpenAI API key (typed hidden) | `OPENAI_API_KEY` |
+| Anthropic API key (typed hidden, unless set in the environment or already in secrets.env; asked only when `phone.model` is `claude-api`) | `ANTHROPIC_API_KEY` |
 | Fish Audio API key (typed hidden) | `OMC_FISH_API_KEY` |
 | Twilio number to call from, when the account has several | none |
 | Your own phone number, in the international form (`+48...`) | none |
@@ -89,6 +90,29 @@ The voice process reads them as follows:
 
 The voice process keeps the version of OMC it started with. After an update of OMC, run `omc phone stop`, then
 `omc phone start`; the new version runs from then on. `stop` ends a call in progress first.
+
+## Models
+
+The voice of a call comes from one model. `phone.model` in `calls.json` chooses it, and these are its values:
+
+| `phone.model` | Answers with | Key in `secrets.env`, besides the speech keys | Settings in the `phone` object of `calls.json` |
+|---|---|---|---|
+| `agent` (default) | The Claude Code session, which has the tools. The words come from the session. | none | none |
+| `openai` | An OpenAI model through the Responses API. The calls are not stored at OpenAI. | `OPENAI_API_KEY` | `openaiModel` (default `gpt-6.1-terra`), `openaiEffort` (default `medium`) |
+| `claude-api` | Claude through the Anthropic API. | `ANTHROPIC_API_KEY` | `claudeModel` (default `claude-sonnet-5-6`) |
+| `claude-p` | Claude through `claude -p`, one process per call. | none | `claudeModel` (default `sonnet`), `claudeEffort` (default `low`) |
+
+LiveKit, OpenAI and Fish Audio keys are needed for every model. The Claude Code session of the phone has its own model:
+`phone.session.model` (default `sonnet`) and `phone.session.effort` (default `medium`).
+
+A setting that is not in `calls.json` takes its default. An unknown `phone.model`, or an empty model setting, stops the command
+with an error that names the setting. The voice process reads these settings when it starts, so after a change run
+`omc phone stop`, then `omc phone start`.
+
+**Anthropic key.** Setup asks for `ANTHROPIC_API_KEY` only when `phone.model` is `claude-api`: it takes the key from the
+environment when it is set there, else from `secrets.env`, else it asks for it hidden. For any other model setup takes no key
+from the environment and keeps a key already in `secrets.env`. Only the voice process of `claude-api` gets the key; the session
+never does. The package `livekit-plugins-anthropic` is one of the pinned packages that setup installs.
 
 ## Your first call
 
@@ -169,7 +193,7 @@ Other refusals exit with code 1 and print the reason:
 |---|---|
 | 0 | Done. For `omc phone prompt`, every state of the reply exits 0; the state is in its JSON line. |
 | 3 | Refused. The reason and the next step are printed. For `call` and `start` the session cannot answer. For `try`, `prompt`, `missed-call on`, `livekit install`, `livekit start` and `call-note on`, any refusal, including the switch being off. |
-| 1 | Any other refusal or failure. For `setup`, `start`, `call` and `supervise`, this includes the switch being off. |
+| 1 | Any other refusal or failure. For `setup`, `start`, `call`, `supervise` and `service install`, this includes the switch being off. |
 
 ## Commands
 
@@ -196,7 +220,10 @@ work without it, so a phone that is switched off can still be stopped, inspected
 | `omc phone livekit remove` | Removes the containers of your own LiveKit and its files. | no |
 | `omc phone call-note on` | Writes a note after each call. See [Call notes](#call-notes). | yes |
 | `omc phone call-note off` | Stops writing notes. The notes that exist stay. | no |
-| `omc phone remove` | Ends the call and the session, turns the missed call off, deletes the trunks, removes your own LiveKit and deletes the files. | no |
+| `omc phone service install` | On Linux, writes the systemd user unit of the phone and starts it, so the voice process runs without `omc phone start`. See [Running as a service](#running-as-a-service). | yes |
+| `omc phone service uninstall` | Stops the service and removes its unit. A call in progress ends first. | no |
+| `omc phone service status` | Shows whether the service runs, whether it starts at login, and whether its program still exists. | no |
+| `omc phone remove` | Ends the call and the session, turns the missed call off, deletes the trunks, removes your own LiveKit and deletes the files. It does not remove the service: run `omc phone service uninstall` first. | no |
 
 ## Trial call
 
@@ -209,7 +236,8 @@ no phone network is involved.
   These are the same services as in a call, with the same keys.
 - **Needs:** `OMC_PHONE=1`, an installed phone with its keys and LiveKit address (see setup), external models enabled in OMC,
   a session folder that Claude Code trusts (see the first setup), and no call in progress. During a trial the session refuses
-  `Edit`, `Write` and `NotebookEdit`.
+  `Edit`, `Write` and `NotebookEdit`, and it refuses at once any action that would need the owner's permission, since no owner
+  answers in a trial.
 - **Prints:** the number of turns, how many were not answered, and the silence median, 90th percentile and maximum.
 - **Undo:** nothing to undo. A trial keeps no number and dials nothing. Its session folder `session-try` and its inbox
   `run/try-bridge` are in the phone folder, and `omc phone remove` deletes them.
@@ -225,8 +253,8 @@ seconds later the phone calls you back. Any other caller, and a hidden number, g
 - **Sends:** to the Twilio REST API: it reads your number and sets its voice address to `<address>/voice/twilio`. It also
   sends one signed test request to `<address>` from Twilio's test number, which places no call, to check the address.
   After that, Twilio sends each call to your number to that address.
-- **Needs:** `OMC_PHONE=1`, a set up phone (account, number and your own number), the Twilio Auth Token in
-  `OMC_TWILIO_AUTH_TOKEN` (the environment or the OMC secrets helper; OMC does not store it), and a number that no Twilio
+- **Needs:** `OMC_PHONE=1`, a set up phone (account, number and your own number), the Twilio Auth Token (`OMC_TWILIO_AUTH_TOKEN` in the environment, else in `secrets.env`, else typed hidden when asked;
+  OMC does not store it), and a number that no Twilio
   application answers. A refusal changes nothing in the number.
 - **Limit:** ten callbacks an hour. The count is kept in `run/missed-call-count.json`, so a restart does not reset it.
 - **Undo:** `omc phone missed-call off`. The number gets the voice settings it had before, and the receiver stops. The copy of
@@ -294,7 +322,7 @@ things lie outside it: the `phone` object of `calls.json`, and the transcript of
 | What | Where | Notes |
 |---|---|---|
 | Settings without keys | `runtime.json` in the phone folder, mode 0600 | Includes your numbers, the Twilio account id, the language and the voice id. |
-| Keys | `secrets.env` in the phone folder, mode 0600 | LiveKit, OpenAI, Fish Audio and the SIP password. Setup never writes the Twilio Auth Token; a token already there, such as one you put in by hand, stays. |
+| Keys | `secrets.env` in the phone folder, mode 0600 | LiveKit, OpenAI, Fish Audio and the SIP password, and the Anthropic key when the model is `claude-api`. Setup never writes the Twilio Auth Token; a token already there, such as one you put in by hand, stays. |
 | Phone settings | the `phone` object of `calls.json`, in `.omc/voice/` of the Claude config directory | Other keys of `calls.json` belong to OMC and are not touched by the phone. |
 | Turns of calls | `calls/turns.jsonl` in the phone folder, mode 0600 | Timings of each turn. With `storeText` on, also the words of both sides. |
 | Session folder | `session/` in the phone folder | Holds `CLAUDE.md` and the trust Claude Code gave the folder. |
@@ -305,6 +333,7 @@ things lie outside it: the `phone` object of `calls.json`, and the transcript of
 | Trial | `session-try` and `run/try-bridge` in the phone folder | The session folder and the inbox of `omc phone try`. |
 | Call notes | `calls/notes` in the phone folder: a folder of mode 0700 with one file of mode 0600 per call | Written when `phone.callNote` is on. The words of a call are in them only with `storeText`. |
 | Your own LiveKit | `livekit` in the phone folder: the Compose file, the configuration files (mode 0600) and `redis-data` (mode 0700) | The keys of LiveKit are in `secrets.env`. |
+| Service unit | `~/.config/systemd/user/omc-phone.service` (Linux) | Written by `omc phone service install`, removed by `omc phone service uninstall`. It holds no keys. |
 | Transcript of the session | `projects/` in the Claude config directory, in the folder named after `session/` | The words of both sides of each call, whatever `storeText` says. |
 
 **Keys.** The keys lie in `secrets.env`, in a file that your own account can read. The session is refused reading that file:
@@ -322,8 +351,27 @@ run `omc phone remove`.
 
 **LiveKit recording.** The phone turns off LiveKit's own recording of the call for its sessions, so LiveKit does not keep the sound or the transcript.
 
-**Switching the phone off.** Leave `OMC_PHONE` unset. Run `omc phone stop` to stop the voice process. Then run `omc phone remove` to delete all of it: it also turns the missed
+**Switching the phone off.** Leave `OMC_PHONE` unset. Run `omc phone stop` to stop the voice process. If you installed the service, run `omc phone service uninstall` first, because remove does not remove it. Then run
+`omc phone remove` to delete all of it: it also turns the missed
 call off and removes your own LiveKit, so you do not need `omc phone missed-call off` or `omc phone livekit remove` first.
+
+## Consent by voice
+
+Some actions need the owner's consent. When the session tries one of them during a call, the phone reads the action to the
+owner and waits for his answer.
+
+- **Which actions:** sending a message, a payment, a deletion, stopping production and publishing, as listed in
+  [What the session may do](#what-the-session-may-do-and-what-it-refuses). Sending a command to another Claude Code session
+  also asks for consent.
+- **The answer:** a yes in the words that the language pack of the call counts as consent. In English these are "yes", "send",
+  "confirm", "agreed" and "go", with only "good", "sure", "okay", "ok" and "please" besides. In Polish they are "tak",
+  "wyślij", "wysyłaj", "potwierdzam", "dawaj" and "zgoda", with only "dobra", "jasne", "okej", "ok", "no", "to" and "proszę"
+  besides. Any other words refuse the action, for example "yes, but wait".
+- **Time:** the answer counts only when it starts after the question has been read, and within 30 seconds of the end of the
+  question. Silence, a hang-up or an interrupted question refuses the action.
+- **One action:** a yes covers that one request. A repeated request is asked again.
+- **Not asked:** outside a call nobody can answer, so such a request is refused at once. A permission request that is not one of
+  these actions is refused without a question.
 
 ## What the session may do, and what it refuses
 
@@ -332,8 +380,8 @@ setup are the working folders of the session, not a barrier: it can reach other 
 with your Claude Code login. It does not receive the
 Twilio, Fish Audio, OpenAI, LiveKit or SIP keys.
 
-Some actions are irreversible. The session refuses them in this version, and says on the call that it did not do them and that
-the owner can approve them at the computer:
+Some actions are irreversible. The session does them only with the owner's consent by voice during a call (see
+[Consent by voice](#consent-by-voice)). Otherwise it refuses them, and says on the call that it did not do them:
 
 - **Messages:** sending mail, `sendmail`, `gh pr comment`, `gh pr review`, `gh issue comment`.
 - **Payments:** tool names with `pay`, `purchase`, `checkout`, `refund` or `transfer` in them.
@@ -358,6 +406,28 @@ call. Without that word, it stops after 3 silent waits in a row; each wait lasts
 **Trust.** The session can do what your Claude Code account can do on this computer. Treat a call as you would treat a
 session at the computer.
 
+## Running as a service
+
+On Linux, `omc phone service install` runs the voice process as a systemd user service. It then starts at login, and
+`omc phone start` is not needed.
+
+- **Needs:** Linux with systemd user units, `OMC_PHONE=1`, an installed phone (see setup), and external models enabled in OMC.
+- **Writes:** the unit `~/.config/systemd/user/omc-phone.service`, which carries the marker `Installed by omc service`. Its program
+  is the phone supervisor. The supervisor starts the voice process and restarts it when it fails; systemd restarts the
+  supervisor 5 seconds after it exits. The unit holds no keys: the supervisor reads `secrets.env` itself.
+- **Install:** writes the unit, enables it and starts it. When the unit already exists and has changed, install restarts it, and
+  a call in progress ends first. Install refuses while a voice process from `omc phone start` runs, unless the unit is already
+  installed: run `omc phone stop` first. It refuses a unit file that omc did not write.
+- **Boot:** the service starts at login. To start it at boot as well, run `loginctl enable-linger <user>`. Install prints this
+  line when lingering is off.
+- **Status:** `omc phone service status` prints the unit and its state: `running`, `stopped`, `not installed`,
+  `not written by omc` or `unknown`. It adds `starts at login` when the unit is enabled, and a reason when the program of the
+  unit no longer exists; then run `omc phone service install` again.
+- **Uninstall:** `omc phone service uninstall` disables the unit, stops it and removes the file. A call in progress ends first;
+  the stop can take up to about 90 minutes, as `omc phone stop` does. A unit that omc did not write is left as it is.
+- **Other systems:** on macOS and Windows every service command refuses, and names `omc phone start`.
+- **Remove:** `omc phone remove` does not stop or remove the service. Run `omc phone service uninstall` first.
+
 ## Removing the phone
 
 ```sh
@@ -372,6 +442,8 @@ Remove does this, in order:
 4. Deletes the trunks, when setup may have made one: the Twilio trunk `omc-phone` with its credential list `omc-phone`, and the LiveKit trunk `omc-phone-twilio`. Setup may have made one when `calls.json` names a trunk or `runtime.json` exists, because setup writes `runtime.json` before it creates the trunk. Without either, this step is skipped and prints nothing. It takes the Twilio Auth Token from `OMC_TWILIO_AUTH_TOKEN`, then from `secrets.env`, and asks for it only when neither has it; it is not stored. The LiveKit trunk is deleted through LiveKit, so when your own LiveKit is installed and stopped, start it first with `OMC_PHONE=1 omc phone livekit start`.
 5. Removes your own LiveKit, when `omc phone livekit install` made one: its containers, their volumes and the `livekit/` folder.
 6. Deletes the phone folder, the bridge inbox in it, and the `phone` object of `calls.json`. Every other key of `calls.json` stays.
+
+Remove does not stop or remove the service of `omc phone service install`: run `omc phone service uninstall` first.
 
 When a first setup fails after it has created a trunk and cannot remove that trunk itself, it keeps the phone files, so `omc phone remove` can delete the trunk. Until `omc phone remove` has removed those files, a new setup refuses to run, before it asks anything. Otherwise a failed setup removes the files it created and gives back the bytes of the files it changed.
 

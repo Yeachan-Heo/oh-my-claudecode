@@ -22,7 +22,7 @@ import { phonePaths } from '../../../phone/paths.js';
 import { callActive, phoneUnitPath, startVoice, stopVoice, venvPythonOf, voiceRunning, voiceVersionDir } from '../../../phone/process.js';
 import { writeRuntimeFile, type CommandResult, type RunCommand } from '../../../phone/python-env.js';
 import type { SessionDriver } from '../../../phone/session-driver.js';
-import { writeSecrets } from '../../../phone/secrets.js';
+import { readSecrets, writeSecrets } from '../../../phone/secrets.js';
 import type { SetupIo } from '../../../phone/setup.js';
 import { runVoiceSupervisor } from '../../../phone/supervisor.js';
 import { runTrial } from '../../../phone/try.js';
@@ -274,6 +274,12 @@ function allText(): string {
 }
 
 describe('omc phone: command surface', () => {
+  it('describes remove with the missed call on the Twilio number and the own LiveKit', () => {
+    const remove = phoneCommand({ driver, io }).commands.find((item) => item.name() === 'remove');
+    expect(remove?.description()).toContain('Twilio number');
+    expect(remove?.description()).toContain('LiveKit');
+  });
+
   it('has the commands, and supervise is hidden from the help', () => {
     const command = phoneCommand({ driver, io });
     expect(command.commands.map((item) => item.name())).toEqual([
@@ -925,11 +931,26 @@ describe('omc phone missed-call', () => {
     expect(deps.twilio.update).not.toHaveBeenCalled();
   });
 
-  it('refuses without the Twilio Auth Token, with exit 3, and names the variable', async () => {
+  it('asks for the Twilio Auth Token when neither the environment nor secrets.env has it, and refuses an empty answer', async () => {
     delete process.env.OMC_TWILIO_AUTH_TOKEN;
     expect(await runPhone('missed-call', 'on', PUBLIC_URL)).toBe(3);
+    expect(io.asked).toEqual(['Twilio Auth Token']);
     expect(errors.join('\n')).toContain('OMC_TWILIO_AUTH_TOKEN');
     expect(missedCallDeps).not.toHaveBeenCalled();
+  });
+
+  it('turns it off with the Twilio Auth Token of secrets.env alone, and asks nothing', async () => {
+    expect(await runPhone('missed-call', 'on', PUBLIC_URL)).toBe(0);
+    delete process.env.OMC_TWILIO_AUTH_TOKEN;
+    writeSecrets({ ...readSecrets(), OMC_TWILIO_AUTH_TOKEN: 'twilio-stored-token-0001' });
+    vi.mocked(missedCallDeps).mockClear();
+
+    expect(await runPhone('missed-call', 'off')).toBe(0);
+
+    expect(io.asked).toEqual([]);
+    expect(missedCallDeps).toHaveBeenCalledWith(expect.anything(), 'twilio-stored-token-0001');
+    expect(deps.receiver.stop).toHaveBeenCalledTimes(1);
+    expect(allText()).not.toContain('twilio-stored-token-0001');
   });
 
   it('prints no token and no owner number', async () => {

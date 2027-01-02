@@ -3,7 +3,7 @@
  * talks to the full session: no SIP participant is created and no number is dialed. The trial has its own session
  * (omc-phone-try), its own session folder, its own bridge inbox and its own launcher, so the phone's bridge and its
  * session are never used. The session must refuse Edit, Write and NotebookEdit: a trial refuses to start while the
- * session settings do not deny them.
+ * session settings do not deny them. No owner answers in a trial, so each permission request of its session is refused at once.
  */
 import { execFile } from 'node:child_process';
 import { chmodSync, mkdirSync } from 'node:fs';
@@ -17,6 +17,7 @@ import { bridgeAccess } from './drivers/bridge-access.js';
 import { writeRuntimeFile } from './python-env.js';
 import { phonePaths } from './paths.js';
 import { callActive, venvPythonOf, voiceEnvironment, voiceVersionDir } from './process.js';
+import { coordinatorPermissions, phoneSessionKey, type PermissionPort, type PermissionRequest } from './permissions.js';
 import { readSecrets } from './secrets.js';
 import type { DriverContext, NotReadyReason, SessionDriver } from './session-driver.js';
 import { buildSessionSettings } from './session-settings.js';
@@ -32,6 +33,10 @@ const TRIAL_TIMEOUT_MS = 20 * 60_000;
 const HINT_LIMIT = 300;
 const LOCK_FILE = 'try.lock';
 const EXTERNAL_HINT = 'External models are disabled for OMC. The trial uses OpenAI and Fish Audio.';
+/** How often a trial looks for permission requests of its session. Each one is refused at the next look. */
+const REFUSAL_POLL_MS = 500;
+/** A trial has no owner on a call to ask, so every permission request of its session is refused with this reason. */
+const TRIAL_REFUSAL = 'A trial has no owner on a call to ask, so this action was refused. A trial changes nothing.';
 
 export interface TrialSummary {
   /** Turns of the trial, answered or not. */
@@ -182,11 +187,16 @@ function runTrialProcess(
   };
   const args = [join(dir, 'try_call.py'), ...(questions === undefined ? [] : ['--questions', questions])];
   return new Promise((resolve) => {
+    // The trial has no permission desk: nobody answers its requests, so each one is refused while the trial runs.
+    const port = coordinatorPermissions(phoneSessionKey());
+    refuseOpenRequests(port);
+    const refusals = setInterval(() => refuseOpenRequests(port), REFUSAL_POLL_MS);
     execFile(
       venvPythonOf(dir),
       args,
       { cwd: dir, env, timeout: TRIAL_TIMEOUT_MS, windowsHide: true },
       (error, stdout, stderr) => {
+        clearInterval(refusals);
         if (error) {
           const last = stderr.trim().split('\n').pop() ?? '';
           resolve(refuse('run_failed', redact(last, trialKeys) || 'The trial did not run.'));
@@ -198,6 +208,23 @@ function runTrialProcess(
       },
     );
   });
+}
+
+/** Refuses every open permission request of the trial's session at once. A failed read leaves them for the next look. */
+function refuseOpenRequests(port: PermissionPort): void {
+  let requests: PermissionRequest[];
+  try {
+    requests = port.list();
+  } catch {
+    return;
+  }
+  for (const request of requests) {
+    try {
+      port.decide(request.requestId, false, TRIAL_REFUSAL);
+    } catch {
+      // The gate has its own answer for this request: it expired or was decided already.
+    }
+  }
 }
 
 /** The summary line of try_call.py, checked field by field. A malformed line is no result. */

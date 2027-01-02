@@ -41,12 +41,12 @@ import {
 import { writeRuntimeFile } from '../../phone/python-env.js';
 import { removePhone } from '../../phone/remove.js';
 import { PROMPT_DEFAULT_WAIT_MS, promptSession } from '../../phone/sessions.js';
+import { readSecrets } from '../../phone/secrets.js';
 import { disablePhoneService, enablePhoneService, phoneServiceStatus } from '../../phone/service.js';
 import { runSetup, terminalSetupIo, type SetupIo } from '../../phone/setup.js';
 import type { Readiness, SessionDriver } from '../../phone/session-driver.js';
 import { runVoiceSupervisor } from '../../phone/supervisor.js';
 import { runTrial, tryAccess } from '../../phone/try.js';
-import { secretsEnvironment } from '../../notifications/secrets-helper.js';
 
 const EXIT_DONE = 0;
 const EXIT_OTHER = 1;
@@ -56,7 +56,7 @@ const EXIT_REFUSED = 3;
 const SESSION_REASONS: readonly string[] = ['untrusted', 'limit', 'blocked', 'busy', 'start_failed', 'claude_too_old'];
 const SWITCH_OFF = 'The phone is off. Set OMC_PHONE=1 to use it.';
 const NOT_INSTALLED = 'The phone is not installed. Run omc phone setup.';
-const TOKEN_MISSING = 'OMC_TWILIO_AUTH_TOKEN is not set. Set it to the Twilio Auth Token, then run the command again.';
+const TOKEN_NEEDED = 'The Twilio Auth Token is needed. Set OMC_TWILIO_AUTH_TOKEN, keep it in secrets.env, or type it when asked.';
 /** The call ids that writeCallNote accepts. A turn record with another id gets no note. */
 const CALL_ID = /^[A-Za-z0-9_-]{1,128}$/;
 /** How often the supervisor checks whether a call has ended, to write its note. */
@@ -165,13 +165,13 @@ export function phoneCommand(options: PhoneCommandOptions): Command {
     .command('on <address>')
     .description('Turn on; <address> is the public https address that Twilio reaches the receiver at')
     .action(async (address: string) => {
-      process.exitCode = await switched(() => missedCallOn(address), EXIT_REFUSED);
+      process.exitCode = await switched(() => missedCallOn(address, io), EXIT_REFUSED);
     });
   missed
     .command('off')
     .description('Turn off: the number gets its saved voice settings back, and the receiver stops')
     .action(async () => {
-      process.exitCode = await attempt(missedCallOff);
+      process.exitCode = await attempt(() => missedCallOff(io));
     });
 
   const livekit = cmd.command('livekit').description('Your own LiveKit: its server, SIP service and Redis, in Docker on this computer');
@@ -238,7 +238,9 @@ export function phoneCommand(options: PhoneCommandOptions): Command {
 
   cmd
     .command('remove')
-    .description('End the call and the session, delete the trunks and every file of the phone')
+    .description(
+      'End the call and the session, turn the missed call off on the Twilio number, delete the trunks, remove your own LiveKit and every file of the phone',
+    )
     .action(async () => {
       process.exitCode = await attempt(() => removePhone({ io, driver }));
     });
@@ -404,16 +406,22 @@ async function promptCommand(flags: PromptFlags): Promise<number> {
   return EXIT_DONE;
 }
 
-/** The Twilio Auth Token from the environment or the OMC secrets helper. It is used for the calls and never printed. */
-function authTokenOf(): string | undefined {
-  const token = secretsEnvironment().OMC_TWILIO_AUTH_TOKEN?.trim();
-  return token ? token : undefined;
+/**
+ * The Twilio Auth Token as setup and remove take it: the environment, then secrets.env, then a hidden question. It is used
+ * for this run only and is never printed or stored. An empty answer gives an empty string.
+ */
+async function twilioTokenOrAsk(io: SetupIo): Promise<string> {
+  const fromEnvironment = process.env.OMC_TWILIO_AUTH_TOKEN?.trim();
+  if (fromEnvironment) return fromEnvironment;
+  const stored: string | undefined = readSecrets().OMC_TWILIO_AUTH_TOKEN;
+  if (stored?.trim()) return stored.trim();
+  return (await io.ask('Twilio Auth Token', { secret: true })).trim();
 }
 
-async function missedCallOn(address: string): Promise<number> {
-  const token = authTokenOf();
-  if (token === undefined) {
-    console.error(TOKEN_MISSING);
+async function missedCallOn(address: string, io: SetupIo): Promise<number> {
+  const token = await twilioTokenOrAsk(io);
+  if (token === '') {
+    console.error(TOKEN_NEEDED);
     return EXIT_REFUSED;
   }
   const outcome = await enableMissedCall(address, missedCallDeps(readPhoneConfig(), token));
@@ -425,11 +433,11 @@ async function missedCallOn(address: string): Promise<number> {
   return EXIT_DONE;
 }
 
-async function missedCallOff(): Promise<number> {
-  const token = authTokenOf();
-  if (token === undefined) {
-    console.error(TOKEN_MISSING);
-    return EXIT_REFUSED;
+async function missedCallOff(io: SetupIo): Promise<number> {
+  const token = await twilioTokenOrAsk(io);
+  if (token === '') {
+    console.error(TOKEN_NEEDED);
+    return EXIT_OTHER;
   }
   const outcome = await disableMissedCall(missedCallDeps(readPhoneConfig(), token));
   if (!outcome.ok) {

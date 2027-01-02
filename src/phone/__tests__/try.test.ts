@@ -18,6 +18,15 @@ const run = vi.hoisted(() => ({
   error: null as Error | null,
   stdout: '',
   stderr: '',
+  /** With hold, the process ends only when the test calls finish: the trial stays running meanwhile. */
+  hold: false,
+  finish: null as (() => void) | null,
+}));
+
+/** The coordinator's open permission requests of the phone session, and the decisions the trial gives them. */
+const coordinator = vi.hoisted(() => ({
+  open: [] as Array<{ request_id: string; tool_name: string; tool_input: unknown; created_at: string }>,
+  decided: [] as Array<{ request_id: string; decision: string; message?: string }>,
 }));
 
 /**
@@ -38,13 +47,31 @@ vi.mock('node:child_process', async (importOriginal) => {
         callback: (error: Error | null, stdout: string, stderr: string) => void,
       ) => {
         run.calls.push({ file, args, env: options.env ?? {} });
-        queueMicrotask(() => callback(run.error, run.stdout, run.stderr));
+        const finish = () => callback(run.error, run.stdout, run.stderr);
+        if (run.hold) run.finish = finish;
+        else queueMicrotask(finish);
         return {} as ChildProcess;
       },
     ),
   };
 });
 vi.mock('../../lib/security-config.js', () => ({ isExternalLLMDisabled: vi.fn(() => false) }));
+vi.mock('../../coordinator/gates.js', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('../../coordinator/gates.js')>();
+  return {
+    ...actual,
+    listPermissionRequests: () => ({ requests: [...coordinator.open], gates: true }),
+    decidePermission: (args: Record<string, unknown>) => {
+      coordinator.open = coordinator.open.filter((item) => item.request_id !== args.request_id);
+      coordinator.decided.push({
+        request_id: String(args.request_id),
+        decision: String(args.decision),
+        message: typeof args.message === 'string' ? args.message : undefined,
+      });
+      return { decided: true };
+    },
+  };
+});
 vi.mock('../process.js', async (importOriginal) => {
   const actual = await importOriginal<typeof import('../process.js')>();
   return { ...actual, callActive: vi.fn(() => false) };
@@ -116,6 +143,10 @@ beforeEach(() => {
   run.error = null;
   run.stdout = summaryLine();
   run.stderr = '';
+  run.hold = false;
+  run.finish = null;
+  coordinator.open = [];
+  coordinator.decided = [];
   vi.mocked(isExternalLLMDisabled).mockReturnValue(false);
   vi.mocked(callActive).mockReturnValue(false);
   installFixture();
@@ -301,6 +332,28 @@ describe('runTrial', () => {
     expect(await runTrial(driver)).toMatchObject({ ok: false, reason: 'locked' });
     expect(ensureWaiting).not.toHaveBeenCalled();
     releaseFileLockSync(held!);
+  });
+
+  it('refuses a permission request of the trial at once, while it runs, instead of leaving it to the gate', async () => {
+    settings.banned = true;
+    run.hold = true;
+    coordinator.open.push({
+      request_id: 'req-send-1',
+      tool_name: 'Bash',
+      tool_input: { command: 'sendmail -t < mail.txt' },
+      created_at: 'now',
+    });
+    const { driver } = fakeDriver();
+
+    const trial = runTrial(driver);
+    await vi.waitFor(() => expect(coordinator.decided).toHaveLength(1), { timeout: 5_000 });
+
+    expect(coordinator.decided[0]).toMatchObject({ request_id: 'req-send-1', decision: 'deny' });
+    expect(coordinator.decided[0].message).toContain('trial');
+    expect(run.finish).not.toBeNull();
+    run.hold = false;
+    run.finish?.();
+    expect(await trial).toMatchObject({ ok: true });
   });
 
   it('refuses when external models are disabled, and starts nothing', async () => {
