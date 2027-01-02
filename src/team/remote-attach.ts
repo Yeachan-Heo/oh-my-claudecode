@@ -470,6 +470,8 @@ async function attach(specPath: string, cwd: string, limits: RemoteAttachLimits)
   });
 
   let state: HostReply;
+  // The start that failed on a run of another attempt: the panel fails with it once that run has drained.
+  let notStarted: RemoteError | undefined;
   try {
     // The agent starts only after the first sync has stored the start files, so an early end of the sync is the result.
     const early = await Promise.race([firstSync, end, limit.expired]);
@@ -484,7 +486,14 @@ async function attach(specPath: string, cwd: string, limits: RemoteAttachLimits)
       start(host, spec, attempt, timeoutMs),
     );
     if (state.alive !== true && !ranAttempt(state, attempt)) {
-      throw new RemoteError('start_failed', `no agent of attempt ${attempt} is running for ${spec.worker}`);
+      const message = `no agent of attempt ${attempt} is running for ${spec.worker}`;
+      // A run that ended without this panel and has not drained still holds work for the leader: the sync follows it to its drain, and
+      // the start fails only after that.
+      if (typeof state.run !== 'number' || state.run <= 0 || typeof state.launch_attempt_id !== 'string' || state.drained === true) {
+        throw new RemoteError('start_failed', message);
+      }
+      notStarted = new RemoteError('start_failed', message);
+      adopted = { run: state.run, attempt: state.launch_attempt_id };
     }
     if (state.alive === true && typeof state.run === 'number' && typeof state.launch_attempt_id === 'string' && state.launch_attempt_id !== attempt) {
       adopted = { run: state.run, attempt: state.launch_attempt_id };
@@ -503,8 +512,14 @@ async function attach(specPath: string, cwd: string, limits: RemoteAttachLimits)
     await markEnded(spec, cwd, attempt, messageOf(error));
     throw error;
   }
-  // The agent of this attempt has run and ended: the sync ends once the host has drained the run, with the agent's exit code.
-  if (state.alive !== true) return exitCodeOf(await end);
+  // The run has ended: the sync ends once the host has drained it, with the agent's exit code.
+  if (state.alive !== true) {
+    const outcome = await end;
+    if (notStarted === undefined) return exitCodeOf(outcome);
+    if ('error' in outcome) throw outcome.error;
+    await markEnded(spec, cwd, attempt, notStarted.message);
+    throw notStarted;
+  }
 
   for (;;) {
     if (sync.ended) return exitCodeOf(await end);

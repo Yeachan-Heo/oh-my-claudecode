@@ -38,6 +38,20 @@ vi.mock('../../../lib/local-only-files.js', async (importOriginal) => {
   };
 });
 
+// Records the arguments of each spawnSync call, so a test can see which copies git ran in.
+const spawned = vi.hoisted(() => ({ argv: [] as string[][] }));
+vi.mock('node:child_process', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('node:child_process')>();
+  return {
+    ...actual,
+    spawnSync: (...args: Parameters<typeof actual.spawnSync>) => {
+      const argv = args[1];
+      if (Array.isArray(argv)) spawned.argv.push(argv.map(String));
+      return actual.spawnSync(...args);
+    },
+  };
+});
+
 // Replaces the process list: verdicts and `processCheck` must not depend on the processes running on this machine.
 const processState = vi.hoisted(() => ({ cwds: [] as string[], complete: true }));
 vi.mock('../../../lib/process-cwd.js', () => ({
@@ -783,6 +797,20 @@ describe('worktree report task folders', () => {
       expect(entryAt(result, copy).reason).toBe('current');
       expect(entryAt(result, copy).detail).toBe('the current directory is inside this task folder');
     }
+  });
+
+  it('does not run git in a copy of another repository that no chosen task folder needs', () => {
+    const frontend = makeRepo('frontend');
+    const backend = makeRepo('backend');
+    const task = taskFolder('login', [frontend, backend]);
+    const extra = detachedCopy(backend, 'extra');
+    ageCopy(extra);
+    spawned.argv = [];
+
+    const result = runWorktreeReport({ repos: [frontend], cwd: root });
+    expect(result.report.entries.map((entry) => entry.path)).toEqual([task.copies[0]]);
+    expect(entryAt(result, task.copies[0]).verdict).toBe('removable');
+    expect(spawned.argv.filter((argv) => argv.includes(extra))).toEqual([]);
   });
 });
 

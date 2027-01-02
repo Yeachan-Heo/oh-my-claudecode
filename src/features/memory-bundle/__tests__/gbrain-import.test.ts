@@ -276,6 +276,27 @@ describe('importGbrainPages', () => {
     expect(wikiText()).not.toContain('[truncated]');
   });
 
+  it('removes a private block that opens in the compiled truth and closes in the timeline', async () => {
+    vi.stubEnv('OMC_PRIVATE_TAGS', '1');
+    pageFile('people-ana', 'Visible <private>secret-a', 'secret-b</private> visible tail');
+    const report = await importGbrainPages({ ...base(), apply: true, limit: 1 });
+    expect(report.wikiPagesWritten).toBe(1);
+    expect(wikiText()).toContain('Visible');
+    expect(wikiText()).toContain('visible tail');
+    expect(wikiText()).not.toContain('secret-a');
+    expect(wikiText()).not.toContain('secret-b');
+  });
+
+  it('removes the rest of a page after a private block that never closes, timeline included', async () => {
+    vi.stubEnv('OMC_PRIVATE_TAGS', '1');
+    pageFile('people-ana', 'Public <private>hidden-open-part', 'secret-c');
+    const report = await importGbrainPages({ ...base(), apply: true, limit: 1 });
+    expect(report.wikiPagesWritten).toBe(1);
+    expect(wikiText()).toContain('Public');
+    expect(wikiText()).not.toContain('hidden-open-part');
+    expect(wikiText()).not.toContain('secret-c');
+  });
+
   it('keeps the private blocks of a gbrain page when OMC_PRIVATE_TAGS is off', async () => {
     vi.stubEnv('OMC_PRIVATE_TAGS', '0');
     pageFile('people-ana', 'Visible <private>kept note</private> end.');

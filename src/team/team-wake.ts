@@ -242,6 +242,8 @@ function isSecondAttemptDue(result: RecoverDeadWorkerV2Result, config: TeamConfi
     && result.error === 'worker_startup_not_ready'
     && result.conversation === 'resumed'
     && !(result.message ?? '').startsWith('worker_startup_not_ready:provider_exited:')
+    // The provider's folder trust is per folder, so a fresh start stops on the same trust dialog as the resumed one.
+    && !(result.message ?? '').startsWith('worker_startup_not_ready:codex_workspace_untrusted')
     && config.active_recovery === undefined;
 }
 

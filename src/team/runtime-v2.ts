@@ -3328,6 +3328,46 @@ async function spawnV2Worker(
     opts.agentType,
     opts.launchDescriptor.binary_attestation,
   );
+  // The worker environment and the push guard are built before the split: the guard's git check (git 2.31 or newer)
+  // then refuses a launch without leaving an empty pane behind.
+  const isRemote = opts.workerRecord.remote !== undefined;
+  const envVars: Record<string, string> = {
+    ...getModelWorkerEnv(
+      opts.teamName,
+      opts.workerName,
+      opts.agentType,
+      process.env,
+      opts.permissionRole,
+      opts.readGuard,
+    ),
+    ...cliHomeEnv(opts.cliHome),
+    OMC_TEAM_STATE_ROOT: teamStateRoot(opts.cwd, opts.teamName),
+    OMC_TEAM_LEADER_CWD: opts.cwd,
+    ...(opts.worktreePath ? { OMC_TEAM_WORKTREE_PATH: opts.worktreePath } : {}),
+    ...(opts.workerCwd ? { OMC_TEAM_WORKER_CWD: opts.workerCwd } : {}),
+    ...(opts.launchDescriptor.transport === "acp"
+      ? { OMC_TEAM_WORKER_TRANSPORT: "acp" }
+      : {}),
+    ...containerForwardedEnv(process.env),
+    ...(isRemote ? remotePanelConfigEnv(process.env) : {}),
+  };
+  Object.assign(
+    envVars,
+    externalWorkerPushGuardEnv({
+      agentType: opts.agentType,
+      cwd: opts.cwd,
+      teamName: opts.teamName,
+      workerName: opts.workerName,
+      worktree: opts.workerCwd ?? opts.cwd,
+      prFlow: envVars.OMC_TEAM_PR_FLOW === "1",
+      inherited: envVars,
+      refuseEverywhere: opts.refuseEverywhere === true,
+    }),
+  );
+  if (resolveExecutionBackend(process.env) === "host") {
+    Object.assign(envVars, accountPassthrough(opts.cwd, process.env));
+  }
+
   const split = await splitTeamWorkerPaneWithEvidence(
     splitTarget,
     splitDirection,
@@ -3417,7 +3457,6 @@ async function spawnV2Worker(
   );
 
   // A remote worker's inbox is written before its panel starts, so the host copy receives it with the start.
-  const isRemote = opts.workerRecord.remote !== undefined;
   if (usePromptMode || isRemote) {
     await composeInitialInbox(
       opts.teamName,
@@ -3428,42 +3467,6 @@ async function spawnV2Worker(
     );
   }
 
-  const envVars: Record<string, string> = {
-    ...getModelWorkerEnv(
-      opts.teamName,
-      opts.workerName,
-      opts.agentType,
-      process.env,
-      opts.permissionRole,
-      opts.readGuard,
-    ),
-    ...cliHomeEnv(opts.cliHome),
-    OMC_TEAM_STATE_ROOT: teamStateRoot(opts.cwd, opts.teamName),
-    OMC_TEAM_LEADER_CWD: opts.cwd,
-    ...(opts.worktreePath ? { OMC_TEAM_WORKTREE_PATH: opts.worktreePath } : {}),
-    ...(opts.workerCwd ? { OMC_TEAM_WORKER_CWD: opts.workerCwd } : {}),
-    ...(opts.launchDescriptor.transport === "acp"
-      ? { OMC_TEAM_WORKER_TRANSPORT: "acp" }
-      : {}),
-    ...containerForwardedEnv(process.env),
-    ...(isRemote ? remotePanelConfigEnv(process.env) : {}),
-  };
-  Object.assign(
-    envVars,
-    externalWorkerPushGuardEnv({
-      agentType: opts.agentType,
-      cwd: opts.cwd,
-      teamName: opts.teamName,
-      workerName: opts.workerName,
-      worktree: opts.workerCwd ?? opts.cwd,
-      prFlow: envVars.OMC_TEAM_PR_FLOW === "1",
-      inherited: envVars,
-      refuseEverywhere: opts.refuseEverywhere === true,
-    }),
-  );
-  if (resolveExecutionBackend(process.env) === "host") {
-    Object.assign(envVars, accountPassthrough(opts.cwd, process.env));
-  }
   const launchDescriptor = opts.launchDescriptor;
 
   if (opts.autoMerge && opts.worktreePath) {

@@ -332,6 +332,7 @@ describe("sendDiscord", () => {
       platform: "discord",
       success: false,
       error: "HTTP 403",
+      refusal: "chat",
     });
   });
 
@@ -1395,6 +1396,7 @@ describe("sendSlack", () => {
       platform: "slack",
       success: false,
       error: "HTTP 403",
+      refusal: "chat",
     });
   });
 

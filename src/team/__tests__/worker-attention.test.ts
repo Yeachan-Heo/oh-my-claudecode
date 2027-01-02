@@ -1357,6 +1357,14 @@ describe('formatWorkerAttention', () => {
     expect(line).not.toMatch(/[\u0000-\u001f\u007f-\u009f]/);
   });
 
+  it.each([
+    ['a number', 123],
+    ['null', null],
+  ])('names a reason that is %s as unknown instead of throwing', (_label, reason) => {
+    const entry = { worker: 'w', kind: 'blocked', reason, since: null, task_ids: [], key: 'k' } as unknown as WorkerAttention;
+    expect(formatWorkerAttention(entry, NOW)).toBe('attention worker=w kind=blocked tasks=0 since=unknown reason="unknown"');
+  });
+
   it('keeps the text after an unterminated U+009D opener visible', () => {
     const entry: WorkerAttention = {
       worker: 'w',

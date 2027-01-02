@@ -212,23 +212,31 @@ async function fetchPage(options: GbrainImportOptions, run: GbrainCommandRunner,
     return { error: 'gbrain get did not print JSON' };
   }
   if (!isRecord(json)) return { error: 'gbrain get did not print a page' };
-  // Private blocks go before the page is cut to GBRAIN_IMPORT_MAX_CHARS (see pageText): a block is removed whole, so a cut never leaves part of one.
   return {
     page: {
       title: importText(typeof json.title === 'string' ? json.title : ''),
       type: typeof json.type === 'string' ? json.type : page.type,
       tags: Array.isArray(json.tags) ? json.tags.filter((tag): tag is string => typeof tag === 'string').map((tag) => importText(tag)) : [],
-      compiledTruth: importText(typeof json.compiled_truth === 'string' ? json.compiled_truth : ''),
-      timeline: importText(typeof json.timeline === 'string' ? json.timeline : ''),
+      compiledTruth: typeof json.compiled_truth === 'string' ? json.compiled_truth : '',
+      timeline: typeof json.timeline === 'string' ? json.timeline : '',
     },
   };
 }
 
-function pageText(page: FetchedPage, slug: string): string {
+/**
+ * The text of a gbrain page after its header: the compiled truth and the timeline, with private blocks removed from the joined text. A block
+ * that opens in one field and closes in the other is removed whole; a block that never closes removes the rest. Trimmed; empty when nothing is left.
+ */
+function bodyOf(page: FetchedPage): string {
+  const timeline = page.timeline.trim() ? `\n\n## Timeline\n\n${page.timeline.trim()}` : '';
+  return importText(`${page.compiledTruth.trim()}${timeline}`).trim();
+}
+
+/** The page as written: its header, then the cleaned body, cut to GBRAIN_IMPORT_MAX_CHARS. A cut never reaches a private block, which is gone already. */
+function pageText(page: FetchedPage, slug: string, body: string): string {
   const head = [`Slug: ${slug}`, `Type: ${page.type || 'page'}`];
   if (page.tags.length > 0) head.push(`Tags: ${page.tags.join(', ')}`);
-  const timeline = page.timeline.trim() ? `\n\n## Timeline\n\n${page.timeline.trim()}` : '';
-  const text = `${head.join('\n')}\n\n${page.compiledTruth.trim()}${timeline}\n`;
+  const text = `${head.join('\n')}\n\n${body}\n`;
   return text.length > GBRAIN_IMPORT_MAX_CHARS ? `${text.slice(0, GBRAIN_IMPORT_MAX_CHARS)}\n[truncated]\n` : text;
 }
 
@@ -350,19 +358,20 @@ export async function importGbrainPages(options: GbrainImportOptions): Promise<G
     readFailures = 0;
     taken += 1;
     const key = keyOf(page);
-    if (fetched.page.compiledTruth.trim() === '' && fetched.page.timeline.trim() === '') {
+    const body = bodyOf(fetched.page);
+    if (body === '') {
       report.skippedEmpty += 1;
     } else {
       // The listing's title is gbrain text as well: it passes importText too, and a title that is only a private block falls back to the slug.
       const title = fetched.page.title || importText(page.title) || page.slug;
-      const body = pageText(fetched.page, page.slug);
+      const text = pageText(fetched.page, page.slug, body);
       // Before the write: a text on the blacklist refuses the import, as it does for the other import sources.
       try {
-        assertNotBlacklisted(options.projectRoot, [title, body]);
+        assertNotBlacklisted(options.projectRoot, [title, text]);
       } catch (error) {
         throw new Error(`${(error as Error).message} in import item ${sourceTagOf(page)} "${title}"`);
       }
-      const outcome = placePage(options.projectRoot, title, page, body, new Date().toISOString());
+      const outcome = placePage(options.projectRoot, title, page, text, new Date().toISOString());
       if (outcome === 'title-taken') report.titleTaken += 1;
       else report.wikiPagesWritten += 1;
     }

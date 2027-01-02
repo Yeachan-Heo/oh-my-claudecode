@@ -571,6 +571,28 @@ describe('scaleUp duplicate worker guard', () => {
     expect(teamOpsMocks.teamWriteWorkerIdentity).not.toHaveBeenCalled();
   });
 
+  it.skipIf(process.platform === 'win32')('refuses a worker whose push guard needs git 2.31 before it splits a pane', async () => {
+    // The guard's git check runs `git version` from PATH; a fake git 2.30 in <cwd>/bin goes first, and PATH is restored after the test.
+    const previousPath = process.env.PATH;
+    process.env.PATH = `${join(cwd, 'bin')}${delimiter}${previousPath ?? ''}`;
+    onTestFinished(() => {
+      if (previousPath === undefined) delete process.env.PATH;
+      else process.env.PATH = previousPath;
+    });
+    await mkdir(join(cwd, 'bin'), { recursive: true });
+    const fakeGit = join(cwd, 'bin', 'git');
+    await writeFile(fakeGit, '#!/bin/sh\necho "git version 2.30.2"\n', 'utf-8');
+    await chmod(fakeGit, 0o755);
+    config = makeConfig({ agent_type: 'codex', next_worker_index: 2 });
+
+    const result = await scaleUp('demo-team', 1, 'codex', [{ subject: 'demo', description: 'demo task' }], cwd,
+      { OMC_TEAM_SCALING_ENABLED: '1', OMC_TEAM_SKIP_READY_WAIT: '1' } as NodeJS.ProcessEnv);
+
+    expect(result).toMatchObject({ ok: false });
+    expect(JSON.stringify(result)).toContain('git 2.31 or newer is required');
+    expect(tmuxUtilsMocks.tmuxSpawn.mock.calls.some(([args]) => args[0] === 'split-window')).toBe(false);
+  });
+
   describe('ACP transport of a scaled-up worker', () => {
     const tasks = [{ subject: 'demo', description: 'demo task' }];
 

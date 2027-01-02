@@ -65,6 +65,10 @@ const WORK_POINT_PAUSE_MS = 5 * 60 * 1000;
 export const WORK_POINT_FAILED_NOTICE = `OMC could not save your uncommitted work before this program ran, and does not try again for ${WORK_POINT_PAUSE_MS / 60_000} minutes. Work a program destroys until then cannot be restored from a checkpoint. Reason:`;
 // A failed snapshot with little time left in its call: no pause is set, so the next call tries again.
 export const WORK_POINT_FAILED_BRIEF_NOTICE = 'OMC could not save your uncommitted work before this program ran. Work a program destroys in that case cannot be restored from a checkpoint. Reason:';
+// A call whose time limit ran out before a directory was tried names that directory: the call takes no point there.
+function skippedForTimeNotice(directory) {
+  return `OMC skipped the checkpoint of ${directory}: the time limit of this call ran out before that directory was tried.`;
+}
 // Parallel PreToolUse hooks of one session wait for each other for at most LOCK_WAIT_MS (the hook timeout is 60 s).
 // A lock older than LOCK_STALE_MS was left by a killed process.
 const LOCK_WAIT_MS = 20_000;
@@ -254,7 +258,10 @@ export async function onPreTool({ sessionId, toolName, agentId, command, input, 
     const deadline = Date.now() + timeoutMs;
     const notices = [];
     for (const [index, directory] of targets.entries()) {
-      if (index > 0 && deadline - Date.now() <= 0) break;
+      if (index > 0 && deadline - Date.now() <= 0) {
+        notices.push(skippedForTimeNotice(directory));
+        continue;
+      }
       const notice = await turnPointIn(directory, { sessionId, agent, path, state, checkpoint, deadline, startWarmup });
       if (notice !== undefined && !notices.includes(notice)) notices.push(notice);
     }
@@ -530,7 +537,10 @@ export async function saveWork({ sessionId, toolName, agentId, command, input, c
       const left = deadline - Date.now();
       // The first directory may have taken the whole time limit. Then the second gets no attempt. A failure of the second with little time
       // left sets no pause and gets the short notice.
-      if (index > 0 && left <= 0) break;
+      if (index > 0 && left <= 0) {
+        results.push({ repository: directory, notice: skippedForTimeNotice(directory) });
+        continue;
+      }
       const mayPause = index === 0 || left > timeoutMs / 2;
       // Every directory gets its point, and each failure is reported.
       const result = await workPointIn(directory, { sessionId, tool, agentId, states, path, checkpoint, deadline, mayPause, startWarmup });

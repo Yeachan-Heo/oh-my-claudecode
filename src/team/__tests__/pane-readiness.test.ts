@@ -1,4 +1,8 @@
-import { describe, expect, it } from 'vitest';
+import { mkdtempSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { afterEach, beforeEach, describe, expect, it } from 'vitest';
+import { resetPaneRulesCacheForTests } from '../pane-rules.js';
 import {
   classifyPane,
   claudeResumeChoiceFocus,
@@ -234,6 +238,34 @@ describe('paneAcceptsReply with the reply on the input line', () => {
   it('refuses a Codex selection window for a typed reply', () => {
     expect(paneAcceptsReply('Update available\n› 1. Update now\n  2. Skip\nPress enter to continue\n', false, 'codex', REPLY)).toBe(false);
     expect(paneAcceptsReply('Update available\n› 1. Update now\n  2. Skip\n  Esc to cancel\n', false, 'codex', REPLY)).toBe(false);
+  });
+});
+
+describe('a rules file that sets the Codex prompt, with numbered text in the input line', () => {
+  const savedRulesFile = process.env.OMC_PANE_RULES_FILE;
+  let dir: string;
+
+  beforeEach(() => {
+    dir = mkdtempSync(join(realpathSync.native(tmpdir()), 'pane-readiness-'));
+    const file = join(dir, 'pane-rules.json');
+    writeFileSync(file, JSON.stringify({ providers: { codex: { idlePromptLine: { source: '^\\s*›', flags: '' } } } }));
+    process.env.OMC_PANE_RULES_FILE = file;
+    resetPaneRulesCacheForTests();
+  });
+
+  afterEach(() => {
+    resetPaneRulesCacheForTests();
+    if (savedRulesFile === undefined) delete process.env.OMC_PANE_RULES_FILE;
+    else process.env.OMC_PANE_RULES_FILE = savedRulesFile;
+    rmSync(dir, { recursive: true, force: true });
+  });
+
+  it('is ready while a message starting with "1. " is typed into the input line', () => {
+    expect(paneLooksReady('Ask Codex to do anything\n› 1. Fix the build\n', 'codex')).toBe(true);
+  });
+
+  it('is not ready while a real numbered choice dialog is drawn', () => {
+    expect(paneLooksReady('Update available\n› 1. Update now\n  2. Skip\n', 'codex')).toBe(false);
   });
 });
 

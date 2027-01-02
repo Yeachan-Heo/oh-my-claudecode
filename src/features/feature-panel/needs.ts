@@ -92,6 +92,35 @@ const CHECK_VARIABLES = [
   SECRETS_OP_SWITCH,
 ] as const;
 
+/**
+ * The variables whose reader does not take the value 0 as set: a switch that reads only '1' as on, a flag that must be 'true', a price,
+ * a budget or a count that must be above 0, or a port. For these the need is not met by 0, as the program does not use the feature then.
+ * A variable read as a path, key, name or list is left out: 0 is a value of its own there.
+ */
+const ZERO_IS_UNSET: ReadonlySet<string> = new Set([
+  'CLAUDE_CODE_REMOTE',
+  'HERDR_ENV',
+  'OMC_BATCH_INPUT_PRICE_PER_1M_USD',
+  'OMC_BATCH_OUTPUT_PRICE_PER_1M_USD',
+  'OMC_COORDINATOR_MCP_MUTATIONS',
+  'OMC_DISCORD',
+  'OMC_FEISHU',
+  'OMC_MSGRAPH_PORT',
+  'OMC_PRESSURE_WINDOW_TOKENS',
+  'OMC_RUN_BUDGET_TOKENS',
+  'OMC_RUN_BUDGET_USD',
+  'OMC_SLACK',
+  'OMC_SUBAGENT_STOP_GATE',
+  'OMC_TELEGRAM',
+  'OMC_WEBHOOK',
+]);
+
+/** True for a value that reads as the number 0, such as 0 or 0.0, with spaces around it allowed. */
+function isZeroValue(value: string): boolean {
+  const trimmed = value.trim();
+  return trimmed !== '' && Number(trimmed) === 0;
+}
+
 /** The environment a check reads: the process environment, with the first layer's value for each variable a check reads. */
 function checkEnv(context: NeedContext): NodeJS.ProcessEnv {
   const env: NodeJS.ProcessEnv = { ...context.processEnv };
@@ -375,7 +404,7 @@ function missingOf(need: Need, context: NeedContext, registry: Registry): string
       const holds = (name: string): boolean => {
         const value = context.envValue(name) ?? '';
         const wanted: string | undefined = values[name];
-        return wanted === undefined ? value !== '' : value === wanted;
+        return wanted === undefined ? value !== '' && !(ZERO_IS_UNSET.has(name) && isZeroValue(value)) : value === wanted;
       };
       return need.anyOf.some(holds) ? [] : [`Set ${envNeedNames(need).join(' or ')}.`];
     }

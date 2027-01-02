@@ -393,7 +393,8 @@ export function formatWorkerAttention(entry: WorkerAttention, now: number = Date
     `since=${since}`,
   ];
   if (known) parts.push(`for=${Math.floor((now - sinceMs) / MINUTE_MS)}m`);
-  const reason = stripTerminalControls(entry.reason)
+  // The reason may come from worker-written JSON of any type; a reason that is not text is named as unknown.
+  const reason = stripTerminalControls(textOrNull(entry.reason) ?? 'unknown')
     .replace(/\s/g, ' ')
     .replace(/"/g, "'")
     .slice(0, REASON_MAX_LENGTH);

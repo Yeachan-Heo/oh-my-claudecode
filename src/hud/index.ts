@@ -618,7 +618,7 @@ async function mainImpl(watchMode = false, skipInit = false): Promise<void> {
     const metricCharts = config.elements.metrics && currentSessionId
       ? (await import("./metric-charts.js")).readVisibleMetricCharts(cwd, currentSessionId)
       : null;
-    const jevState = config.elements.jev ? readJevStateForHud(process.env, Date.now(), settings) : null;
+    const jevState = config.elements.jev ? readJevStateForHud(process.env, Date.now(), settings, cwd) : null;
     const attentionOn = config.elements.attention === true;
     if (attentionOn && process.env.OMC_ATTENTION === "1") spawnAttentionRefresh(cwd);
     const attention = attentionOn ? readAttentionForHud(process.env, cwd) : null;

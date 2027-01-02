@@ -1217,7 +1217,7 @@ program
   .option('-q, --quiet', 'Suppress output except for errors')
   .option('--standalone', 'Force npm update even in plugin context')
   .option('--clean', 'Purge old plugin cache versions immediately (bypass 24h grace period)')
-  .option('--agents', 'Update the agent CLIs that omc team has used and that are not running')
+  .option('--agents', 'Update the agent CLIs that omc team has used and that are not running (with none used yet, every installed agent with a release source)')
   .addOption(new Option('--background', 'Silent update run by the SessionStart hook; prints nothing').hideHelp())
   .addHelpText('after', `
 Examples:

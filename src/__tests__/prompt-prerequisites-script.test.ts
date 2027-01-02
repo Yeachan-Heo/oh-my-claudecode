@@ -586,6 +586,27 @@ describe('prompt prerequisites on the plugin hooks', () => {
     expect(stateJson(path).refusals ?? 0).toBe(0);
   });
 
+  // Two reads that finish while another process holds the state lock record nothing, and the saved state stays as it was. Once the lock is
+  // free, the next read is recorded.
+  it('records no read while another process holds the state lock, and records the next read once it is free', () => {
+    const sb = sandbox(ENABLED);
+    writeFileSync(join(sb.project, 'src', 'a.md'), 'a\n');
+    writeFileSync(join(sb.project, 'src', 'b.md'), 'b\n');
+    submit(sb, 'ralph fix src/notes.md, ok?\n\n## CONTEXT\nRead `src/a.md`, `src/b.md` and `src/notes.md` before editing.\n');
+    const path = stateOf(sb) as string;
+    expect(path).toBeDefined();
+    const before = readFileSync(path, 'utf8');
+    const held = withStateFileMutationLock(path, () => {
+      postTool(sb, 'Read', { file_path: 'src/a.md' });
+      postTool(sb, 'Read', { file_path: 'src/b.md' });
+    });
+    expect(held.acquired).toBe(true);
+    expect(readFileSync(path, 'utf8')).toBe(before);
+    expect(stateJson(path).completed_file_paths).toEqual([]);
+    postTool(sb, 'Read', { file_path: 'src/a.md' });
+    expect(stateJson(path).completed_file_paths).toEqual([join(sb.project, 'src', 'a.md')]);
+  });
+
   it('starts no prerequisites when the gate that does not implement removes ralph', () => {
     const control = sandbox(ENABLED);
     submit(control);
@@ -681,6 +702,11 @@ describe('prompt prerequisites on the plugin hooks', () => {
     expect(stateJson(stateOf(sb) as string).required_file_paths).toEqual([join(sb.project, 'src', 'notes.md')]);
 
     runScript('keyword-detector.mjs', input('autopilot fix src/other.md\n\n## CONTEXT\nRead `src/other.md` before editing.\n'), sb, env);
+    expect(stateJson(stateOf(sb) as string).required_file_paths).toEqual([join(sb.project, 'src', 'notes.md')]);
+
+    // Starting the same named run again while it is active is refused, so its requirements stay as they are too.
+    runScript('keyword-detector.mjs', input('/autopilot --workflow release-flow ship it again\n\n## CONTEXT\nRead `src/other.md` before editing.\n'), sb, env);
+    expect(JSON.parse(readFileSync(run as string, 'utf8')).active).toBe(true);
     expect(stateJson(stateOf(sb) as string).required_file_paths).toEqual([join(sb.project, 'src', 'notes.md')]);
   });
 
@@ -949,17 +975,15 @@ describe('run requirements end with their run, through the real tools', () => {
     expect(stateOf(sb)).toBeUndefined();
   });
 
-  // The hook starts no run for /oh-my-claudecode:ultragoal (a bare /ultragoal and the "use ultragoal" form do), so there is no run to save
-  // requirements for; the control is the form that starts one.
-  it('starts no requirements for /oh-my-claudecode:ultragoal, which the hook starts no run for', () => {
-    const control = sandbox(ULTRAGOAL_SETTINGS);
-    submit(control, ULTRAGOAL_PROMPT);
-    expect(stateOf(control)).toBeDefined();
-
+  // The namespaced slash starts the run the same way the bare slash does: the hook writes the run's state once and saves its requirements.
+  it.each([
+    ['the /ultragoal slash command', '/ultragoal fix src/notes.md\n\n## CONTEXT\nRead `src/notes.md` before editing.\n'],
+    ['the /oh-my-claudecode:ultragoal slash command', '/oh-my-claudecode:ultragoal fix src/notes.md\n\n## CONTEXT\nRead `src/notes.md` before editing.\n'],
+  ])('saves the requirements of an ultragoal run started by %s', (_label, text) => {
     const sb = sandbox(ULTRAGOAL_SETTINGS);
-    submit(sb, '/oh-my-claudecode:ultragoal fix src/notes.md\n\n## CONTEXT\nRead `src/notes.md` before editing.\n');
-    expect(stateFileNamed(sb, 'ultragoal-state.json')).toBeUndefined();
-    expect(stateOf(sb)).toBeUndefined();
+    submit(sb, text);
+    expect(stateFileNamed(sb, 'ultragoal-state.json')).toBeDefined();
+    expect(stateOf(sb)).toBeDefined();
   });
 
   it('ends the requirements of a ralph run once state_write marks it inactive, without a cancel', async () => {

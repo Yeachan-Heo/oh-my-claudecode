@@ -239,6 +239,7 @@ describe('wakeTeam', () => {
   it.each([
     ['launch_descriptor_unresolvable', undefined],
     ['worker_startup_not_ready', 'worker_startup_not_ready:provider_exited:1'],
+    ['worker_startup_not_ready', 'worker_startup_not_ready:codex_workspace_untrusted'],
   ])('makes one attempt when the failure is %s (message %s)', async (error, message) => {
     writeConfig(baseConfig([worker('worker-1', 1, { parked: parked() })]));
     answer = async (input) => failed(input, error as RecoverDeadWorkerV2Error, { conversation: 'resumed', message });

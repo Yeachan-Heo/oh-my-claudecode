@@ -163,6 +163,22 @@ describe('omc checkpoint rollback', () => {
     expect(existsSync(join(dir, 'big.bin'))).toBe(true);
   });
 
+  it('does not advise git add for a credential-looking file the rollback left in place', async () => {
+    const dir = makeRepo();
+    // The automatic point is taken before the credentials file exists, so the rollback keeps the file and names it.
+    recordTurnPoint(dir, 'sess1', 1, 'auto t1 sess1/main: before the edit');
+    writeFileSync(join(dir, 'credentials.json'), '{"token":"placeholder"}\n');
+    commitAll(dir, 'add credentials');
+    const log = vi.spyOn(console, 'log').mockImplementation(() => {});
+
+    await runCheckpoint(dir, ['rollback', '--turn', '1']);
+
+    expect(output(log)).toContain('credentials.json');
+    expect(output(log)).not.toContain('git add');
+    expect(existsSync(join(dir, 'credentials.json'))).toBe(true);
+    expect(process.exitCode).toBeFalsy();
+  });
+
   it('restores only the given --path and leaves the other files as they are', async () => {
     const dir = makeRepo();
     await runCheckpoint(dir, ['create', '--label', 'v1']);

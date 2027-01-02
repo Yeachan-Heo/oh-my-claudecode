@@ -1,7 +1,8 @@
 #!/usr/bin/env node
 /**
  * Build script for the shared LSP daemon bundle.
- * Bundles src/tools/lsp/daemon/entry.ts into bridge/lsp-daemon.cjs (bridge/ is not committed).
+ * Bundles src/tools/lsp/daemon/entry.ts into bridge/lsp-daemon.cjs. bridge/ is gitignored, but `plugin:shipping:stage`
+ * (scripts/plugin-shipping-surface.mjs) force-adds the runtime closure, which includes this bundle, into the release commit.
  * The preamble mirrors scripts/build-mcp-server.mjs so native packages resolve the same way.
  */
 

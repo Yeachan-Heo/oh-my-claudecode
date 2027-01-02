@@ -940,13 +940,15 @@ export function runWorktreeReport(options: WorktreeReportOptions = {}): Worktree
   const selectedKeys = new Set(selected.map((repo) => realOrResolve(repo.main)));
   const tasks = new Map<string, TaskState>();
 
-  // The other copies of a selected copy's task folder decide its group, so their repositories are read as well. They are
+  // The other copies of a chosen copy's task folder decide its group, so their repositories are read as well. They are
   // judged but not printed. A repository that cannot be read is remembered: its copies cannot be shown as checked.
+  const neededFolders = new Set<string>();
   const siblingRoots = new Set<string>();
   for (const repo of selected) {
     for (const copy of repo.copies) {
       const task = taskOfCopy(copy.path, omcRootOf(repo, copy.path), tasks);
       if (task === null || task === 'unreadable') continue;
+      neededFolders.add(task.folder);
       for (const ref of task.copies) {
         if (!selectedKeys.has(realOrResolve(ref.repoRoot))) siblingRoots.add(ref.repoRoot);
       }
@@ -966,13 +968,18 @@ export function runWorktreeReport(options: WorktreeReportOptions = {}): Worktree
     copyPaths: repos.flatMap((repo) => repo.copies.map((copy) => copy.path)),
   };
 
-  const records: CopyRecord[] = repos.flatMap((repo) =>
-    repo.copies.map((copy) => {
+  // Verdicts are needed only for the chosen repositories' copies and the copies of the folders above. Others are not judged.
+  const records: CopyRecord[] = [];
+  for (const repo of repos) {
+    const chosen = selectedKeys.has(realOrResolve(repo.main));
+    for (const copy of repo.copies) {
       const state: CopyState = { lastUsed: null };
       const task = taskOfCopy(copy.path, omcRootOf(repo, copy.path), tasks);
-      return { repo, copy, state, task, decision: decideCopy(copy, repo, shared, state, task) };
-    }),
-  );
+      const inNeededFolder = task !== null && task !== 'unreadable' && neededFolders.has(task.folder);
+      if (!chosen && !inNeededFolder) continue;
+      records.push({ repo, copy, state, task, decision: decideCopy(copy, repo, shared, state, task) });
+    }
+  }
   groupTaskFolders(records, unreadableRoots);
   const entries = records
     .filter((record) => selectedKeys.has(realOrResolve(record.repo.main)))

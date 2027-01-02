@@ -1,5 +1,5 @@
 import { describe, it, expect, afterEach, beforeEach, vi } from 'vitest';
-import { mkdtempSync, rmSync, writeFileSync, mkdirSync, existsSync, readFileSync } from 'fs';
+import { mkdtempSync, rmSync, writeFileSync, mkdirSync, existsSync, readFileSync, utimesSync } from 'fs';
 import { tmpdir } from 'os';
 import { join } from 'path';
 import { execFileSync } from 'child_process';
@@ -406,5 +406,40 @@ describe('planChainEnqueue', () => {
     }
     expect(planChainEnqueue(dir, 'sess-a', 'prompt_input_exit')).toBeNull();
     expect(readDecisions(dir).at(-1)).toMatchObject({ decision: 'guardrail', guardrail: 'daily-cap' });
+  });
+
+  it('a session that ends again after its chain halted does not start the next link', () => {
+    const dir = tempDir();
+    writeProjectRoutes(dir, { 'success:*': { stage: 'spec', skill: 'spec' } });
+    writeLedger(dir, 'sess-a', { intentId: 'intent-a' });
+    // 'clear' has no route, so the first end halts the chain.
+    expect(planChainEnqueue(dir, 'sess-a', 'clear')).toBeNull();
+    // The session is resumed and ends cleanly: the halted chain must stay stopped.
+    expect(planChainEnqueue(dir, 'sess-a', 'prompt_input_exit')).toBeNull();
+    expect(readDecisions(dir).at(-1)).toMatchObject({ decision: 'chain-halted', intentId: 'intent-a', haltReason: 'session-end:clear' });
+  });
+
+  it('a sibling link of a halted chain does not start the next link', () => {
+    const dir = tempDir();
+    writeProjectRoutes(dir, { 'success:*': { stage: 'spec', skill: 'spec' } });
+    writeLedger(dir, 'sess-sibling', { intentId: 'intent-a' });
+    writeLedger(dir, 'sess-a', { intentId: 'intent-a', gate: 'intent-accept' });
+    expect(planChainEnqueue(dir, 'sess-a', 'prompt_input_exit')).toBeNull();
+    expect(planChainEnqueue(dir, 'sess-sibling', 'prompt_input_exit')).toBeNull();
+    expect(readDecisions(dir).at(-1)).toMatchObject({ decision: 'chain-halted', sessionId: 'sess-sibling', haltReason: 'human-gate:intent-accept' });
+  });
+
+  it('a new run of a halted intent is not blocked by the old stop marker', () => {
+    const dir = tempDir();
+    writeProjectRoutes(dir, { 'success:*': { stage: 'spec', skill: 'spec' } });
+    writeLedger(dir, 'sess-a', { intentId: 'intent-a' });
+    expect(planChainEnqueue(dir, 'sess-a', 'clear')).toBeNull();
+    expect(readChainStopMarker('intent-a', factoryStateDir(dir))).not.toBeNull();
+    // A deliberate new run writes its ledger after the halt.
+    writeLedger(dir, 'sess-new', { intentId: 'intent-a' });
+    const later = new Date(Date.now() + 60_000);
+    utimesSync(join(factoryStateDir(dir), 'chain-sess-new.json'), later, later);
+    expect(planChainEnqueue(dir, 'sess-new', 'prompt_input_exit')).toMatchObject({ intentId: 'intent-a', sessionId: 'sess-new', outcome: 'success' });
+    expect(readDecisions(dir).at(-1)).toMatchObject({ decision: 'enqueued', stage: 'spec' });
   });
 });

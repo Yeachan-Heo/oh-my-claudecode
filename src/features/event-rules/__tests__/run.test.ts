@@ -1809,6 +1809,23 @@ describe('event rule inbox', () => {
     expect(rowsOf('undelivered')).toHaveLength(3);
   });
 
+  it('writes nothing for a rule disabled while its events were being read', async () => {
+    now = Date.now();
+    enable(sessionRule('ask'), now - 60 * MIN);
+    const base = fakeGh({ pulls: [pull(12, now - 5 * MIN)] });
+    const runner = runnerWith({
+      gh: async (args) => {
+        if ((args[1] ?? '').includes('/pulls?')) disableRule('ask', file);
+        return base(args);
+      },
+    });
+    await runner.tick();
+    await runner.close();
+
+    expect(peekMessages(SESSION, stateDir)).toEqual([]);
+    expect(rowsOf('delivered')).toEqual([]);
+  });
+
   it('a delivered row written after a refused copy ends the write fault: one notice that the runs file runs again', async () => {
     now = Date.now();
     enable(sessionRule('ask'), now - 60 * MIN);

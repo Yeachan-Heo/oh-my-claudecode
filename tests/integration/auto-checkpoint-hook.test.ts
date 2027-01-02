@@ -585,6 +585,23 @@ describe('automatic checkpoint switch, read-only skip, secrets and undo', () => 
     expect(second).toBeUndefined();
   });
 
+  it('names the directory whose turn point the time limit of the call skipped', async () => {
+    const dir = gitRepo();
+    const other = gitRepo();
+    const stateDir = tempDir('omc-auto-state-');
+    vi.stubEnv('OMC_AUTO_CHECKPOINT', '1');
+    vi.stubEnv('CLAUDE_PROJECT_DIR', '');
+    try {
+      await onTurn({ sessionId: 's1', prompt: 'fix bug', cwd: dir, stateDir });
+      // The server tool writes in `other`, so the call takes a point in `dir` first and then in `other`.
+      const notice = await onPreTool({ sessionId: 's1', toolName: 'mcp__t__python_repl', agentId: 'ag1', input: { projectDir: other }, cwd: dir, stateDir, timeoutMs: 0 });
+      expect(notice).toContain(AUTO_CHECKPOINT_TIMEOUT_NOTICE);
+      expect(notice).toContain(`skipped the checkpoint of ${other}`);
+    } finally {
+      vi.unstubAllEnvs();
+    }
+  });
+
   describe('work points (OMC_PRESERVE_DIRTY=1)', () => {
     afterEach(() => {
       vi.unstubAllEnvs();
@@ -611,6 +628,14 @@ describe('automatic checkpoint switch, read-only skip, secrets and undo', () => 
       clock.mockReturnValue(start + 12 * 60 * 1000);
       expect(await saveWork(call)).toBeUndefined();
       expect(listCheckpoints(dir)).toHaveLength(1);
+    });
+
+    it('names the directory whose work point the time limit of the call skipped', async () => {
+      const { dir, call } = dirtyRepo();
+      const other = gitRepo();
+      writeFileSync(join(other, 'a.txt'), 'other work\n');
+      const notice = await saveWork({ ...call, toolName: 'mcp__t__python_repl', input: { projectDir: other }, timeoutMs: 0 });
+      expect(notice).toContain(`skipped the checkpoint of ${dir}`);
     });
 
     it.skipIf(process.platform === 'win32' || process.getuid?.() === 0)('tells the user when a file git cannot read stops the snapshot', async () => {

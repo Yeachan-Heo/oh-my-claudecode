@@ -34,6 +34,11 @@ function contextWith(user: Record<string, ConfigJson>): NeedContext {
   };
 }
 
+/** A context whose environment holds `env` and nothing else. */
+function contextWithEnv(env: Record<string, string>): NeedContext {
+  return { ...contextWith({}), envValue: (name) => env[name] };
+}
+
 const COMMANDS: ConfigJson = [{ name: 'test', run: 'npm test' }];
 const finalizeCommands: Need = { kind: 'config', file: 'omc-jsonc', path: 'finalize.commands' };
 
@@ -68,5 +73,43 @@ describe('config needs read the project file', () => {
     writeProjectConfig(JSON.stringify({ companyContext: { tool: 'mcp__acme__get_company_context' } }));
     const need: Need = { kind: 'config', file: 'omc-jsonc', path: 'companyContext.tool' };
     expect(missingNeeds([need], contextWith({}))).toEqual([]);
+  });
+});
+
+describe('env needs read a 0 as the program does', () => {
+  it('is not met by OMC_TELEGRAM=0, which the notification code reads as off', () => {
+    const need: Need = { kind: 'env', anyOf: ['OMC_TELEGRAM'] };
+    expect(missingNeeds([need], contextWithEnv({ OMC_TELEGRAM: '0' }))).toEqual(['Set OMC_TELEGRAM.']);
+    expect(missingNeeds([need], contextWithEnv({ OMC_TELEGRAM: '1' }))).toEqual([]);
+  });
+
+  it('is met by another platform switch when OMC_TELEGRAM=0 is set', () => {
+    const need: Need = { kind: 'env', anyOf: ['OMC_TELEGRAM', 'OMC_DISCORD'] };
+    expect(missingNeeds([need], contextWithEnv({ OMC_TELEGRAM: '0', OMC_DISCORD: '1' }))).toEqual([]);
+  });
+
+  it('is not met by OMC_SUBAGENT_STOP_GATE=0, which the stop gate reads as off', () => {
+    const need: Need = { kind: 'env', anyOf: ['OMC_SUBAGENT_STOP_GATE'] };
+    expect(missingNeeds([need], contextWithEnv({ OMC_SUBAGENT_STOP_GATE: '0' }))).toEqual(['Set OMC_SUBAGENT_STOP_GATE.']);
+  });
+
+  it('is not met by a zero run budget, which the budget gate reads as no limit', () => {
+    const need: Need = { kind: 'env', anyOf: ['OMC_RUN_BUDGET_TOKENS'] };
+    expect(missingNeeds([need], contextWithEnv({ OMC_RUN_BUDGET_TOKENS: '0' }))).toEqual(['Set OMC_RUN_BUDGET_TOKENS.']);
+    expect(missingNeeds([need], contextWithEnv({ OMC_RUN_BUDGET_TOKENS: '1000' }))).toEqual([]);
+  });
+
+  it('is not met by a zero batch price, which the cost gate refuses', () => {
+    const need: Need = { kind: 'env', anyOf: ['OMC_BATCH_INPUT_PRICE_PER_1M_USD'] };
+    expect(missingNeeds([need], contextWithEnv({ OMC_BATCH_INPUT_PRICE_PER_1M_USD: '0.0' }))).toEqual([
+      'Set OMC_BATCH_INPUT_PRICE_PER_1M_USD.',
+    ]);
+    expect(missingNeeds([need], contextWithEnv({ OMC_BATCH_INPUT_PRICE_PER_1M_USD: '3' }))).toEqual([]);
+  });
+
+  it('is met by a zero where the program reads the value as a path, key or list', () => {
+    const roots: Need = { kind: 'env', anyOf: ['OMC_COORDINATOR_MCP_ROOTS'] };
+    const token: Need = { kind: 'env', anyOf: ['OMC_TOOLS_HTTP_TOKEN'] };
+    expect(missingNeeds([roots, token], contextWithEnv({ OMC_COORDINATOR_MCP_ROOTS: '0', OMC_TOOLS_HTTP_TOKEN: '0' }))).toEqual([]);
   });
 });

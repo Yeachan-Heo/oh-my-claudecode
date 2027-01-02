@@ -697,9 +697,12 @@ export function paneHasActiveTask(
 // 12 lines.
 function builtinChoiceDialogIsDrawn(captured: string, provider?: CliAgentType): boolean {
   const lines = paneLines(captured);
+  const promptLine = patternsFor(provider).idlePromptLine;
+  // The input line is the last prompt line. A focused numbered line there is typed text, not a choice.
+  const input = lines.findLastIndex((line) => promptLine.test(line));
   return (
-    choiceDialogIsOpen(lines, patternsFor(provider).idlePromptLine) ||
-    lines.slice(-12).some((line) => FOCUSED_CHOICE_LINE.test(line))
+    choiceDialogIsOpen(lines, promptLine) ||
+    lines.some((line, index) => index >= lines.length - 12 && index !== input && FOCUSED_CHOICE_LINE.test(line))
   );
 }
 

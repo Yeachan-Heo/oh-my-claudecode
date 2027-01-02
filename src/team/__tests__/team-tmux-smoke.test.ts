@@ -743,6 +743,13 @@ describe.skipIf(!SMOKE_ENABLED)('team tmux smoke: fake claude worker lifecycle',
     const runtime = await startHoldingTeam();
     expect(runtime.startupFailures, await traceDiagnostics()).toEqual([]);
     const wait = runOmc(['team', 'wait', runtime.teamName, '--json']);
+    // The wait claims the team's wait file as its waiter before it polls; the kill below waits for that claim, not for a fixed delay.
+    await waitFor(
+      'omc team wait to record itself as the waiter',
+      () => readFile(absPath(cwd, TeamPaths.waitState(runtime.teamName)), 'utf8').catch(() => ''),
+      state => state.includes('"waiter"'),
+      60_000,
+    );
 
     const isWorkerTwoHolding = (entry: TraceEntry) => entry.step === 'holding' && entry.worker?.endsWith('/worker-2') === true;
     const entries = await waitFor('worker-2 to hold task 2', readTrace, found => found.some(isWorkerTwoHolding), 60_000, traceDiagnostics);
