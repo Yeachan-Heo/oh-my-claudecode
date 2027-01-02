@@ -240,7 +240,8 @@ export function loadCarryingTip(cwd: string, teamName: string, workerBranch: str
 
 /**
  * The worker's commits that follow the saved tip, which is not in its history, from the oldest. A squash or a rebase has the saved files again
- * in one of its commits, so the history goes on there: with the same files, or else with the fewest changed lines against the saved ones.
+ * in one of its commits, so the history goes on at the first one that lacks the fewest saved lines. What a commit adds says nothing: the
+ * worker can take that out again later, after it changed the saved lines.
  */
 function commitsAfterRewrite(cwd: string, saved: string, savedTree: string, workerSha: string): Array<[sha: string, tree: string]> {
   const commits = gitOutput(cwd, 'log', '--first-parent', '--reverse', '--no-show-signature', '--format=%H %T %P', workerSha, `^${saved}`).split('\n').filter(Boolean)
@@ -249,19 +250,17 @@ function commitsAfterRewrite(cwd: string, saved: string, savedTree: string, work
   const parent = commits[0]?.[2];
   // The worker only went on with the commit that was saved.
   if (parent !== undefined && gitOutput(cwd, 'rev-parse', '--verify', `${parent}^{tree}`) === savedTree) return steps;
-  const same = steps.findIndex(([, tree]) => tree === savedTree);
-  if (same >= 0) return steps.slice(same);
   if (steps.length < 2) return steps;
   const sizes = new Map<string, number>();
   let current = '';
-  const output = execFileSync('git', ['diff-tree', '--stdin', '-r', '--numstat', '--no-renames', '--no-ext-diff', '--no-textconv', '--ignore-submodules=none'], {
+  const output = execFileSync('git', ['diff-tree', '--stdin', '-r', '--numstat', '--diff-filter=a', '--no-renames', '--no-ext-diff', '--no-textconv', '--ignore-submodules=none'], {
     cwd, input: steps.map(([, tree]) => `${savedTree} ${tree}\n`).join(''), encoding: 'utf-8', stdio: 'pipe', windowsHide: true, maxBuffer: 256 * 1024 * 1024,
   });
   for (const line of output.split('\n')) {
-    const [added, removed] = line.split('\t');
+    const [, removed] = line.split('\t');
     if (removed === undefined) current = line.split(' ')[1] ?? current;
     // Git counts no lines of a binary file.
-    else sizes.set(current, (sizes.get(current) ?? 0) + (Number(added) || 0) + (Number(removed) || 0) + 1);
+    else sizes.set(current, (sizes.get(current) ?? 0) + (removed === '-' ? 1 : Number(removed)));
   }
   const counts = steps.map(([, tree]) => sizes.get(tree) ?? 0);
   return steps.slice(counts.indexOf(counts.reduce((least, count) => Math.min(least, count))));

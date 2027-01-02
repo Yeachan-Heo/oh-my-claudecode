@@ -48,10 +48,10 @@ export function setsTheSame(mine: Place, theirs: Place): boolean {
 }
 
 /** The last entry of a list gets a comma when another one follows it, and is still the same entry. */
-const withoutComma = (line: string): string => line.replace(/\s*,$/, '');
+const withoutComma = (line: string): string => (line.endsWith(',') ? line.slice(0, -1).trimEnd() : line);
 
 /** What can follow a value alone in its line: a comma, and a comment on either side of it. */
-const AFTER_VALUE = /^\s*(?:\/\*.*?\*\/\s*)?,?\s*(?:\/\/.*|#.*|\/\*.*)?$/;
+const AFTER_VALUE = /^\s*(?:\/\*.*?\*\/\s*)?(?:,\s*)?(?:\/\/.*|#.*|\/\*.*)?$/;
 const VALUES = [
   /^(?:"(?:[^"\\]|\\.)*"|'(?:[^'\\]|\\.)*'|`(?:[^`\\]|\\.)*`|[-+]?\.?\d[\w.+-]*)/,
   /^[\p{L}\p{N}_$.-]*[\p{L}\p{N}][\p{L}\p{N}_$.-]*/u,
@@ -108,8 +108,10 @@ const TEXT = /"(?:[^"\\]|\\.)*"|'(?:[^'\\]|\\.)*'|`(?:[^`\\]|\\.)*`|(?<=(?:^|[(=
 /** A closed block comment, which code can follow, or a comment up to the end of the line. The `//` of a URL is not one. */
 const COMMENT = /\/\*.*?\*\/\s*|\s*(?:(?<!\p{L}:)\/\/|\/\*).*$|(?:^|\s+)#.*$/u;
 const TEXT_OR_COMMENT = new RegExp(`(${TEXT.source})|${COMMENT.source}`, 'gu');
-/** A line without its comments. The signs of a comment can also be in a text, such as `"https://example.com"`. */
-const withoutComments = (line: string): string => line.replace(TEXT_OR_COMMENT, (_all, text?: string) => text ?? '');
+/** The patterns here can try every part of a line against the rest of it. Data and minified code have lines of any length, so a longer one than this is only read once. */
+const LONG_LINE = 500;
+/** A line without its comments. The signs of a comment can also be in a text, such as `"https://example.com"`. A long line keeps them. */
+const withoutComments = (line: string): string => line.length > LONG_LINE ? line : line.replace(TEXT_OR_COMMENT, (_all, text?: string) => text ?? '');
 /** The head of a method, such as `stop(code) {`, also with its body. */
 const METHOD = /^(?:\p{L}+\s+)*[\p{L}_$#][\p{L}\p{N}_$]*\s*\([^()]*\)[^()=|&?]*\{/u;
 /** The head of a control-flow statement, such as `if (ready) {`, which has the shape of a method but is not a declaration. */
@@ -135,6 +137,12 @@ const SPACED_CALL = new RegExp(
   + '(NAME(?:\\??\\.NAME)*)(?:<[^()]*>)?\\s+\\(|(NAME)(?:<[^()]*>)?\\s+\\(\\s*\\))'.replaceAll('NAME', '[\\p{L}_$][\\p{L}\\p{N}_$]*'), 'gu',
 );
 
+/** A name right before a bracket, or with a space between them where the brackets are empty or a word such as `await` comes first. */
+const CALL_IN_LONG_LINE = /[\p{L}\p{N}_$\])>.!]\(|[\p{L}\p{N}_$]\s\(\)|\b(?:await|new|return|throw|void|yield)\s[\p{L}\p{N}_$.?]+\s\(/u;
+/** The same as hasCall() for a long line. Each part of it is only read once. */
+const longLineHasCall = (code: string): boolean => CALL_IN_LONG_LINE.test(code)
+  || code.split('`').slice(0, -1).some((text, i) => i % 2 === 0 && /[\p{L}\p{N}_$\]]/u.test(text.slice(-1)));
+
 /** Whether a line calls a function with a template. Behind an odd number of backticks, the next one ends a text, such as in a Markdown line. */
 const hasTaggedTemplate = (code: string): boolean => Array.from(code.matchAll(TAGGED))
   .some(({ index, 1: name }) => !KEYWORDS.has(name!) && code.slice(0, index).split('`').length % 2 === 1);
@@ -145,7 +153,9 @@ const hasTaggedTemplate = (code: string): boolean => Array.from(code.matchAll(TA
  */
 export const hasCall = (line: string): boolean => {
   const code = assignedIn(withoutComments(line));
-  if (isNaming(code) || (METHOD.test(code) && !CONTROL.test(code))) return false;
+  if (isNaming(code)) return false;
+  if (code.length > LONG_LINE) return longLineHasCall(code);
+  if (METHOD.test(code) && !CONTROL.test(code)) return false;
   return hasTaggedTemplate(code) || ELEMENT_CALL.test(code) || OTHER_CALL.test(code) || NEW_CALL.test(code)
     || Array.from(code.matchAll(CALLED)).some(([, first, name]) => !KEYWORDS.has(first ?? name!) && !/^(?:foreach|with)$/.test(first ?? name!))
     || Array.from(code.matchAll(SPACED_CALL)).some(([, first, name]) => !KEYWORDS.has(first ?? name!) && !/^(?:foreach|with|catch)$/.test(first ?? name!));
