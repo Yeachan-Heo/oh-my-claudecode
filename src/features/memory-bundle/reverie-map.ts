@@ -3,9 +3,10 @@
  * consulted, so the same snapshot gives the same result, whatever the order of its rows.
  *
  * Every source field ends up on a page, in the local import journal, or in `omitted` with the reason it was left out. A page keeps
- * its source in `imported_from`. A body that ends with `(plik: <absolute path>)` also keeps that file as a `mirror:` source, as
- * memory_save does. The journal keeps the values that stay local: the key, the source digest, the page name,
- * `accessed_at`. Names, dates and tags follow src/hooks/wiki: titleToSlug names the page, and
+ * its source in `imported_from`. A body that ends with `(plik: <absolute path>)` also keeps that file as a `mirror:` source, in the
+ * form the `mirrors` argument of memory_save gives. Unlike memory_save, the import does not check that the file is there, so a file
+ * that is not there makes the page `missing`, and recall leaves the page out. The journal keeps the values that stay local: the key,
+ * the source digest, the page name, `accessed_at`. Names, dates and tags follow src/hooks/wiki: titleToSlug names the page, and
  * serializePage writes it.
  */
 import { serializePage, titleToSlug } from '../../hooks/wiki/storage.js';
@@ -335,7 +336,9 @@ function balancedParentheses(text: string): boolean {
 
 /**
  * The file a body mirrors: the absolute path of a `(plik: <path>)` that ends the text, after a space or at the start. A marker in
- * the middle of the text, or one with a relative or padded path, is plain text. The body is not changed.
+ * the middle of the text, or one with a relative or padded path, is plain text. A path with a comma is plain text too: a comma may
+ * end the path and start a note after it, and without reading the disk the two cannot be told apart, so no path is cut from it.
+ * The body is not changed.
  */
 function mirrorPathOf(body: string): string | null {
   const text = body.trimEnd();
@@ -344,7 +347,11 @@ function mirrorPathOf(body: string): string | null {
   if (start === -1 || (start > 0 && !/\s/.test(text.charAt(start - 1)))) return null;
   const path = text.slice(start + MIRROR_MARK.length, -1);
   const mirrors =
-    ABSOLUTE_PATH.test(path) && path === path.trim() && !/\p{Cc}/u.test(path) && balancedParentheses(path);
+    ABSOLUTE_PATH.test(path) &&
+    path === path.trim() &&
+    !/\p{Cc}/u.test(path) &&
+    !path.includes(',') &&
+    balancedParentheses(path);
   return mirrors ? path : null;
 }
 

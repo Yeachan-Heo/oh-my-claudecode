@@ -517,7 +517,7 @@ describe('mapReverieSnapshot', () => {
     });
   });
 
-  it('leaves out empty tags and empty names, so the page reads back as written', () => {
+  it('leaves out empty tags, and names an entity with an empty name by its id tail', () => {
     const mapping = mapReverieSnapshot({
       ...emptySnapshot(),
       facts: [fact({ id: 'f-aaaa0001', content: 'Alpha note', tags: ['', 'ops'] })],
@@ -527,7 +527,7 @@ describe('mapReverieSnapshot', () => {
 
     const page = pageOf(mapping, 'f-aaaa0001');
     expect(page.frontmatter.tags).toEqual(['ops']);
-    expect(page.frontmatter.about).toBeUndefined();
+    expect(page.frontmatter.about).toEqual(['n-1']);
   });
 
   it('passes the reader skips and notes through, with their reasons', () => {
@@ -592,6 +592,9 @@ describe('mapReverieSnapshot', () => {
     ['glued to the word before it', 'Refunds go to the card(plik: /home/ana/refund.md)'],
     ['with a padded path', 'Refunds go to the card (plik: /home/ana/refund.md )'],
     ['with a parenthesis that never closes', 'Refunds go to the card (plik: /home/ana/refund (old.md)'],
+    ['followed by a note after a comma', 'Refunds go to the card (plik: /home/ana/refund.md, sekcja 2)'],
+    ['with a comma in its name', 'Refunds go to the card (plik: /home/ana/refund, v2.md)'],
+    ['with a comma and no space in its name', 'Refunds go to the card (plik: /home/ana/refund,v2.md)'],
   ])('keeps a file mentioned %s as plain text, with no mirror source', (_label, content) => {
     const mapping = mapReverieSnapshot({ ...emptySnapshot(), facts: [fact({ id: 'f-mirr0001', content })] });
 
