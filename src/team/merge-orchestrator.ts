@@ -193,8 +193,8 @@ interface WorkerEntry {
   noticeOwed?: boolean;
   /** Why the worker is held for withdrawn work, as the last check found it. */
   withdrawnBy?: WithdrawnHold;
-  /** A run of Git failures was already reported to the leader; cleared by the next check that finishes. */
-  gitFailureReported?: boolean;
+  /** Git error text of the run of failures already reported to the leader; cleared by a check that finishes without one. */
+  gitFailureReported?: string;
   consecutiveFailures: number;
 }
 
@@ -219,8 +219,6 @@ const DEFAULT_POLL_INTERVAL_MS = 1000;
 const DEFAULT_DRAIN_TIMEOUT_MS = 10000;
 /** Git failures in a row before the leader is told which worker they block. */
 const GIT_FAILURE_NOTICE_AFTER = 3;
-/** Leader reflog entries scanned for former tips when Git finds no single fork point. */
-const FORMER_LEADER_REFLOG_LIMIT = 200;
 
 // ---------------------------------------------------------------------------
 // Path helpers
@@ -930,18 +928,23 @@ export async function startMergeOrchestrator(
   }
 
   /**
-   * After a run of Git failures, tells the leader once which worker they block and the error. Later failures in the same
-   * run do not repeat it; a check that finishes starts a new run.
+   * After a run of Git failures, tells the leader which worker they block and the error, once per distinct error. A check
+   * that finishes without a Git error clears the record, so the same error later is reported again.
    */
   async function reportGitFailure(entry: WorkerEntry, err: unknown): Promise<void> {
-    if (entry.gitFailureReported || entry.consecutiveFailures < GIT_FAILURE_NOTICE_AFTER) return;
+    const detail = gitErrorText(err);
+    if (entry.gitFailureReported === detail || entry.consecutiveFailures < GIT_FAILURE_NOTICE_AFTER) return;
+    const failures = entry.consecutiveFailures;
     const told = await tellLeader(entry, formatWorkerGitFailureMessage({
       workerName: entry.workerName,
       workerBranch: entry.workerBranch,
       leaderBranch: config.leaderBranch,
-      detail: gitErrorText(err),
+      detail,
     }));
-    if (told) entry.gitFailureReported = true;
+    if (!told) return;
+    entry.gitFailureReported = detail;
+    // The notice does not restart the retry backoff, since the failures it reports are still counting.
+    entry.consecutiveFailures = failures;
   }
 
   /** Tells the leader once why a worker without a usable base is not merged. */
@@ -1020,7 +1023,7 @@ export async function startMergeOrchestrator(
     status: 'integrated' | 'inherited' | 'withdrawn' | 'eligible' | 'unknown',
     tips: WorkerTips,
   ): Promise<void> {
-    if (status === 'integrated' || status === 'inherited' || status === 'eligible') entry.gitFailureReported = false;
+    if (status === 'integrated' || status === 'inherited') entry.gitFailureReported = undefined;
     if (status !== 'unknown') {
       if (entry.noticeOwed && status !== 'withdrawn') entry.consecutiveFailures = 0;
       entry.rewrittenBaseReported = undefined;
@@ -1200,12 +1203,13 @@ export async function startMergeOrchestrator(
   }
 
   /**
-   * Former leader tips from the leader's reflog, newest first, that the worker still contains. Throws when the scan
-   * cannot finish: an unread or truncated reflog must hold the worker, not release it.
+   * Former leader tips from the leader's reflog, newest first, that the worker still contains. The whole reflog is read,
+   * as droppedLeaderCommits does, so a long history cannot hide the former tip. Throws when the reflog cannot be read:
+   * an unread reflog must hold the worker, not release it.
    */
   function formerLeaderCommitFromReflog(tips: WorkerTips): string | undefined {
     // A failed read is not an empty reflog: an empty list would let withdrawn work come back, so the error propagates.
-    const entries = execFileSync('git', ['reflog', 'show', `--max-count=${FORMER_LEADER_REFLOG_LIMIT}`, '--format=%H', `refs/heads/${leaderBranchName}`], {
+    const entries = execFileSync('git', ['reflog', 'show', '--format=%H', `refs/heads/${leaderBranchName}`], {
       cwd: config.repoRoot,
       encoding: 'utf-8',
       stdio: 'pipe',
@@ -1216,9 +1220,6 @@ export async function startMergeOrchestrator(
     const gone = unreachableLeaderTips(candidates, tips.leaderSha);
     for (const sha of candidates) {
       if (gone.has(sha) && isAncestor(sha, tips.workerSha)) return sha;
-    }
-    if (entries.length >= FORMER_LEADER_REFLOG_LIMIT) {
-      throw new Error(`leader reflog scan stopped at ${FORMER_LEADER_REFLOG_LIMIT} entries without a former tip`);
     }
     return undefined;
   }
@@ -2005,6 +2006,7 @@ export async function startMergeOrchestrator(
         entry.baseSha = workerSha;
         entry.lastCheckedLeaderSha = mergedLeaderSha;
         entry.consecutiveFailures = 0;
+        entry.gitFailureReported = undefined;
         await logEvent({
           type: 'merge_succeeded',
           worker: entry.workerName,

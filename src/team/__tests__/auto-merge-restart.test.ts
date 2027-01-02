@@ -28,6 +28,7 @@ import { leaderInboxPath } from '../leader-inbox.js';
 const stateWriteFailure = vi.hoisted(() => ({ fail: false }));
 const refListFailure = vi.hoisted(() => ({ fail: false }));
 const heldPinFailure = vi.hoisted(() => ({ fail: false }));
+const heldPinRefusal = vi.hoisted(() => ({ refuse: false }));
 const leaderInboxFailure = vi.hoisted(() => ({ fail: false }));
 vi.mock('../merge-tip-refs.js', async importOriginal => {
   const actual = await importOriginal<typeof import('../merge-tip-refs.js')>();
@@ -41,6 +42,11 @@ vi.mock('../merge-tip-refs.js', async importOriginal => {
       if (heldPinFailure.fail) {
         heldPinFailure.fail = false;
         throw new Error('injected held worker pin failure');
+      }
+      if (heldPinRefusal.refuse) {
+        // Git refused the ref write, as pinHeldWorker reports it.
+        heldPinRefusal.refuse = false;
+        return false;
       }
       return actual.pinHeldWorker(...args);
     },
@@ -171,6 +177,7 @@ describe('M6: restart recovery', () => {
       stateWriteFailure.fail = false;
       refListFailure.fail = false;
       heldPinFailure.fail = false;
+      heldPinRefusal.refuse = false;
       leaderInboxFailure.fail = false;
       vi.unstubAllEnvs();
       await fixture.cleanup();
@@ -649,9 +656,9 @@ describe('M6: restart recovery', () => {
     await fixture.commitFile(worker.name, 'newer.txt', 'follow-up work\n');
 
     const restarted = await start();
-    heldPinFailure.fail = true;
+    heldPinRefusal.refuse = true;
     await restarted.registerWorker(worker.name, reset);
-    expect(heldPinFailure.fail).toBe(false);
+    expect(heldPinRefusal.refuse).toBe(false);
     expect(JSON.stringify(events())).toContain('held_ref_write_failed');
 
     await restarted.pollOnce();
@@ -959,14 +966,11 @@ describe('M6: restart recovery', () => {
     return `${path}.lock`;
   }
 
-  // Makes the merge commit of the worker commit sha onto the leader, as a pending record would point at it.
-  // The leader ends where it started.
+  // Builds the merge commit of the worker commit sha onto the leader, as a pending record would point at it, without
+  // moving the leader. A merge made on the leader and then reset would stay in its reflog, which counts as landed.
   function stalePendingMerge(sha: string, message: string): string {
     const reset = fixture.getBranchSha(config.leaderBranch);
-    git(config.repoRoot, 'merge', '--no-ff', '-m', message, sha);
-    const merge = git(config.repoRoot, 'rev-parse', 'HEAD');
-    git(config.repoRoot, 'reset', '--hard', reset);
-    return merge;
+    return git(config.repoRoot, 'commit-tree', `${sha}^{tree}`, '-p', reset, '-p', sha, '-m', message);
   }
 
   // Git keeps objects reachable from each worktree's HEAD and reflog. The merger stays detached at the leader
