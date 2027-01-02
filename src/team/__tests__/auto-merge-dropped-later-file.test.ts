@@ -4,7 +4,8 @@ import { dirname, join } from 'node:path';
 import { describe, expect, it } from 'vitest';
 import { commit, config, fixture, git, leaderFiles, poll, start, useDroppedCommitFixture } from './helpers/dropped-commit-fixture.js';
 
-const list = (...entries: string[]): string => `first line of the file\n${entries.map((entry) => `${entry}\n`).join('')}last line of the file\n`;
+const listOf = (entries: string[]): string => `first line of the file\n${entries.map((entry) => `${entry}\n`).join('')}last line of the file\n`;
+const list = (...entries: string[]): string => listOf(entries);
 type Files = Record<string, string | null>;
 
 const write = (cwd: string, files: Files): void => {
@@ -106,6 +107,22 @@ describe('a held worker that writes its branch anew', () => {
       file('enableSlow();', ...old), file(...old), file('ownIndependent();', ...old), file('ownIndependent();'),
     ], file('enableFast();', ...old))).toBe('merged');
   }, 60_000);
+
+  // More lines than a call can have arguments.
+  const MANY = Array.from({ length: 200_000 }, (_, i) => `own ${i}`);
+  const big = (...parts: string[][]): Files => ({ 'data.txt': listOf(parts.flat()) });
+
+  it('whose very many own lines in the file of the call come back in two parts, after it took the call out', async () => {
+    expect(await rewrite({}, big(['enableSlow();'], MANY), [
+      big(['enableSlow();']), big(), big(['ownIndependent();'], MANY.slice(0, 150_000)), big(['ownIndependent();'], MANY),
+    ])).toBe('merged');
+  }, 180_000);
+
+  it('whose own removal of very many lines in the file of the call comes back last, after it took the call out', async () => {
+    expect(await rewrite(big(MANY), big(['enableSlow();']), [
+      big(['enableSlow();'], MANY), big(MANY), big(['ownIndependent();'], MANY), big(['ownIndependent();']),
+    ], big(['enableFast();'], MANY))).toBe('merged');
+  }, 180_000);
 
   it('whose own removal of a file comes back last, after it took the call out', async () => {
     expect(await rewrite({ 'old.txt': OWN }, { ...call('enableSlow();'), 'old.txt': null }, [call('enableSlow();'), call(), call('enableSlower();'), { 'old.txt': null }])).toBe('merged');

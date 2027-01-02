@@ -329,7 +329,7 @@ function commitsAfterRewrite(cwd: string, saved: string, savedTree: string, work
     });
   if (entries.length === 0) return steps.slice(counts.indexOf(Math.min(...counts)));
   const parts = partlySavedFiles(cwd, from, savedTree, steps.map(([, tree]) => tree), entries.filter(({ back, isWhole }) => back > 0 || !isWhole));
-  const start = Math.min(...entries.map(({ path, back }) => parts.get(path)?.first ?? back));
+  const start = entries.map(({ path, back }) => parts.get(path)?.first ?? back).reduce((least, first) => Math.min(least, first));
   return steps.slice(start).map(([sha, tree], i) => [sha, treeWith(cwd, tree, entries.flatMap((entry) => {
     const part = parts.get(entry.path);
     if (!part) return entry.back > start + i ? [`${entry.mode} ${entry.sha}\t${entry.path}\n`] : [];
