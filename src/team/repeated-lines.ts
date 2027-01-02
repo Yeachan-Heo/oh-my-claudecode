@@ -1,7 +1,7 @@
 // Which parts of a changed line show, when they occur again elsewhere, that a worker repeats earlier work.
 
 const COMMON_WORDS = new Set((
-  'begin break case catch const continue default do done elif else end endif err error esac exit export false fi finally for if in let loop new nil '
+  'begin break case catch const continue default do done elif else end endif err error esac exit export false fi finally for from if import in let loop new nil '
   + 'none null pass return strict super switch then this throw true try undefined use var void while yield'
 ).split(' '));
 
@@ -16,8 +16,37 @@ function isTellingLine(line: string): boolean {
   return names.some((word) => !COMMON_WORDS.has(word.toLowerCase())) || words.some((word) => /^\d{2,}$/.test(word));
 }
 
-/** A line without a comma at its end and spaces next to signs, which differ between formats of the same JSON or code. */
-const withoutFormat = (line: string): string => line.replace(/\s+/g, ' ').replace(/ ?([^\p{L}\p{N}_$ ]) ?/gu, '$1').replace(/,$/, '');
+/** A line without a comma or semicolon at its end and spaces next to signs, which differ between formats of the same JSON or code. */
+const withoutFormat = (line: string): string => line.replace(/\s+/g, ' ').replace(/ ?([^\p{L}\p{N}_$ ]) ?/gu, '$1').replace(/[,;]$/, '');
+
+/** The parts of a line of code that other formats have on lines of their own: statements, heads of blocks and entries of an object. */
+function statementsOf(line: string): string[] {
+  const parts: string[] = [];
+  if (/^(?:import|export)\b.*\bfrom\b/.test(line)) return parts;
+  let [start, brackets, braces] = [0, 0, 0];
+  const cut = (end: number, isEntry = false): void => {
+    const part = line.slice(start, end).replace(/^[}\s]+/, '').trim();
+    // A name alone, as in an import, is in unrelated work too.
+    if (/^[\p{L}\p{N}_$"'`[(]/u.test(part) && (!isEntry || /[^\p{L}\p{N}_$,\s]/u.test(part))) parts.push(part);
+    start = end;
+  };
+  for (const { 0: sign, index } of line.matchAll(/"(?:[^"\\]|\\.)*"|'(?:[^'\\]|\\.)*'|`(?:[^`\\]|\\.)*`|[()[\]{};,]/g)) {
+    if (sign === '(' || sign === '[') brackets += 1;
+    else if (sign === ')' || sign === ']') brackets = Math.max(0, brackets - 1);
+    // What is inside brackets, such as the head of a loop or the options of a call, belongs to its statement.
+    else if (brackets > 0 || sign.length > 1) continue;
+    else if (sign === '{') {
+      braces += 1;
+      cut(index + 1);
+    } else if (sign === '}') {
+      braces = Math.max(0, braces - 1);
+      cut(index, true);
+    } else if (sign === ';') cut(index + 1);
+    else if (braces > 0) cut(index + 1, true);
+  }
+  if (start > 0) cut(line.length);
+  return parts;
+}
 
 /** So many words in a row, equal inside two different lines, are repeated work. */
 const WORDS_IN_A_ROW = 8;
@@ -43,6 +72,7 @@ export function* linePartsToCompare(line: string, step: number): Generator<strin
       return;
     }
   }
+  for (const part of statementsOf(line)) if (isTellingLine(part)) yield withoutFormat(part);
   const words = line.match(/[\p{L}\p{N}_$]+/gu) ?? [];
   for (let i = 0; i + WORDS_IN_A_ROW <= words.length; i += step) {
     const run = words.slice(i, i + WORDS_IN_A_ROW).join(' ');
