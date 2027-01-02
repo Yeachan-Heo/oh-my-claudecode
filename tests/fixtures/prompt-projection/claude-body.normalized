@@ -52,7 +52,7 @@ Before concluding: zero pending tasks, tests passing, verifier evidence collecte
 
 <hooks_and_context>
 Hooks inject `<system-reminder>` tags. Key patterns: `hook success: Success` (proceed), `[MAGIC KEYWORD: ...]` (invoke skill), `The boulder never stops` (continuation mode active).
-Persistence: `<remember>` saves a working note, which `notepad_prune` removes after 7 days; `<remember priority>` saves priority context, which pruning does not touch.
+Persistence: `<remember>` in a subagent's final report saves a working note; `notepad_prune` removes working notes older than a set number of days (7 by default), only when it is called. `<remember priority>` saves priority context, which pruning does not touch.
 Kill switches: `DISABLE_OMC`, `OMC_SKIP_HOOKS` (comma-separated).
 </hooks_and_context>
 

@@ -357,18 +357,18 @@ describe('recall_search: summaries and archived sessions under OMC_MEMORY=1', ()
   }
 
   /**
-   * The sessions of one query through the three entries: recall_search, session_search (searchSessionHistory) and mem_search (searchMem).
-   * Each list is sorted and holds every session once.
+   * The sessions of one query through the three entries: recall_search, session_search (searchSessionHistory) and mem_search (searchMem),
+   * run from `directory`. Each list is sorted and holds every session once.
    */
-  async function sessionsOfEntries(): Promise<{ recall: string[]; history: string[]; mem: string[] }> {
+  async function sessionsOfEntries(query: string = QUERY, directory: string = root): Promise<{ recall: string[]; history: string[]; mem: string[] }> {
     const { recallSearch } = await recall();
-    const recalled = await recallSearch({ query: QUERY, scopes: ['sessions'], workingDirectory: root });
-    const history = await searchSessionHistory({ query: QUERY, workingDirectory: root, skipOffRecord: true });
-    const store = openMemStore(root);
+    const recalled = await recallSearch({ query, scopes: ['sessions'], workingDirectory: directory });
+    const history = await searchSessionHistory({ query, workingDirectory: directory, skipOffRecord: true });
+    const store = openMemStore(directory);
     if (!store) throw new Error('the mem index is unavailable');
     try {
-      indexMemSources(store, root);
-      const mem = searchMem(store, root, { query: QUERY, limit: 20 });
+      indexMemSources(store, directory);
+      const mem = searchMem(store, directory, { query, limit: 20 });
       return {
         recall: uniqueSorted(recalled.hits.map((hit) => hit.ref.replace(/^session:/, ''))),
         history: uniqueSorted(history.results.map((hit) => hit.sessionId)),
@@ -492,6 +492,59 @@ describe('recall_search: summaries and archived sessions under OMC_MEMORY=1', ()
     expect(found.recall).toEqual(['session-arch']);
     expect(found.history).toEqual(['session-arch']);
     expect(found.mem).toEqual(['session-arch']);
+  });
+
+  it('finds the same sessions in the three entries for three queries under OMC_MEMORY=1, and a later off-record switch drops them from all three', async () => {
+    writeFixtureSessions();
+    const jevDir = join(tempRoot, 'jev');
+    process.env.OMC_MEMORY = '1';
+    process.env.OMC_OFF_RECORD = '1';
+    process.env.OMC_JEV_LOG_DIR = jevDir;
+    const queries: Array<[query: string, sessions: string[]]> = [
+      [QUERY, ['session-arch', 'session-gone', 'session-live']],
+      ['Monday', ['session-arch']],
+      ['API', ['session-gone', 'session-live']],
+    ];
+    for (const [query, sessions] of queries) {
+      expect(await sessionsOfEntries(query), query).toEqual({ recall: sessions, history: sessions, mem: sessions });
+    }
+
+    expect(setOffRecord({ sessionId: 'session-live', offRecord: true }, { OMC_OFF_RECORD: '1', OMC_JEV_LOG_DIR: jevDir })).toBe(true);
+    for (const [query, sessions] of queries) {
+      const kept = sessions.filter((sessionId) => sessionId !== 'session-live');
+      expect(await sessionsOfEntries(query), query).toEqual({ recall: kept, history: kept, mem: kept });
+    }
+  });
+
+  it('finds an archived session of the main checkout from a linked worktree in the three entries under OMC_MEMORY=1', async () => {
+    const identity = { GIT_AUTHOR_NAME: 'omc', GIT_AUTHOR_EMAIL: 'omc@example.invalid', GIT_COMMITTER_NAME: 'omc', GIT_COMMITTER_EMAIL: 'omc@example.invalid' };
+    execFileSync('git', ['-C', root, 'commit', '--allow-empty', '-q', '-m', 'init'], { env: { ...process.env, ...identity } });
+    const linked = join(tempRoot, 'linked');
+    execFileSync('git', ['-C', root, 'worktree', 'add', '-q', linked, '-b', 'linked-archive'], { env: { ...process.env, ...identity } });
+    const worktree = realpathSync.native(linked);
+    const file = writeSessionFile('session-main', 'The blue green deploy went out on Monday.');
+    const old = new Date(Date.now() - 25 * DAY_MS);
+    utimesSync(file, old, old);
+    archiveTranscripts(listTranscripts(), { move: true });
+    expect(existsSync(file)).toBe(false);
+    process.env.OMC_MEMORY = '1';
+
+    expect(await sessionsOfEntries(QUERY, worktree)).toEqual({ recall: ['session-main'], history: ['session-main'], mem: ['session-main'] });
+  });
+
+  it('keeps the summary of an off-record session in a read that does not skip off-record sessions, as it keeps the transcript', async () => {
+    const jevDir = join(tempRoot, 'jev');
+    process.env.OMC_MEMORY = '1';
+    process.env.OMC_OFF_RECORD = '1';
+    process.env.OMC_JEV_LOG_DIR = jevDir;
+    writeSessionFile('session-off', 'The blue green deploy budget is secret.');
+    saveSummary('session-off', 'The blue green deploy budget is secret too.');
+    expect(setOffRecord({ sessionId: 'session-off', offRecord: true }, { OMC_OFF_RECORD: '1', OMC_JEV_LOG_DIR: jevDir })).toBe(true);
+
+    const kept = await searchSessionHistory({ query: QUERY, workingDirectory: root });
+    expect(kept.totalMatches).toBe(2);
+    expect(kept.results.map((hit) => hit.sourceType).sort()).toEqual(['omc-session-summary', 'project-transcript']);
+    expect((await searchSessionHistory({ query: QUERY, workingDirectory: root, skipOffRecord: true })).totalMatches).toBe(0);
   });
 
   it('finds an extract in every entry only while the autonomous memory is on, labelled as generated automatically', async () => {
