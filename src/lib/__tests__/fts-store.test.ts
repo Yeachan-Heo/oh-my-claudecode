@@ -17,7 +17,11 @@ const BETTER_SQLITE3_FAILURE = 'OMC_TEST_BETTER_SQLITE3_LOAD_FAILURE';
 const savedEnv = new Map<string, string | undefined>(
   [...HOME_KEYS, BETTER_SQLITE3_FAILURE].map((key): [string, string | undefined] => [key, process.env[key]]),
 );
-const MUST_LOAD_NODE_SQLITE = Number(process.versions.node.split('.')[0]) >= 22;
+const NODE_MAJOR = Number(process.versions.node.split('.')[0]);
+const NODE_MINOR = Number(process.versions.node.split('.')[1]);
+const MUST_LOAD_NODE_SQLITE = NODE_MAJOR >= 22;
+// Node releases before 22.12 ignore the `readOnly` option of node:sqlite; there only query_only refuses a write.
+const NODE_SQLITE_HONORS_READ_ONLY = NODE_MAJOR > 22 || (NODE_MAJOR === 22 && NODE_MINOR >= 12);
 const BETTER_SQLITE3_LOADS = loadSqliteEngine().engine === 'better-sqlite3';
 
 let base = '';
@@ -128,6 +132,36 @@ describe.skipIf(!MUST_LOAD_NODE_SQLITE)('openFtsDatabaseReadOnly on node:sqlite'
     expect(() => fts.db.prepare('INSERT INTO pages (title) VALUES (?)').run('written')).toThrow();
     fts.close();
     expect(readFileSync(indexPath).equals(before)).toBe(true);
+  });
+
+  it('sets query_only on the read-only handle', () => {
+    createIndex(indexPath);
+    process.env[BETTER_SQLITE3_FAILURE] = '1';
+    expect(loadSqliteEngine().engine).toBe('node:sqlite');
+    const fts = openReadOnly(indexPath);
+    expect(fts.db.pragma('query_only', { simple: true })).toBe(1);
+  });
+});
+
+/** With query_only switched off, a read-only handle still refuses a write: the engine's read-only flag is what refuses it. */
+const assertWriteRefusedWhenQueryOnlyIsOff = (path: string): void => {
+  createIndex(path);
+  const fts = openReadOnly(path);
+  fts.db.exec('PRAGMA query_only = OFF');
+  expect(() => fts.db.prepare('INSERT INTO pages (title) VALUES (?)').run('written')).toThrow();
+};
+
+describe.skipIf(!BETTER_SQLITE3_LOADS)('read-only handle on better-sqlite3', () => {
+  it('refuses a write after PRAGMA query_only = OFF', () => {
+    assertWriteRefusedWhenQueryOnlyIsOff(indexPath);
+  });
+});
+
+describe.skipIf(!NODE_SQLITE_HONORS_READ_ONLY)('read-only handle on node:sqlite from Node 22.12', () => {
+  it('refuses a write after PRAGMA query_only = OFF', () => {
+    process.env[BETTER_SQLITE3_FAILURE] = '1';
+    expect(loadSqliteEngine().engine).toBe('node:sqlite');
+    assertWriteRefusedWhenQueryOnlyIsOff(indexPath);
   });
 });
 

@@ -2,16 +2,16 @@
  * Remote worker operations on the host, through the real runner (scripts/remote-serve.mjs). The worker host modules load from
  * dist/team, which CI builds before the tests. Covers the worker permission, the operation names, the ownership of a worker by
  * its grant, the bodies of files and bundles that move through the host, the sync of a worker with its first line and its end, and
- * the stop of a worker: keep, and remove with its copy. Starting an agent is not covered here: its command is the remote-exec
- * command of the OMC CLI.
+ * the stop of a worker: keep, and remove with its copy; the probe of the host; the start of a worker's agent in tmux, with a fake
+ * agent; and an attach that cannot reach tmux. The tmux server of each test has its own socket directory.
  */
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
-import { execFileSync, spawn, type ChildProcess } from 'child_process';
+import { execFileSync, spawn, spawnSync, type ChildProcess } from 'child_process';
 import { createHash } from 'crypto';
 import { copyFileSync, cpSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'fs';
 import { once } from 'events';
-import { tmpdir } from 'os';
-import { join } from 'path';
+import { homedir, tmpdir } from 'os';
+import { delimiter, join } from 'path';
 
 const REMOTE_SERVE = join(import.meta.dirname, '../../scripts/remote-serve.mjs');
 const WORKER_ID = 'demo-team-w1-0123456789abcdef';
@@ -23,6 +23,12 @@ const GIT_IDENTITY = {
 };
 const TEN_MIB = 10 * 1024 * 1024;
 const FILE_LIMIT = 64 * 1024 * 1024;
+const TMUX_SOCKET = 'omc-remote';
+const TMUX_AVAILABLE = process.platform !== 'win32' && spawnSync('tmux', ['-V']).status === 0;
+/** The script(1) of util-linux, which runs a command in a terminal. Empty where there is none. */
+const SCRIPT_BIN = process.platform === 'linux' ? spawnSync('sh', ['-c', 'command -v script'], { encoding: 'utf8' }).stdout.trim() : '';
+const ATTEMPT = 'attempt-1';
+const CHECK = { agent: 'claude', model: null, effort: null, role: null };
 
 type WireEvent = Record<string, unknown>;
 
@@ -30,6 +36,8 @@ let root: string;
 let home: string;
 let repo: string;
 let base: string;
+let tmuxDir: string;
+let agentBin: string;
 
 function git(cwd: string, args: string[]): string {
   return execFileSync('git', args, { cwd, encoding: 'utf8', env: { ...process.env, ...GIT_IDENTITY } });
@@ -50,7 +58,14 @@ function specFor(): Record<string, unknown> {
 
 /** Starts the runner `script` for `grant`, in the test home. Its stdin is left to the caller. */
 function spawnRunner(grant: string, extraEnv: Record<string, string> = {}, script = REMOTE_SERVE): ChildProcess {
-  const env: Record<string, string | undefined> = { ...process.env, OMC_HOME: home, HOME: root, USERPROFILE: root, ...extraEnv };
+  const env: Record<string, string | undefined> = {
+    ...process.env,
+    OMC_HOME: home,
+    HOME: root,
+    USERPROFILE: root,
+    TMUX_TMPDIR: tmuxDir,
+    ...extraEnv,
+  };
   if (extraEnv.SSH_ORIGINAL_COMMAND === undefined) delete env.SSH_ORIGINAL_COMMAND;
   return spawn(process.execPath, [script, '--grant', grant], { env, stdio: ['pipe', 'pipe', 'pipe'] });
 }
@@ -134,8 +149,33 @@ function stagedFiles(): string[] {
   return existsSync(dir) ? readdirSync(dir) : [];
 }
 
+/** The PATH of the runner with a fake `claude` first: it answers --version, and otherwise shows the idle prompt and runs until stopped. */
+function fakeAgentPath(): string {
+  const script = [
+    '#!/bin/sh',
+    'case "$1" in --version) echo 1.0.0; exit 0 ;; esac',
+    "printf '%s\\n' '❯ '",
+    'exec sleep 3600',
+    '',
+  ].join('\n');
+  writeFileSync(join(agentBin, 'claude'), script, { mode: 0o755 });
+  return [agentBin, process.env.PATH ?? ''].join(delimiter);
+}
+
+/** Ends the tmux server of this test, which ends its agents. A missing tmux or server is not an error here. */
+function endTmuxServer(): void {
+  try {
+    execFileSync('tmux', ['-L', TMUX_SOCKET, 'kill-server'], { env: { ...process.env, TMUX_TMPDIR: tmuxDir }, stdio: 'ignore' });
+  } catch {
+    // No tmux, or no server of this test to end.
+  }
+}
+
 beforeEach(() => {
   root = realpathSync.native(mkdtempSync(join(tmpdir(), 'omc-remote-worker-host-')));
+  tmuxDir = realpathSync.native(mkdtempSync(join(tmpdir(), 'omc-tmux-')));
+  // The host refuses a CLI binary under a temporary directory (/tmp, /var/tmp), so the fake agent lives under the test home.
+  agentBin = realpathSync.native(mkdtempSync(join(homedir(), 'omc-agent-bin-')));
   home = join(root, 'home');
   repo = join(root, 'repo');
   mkdirSync(home);
@@ -158,9 +198,22 @@ beforeEach(() => {
   );
 });
 
-afterEach(() => {
-  rmSync(root, { recursive: true, force: true });
-});
+afterEach(async () => {
+  // The directories are kept in locals: this hook may still run when the next test has assigned the globals.
+  const dirs = [root, tmuxDir, agentBin];
+  endTmuxServer();
+  try {
+    // Ending the tmux server stops the agent; the host writes its exit record once the agent has ended.
+    if (existsSync(join(workerDir(), 'run.json'))) {
+      const deadline = Date.now() + 20_000;
+      while (!existsSync(join(workerDir(), 'exit.json')) && Date.now() < deadline) {
+        await new Promise((resolve) => setTimeout(resolve, 100));
+      }
+    }
+  } finally {
+    for (const dir of dirs) rmSync(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
+  }
+}, 60_000);
 
 describe('worker permission', () => {
   it('refuses a worker operation to a grant with task and overview only', async () => {
@@ -409,6 +462,32 @@ describe('worker stop', () => {
   });
 });
 
+describe('worker probe', () => {
+  it.skipIf(!TMUX_AVAILABLE)('refuses a workspace that is not on the trusted list', async () => {
+    const untrusted = join(root, 'untrusted');
+    mkdirSync(untrusted);
+    const { out } = await serve('b', line({ op: 'worker_probe', workspace: untrusted, commits: [base], check: CHECK }));
+    expect(eventsOf(out)).toEqual([expect.objectContaining({ event: 'error', code: 'workspace_not_trusted' })]);
+  });
+
+  it.skipIf(!TMUX_AVAILABLE)('answers the first commit of the list that the repository has', async () => {
+    const PATH = fakeAgentPath();
+    const commits = ['f'.repeat(40), base];
+    const { out } = await serve('b', line({ op: 'worker_probe', workspace: repo, commits, check: CHECK }), { PATH });
+    expect(eventsOf(out)).toEqual([expect.objectContaining({ event: 'worker_probe', protocol: 2, base })]);
+  });
+});
+
+describe('worker start', () => {
+  it.skipIf(!TMUX_AVAILABLE)('starts the agent of a prepared worker in its tmux session, and answers with its run', async () => {
+    await prepare();
+    const PATH = fakeAgentPath();
+    const started = await serve('b', line({ op: 'worker_start', worker_id: WORKER_ID, launch_attempt_id: ATTEMPT }), { PATH });
+    expect(eventsOf(started.out)).toEqual([expect.objectContaining({ event: 'state', alive: true, run: 1, launch_attempt_id: ATTEMPT })]);
+    expect(existsSync(join(workerDir(), 'run.json'))).toBe(true);
+  });
+});
+
 describe('worker-attach', () => {
   it('needs a terminal, and the grant to have the worker permission', async () => {
     await prepare();
@@ -418,6 +497,26 @@ describe('worker-attach', () => {
 
     const denied = await serve('d', '', { SSH_ORIGINAL_COMMAND: `worker-attach ${WORKER_ID}` });
     expect(eventsOf(denied.out)).toEqual([expect.objectContaining({ event: 'error', code: 'op_not_allowed' })]);
+  });
+
+  it.skipIf(!SCRIPT_BIN)('exits with an error code when tmux cannot be started to attach', async () => {
+    await prepare();
+    // The terminal is made by script(1); the runner finds no tmux on its PATH, so the attach cannot start.
+    const noTmux = join(root, 'no-tmux');
+    mkdirSync(noTmux);
+    const runner = [process.execPath, REMOTE_SERVE, '--grant', 'b'].map((text) => `'${text.replaceAll("'", "'\\''")}'`).join(' ');
+    const env: Record<string, string | undefined> = {
+      ...process.env,
+      OMC_HOME: home,
+      HOME: root,
+      USERPROFILE: root,
+      TMUX_TMPDIR: tmuxDir,
+      SSH_ORIGINAL_COMMAND: `worker-attach ${WORKER_ID}`,
+      PATH: noTmux,
+    };
+    const attach = spawnSync(SCRIPT_BIN, ['-q', '-e', '-c', runner, '/dev/null'], { env, encoding: 'utf8', timeout: 30_000 });
+    expect(attach.stdout).toContain('"code":"attach_failed"');
+    expect(attach.status).toBe(1);
   });
 
   it('ignores an original command that is not worker-attach', async () => {

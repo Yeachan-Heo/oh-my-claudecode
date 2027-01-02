@@ -1,13 +1,17 @@
 import { execFileSync } from 'node:child_process';
-import { mkdtempSync, readFileSync, rmSync, existsSync, symlinkSync, writeFileSync } from 'node:fs';
+import { mkdtempSync, readFileSync, realpathSync, rmSync, existsSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { isAbsolute, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import { classifyIrreversible, runPhoneGate } from '../../../scripts/phone-gate.mjs';
 import { writeSettings } from '../../../scripts/lib/bg-session.mjs';
+import { livekitDir } from '../livekit.js';
+import { phoneSessionKey } from '../permissions.js';
 import { phonePaths } from '../paths.js';
+import { SECRET_NAMES } from '../secrets.js';
 import type { DriverContext } from '../session-driver.js';
+import { TRY_REFUSED_TOOLS, tryAccess } from '../try.js';
 import {
   buildSessionSettings,
   renderInstructions,
@@ -16,6 +20,7 @@ import {
 } from '../session-settings.js';
 
 const REFUSAL_START = 'This needs consent.';
+const ASK_START = 'This needs the consent of the owner by phone.';
 
 const ctx: DriverContext = {
   sessionName: 'omc-phone',
@@ -29,7 +34,9 @@ const ctx: DriverContext = {
     fishVoiceId: '',
     language: 'pl-PL',
     livekitUrl: '',
+    livekitSipUri: '',
     port: 8092,
+    missedCallPort: 8093,
     model: 'agent',
     session: { model: 'sonnet', effort: 'medium' },
     directories: ['/work/projects/app'],
@@ -39,6 +46,8 @@ const ctx: DriverContext = {
     pronunciation: {},
     storeText: true,
     missedCall: false,
+    incomingCall: false,
+    callNote: false,
   },
   env: {},
   purpose: 'call',
@@ -58,6 +67,30 @@ const access: BridgeAccess = {
 
 const bash = (command: string) => ({ toolName: 'Bash', toolInput: { command } });
 
+// The reads the session is refused: the secrets file, and the own LiveKit key pair in the LiveKit folder.
+const deniedReads = (secretsFile: string) => [`Read(/${secretsFile})`, `Read(/${resolve(livekitDir(), 'keys.json')})`];
+
+// The phone key file (session-key) lives in the state folder: every test gets its own, never the user's.
+const ENV_KEYS = ['OMC_HOME', 'HOME', 'USERPROFILE'] as const;
+const saved: Record<string, string | undefined> = {};
+let stateRoot: string;
+
+beforeEach(() => {
+  for (const key of ENV_KEYS) saved[key] = process.env[key];
+  stateRoot = realpathSync.native(mkdtempSync(join(tmpdir(), 'omc-phone-session-settings-')));
+  process.env.OMC_HOME = join(stateRoot, 'omc');
+  process.env.HOME = stateRoot;
+  process.env.USERPROFILE = stateRoot;
+});
+
+afterEach(() => {
+  for (const key of ENV_KEYS) {
+    if (saved[key] === undefined) delete process.env[key];
+    else process.env[key] = saved[key];
+  }
+  rmSync(stateRoot, { recursive: true, force: true });
+});
+
 describe('session settings of a phone call', () => {
   it('writes the values of the table', () => {
     const settings = buildSessionSettings(ctx, access);
@@ -69,10 +102,11 @@ describe('session settings of a phone call', () => {
       BASH_MAX_OUTPUT_LENGTH: '60000',
       DISABLE_OMC: '1',
       OMC_PHONE_BRIDGE_DIR: '/work/phone/bridge',
+      OMC_COORDINATOR_SESSION_KEY: phoneSessionKey(),
     });
     expect(settings.permissions).toEqual({
       allow: access.allow,
-      deny: [`Read(/${phonePaths().secretsFile})`],
+      deny: deniedReads(phonePaths().secretsFile),
       additionalDirectories: ['/work/projects/app'],
       denyInsteadOfPrompting: true,
     });
@@ -85,16 +119,39 @@ describe('session settings of a phone call', () => {
     ]);
   });
 
-  it('keeps the secrets of the phone empty, even when the bridge access names them', () => {
-    const settings = buildSessionSettings(ctx, { ...access, env: { OPENAI_API_KEY: 'not-a-real-key' } });
-    for (const key of WITHHELD_ENV_KEYS) expect(settings.extraEnv[key]).toBe('');
+  it('asks the coordinator about the permission requests of the session, under the key of the phone', () => {
+    const settings = buildSessionSettings(ctx, access);
+    expect(settings.hooks.PermissionRequest).toEqual([
+      {
+        matcher: '*',
+        hooks: [{ type: 'command', command: process.execPath, args: [expect.stringMatching(/coordinator-gate\.mjs$/), 'permission'], timeout: 600 }],
+      },
+    ]);
+    expect(settings.extraEnv.OMC_COORDINATOR_SESSION_KEY).toBe(phoneSessionKey());
+  });
+
+  it('gives a trial session the coordinator key of the trial, not the key of the call', () => {
+    const settings = buildSessionSettings({ ...ctx, purpose: 'try' }, access);
+    expect(settings.extraEnv.OMC_COORDINATOR_SESSION_KEY).toBe(phoneSessionKey('try'));
+    expect(settings.extraEnv.OMC_COORDINATOR_SESSION_KEY).not.toBe(phoneSessionKey('call'));
+  });
+
+  it('finds no key of the phone in the environment of the session, even when the bridge access names them', () => {
+    const names = Object.fromEntries([...SECRET_NAMES, 'OPENAI_API_KEY'].map((key) => [key, 'not-a-real-key']));
+    const settings = buildSessionSettings(ctx, { ...access, env: names });
+    for (const key of [...SECRET_NAMES, ...WITHHELD_ENV_KEYS]) expect(settings.extraEnv[key]).toBe('');
+    expect(Object.values(settings.extraEnv)).not.toContain('not-a-real-key');
+  });
+
+  it('withholds every key of the phone secrets file', () => {
+    expect(WITHHELD_ENV_KEYS).toEqual(expect.arrayContaining([...SECRET_NAMES]));
   });
 
   it('gives the gate the path of the secrets file, which the session may not read', () => {
     const settings = buildSessionSettings(ctx, access);
     const { secretsFile } = phonePaths();
     expect(settings.extraEnv.OMC_PHONE_SECRETS_FILE).toBe(secretsFile);
-    expect(settings.permissions.deny).toEqual([`Read(/${secretsFile})`]);
+    expect(settings.permissions.deny).toEqual(deniedReads(secretsFile));
   });
 
   it('names the secrets file by its absolute path, so the deny rule and the gate match it even with a relative state folder', () => {
@@ -105,11 +162,24 @@ describe('session settings of a phone call', () => {
       expect(isAbsolute(secretsFile)).toBe(true);
       const settings = buildSessionSettings(ctx, access);
       expect(settings.extraEnv.OMC_PHONE_SECRETS_FILE).toBe(secretsFile);
-      expect(settings.permissions.deny).toEqual([`Read(/${secretsFile})`]);
+      expect(settings.permissions.deny).toEqual(deniedReads(secretsFile));
     } finally {
       if (saved === undefined) delete process.env.OMC_HOME;
       else process.env.OMC_HOME = saved;
     }
+  });
+
+  it('refuses the tools the access names in deny, ahead of the secrets file', () => {
+    const settings = buildSessionSettings(ctx, { ...access, deny: ['Edit', 'Write', 'NotebookEdit'] });
+    expect(settings.permissions.deny).toEqual(['Edit', 'Write', 'NotebookEdit', ...deniedReads(phonePaths().secretsFile)]);
+    expect(settings.permissions.allow).toEqual(access.allow);
+  });
+
+  it('denies Edit, Write and NotebookEdit in the settings of a trial session, built by the real buildSessionSettings', () => {
+    const trialCtx: DriverContext = { ...ctx, sessionName: 'omc-phone-try', purpose: 'try' };
+    const settings = buildSessionSettings(trialCtx, tryAccess(trialCtx));
+    expect(TRY_REFUSED_TOOLS).toEqual(['Edit', 'Write', 'NotebookEdit']);
+    expect(settings.permissions.deny).toEqual([...TRY_REFUSED_TOOLS, ...deniedReads(phonePaths().secretsFile)]);
   });
 
   it('starts the irreversible hook in its only mode', () => {
@@ -421,20 +491,28 @@ describe('irreversible actions of a phone session', () => {
     expect(classifyIrreversible(call)).toBeNull();
   });
 
-  it('answers a refused action in the hook output shape of the coordinator gate', () => {
+  it('asks the owner by phone about an irreversible action, in the PreToolUse output', () => {
     const output = runPhoneGate(['irreversible'], { tool_name: 'Bash', tool_input: { command: 'rm -rf build' } }, {});
     expect(output).toEqual({
       hookSpecificOutput: {
         hookEventName: 'PreToolUse',
-        permissionDecision: 'deny',
-        permissionDecisionReason: expect.stringContaining(REFUSAL_START),
+        permissionDecision: 'ask',
+        permissionDecisionReason: expect.stringContaining(ASK_START),
       },
     });
   });
 
-  it('refuses without a voice consent, which does not exist yet', () => {
-    const output = runPhoneGate(['irreversible'], { tool_name: 'Bash', tool_input: { command: 'reboot' } }, {});
-    expect(output?.hookSpecificOutput).toMatchObject({ permissionDecision: 'deny' });
+  it.each(['reboot', 'npm publish --access public', 'gh release create v1.2.0'])('asks about %s, which the owner can approve', (command) => {
+    expect(runPhoneGate(['irreversible'], { tool_name: 'Bash', tool_input: { command } }, {})).toMatchObject({
+      hookSpecificOutput: { permissionDecision: 'ask' },
+    });
+  });
+
+  it('refuses a command that names the secrets file without asking, because the owner is never asked about it', () => {
+    const input = { tool_name: 'Bash', tool_input: { command: 'cat /state/phone/secrets.env' } };
+    expect(runPhoneGate(['irreversible'], input, { OMC_PHONE_SECRETS_FILE: '/state/phone/secrets.env' })).toMatchObject({
+      hookSpecificOutput: { permissionDecision: 'deny', permissionDecisionReason: expect.stringContaining(REFUSAL_START) },
+    });
   });
 
   it('lets an allowed action through with no decision', () => {
@@ -540,7 +618,7 @@ describe('incoming call notice', () => {
 });
 
 describe('gate run through a link', () => {
-  it('gives the refusal when the gate is run through a symlinked folder', () => {
+  it('gives the ask when the gate is run through a symlinked folder', () => {
     const dir = mkdtempSync(join(tmpdir(), 'omc-phone-link-'));
     try {
       const link = join(dir, 'linked');
@@ -549,7 +627,7 @@ describe('gate run through a link', () => {
         input: JSON.stringify({ tool_name: 'Bash', tool_input: { command: 'reboot' } }),
         encoding: 'utf8',
       });
-      expect(JSON.parse(out).hookSpecificOutput.permissionDecision).toBe('deny');
+      expect(JSON.parse(out).hookSpecificOutput.permissionDecision).toBe('ask');
     } finally {
       rmSync(dir, { recursive: true, force: true });
     }

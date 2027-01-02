@@ -218,8 +218,14 @@ export function teamQuestionStopReminder(data, omcRoot, sessionId, sessionIdRaw)
 
     const recordPath = join(omcRoot, "state", "sessions", sessionId, GATE_FILE);
     const shown = new Set(shownQuestionIds(recordPath));
+    // A team with several waiting workers is probed once per Stop, not once per worker.
+    const running = new Map();
+    const teamRunning = (team) => {
+      if (!running.has(team)) running.set(team, waitRunning(omcRoot, team));
+      return running.get(team);
+    };
     const fresh = stalledWaiters(omcRoot, sessionIdRaw, Date.now(), shown).filter(
-      (waiter) => waiter.messageIds.some((id) => !shown.has(id)) && !waitRunning(omcRoot, waiter.team),
+      (waiter) => waiter.messageIds.some((id) => !shown.has(id)) && !teamRunning(waiter.team),
     );
     if (fresh.length === 0) return null;
     const notice = stalledWaitersNotice(fresh);

@@ -120,16 +120,28 @@ function countFires(next: NextFire, from: number, end: number): MissedFires | nu
 
 /**
  * Books one row. Missed rows older than the window and the rows past the cap are dropped (appendBoundedJsonl); a row that cannot
- * be written throws.
+ * be written throws. `when` is called under the file lock with the rows the file holds; false writes nothing.
  */
-export function appendHistoryRow(file: string, row: CronHistoryRow): void {
+export function appendHistoryRow(file: string, row: CronHistoryRow, when?: (rows: unknown[]) => boolean): void {
   appendBoundedJsonl(file, row, {
     keep: HISTORY_KEEP,
     retain: (value) => {
       const kept = toHistoryRow(value);
       return kept?.event === 'missed' && Date.parse(kept.at) >= Date.now() - MISSED_WINDOW_DAYS * DAY_MS;
     },
+    when,
   });
+}
+
+/**
+ * Books a `missed` row unless the file already holds one with the same last time. Two runs that start together read the same gap
+ * before either writes it, so the check is made under the lock, on the rows as they are then.
+ */
+export function appendMissedRow(file: string, row: Extract<CronHistoryRow, { event: 'missed' }>): void {
+  appendHistoryRow(file, row, (rows) => !rows.some((value) => {
+    const kept = toHistoryRow(value);
+    return kept !== null && kept.event === 'missed' && kept.last === row.last;
+  }));
 }
 
 /** The history rows of a job, oldest first. A line that is not a history row is skipped. */

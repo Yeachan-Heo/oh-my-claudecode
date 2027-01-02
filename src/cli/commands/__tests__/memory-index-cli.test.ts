@@ -1,7 +1,7 @@
 import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest';
 import { execFileSync } from 'child_process';
 import { createServer } from 'node:http';
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'fs';
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, statSync, writeFileSync } from 'fs';
 import { tmpdir } from 'os';
 import { dirname, join } from 'path';
 import Database from 'better-sqlite3';
@@ -233,6 +233,160 @@ describe('omc memory subcommands', () => {
     }
   });
 
+  it('index --dry-run counts the documents, writes no index file and sends no embedding request', async () => {
+    const requests: string[] = [];
+    const server = createServer((req, res) => {
+      requests.push(req.url ?? '');
+      req.resume();
+      res.writeHead(500);
+      res.end();
+    });
+    await new Promise<void>(resolve => server.listen(0, '127.0.0.1', () => resolve()));
+    const address = server.address();
+    const port = typeof address === 'object' && address ? address.port : 0;
+    try {
+      process.env.OMC_EMBED_URL = `http://127.0.0.1:${port}`;
+      process.env.OMC_EMBED_MODEL = 'model-one';
+      page('a-page.md', []);
+      const out = capture();
+
+      expect(await memoryIndexCommand(root, { dryRun: true }, out.logger)).toBe(0);
+
+      expect(out.lines.join('\n')).toContain('1 documents');
+      expect(out.lines.join('\n')).toContain('no embedding request is sent');
+      expect(existsSync(indexPath())).toBe(false);
+      expect(requests).toEqual([]);
+    } finally {
+      await new Promise<void>(resolve => server.close(() => resolve()));
+    }
+  });
+
+  it('index --dry-run leaves an existing index file as it is, though the pages have changed', async () => {
+    page('a-page.md', []);
+    await memoryIndexCommand(root, {}, capture().logger);
+    const before = readFileSync(indexPath());
+    page('b-page.md', []);
+    const out = capture();
+
+    expect(await memoryIndexCommand(root, { dryRun: true }, out.logger)).toBe(0);
+
+    expect(out.lines.join('\n')).toContain('2 documents');
+    expect(readFileSync(indexPath()).equals(before)).toBe(true);
+  });
+
+  const TEXTS_TO_SEND = 'texts to send to the vector endpoint: ';
+
+  /** The number on the texts-to-send line of a dry run. */
+  const textsToSendOf = (lines: string[]): number => {
+    const line = lines.find(text => text.startsWith(TEXTS_TO_SEND));
+    expect(line).toBeDefined();
+    return Number(line?.slice(TEXTS_TO_SEND.length));
+  };
+
+  /** A fake embedding endpoint: it answers each request with one vector per text, and records how many texts each request holds. */
+  async function fakeEmbeddingEndpoint(): Promise<{ requests: number[]; close: () => Promise<void> }> {
+    const requests: number[] = [];
+    const server = createServer((req, res) => {
+      let body = '';
+      req.on('data', chunk => { body += chunk; });
+      req.on('end', () => {
+        const { input } = JSON.parse(body) as { input: string[] };
+        requests.push(input.length);
+        res.writeHead(200, { 'content-type': 'application/json' });
+        res.end(JSON.stringify({ data: input.map((_, index) => ({ index, embedding: [1, 0, 0] })) }));
+      });
+    });
+    await new Promise<void>(resolve => server.listen(0, '127.0.0.1', () => resolve()));
+    const address = server.address();
+    const port = typeof address === 'object' && address ? address.port : 0;
+    process.env.OMC_EMBED_URL = `http://127.0.0.1:${port}`;
+    process.env.OMC_EMBED_MODEL = 'model-one';
+    return { requests, close: () => new Promise<void>(resolve => server.close(() => resolve())) };
+  }
+
+  it('index --dry-run counts the texts a build sends, through a first build, an unchanged build, a change and a forced rebuild', async () => {
+    const endpoint = await fakeEmbeddingEndpoint();
+    try {
+      page('a-page.md', []);
+      page('b-page.md', []);
+      /** Dry run, then the build with the same options: the build must send exactly the texts the dry run counted. */
+      const dryRunThenBuild = async (options: { force?: boolean }): Promise<number> => {
+        const out = capture();
+        expect(await memoryIndexCommand(root, { ...options, dryRun: true }, out.logger)).toBe(0);
+        const counted = textsToSendOf(out.lines);
+        const mark = endpoint.requests.length;
+        expect(await memoryIndexCommand(root, options, capture().logger)).toBe(0);
+        expect(endpoint.requests.slice(mark).reduce((sum, count) => sum + count, 0)).toBe(counted);
+        return counted;
+      };
+
+      const first = await dryRunThenBuild({});
+      expect(first).toBeGreaterThan(0);
+      expect(await dryRunThenBuild({})).toBe(0);
+      page('c-page.md', []);
+      const changed = await dryRunThenBuild({});
+      expect(changed).toBeGreaterThan(0);
+      const forced = await dryRunThenBuild({ force: true });
+      expect(forced).toBeGreaterThan(changed);
+    } finally {
+      await endpoint.close();
+    }
+  });
+
+  it('index --dry-run counts no texts after a model change without --force, and all of them with --force', async () => {
+    const endpoint = await fakeEmbeddingEndpoint();
+    try {
+      page('a-page.md', []);
+      expect(await memoryIndexCommand(root, {}, capture().logger)).toBe(0);
+      process.env.OMC_EMBED_MODEL = 'model-two';
+      const dryRunThenBuild = async (options: { force?: boolean }): Promise<number> => {
+        const out = capture();
+        expect(await memoryIndexCommand(root, { ...options, dryRun: true }, out.logger)).toBe(0);
+        const counted = textsToSendOf(out.lines);
+        const mark = endpoint.requests.length;
+        expect(await memoryIndexCommand(root, options, capture().logger)).toBe(0);
+        expect(endpoint.requests.slice(mark).reduce((sum, count) => sum + count, 0)).toBe(counted);
+        return counted;
+      };
+
+      expect(await dryRunThenBuild({})).toBe(0);
+      expect(await dryRunThenBuild({ force: true })).toBeGreaterThan(0);
+    } finally {
+      await endpoint.close();
+    }
+  });
+
+  it('index --dry-run counts the library texts with --force, as the build sends them', async () => {
+    const endpoint = await fakeEmbeddingEndpoint();
+    const omcHome = realpathSync.native(mkdtempSync(join(tmpdir(), 'memory-cli-omc-')));
+    process.env.OMC_HOME = omcHome;
+    try {
+      page('a-page.md', []);
+      addLibraryPage(omcHome);
+      const out = capture();
+      expect(await memoryIndexCommand(root, { force: true, dryRun: true }, out.logger)).toBe(0);
+      const counted = textsToSendOf(out.lines);
+      const mark = endpoint.requests.length;
+
+      expect(await memoryIndexCommand(root, { force: true }, capture().logger)).toBe(0);
+
+      expect(endpoint.requests.slice(mark).reduce((sum, count) => sum + count, 0)).toBe(counted);
+      expect(counted).toBeGreaterThanOrEqual(2);
+    } finally {
+      await endpoint.close();
+      rmSync(omcHome, { recursive: true, force: true });
+    }
+  });
+
+  it('index --dry-run counts no texts while no vector endpoint is configured', async () => {
+    page('a-page.md', []);
+    const out = capture();
+
+    expect(await memoryIndexCommand(root, { dryRun: true }, out.logger)).toBe(0);
+
+    expect(textsToSendOf(out.lines)).toBe(0);
+  });
+
   it('reset removes the memory index database and leaves the wiki pages in place', async () => {
     page('keep-me.md', []);
     const out = capture();
@@ -243,6 +397,88 @@ describe('omc memory subcommands', () => {
 
     expect(existsSync(indexPath())).toBe(false);
     expect(readPage(root, 'keep-me.md')).not.toBeNull();
+  });
+
+  it('reset says that only the project index is removed, and leaves the library index in place', async () => {
+    const omcHome = realpathSync.native(mkdtempSync(join(tmpdir(), 'memory-cli-omc-')));
+    process.env.OMC_HOME = omcHome;
+    try {
+      page('keep-me.md', []);
+      addLibraryPage(omcHome);
+      expect(await memoryIndexCommand(root, { force: true }, capture().logger)).toBe(0);
+      expect(existsSync(globalIndexPath())).toBe(true);
+      const out = capture();
+
+      expect(await memoryResetCommand(root, out.logger)).toBe(0);
+
+      expect(out.lines).toEqual([
+        `removed the project index ${indexPath()}. Only the project index is reset: the global library, its index and the wiki pages stay.`,
+      ]);
+      expect(existsSync(indexPath())).toBe(false);
+      expect(existsSync(globalIndexPath())).toBe(true);
+    } finally {
+      rmSync(omcHome, { recursive: true, force: true });
+    }
+  });
+
+  it('status under OMC_MEMORY=1 gives the library index path, absent until it is built and then its size', async () => {
+    const omcHome = realpathSync.native(mkdtempSync(join(tmpdir(), 'memory-cli-omc-')));
+    process.env.OMC_HOME = omcHome;
+    try {
+      page('deploy-plan.md', []);
+      addLibraryPage(omcHome);
+      process.env.OMC_MEMORY = '1';
+
+      const before = capture();
+      await memoryStatusCommand(root, before.logger);
+      expect(before.lines).toContain(`  global library index: ${globalIndexPath()} (absent)`);
+
+      expect(await memoryIndexCommand(root, {}, capture().logger)).toBe(0);
+
+      const after = capture();
+      await memoryStatusCommand(root, after.logger);
+      expect(after.lines).toContain(
+        `  global library index: ${globalIndexPath()} (present, ${statSync(globalIndexPath()).size} bytes)`,
+      );
+    } finally {
+      rmSync(omcHome, { recursive: true, force: true });
+    }
+  });
+
+  it('index under OMC_MEMORY=1 refreshes the library index together with the project index', async () => {
+    const omcHome = realpathSync.native(mkdtempSync(join(tmpdir(), 'memory-cli-omc-')));
+    process.env.OMC_HOME = omcHome;
+    try {
+      page('deploy-plan.md', []);
+      addLibraryPage(omcHome);
+      process.env.OMC_MEMORY = '1';
+      const out = capture();
+
+      expect(await memoryIndexCommand(root, {}, out.logger)).toBe(0);
+
+      expect(out.lines.some(line => /^indexed \d+ documents at /.test(line))).toBe(true);
+      expect(out.lines.some(line => /^library index: indexed \d+ documents at /.test(line))).toBe(true);
+      expect(existsSync(globalIndexPath())).toBe(true);
+    } finally {
+      rmSync(omcHome, { recursive: true, force: true });
+    }
+  });
+
+  it('index without OMC_MEMORY=1 leaves the library and its index alone', async () => {
+    const omcHome = realpathSync.native(mkdtempSync(join(tmpdir(), 'memory-cli-omc-')));
+    process.env.OMC_HOME = omcHome;
+    try {
+      page('deploy-plan.md', []);
+      addLibraryPage(omcHome);
+      const out = capture();
+
+      expect(await memoryIndexCommand(root, {}, out.logger)).toBe(0);
+
+      expect(existsSync(globalIndexPath())).toBe(false);
+      expect(out.lines.some(line => line.startsWith('library index'))).toBe(false);
+    } finally {
+      rmSync(omcHome, { recursive: true, force: true });
+    }
   });
 
   it('status prints the switch, the index path and the vector state', async () => {

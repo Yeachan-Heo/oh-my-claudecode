@@ -1,4 +1,4 @@
-import { afterEach, beforeEach, describe, expect, it } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { chmodSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, statSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -12,6 +12,24 @@ import {
   type HookFileEdit,
 } from '../provider-hooks-file.js';
 import { shellQuote } from '../tmux-session.js';
+
+// A test seam: the next publication that has a before-rename hook writes `content` to the target first, after the plan's check.
+const race = vi.hoisted(() => ({ content: null as string | null }));
+
+vi.mock('../../lib/atomic-write.js', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('../../lib/atomic-write.js')>();
+  return {
+    ...actual,
+    atomicWriteFileSync: (...args: Parameters<typeof actual.atomicWriteFileSync>) => {
+      const [filePath, , hooks] = args;
+      if (race.content !== null && hooks?.beforeRename !== undefined) {
+        writeFileSync(filePath, race.content);
+        race.content = null;
+      }
+      return actual.atomicWriteFileSync(...args);
+    },
+  };
+});
 
 const SCRIPT_NAME = 'provider-state-hook.mjs';
 const BACKUP_NAME = 'hooks.json.omc-backup';
@@ -64,6 +82,7 @@ beforeEach(() => {
 
 afterEach(() => {
   restoreEnv();
+  race.content = null;
   rmSync(root, { recursive: true, force: true });
 });
 
@@ -193,6 +212,17 @@ describe('planHookInstall and writeHookFile', () => {
     expect(readFileSync(path, 'utf8')).toBe('{}\n');
   });
 
+  it('refuses a file that changed between the check and the rename and keeps the bytes that replaced it', () => {
+    const path = join(codexHome(), 'hooks.json');
+    writeFileSync(path, userHooksFile());
+    const edit = planInstall(path, commandFor('ours'));
+    race.content = '{"changed":true}\n';
+
+    expect(() => writeHookFile(edit)).toThrow(CHANGED);
+    expect(race.content).toBeNull();
+    expect(readFileSync(path, 'utf8')).toBe('{"changed":true}\n');
+  });
+
   it('refuses unreadable JSON and malformed hooks without a write', () => {
     const path = join(codexHome(), 'hooks.json');
     const broken = ['{ not json', '[]', '{"hooks": []}', '{"hooks": {"Stop": {}}}'];
@@ -247,6 +277,17 @@ describe('planHookInstall and writeHookFile', () => {
 
     restoreHookFile(edit);
 
+    expect(readFileSync(path, 'utf8')).toBe('{"changed":true}\n');
+  });
+
+  it('restoring the plan keeps a file that changed between the check and the rename', () => {
+    const path = join(codexHome(), 'hooks.json');
+    writeFileSync(path, userHooksFile());
+    const edit = install(path, commandFor('ours'));
+    race.content = '{"changed":true}\n';
+
+    expect(restoreHookFile(edit)).toBe(false);
+    expect(race.content).toBeNull();
     expect(readFileSync(path, 'utf8')).toBe('{"changed":true}\n');
   });
 

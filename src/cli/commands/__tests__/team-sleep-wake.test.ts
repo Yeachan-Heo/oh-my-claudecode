@@ -590,6 +590,31 @@ describe('omc team wake', () => {
     expect(process.exitCode).toBe(4);
   });
 
+  it('a leader that dies while the wake runs leaves the wake-run going: it is detached, never signalled, and its report is read later', async () => {
+    const wakeRun = Object.assign(fakeChild(), { kill: vi.fn() });
+    const unref = vi.spyOn(wakeRun, 'unref');
+    mocks.spawn.mockImplementation(() => wakeRun);
+
+    // A zero wait stops the leader's command at once, while the wake-run is still running, as when the leader's command is killed.
+    await teamCommand(['wake', 'api', '--wait', '0']);
+
+    expect(mocks.spawn).toHaveBeenCalledWith(
+      process.execPath,
+      expect.arrayContaining(['team', 'wake-run', 'api']),
+      expect.objectContaining({ detached: true, stdio: ['ignore', expect.any(Number), expect.any(Number)] }),
+    );
+    expect(unref).toHaveBeenCalled();
+    expect(wakeRun.kill).not.toHaveBeenCalled();
+    expect(process.exitCode).toBe(4);
+
+    // The wake-run finishes without the leader: its report is written to the wake state and the next command reads it.
+    mocks.readWakeReport.mockImplementation(finishedNow([worker('worker-1', 'resumed')]));
+    await teamCommand(['wake', 'api', '--report']);
+
+    expect(logs).toContain('Team "api": 1 of 1 workers are back.');
+    expect(process.exitCode).toBe(0);
+  });
+
   it('a wait on a running wake ends at once with exit 4 when that wake\'s owner dies', async () => {
     mocks.readTeamConfig.mockResolvedValue(wakingConfig());
     mocks.isProcessIdentityDead.mockReturnValueOnce(false).mockReturnValue(true);

@@ -14,6 +14,7 @@ import { buildOptInTools } from '../../src/tools/opt-in-tools.js';
 import { extractFrame } from '../../src/tools/media-frames.js';
 import { mediaFrameTool } from '../../src/tools/media-tools.js';
 import { loadMediaUnderstanding } from '../../src/hooks/rules-injector/index.js';
+import { setOffRecord } from '../../scripts/lib/off-record-gate.mjs';
 
 const REPO = resolve(dirname(fileURLToPath(import.meta.url)), '..', '..');
 const HOOK = join(REPO, 'scripts', 'skill-injector.mjs');
@@ -419,6 +420,58 @@ describe('media understanding hook: video speech', () => {
     expect(requests()).toBe(1);
   });
 
+  it('sends no audio to the remote recognizer in an off-record session, even with OMC_MEDIA_REMOTE=1, and uses a local one', () => {
+    fakeRecognizer('whisper', 'local words');
+    const env = {
+      OMC_OFF_RECORD: '1',
+      OMC_JEV_LOG_DIR: join(paths.dir, 'jev-logs'),
+      OMC_MEDIA_ASK_REMOTE: '1',
+      OMC_MEDIA_REMOTE: '1',
+      OMC_VOICE_STT_URL: REMOTE,
+      ...remoteStub('never sent'),
+    };
+    expect(setOffRecord({ sessionId: 'media-test', offRecord: true }, env)).toBe(true);
+    const context = contextOf(runHook(`przeczytaj ${paths.audio}`, env).stdout);
+    expect(context).toContain('local words');
+    expect(context).not.toContain('never sent');
+    expect(requests()).toBe(0);
+    expect(calls('whisper')).toBe(1);
+  });
+
+  it('sends no audio to the remote recognizer and caches nothing when the prompt itself starts the off-record command', () => {
+    // No marker is written here: the keyword detector writes it for the same prompt, and this hook runs without it.
+    fakeRecognizer('whisper', 'local words');
+    const env = {
+      OMC_OFF_RECORD: '1',
+      OMC_JEV_LOG_DIR: join(paths.dir, 'jev-logs'),
+      OMC_MEDIA_ASK_REMOTE: '1',
+      OMC_MEDIA_REMOTE: '1',
+      OMC_VOICE_STT_URL: REMOTE,
+      ...remoteStub('never sent'),
+    };
+    const context = contextOf(runHook(`omc: off-record\nprzeczytaj ${paths.audio}`, env).stdout);
+    expect(context).toContain('local words');
+    expect(context).not.toContain('never sent');
+    expect(requests()).toBe(0);
+    expect(calls('whisper')).toBe(1);
+    expect(existsSync(join(paths.project, '.omc', 'state', 'media-cache')), 'an off-record prompt must not write the media cache').toBe(false);
+  });
+
+  it('names the off-record hold, not OMC_MEDIA_REMOTE, when an off-record session has no local recognizer', () => {
+    const env = {
+      OMC_OFF_RECORD: '1',
+      OMC_JEV_LOG_DIR: join(paths.dir, 'jev-logs'),
+      OMC_MEDIA_ASK_REMOTE: '1',
+      OMC_VOICE_STT_URL: REMOTE,
+      ...remoteStub('never sent'),
+    };
+    expect(setOffRecord({ sessionId: 'media-test', offRecord: true }, env)).toBe(true);
+    const context = contextOf(runHook(`przeczytaj ${paths.audio}`, env).stdout);
+    expect(context).toContain('off-record session: the audio is not sent to OMC_VOICE_STT_URL');
+    expect(context).not.toContain('OMC_MEDIA_REMOTE=1');
+    expect(requests()).toBe(0);
+  });
+
   it('keeps the contact sheet and says so when the deadline stops the speech', () => {
     // The WAV run sleeps past the deadline; the hook kills it there, and the sheet made before it stays in the context.
     fakeFfmpeg(WITH_AUDIO, `exec ${SLEEP} 10`);
@@ -507,6 +560,26 @@ describe('media understanding hook: the switch', () => {
     const result = runHook(`przeczytaj ${paths.audio}`, { OMC_MEDIA_UNDERSTANDING: '' });
     expect(result.stdout.trim()).toBe('{"continue":true,"suppressOutput":true}');
     expect(calls('whisper')).toBe(0);
+  });
+});
+
+describe('media understanding hook: off-record session', () => {
+  const cacheDir = (): string => join(paths.project, '.omc', 'state', 'media-cache');
+  const offRecordEnv = (): Record<string, string> => ({ OMC_OFF_RECORD: '1', OMC_JEV_LOG_DIR: join(paths.dir, 'jev-logs') });
+
+  it('reads the transcript of an off-record session but writes no cache entry', () => {
+    fakeRecognizer('whisper', 'ala ma kota');
+    const env = offRecordEnv();
+    expect(setOffRecord({ sessionId: 'media-test', offRecord: true }, env)).toBe(true);
+    const context = contextOf(runHook(`przeczytaj ${paths.audio}`, env).stdout);
+    expect(context).toContain('ala ma kota');
+    expect(existsSync(cacheDir()), 'an off-record session must not write the media cache').toBe(false);
+  });
+
+  it('control: a session on the record caches its transcript', () => {
+    fakeRecognizer('whisper', 'ala ma kota');
+    runHook(`przeczytaj ${paths.audio}`, offRecordEnv());
+    expect(readdirSync(cacheDir())).toHaveLength(1);
   });
 });
 

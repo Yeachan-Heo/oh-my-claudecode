@@ -127,8 +127,8 @@ class StreamSession implements LiveCall {
   /** What the callee heard of the last reply that was cut. Given to the next agent turn. */
   private cutHeard: string | undefined = undefined;
   /**
-   * Claude has the callee's words of a reply that was given up after its first text, but no reply was heard. The next agent turn
-   * is started without new words, so the question is answered once.
+   * No reply was heard of the callee's last words: a reply claude began was given back, or a reply was cut before its first word.
+   * The next agent turn is started without new words, so the question is answered once.
    */
   private unheard = false;
   /** The last cut reply was heard in no word. Cleared by a reply that plays in full and by a cut that the callee heard words of. */
@@ -470,14 +470,17 @@ class StreamSession implements LiveCall {
     this.drop(turn);
     this.cutHeard = heard;
     this.cutUnheard = heard === '';
+    // The callee heard no word of the reply: the next turn is told so, and the question is answered once more.
+    if (heard === '') this.unheard = true;
   }
 
   /**
    * Stops a reply that has not sounded. Claude forgets a turn it has not begun, so the turn's words, notes, owner lines and any
    * earlier cut go back to the next turn: a reply to an ended line gives its words back to the owed words, while a probe gives back only
    * the words it carried, since its own line is still in progress. A turn claude has begun stays in its memory, so nothing goes
-   * back to it: its words are recorded once here, and the next turn is told the reply was not heard. The unheard question is
-   * answered by the next turn, unless the callee speaks first and that line replaces it.
+   * back to it: its words are recorded once here, and the next turn is told that the callee heard none of this reply, since it was
+   * not heard. A cut that no turn has been told about yet is newer, and it stays. The unheard question is answered by the next turn,
+   * unless the callee speaks first and that line replaces it.
    */
   private giveBack(turn: Turn): void {
     const begun = turn.fast?.textStarted === true;
@@ -485,7 +488,7 @@ class StreamSession implements LiveCall {
     if (begun) {
       const words = turn.go ? turn.heard : turn.carried;
       this.drop(turn, words === null ? [] : [{ who: 'callee', text: words }]);
-      this.cutHeard = '';
+      this.restoreCut('');
       if (words !== null || turn.unheardBefore) this.unheard = true;
       return;
     }
@@ -493,8 +496,16 @@ class StreamSession implements LiveCall {
     this.owed = joinWords(turn.go ? turn.heard : turn.carried, this.owed);
     this.ownerLines.unshift(...turn.ownerLines);
     this.pendingNotes.unshift(...turn.notes);
-    if (turn.previousHeard !== undefined) this.cutHeard = turn.previousHeard;
+    this.restoreCut(turn.previousHeard);
     if (turn.unheardBefore) this.unheard = true;
+  }
+
+  /**
+   * Puts back what the callee heard before a given-back turn. A cut that no turn has been told about yet is newer than the turn, so
+   * it stays: a turn that was queued behind the cut line would otherwise say the callee heard nothing of that line.
+   */
+  private restoreCut(heard: string | undefined): void {
+    if (heard !== undefined && this.cutHeard === undefined) this.cutHeard = heard;
   }
 
   private startAgentTurn(kind: 'greeting' | 'answer', carried: string | null, calleeLine: string | null, go: boolean): void {

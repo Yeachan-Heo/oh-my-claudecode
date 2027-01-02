@@ -4,10 +4,13 @@
  * A Codex worker without one is matched here: by the launch marker in the rollout, or, when the worker has a worktree of
  * its own, by the single rollout started since the launch.
  */
-import { existsSync, readdirSync } from 'fs';
-import { open, readFile, type FileHandle } from 'fs/promises';
+import { createReadStream, existsSync, readdirSync, realpathSync } from 'fs';
+import { readFile, stat } from 'fs/promises';
 import { homedir } from 'os';
 import { join } from 'path';
+import { createInterface } from 'readline';
+import { eventMessage, responseMessage } from '../features/session-import/codex.js';
+import { isRecord } from '../features/session-import/builder.js';
 import { discoverCodexSessions } from '../features/session-import/discover.js';
 import { atomicWriteJson } from './fs-utils.js';
 import { WORKER_NAME_SAFE_PATTERN } from './contracts.js';
@@ -26,7 +29,6 @@ const SESSION_ID_PATTERN = /^[A-Za-z0-9_-]{1,128}$/;
 const RESUMABLE_SESSION_ID_PATTERN = /^[A-Za-z0-9][A-Za-z0-9_-]{0,127}$/;
 /** Rollouts are matched from this long before the provider start: the start record and the rollout clock may differ. */
 const START_SLACK_MS = 5_000;
-const CHUNK_BYTES = 64 * 1024;
 /** Bounds the marker reads kept: the least recently read rollout is forgotten first. */
 const MARKER_READS_MAX = 512;
 
@@ -105,6 +107,18 @@ export function codexHomeOfWorker(worker: WorkerInfo): string | null {
   return home.env.CODEX_HOME?.trim() || join(homedir(), '.codex');
 }
 
+/**
+ * Whether two worker directories are the same one. Compared through their links while both exist; a directory that no longer
+ * exists is compared as text, as it always was.
+ */
+function sameDirectory(a: string, b: string): boolean {
+  try {
+    return realpathSync.native(a) === realpathSync.native(b);
+  } catch {
+    return a === b;
+  }
+}
+
 function rememberMarkerRead(key: string, read: MarkerRead): void {
   markerReads.delete(key);
   markerReads.set(key, read);
@@ -113,46 +127,57 @@ function rememberMarkerRead(key: string, read: MarkerRead): void {
   if (oldest !== undefined) markerReads.delete(oldest);
 }
 
-/** Whether the open file holds `needle` as bytes, read in chunks; see fileHolds. */
-async function holdsInChunks(handle: FileHandle, needle: Buffer): Promise<boolean> {
-  const buffer = Buffer.alloc(needle.length - 1 + CHUNK_BYTES);
-  let kept = 0;
-  let position = 0;
-  for (;;) {
-    const { bytesRead } = await handle.read(buffer, kept, CHUNK_BYTES, position);
-    if (bytesRead === 0) return false;
-    const filled = kept + bytesRead;
-    if (buffer.subarray(0, filled).includes(needle)) return true;
-    kept = Math.min(needle.length - 1, filled);
-    buffer.copy(buffer, 0, filled - kept, filled);
-    position += bytesRead;
+/**
+ * The text of a user message in a rollout line: an event_msg `user_message`, or a response item of the user. Undefined otherwise.
+ */
+function userMessageTextOf(line: string): string | undefined {
+  let record: unknown;
+  try {
+    record = JSON.parse(line);
+  } catch {
+    return undefined;
   }
+  if (!isRecord(record)) return undefined;
+  const message = record.type === 'response_item' ? responseMessage(record)
+    : record.type === 'event_msg' && isRecord(record.payload) ? eventMessage(record.payload)
+      : undefined;
+  return message?.role === 'user' ? message.text : undefined;
 }
 
 /**
- * Whether the file holds `marker` as bytes. Read in chunks: the last `marker.length - 1` bytes of a chunk are kept, so a
- * match across a chunk edge is found. A file unchanged since its last read (same size and modification time) is not read
+ * Whether a user message of the rollout holds `marker`. Only user messages count: the launch puts the marker in its first
+ * message, and tool output or the model's text may quote it. Lines are read as a stream, so a large rollout is not held whole,
+ * and the search stops at the first match. A file unchanged since its last read (same size and modification time) is not read
  * again. An unreadable file holds nothing.
  */
-async function fileHolds(path: string, marker: string): Promise<boolean> {
-  let handle: FileHandle;
+async function userMessageHolds(path: string, marker: string): Promise<boolean> {
+  let size: number;
+  let mtimeMs: number;
   try {
-    handle = await open(path, 'r');
+    ({ size, mtimeMs } = await stat(path));
   } catch {
     return false;
   }
+  const key = `${path}\0${marker}`;
+  const seen = markerReads.get(key);
+  if (seen && seen.size === size && seen.mtimeMs === mtimeMs) return seen.holds;
+  const input = createReadStream(path, { encoding: 'utf8' });
+  const lines = createInterface({ input, crlfDelay: Infinity });
   try {
-    const { size, mtimeMs } = await handle.stat();
-    const key = `${path}\0${marker}`;
-    const seen = markerReads.get(key);
-    if (seen && seen.size === size && seen.mtimeMs === mtimeMs) return seen.holds;
-    const holds = await holdsInChunks(handle, Buffer.from(marker));
+    let holds = false;
+    for await (const line of lines) {
+      if (line.includes(marker) && userMessageTextOf(line)?.includes(marker)) {
+        holds = true;
+        break;
+      }
+    }
     rememberMarkerRead(key, { size, mtimeMs, holds });
     return holds;
   } catch {
     return false;
   } finally {
-    await handle.close().catch(() => undefined);
+    lines.close();
+    input.destroy();
   }
 }
 
@@ -182,7 +207,7 @@ export async function findCodexWorkerConversation(query: CodexWorkerConversation
   const marker = `[launch:${query.launchAttemptId.slice(0, 12)}]`;
   const marked: typeof candidates = [];
   for (const session of candidates) {
-    if (await fileHolds(session.path, marker)) marked.push(session);
+    if (await userMessageHolds(session.path, marker)) marked.push(session);
   }
   if (marked.length > 0) return marked.length === 1 ? foundOf(marked[0]!) : null;
   if (!query.exclusiveCwd) return null;
@@ -236,7 +261,7 @@ export async function resolveWorkerConversation(
     workerCwd: worker.working_dir,
     launchAttemptId: attemptId,
     startedAfterMs: startedMs - START_SLACK_MS,
-    exclusiveCwd: worker.worktree_path !== undefined && worker.worktree_path === worker.working_dir,
+    exclusiveCwd: worker.worktree_path !== undefined && sameDirectory(worker.worktree_path, worker.working_dir),
   });
   if (!found) return null;
   const record: WorkerConversation = {

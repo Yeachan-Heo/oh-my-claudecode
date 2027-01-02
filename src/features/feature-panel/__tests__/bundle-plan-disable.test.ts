@@ -4,7 +4,9 @@ import { join } from 'node:path';
 import { describe, expect, it } from 'vitest';
 import { getUserConfigPath } from '../../../utils/paths.js';
 import { ADAPTERS } from '../adapters/index.js';
+import { catalog } from '../catalog.js';
 import { planBundle } from '../bundle-plan.js';
+import { REGISTRY } from '../registry.js';
 import { applyChangesWith, loadPanelWith } from '../panel.js';
 import {
   ALL_CAT, AUTO_CHECK_CORE, AUTO_CHECK_REPOS, bundleOf, catalogOf, changeIds, CHAT, depsWith, DISCIPLINE_CORE,
@@ -350,5 +352,62 @@ describe('disable with a second source', () => {
   it('preserve-dirty is turned on by git-safety even with auto-checkpoint off', () => {
     const d = depsWith({ PATH: process.env.PATH ?? '' }, { OMC_AUTO_CHECKPOINT: '0' });
     expect(changeIds(planBundle(loadPanelWith(d), CHAT, 'git-safety', 'on'))).toContain('preserve-dirty');
+  });
+
+  it('a memory component that OMC_MEMORY=1 turns on is set off with 0, not reset, so it stays off in a new session', async () => {
+    const d = depsWith({}, { OMC_MEMORY: '1' });
+    const cat = catalogOf([bundleOf('memory-index-off', { addons: [{ feature: 'memory-index', without: 'w' }] })]);
+    const plan = planBundle(loadPanelWith(d), cat, 'memory-index-off', 'off');
+    expect(plan.rows.map((row) => [row.id, row.from, row.to])).toEqual([['memory-index', 'on', 'off']]);
+    await applyChangesWith(d, plan.changes);
+    expect(userEnv()).toEqual({ OMC_MEMORY: '1', OMC_MEMORY_INDEX: '0' });
+    expect(viewOf(loadPanelWith(d), 'memory-index').state).toBe('off');
+  });
+});
+
+describe('project memory: what the set turns on and off with OMC_MEMORY=1', () => {
+  it('a switch that OMC_MEMORY=1 turns on, and the plan leaves out, is set off with 0 and stays off once saved', async () => {
+    const d = depsWith();
+    const plan = planBundle(loadPanelWith(d), catalog, 'project-memory', 'on', { without: ['memory-index'] });
+    expect(plan.rows).toContainEqual(expect.objectContaining({ id: 'memory-index', from: 'off', to: 'off' }));
+    expect(plan.left).toContainEqual(expect.objectContaining({ id: 'memory-index', text: 'you left it out' }));
+    await applyChangesWith(d, plan.changes);
+    expect(userEnv()).toMatchObject({ OMC_MEMORY: '1', OMC_MEMORY_INDEX: '0' });
+    expect(viewOf(loadPanelWith(d), 'memory-index').state).toBe('off');
+  });
+
+  it('a switch that OMC_MEMORY=1 already turns on is set off when the plan leaves it out', async () => {
+    const d = depsWith({}, { OMC_MEMORY: '1' });
+    const plan = planBundle(loadPanelWith(d), catalog, 'project-memory', 'on', { without: ['memory-index'] });
+    expect(plan.rows).toContainEqual(expect.objectContaining({ id: 'memory-index', from: 'on', to: 'off' }));
+    await applyChangesWith(d, plan.changes);
+    expect(userEnv()).toMatchObject({ OMC_MEMORY_INDEX: '0' });
+    expect(viewOf(loadPanelWith(d), 'memory-index').state).toBe('off');
+  });
+
+  it('the plan that turns the set off takes back what the set turned on; off-record stays on unless the plan names it', async () => {
+    const d = depsWith();
+    await applyChangesWith(d, planBundle(loadPanelWith(d), catalog, 'project-memory', 'on').changes);
+    const plan = planBundle(loadPanelWith(d), catalog, 'project-memory', 'off');
+    expect(plan.left).toContainEqual(expect.objectContaining({ id: 'off-record', text: 'kept: turning it off removes protection' }));
+    await applyChangesWith(d, plan.changes);
+    const model = loadPanelWith(d);
+    for (const id of ['memory', 'memory-recall', 'memory-index', 'recall-search', 'memory-history', 'memory-capture']) {
+      expect([id, viewOf(model, id).state]).toEqual([id, 'off']);
+    }
+    expect(viewOf(model, 'off-record').state).toBe('on');
+  });
+});
+
+describe('the embedding service variables', () => {
+  it('each OMC_EMBED_* variable has one owner: the search index, which OMC_MEMORY=1 also turns on', () => {
+    const owners = REGISTRY.settings
+      .filter((setting) => setting.name.startsWith('OMC_EMBED_'))
+      .map((setting) => [setting.name, setting.feature]);
+    expect(owners).toEqual([
+      ['OMC_EMBED_KEY_ENV', 'memory-index'],
+      ['OMC_EMBED_MODEL', 'memory-index'],
+      ['OMC_EMBED_URL', 'memory-index'],
+    ]);
   });
 });

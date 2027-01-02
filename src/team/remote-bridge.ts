@@ -856,8 +856,14 @@ class RemoteBridge {
    */
   private async onVerdict(path: string, bytes: Buffer, sha256: string, state: HostState): Promise<void> {
     this.arrivedVerdicts.add(path);
-    // Bytes that arrive are judged afresh, so the host's refusal of the path ends here, whatever the judgment is.
     const dropped = this.dropped.get(path);
+    // The same version that the drained run dropped gets the same refusal, and is not judged against the head the host reports now. A host
+    // refusal has no version (an empty sha256), so its bytes are judged afresh.
+    if (dropped !== undefined && dropped.sha256 === sha256) {
+      this.answerFile(path, dropped.reason, sha256);
+      return;
+    }
+    // Other bytes are judged afresh, so the host's refusal of the path ends here, whatever the judgment is.
     if (dropped !== undefined) {
       this.dropped.delete(path);
       // The link shows the host's refusal as its last error; once the refusal is gone, the error that still stands replaces it.

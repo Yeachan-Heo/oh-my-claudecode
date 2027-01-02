@@ -10,7 +10,7 @@ import { existsSync, readFileSync } from 'fs';
 import { join } from 'path';
 import { sha256Hex } from './history.js';
 import { canonical } from './lifecycle.js';
-import { readRelationSchema } from './relations.js';
+import { readRelationSchema, relationNameOf } from './relations.js';
 import { getWikiDir } from './storage.js';
 
 const ONTOLOGY_FILE = 'ontology.json';
@@ -34,13 +34,34 @@ export interface OntologyState {
 }
 
 const LOWER_NAME = /^[a-z][a-z0-9_-]*$/;
-const RELATION_NAME = /^[A-Z][A-Z0-9_]*$/;
 
-function names(record: Record<string, unknown>, key: string, pattern: RegExp): string[] | undefined {
+/** RELATED_TO is not a relation name (relationNameOf refuses it), but older ontology.json files list it. */
+const VAGUE_RELATION_NAME = 'RELATED_TO';
+
+/** A relation name as written: relationNameOf gives the same text back, so a lowercase or padded name is refused. */
+function isRelationName(name: string): boolean {
+  return relationNameOf(name) === name;
+}
+
+/** A relation_types entry: a relation name, or RELATED_TO, which validate reads and drops. */
+function isListedRelationName(name: string): boolean {
+  return name === VAGUE_RELATION_NAME || isRelationName(name);
+}
+
+function isLowerName(name: string): boolean {
+  return LOWER_NAME.test(name);
+}
+
+function names(record: Record<string, unknown>, key: string, accepts: (name: string) => boolean): string[] | undefined {
   const value = record[key];
   if (value === undefined) return undefined;
-  if (!Array.isArray(value) || !value.every(item => typeof item === 'string' && pattern.test(item))) {
-    throw new Error(`ontology.json ${key} must be a list of names, for example ${key === 'relation_types' ? 'OWNS' : 'incident'}`);
+  const example = key === 'relation_types' ? 'OWNS' : 'incident';
+  if (!Array.isArray(value)) {
+    throw new Error(`ontology.json ${key} must be a list of names, for example ${example}`);
+  }
+  const bad = value.find(item => typeof item !== 'string' || !accepts(item));
+  if (bad !== undefined) {
+    throw new Error(`ontology.json ${key} has a name that is not allowed: ${JSON.stringify(bad)}; for example ${example}`);
   }
   return value as string[];
 }
@@ -55,11 +76,12 @@ function validate(value: unknown): OntologyFile {
   }
   const ontology: OntologyFile = {};
   if (record.extends !== undefined) ontology.extends = 'default';
-  const claimKinds = names(record, 'claim_kinds', LOWER_NAME);
+  const claimKinds = names(record, 'claim_kinds', isLowerName);
   if (claimKinds !== undefined) ontology.claim_kinds = claimKinds;
-  const relationTypes = names(record, 'relation_types', RELATION_NAME);
+  const relationTypes = names(record, 'relation_types', isListedRelationName)
+    ?.filter(type => type !== VAGUE_RELATION_NAME);
   if (relationTypes !== undefined) ontology.relation_types = relationTypes;
-  const categories = names(record, 'page_categories', LOWER_NAME);
+  const categories = names(record, 'page_categories', isLowerName);
   if (categories !== undefined) ontology.page_categories = categories;
   return ontology;
 }

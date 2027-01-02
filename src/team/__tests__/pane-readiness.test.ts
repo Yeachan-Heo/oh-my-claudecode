@@ -1,4 +1,8 @@
-import { describe, expect, it } from 'vitest';
+import { mkdtempSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { afterEach, beforeEach, describe, expect, it } from 'vitest';
+import { resetPaneRulesCacheForTests } from '../pane-rules.js';
 import {
   classifyPane,
   claudeResumeChoiceFocus,
@@ -208,6 +212,60 @@ describe('the input field holding text that mentions a choice', () => {
 
   it('accepts a reply at a Claude input holding the footer key as its text', () => {
     expect(paneAcceptsReply('❯ Esc to cancel\n', false, 'claude')).toBe(true);
+  });
+});
+
+describe('paneAcceptsReply with the reply on the input line', () => {
+  const REPLY = 'Please press the key: Esc to cancel';
+
+  it.each([
+    ['Claude', 'claude', '❯ Please press the key:\n  Esc to cancel\n'],
+    ['Codex', 'codex', '› Please press the key:\n  Esc to cancel\n'],
+  ] as const)('accepts a %s reply whose wrapped echo starts a row with the footer words', (_label, provider, screen) => {
+    expect(paneAcceptsReply(screen, false, provider)).toBe(false);
+    expect(paneAcceptsReply(screen, false, provider, REPLY)).toBe(true);
+  });
+
+  it('refuses a reply that does not hold the footer row below the echo', () => {
+    expect(paneAcceptsReply('❯ Please press the key:\n  Esc to cancel\n', false, 'claude', 'Please press the key.')).toBe(false);
+  });
+
+  it('refuses a Claude choice dialog with its footer below the reply', () => {
+    const dialog = 'Do you want to proceed?\n❯ 1. Yes\n  2. No\nEsc to cancel\n';
+    expect(paneAcceptsReply(dialog, false, 'claude', REPLY)).toBe(false);
+  });
+
+  it('refuses a Codex selection window for a typed reply', () => {
+    expect(paneAcceptsReply('Update available\n› 1. Update now\n  2. Skip\nPress enter to continue\n', false, 'codex', REPLY)).toBe(false);
+    expect(paneAcceptsReply('Update available\n› 1. Update now\n  2. Skip\n  Esc to cancel\n', false, 'codex', REPLY)).toBe(false);
+  });
+});
+
+describe('a rules file that sets the Codex prompt, with numbered text in the input line', () => {
+  const savedRulesFile = process.env.OMC_PANE_RULES_FILE;
+  let dir: string;
+
+  beforeEach(() => {
+    dir = mkdtempSync(join(realpathSync.native(tmpdir()), 'pane-readiness-'));
+    const file = join(dir, 'pane-rules.json');
+    writeFileSync(file, JSON.stringify({ providers: { codex: { idlePromptLine: { source: '^\\s*›', flags: '' } } } }));
+    process.env.OMC_PANE_RULES_FILE = file;
+    resetPaneRulesCacheForTests();
+  });
+
+  afterEach(() => {
+    resetPaneRulesCacheForTests();
+    if (savedRulesFile === undefined) delete process.env.OMC_PANE_RULES_FILE;
+    else process.env.OMC_PANE_RULES_FILE = savedRulesFile;
+    rmSync(dir, { recursive: true, force: true });
+  });
+
+  it('is ready while a message starting with "1. " is typed into the input line', () => {
+    expect(paneLooksReady('Ask Codex to do anything\n› 1. Fix the build\n', 'codex')).toBe(true);
+  });
+
+  it('is not ready while a real numbered choice dialog is drawn', () => {
+    expect(paneLooksReady('Update available\n› 1. Update now\n  2. Skip\n', 'codex')).toBe(false);
   });
 });
 

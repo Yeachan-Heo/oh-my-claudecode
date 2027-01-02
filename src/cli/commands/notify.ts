@@ -150,6 +150,7 @@ export async function runNotifySend(options: NotifySendOptions, deps: NotifySend
       success: result.success,
       ...(result.messageId !== undefined && { messageId: result.messageId }),
       ...(result.queued === true && { queued: true }),
+      ...(result.refusal !== undefined && { refusal: result.refusal }),
       ...(result.error !== undefined && { error: redactTokens(result.error) }),
     }));
     return { code: sent ? 0 : 1, stdout: [JSON.stringify({ results: jsonResults })], stderr };
@@ -158,11 +159,13 @@ export async function runNotifySend(options: NotifySendOptions, deps: NotifySend
 }
 
 /**
- * What a failed message kept in the queue waits for: a refused key waits for a new key; a webhook or relay message waits for
- * the next notification or for `omc relay flush`. Empty when the queue did not keep the message.
+ * What a failed message kept in the queue waits for: a refused key waits for a new key; a refused part is dropped and the rest
+ * goes out from the chat queue; a webhook or relay message waits for the next notification or for `omc relay flush`. Empty when
+ * the queue did not keep the message.
  */
 function waitNote(result: NotificationResult): string {
   if (!result.queued) return '';
+  if (result.refusal !== undefined) return '; the refused part is dropped, the rest of the message goes out from the chat queue';
   return result.retry?.refusedKey === true
     ? '; the message waits for a new key'
     : '; the message goes out at the next notification or with omc relay flush';

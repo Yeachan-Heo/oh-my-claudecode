@@ -517,7 +517,7 @@ If the lead crashes mid-run, the team skill should detect existing OMC state and
 3. Resume monitor mode instead of spawning duplicate teammates
 4. Continue from the last recorded stage
 
-This prevents duplicate worker spawns and allows graceful recovery from lead failures.
+This prevents duplicate worker spawns and allows recovery from lead failures.
 
 ## Cancellation
 
@@ -529,7 +529,7 @@ Handoffs survive cancellation; uncaptured Team roots remain protected.
 
 ## Configuration
 
-Team settings and per-role provider routing (startup preflight, stickiness, zero-config behavior) are in [reference.md](reference.md). This skill reads `team.ops.maxAgents`, `team.ops.monitorIntervalMs`, `team.ops.shutdownTimeoutMs`, `team.ops.costMode` and `guards.sentinel.enabled` from the project `.claude/omc.jsonc`, then the user config; the project value wins, and a missing key takes the default stated in reference.md.
+Team settings and per-role provider routing (startup preflight, stickiness, zero-config behavior) are in [reference.md](reference.md). This skill reads `team.ops.maxAgents`, `team.ops.monitorIntervalMs`, `team.ops.shutdownTimeoutMs`, `team.ops.costMode` and `guards.sentinel.enabled` from the project `.claude/omc.jsonc`, then the user config; the project value wins, and a missing key takes the default in reference.md.
 
 ## State Cleanup
 
@@ -549,7 +549,7 @@ uncaptured Team roots and handoffs are preserved.
 
 ## Git Worktree Integration
 
-Worktree-backed workers are described in `docs/TEAM-WORKTREE-MODE.md`.
+Worktree-backed workers are described in `docs/TEAM-WORKTREE-MODE.md`. `omc check` in a worker: `reference.md`, section `Running omc check`.
 
 ## Gotchas
 

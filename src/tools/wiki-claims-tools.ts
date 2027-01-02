@@ -1,15 +1,16 @@
 /**
  * Claim tools (OMC_WIKI_CLAIMS=1): wiki_evidence here; the claim, query, timeline, status and report tools are
  * added alongside it. Registered by wikiToolsFor(..., claims = true), so they exist only with the switch on.
- * The calls that write (attach, reconcile with dryRun false, add, annotate, correct, withdraw, writeReports) ask
- * memoryWriteRefusal first, the same calls isMemoryWriteCall in http-invoke.ts lists.
+ * The calls that write ask memoryWriteRefusal first: wiki_evidence with any action but get and a dry reconcile (an unknown action too),
+ * wiki_claim with any action but get, and wiki_lint with writeReports. These are the calls isMemoryWriteCall in http-invoke.ts lists.
  */
 
 import { z } from 'zod';
 import { maskForStorage } from '../../scripts/lib/tool-output-redact.mjs';
+import { memorySwitch } from '../../scripts/lib/memory-switch.cjs';
 import { runClaimWrite, type ClaimWriteInput } from '../hooks/wiki/claims.js';
 import { claimTimeline, claimView, searchClaims } from '../hooks/wiki/claims-query.js';
-import { listClaims } from '../hooks/wiki/claims.js';
+import { listClaims, readClaim } from '../hooks/wiki/claims.js';
 import { lintWiki } from '../hooks/wiki/lint.js';
 import { renderLintReport, writeLintReport } from '../hooks/wiki/lint-report.js';
 import {
@@ -21,9 +22,11 @@ import {
   type EvidenceAttachInput,
 } from '../hooks/wiki/wiki-evidence.js';
 import { readOntology } from '../hooks/wiki/ontology.js';
-import { listPages } from '../hooks/wiki/storage.js';
+import { getWikiDir, listPages } from '../hooks/wiki/storage.js';
+import { approvableOf } from '../features/memory/approvable.js';
 import { memoryWriteRefusal } from '../features/memory/write-gate.js';
 import type { ToolDefinition } from './types.js';
+import { approveWithSign } from './memory-tools.js';
 import { resolveWikiRoot } from './wiki-root.js';
 
 type ToolResult = { content: Array<{ type: 'text'; text: string }>; isError?: boolean };
@@ -184,10 +187,22 @@ export const wikiClaimTool: ToolDefinition<typeof wikiClaimSchema> = {
       }
       if (!CLAIM_WRITE_ACTIONS.has(args.action)) throw new Error(`unknown action: ${String(args.action)}`);
       if (!args.requestId) throw new Error(`${args.action} needs requestId`);
+      // With the memory switch the receipt names the wiki it wrote to, and the consent of each claim the write added.
+      const before = memorySwitch('memory', process.env) ? new Set(listClaims(root).map(claim => claim.frontmatter.id)) : null;
       const outcome = runClaimWrite(root, claimWriteInput(args, args.requestId));
-      return outcome.status === 'reused'
-        ? { content: [{ type: 'text' as const, text: `reuse:${outcome.id}` }] }
-        : jsonResult(outcome.receipt);
+      if (outcome.status === 'reused') return { content: [{ type: 'text' as const, text: `reuse:${outcome.id}` }] };
+      if (before === null) return jsonResult(outcome.receipt);
+      if (outcome.status === 'replayed') return jsonResult({ ...outcome.receipt, place: getWikiDir(root) });
+      const added = outcome.receipt.claimIds.flatMap((claimId) => {
+        const claim = readClaim(root, claimId);
+        return claim !== null && claim.frontmatter.lifecycle === 'active' && !before.has(claimId) ? [claim] : [];
+      });
+      const consent = added.length === 0 ? null : approveWithSign(root, added.map(claim => approvableOf({ kind: 'claim', claim })));
+      return jsonResult({
+        ...outcome.receipt,
+        place: getWikiDir(root),
+        ...(consent === null ? {} : { approved: consent.approved, ...(consent.approvalError === undefined ? {} : { approvalError: consent.approvalError }) }),
+      });
     } catch (error) {
       return errorResult('Error in wiki claim', error);
     }

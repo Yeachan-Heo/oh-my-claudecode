@@ -2,23 +2,17 @@ import type { GuideFile } from '../types.js';
 
 export const guide: GuideFile = {
   bundles: {
-    'project-recall': {
-      does: 'When you ask about something settled before, Claude gets the matching notes from this project together with your question. It also ranks notes for search, collects lines worth keeping for /oh-my-claudecode:memory-review, checks new notes and repeats your high-priority rules.',
-      when: 'You ask Claude to remember why the project uses this database, and it guesses although the reason is in the notes.',
-      after: 'With OMC_MEMORY=1 each message is searched locally unless an outside service has autoRecall; else trigger words start the lookup. Other languages need Every message in When to search saved notes. Saved rules are marked as background, so Claude may follow them less. Notes stay here unless you add an outside service.',
-      youNeed: 'Some saved notes, rules or wiki pages in the project, and OMC installed as a Claude Code plugin.',
-    },
-    'decision-memory': {
-      does: 'Claude can look up what you decided, also in a new session. You ask it to save a decision, and it is kept with its date. When you change your mind, the new decision takes the place of the old one, and the old text stays in the history.',
+    'project-memory': {
+      does: 'You save decisions and notes for this project, and Claude finds them in later sessions. Approved pages give Claude their text; other matching pages give only their titles. A record keeps the changes Claude Code makes to its own memory, so you can undo one.',
       when: 'Last month you chose a database for a good reason. Today Claude suggests another one, because it does not know that.',
-      after: 'Decisions are saved as text files in .omc/wiki in the project folder. A search index with a copy of their text is in .omc/state. Each message you write is compared with them on this computer. To turn it off, run omc features disable memory and start a new session. The files stay on your disk.',
+      after: 'OMC_MEMORY=1 turns on the search index, note recall, search, wiki history and omc: off-record. This set adds the change record. Decisions go to .omc/wiki. To turn it off, run omc features bundle disable project-memory; it keeps off-record on unless the plan says how to turn that off too. The files stay on your disk.',
       youNeed: 'OMC installed as a Claude Code plugin, and a project folder; your home folder does not count as one. No extra model or online service is needed.',
     },
     'memory-copies': {
-      does: 'You can keep dated copies of your notes, sync them through git, send them to Obsidian, Notion or gbrain, or make one HTML page. A fifth choice records changes in Claude Code\'s own memory, so you can undo one. A sixth offers to copy memory left under a renamed folder\'s old path.',
+      does: 'You can keep dated copies of your notes, sync them through git, send them to Obsidian, Notion or gbrain, or make one HTML page. A fifth choice offers to copy memory left under a renamed folder\'s old path.',
       when: 'You work on the same project on a laptop and a desktop, and each of them has different notes.',
-      after: 'Nothing is on until you choose. Git sync and Notion send notes out of this computer; gbrain or a synced Obsidian vault may too. The rest stays here; the record of changes also keeps text you deleted. Dated copies are made at session start, app copies after each save. Git sync and the HTML page run only on command.',
-      youNeed: 'For dated copies and the record of memory changes, the OMC plugin. For sync, git, gh and a private GitHub repository. For other apps, an Obsidian vault, a Notion token or the gbrain program.',
+      after: 'Nothing is on until you choose. Git sync and Notion send notes out of this computer; gbrain or a synced Obsidian vault may too. The rest stays here. Dated copies are made at session start, app copies after each save. Git sync and the HTML page run only on command.',
+      youNeed: 'For dated copies, the OMC plugin. For sync, git and a private repository; on GitHub, gh checks that it is private. For other apps, an Obsidian vault, a Notion token or the gbrain program.',
     },
     'wiki-upkeep': {
       does: 'You can check what a wiki statement is based on and what a page said before. The wiki is a folder of pages where Claude keeps knowledge about the project. This bundle saves old versions, evidence for statements, and named links between pages.',
@@ -37,7 +31,7 @@ export const guide: GuideFile = {
     memory: {
       does: 'Claude gets tools to save a decision, find it, correct it and undo a change. With each message you write, OMC looks for matching saved pages. Approved pages give Claude their text; others give only titles. The search tool also covers the notes Claude Code keeps itself.',
       when: 'On Monday you explained why the shop keeps prices in cents, and on Thursday Claude asks about it again.',
-      example: 'Write: remember: we keep prices in cents to avoid rounding errors. In a new session, ask: how do we store prices? In any language, you can start with omc: remember.',
+      example: 'Write: remember: we keep prices in cents to avoid rounding errors. In a new session, ask: how do we keep prices? In any language, you can start with omc: remember.',
       after: 'It works from the next session. Pages and their old versions go to .omc/wiki in the project, or to a folder for all projects if you ask for that. If a similar page exists, nothing is saved until you or Claude choose: replace it or keep both. omc features disable memory turns it off; the files stay.',
       with: [
         { feature: 'memory-capture', why: 'Collects lines worth keeping from your messages. You turn it on separately.' },
@@ -67,10 +61,10 @@ export const guide: GuideFile = {
       ],
     },
     'memory-recall': {
-      does: 'Claude gets what you settled earlier without having to look for it. When you ask about the past, or on every message with OMC_MEMORY=1, OMC adds up to three matches to your message. Wiki pages approved for recall count; without OMC_MEMORY=1, saved notes and rules do too.',
+      does: 'Claude gets what you settled earlier without having to look for it. When you ask about the past, or on every message with OMC_MEMORY=1, OMC adds up to three matches to your message. With OMC_MEMORY=1 the matches are approved wiki pages, claims and notes.',
       when: 'You ask Claude to remember why the team dropped Redis, and the answer is in a note from last month.',
       example: 'You write: remember how we deploy to staging? The saved note about staging goes to Claude with your question.',
-      after: 'With OMC_MEMORY=1, a page is approved by omc memory approve <id> until it changes; else it needs recall: true and a recall_summary. Trigger words like remember, last time or pamiętasz start the lookup, unless OMC_MEMORY=1 makes it every message, locally. Claude Code\'s own memory is not searched. Needs the OMC plugin.',
+      after: 'With OMC_MEMORY=1, a save in a message starting with omc: remember, or omc memory approve <id>, approves a page until it changes. Without OMC_MEMORY=1 a page needs recall: true and recall_summary. Words like remember start a lookup; with OMC_MEMORY=1 it runs on every message. Claude Code\'s own memory is not searched.',
       with: [
         { feature: 'memory-index', why: 'When no approved note matches, Claude gets the titles of other matching wiki pages.' },
         { feature: 'memory-capture', why: 'Helps you save notes, so that there is something to find.' },
@@ -119,7 +113,7 @@ export const guide: GuideFile = {
       does: 'Claude can search in one go the notepad, project notes, the wiki, notes shared between agents, saved command output and past sessions. Claude Code\'s own memory is not one of them. Each hit says where it comes from.',
       when: 'You know you talked about blue-green deploys, but not whether it is in the wiki or in an old conversation.',
       example: 'Ask Claude: search our notes and past sessions for blue-green deploy.',
-      after: 'Claude searches only when it decides to or you ask, and adds nothing to messages. It matches words, not meaning: a note needs half of them, a past session all. With OMC_MEMORY=1 a hit keeps its text up to 16 000 bytes, and a cut note opens in full with memory_entry show. The tool appears after you restart Claude Code.',
+      after: 'Claude searches only when it decides to or you ask, and adds nothing to messages. It matches words, not meaning: a note needs half of them, a past session all. With OMC_MEMORY=1 a reply holds up to 16 000 bytes, and a cut note opens in full with memory_entry show. The tool appears after you restart Claude Code.',
       with: [
         { feature: 'output-index', why: 'Needed if saved command output should be searched too.' },
         { feature: 'memory-index', why: 'Gives better ranked hits from notes and the wiki.' },

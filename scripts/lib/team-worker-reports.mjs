@@ -31,9 +31,15 @@ import { existsSync, readdirSync, readFileSync, rmSync, statSync } from 'node:fs
 import { isAbsolute, join } from 'node:path';
 import { atomicWriteFileSync } from './atomic-write.mjs';
 import { renderTeamApiText } from './team-api-text-command.mjs';
+import { omcPrefix } from './team-mail.mjs';
 
 export const PROVIDER_FAILURE_FILE = 'provider-failure.json';
-/** A repeat of the same error and launch attempt within this window sends no second message. */
+/** The last leader message sent for a provider error: its error, launch attempt and time. Only the window reads it. */
+const PROVIDER_NOTICE_FILE = 'provider-notice.json';
+/**
+ * A repeat of the same error and launch attempt within this window after the last leader message that was sent sends no second
+ * message. A failed send does not start the window.
+ */
 export const NOTIFY_WINDOW_MS = 10 * 60 * 1000;
 
 const STOP_REPORT_FILE = 'stop-report.json';
@@ -78,18 +84,15 @@ export function teamWorkerContext(env = process.env) {
   return { team, worker, root, workerDir };
 }
 
-/** True when the file holds the same error and launch attempt, written less than NOTIFY_WINDOW_MS ago. */
-function repeatsRecentError(path, error, attempt) {
-  try {
-    const previous = JSON.parse(readFileSync(path, 'utf8'));
-    const age = Date.now() - Date.parse(previous.at);
-    return previous.error === error
-      && previous.launch_attempt_id === attempt
-      && age >= 0
-      && age < NOTIFY_WINDOW_MS;
-  } catch {
-    return false;
-  }
+/** True when the record holds the same error and launch attempt. */
+function sameFailure(record, error, attempt) {
+  return record?.error === error && record?.launch_attempt_id === attempt;
+}
+
+/** True when the record's last sent leader message is for the same failure and less than NOTIFY_WINDOW_MS old. */
+function notifiedRecently(record, error, attempt) {
+  const age = Date.now() - Date.parse(record?.notified_at);
+  return sameFailure(record, error, attempt) && age >= 0 && age < NOTIFY_WINDOW_MS;
 }
 
 /**
@@ -100,8 +103,9 @@ function repeatsRecentError(path, error, attempt) {
  *
  * Returns null when nothing was recorded (no worker context, or the write
  * failed). Otherwise returns { team, worker, error, notify }: `notify` is false
- * when the previous file holds the same error and launch attempt and is
- * younger than NOTIFY_WINDOW_MS, so the leader is messaged once, not per stop.
+ * when the provider-notice.json (written by markProviderFailureNotified after
+ * a sent message) holds the same error and launch attempt and is younger than
+ * NOTIFY_WINDOW_MS, so the leader is messaged once, not per stop.
  */
 export function recordProviderFailure(data, errorClass, env = process.env) {
   const ctx = teamWorkerContext(env);
@@ -109,7 +113,7 @@ export function recordProviderFailure(data, errorClass, env = process.env) {
   const error = data && typeof data.error === 'string' && ERROR_CODE.test(data.error) ? data.error : 'unknown';
   const attempt = attemptIdOf(env);
   const path = join(ctx.workerDir, PROVIDER_FAILURE_FILE);
-  const notify = !repeatsRecentError(path, error, attempt);
+  const notify = !notifiedRecently(readJson(join(ctx.workerDir, PROVIDER_NOTICE_FILE)), error, attempt);
   try {
     atomicWriteFileSync(path, JSON.stringify({
       schema_version: 1,
@@ -124,15 +128,43 @@ export function recordProviderFailure(data, errorClass, env = process.env) {
   return { team: ctx.team, worker: ctx.worker, error, notify };
 }
 
-/** Remove the worker's provider-failure file: the worker's turn ended normally. Writes nothing. */
-export function clearProviderFailure(env = process.env) {
+/**
+ * Record that the leader message for `error` (the code from recordProviderFailure) was sent: the window of that error starts now.
+ * Best effort: a notice that cannot be written lets the next failure message the leader again.
+ */
+export function markProviderFailureNotified(error, env = process.env) {
   const ctx = teamWorkerContext(env);
   if (!ctx) return;
   try {
-    rmSync(join(ctx.workerDir, PROVIDER_FAILURE_FILE), { force: true });
+    atomicWriteFileSync(join(ctx.workerDir, PROVIDER_NOTICE_FILE), JSON.stringify({
+      error,
+      launch_attempt_id: attemptIdOf(env),
+      notified_at: new Date().toISOString(),
+    }));
   } catch {
-    // best effort: a file that cannot be removed is reported again on the next failure
+    // best effort: see above
   }
+}
+
+/** Remove the worker's provider-failure file and its notice: the worker's turn ended normally. Writes nothing else. */
+export function clearProviderFailure(env = process.env) {
+  const ctx = teamWorkerContext(env);
+  if (!ctx) return;
+  for (const name of [PROVIDER_FAILURE_FILE, PROVIDER_NOTICE_FILE]) {
+    try {
+      rmSync(join(ctx.workerDir, name), { force: true });
+    } catch {
+      // best effort: a file that cannot be removed is reported again on the next failure
+    }
+  }
+}
+
+/** True when one of this worker's tasks is neither completed nor failed: only then does its leader notice say the open tasks are not finished. */
+export function workerHasOpenTasks(env = process.env) {
+  const ctx = teamWorkerContext(env);
+  if (!ctx) return false;
+  return readTasks(ctx.root).some((task) => task.owner === ctx.worker
+    && typeof task.status === 'string' && task.status !== '' && task.status !== 'completed' && task.status !== 'failed');
 }
 
 /** The parsed JSON of a file, or null when it is missing, unreadable or not JSON. */
@@ -227,8 +259,8 @@ function taskNumber(id) {
 }
 
 /** A team API command whose free text is read from standard input (--text-stdin); the JSON holds the rest. */
-function apiText(operation, input, field, text) {
-  return renderTeamApiText({ prefix: 'omc', operation, input, field, text, jsonOutput: true });
+function apiText(prefix, operation, input, field, text) {
+  return renderTeamApiText({ prefix, operation, input, field, text, jsonOutput: true });
 }
 
 /** A command in a bash block: it starts at the first column, so its here-document closes on its own OMC_TEXT line. */
@@ -237,7 +269,7 @@ function bashBlock(command) {
 }
 
 /** The Stop block text while the claim's lease still runs: finish, fail, ask, or continue. */
-function activeClaimReport(ctx, task, config) {
+function activeClaimReport(ctx, task, config, prefix) {
   const id = String(task.id);
   const token = task.claim.token;
   const pr = config.pr_flow_base_branch ? '\nPR: <url>' : '';
@@ -245,26 +277,24 @@ function activeClaimReport(ctx, task, config) {
   return [
     `[TEAM WORKER REPORT] Task ${id} is still in progress and you have not reported to the leader. Do one of these now:`,
     '- Finished:',
-    bashBlock(apiText('transition-task-status', { team_name: ctx.team, task_id: id, from: 'in_progress', to: 'completed', claim_token: token }, 'result', result)),
+    bashBlock(apiText(prefix, 'transition-task-status', { team_name: ctx.team, task_id: id, from: 'in_progress', to: 'completed', claim_token: token }, 'result', result)),
     '- Failed:',
-    bashBlock(apiText('transition-task-status', { team_name: ctx.team, task_id: id, from: 'in_progress', to: 'failed', claim_token: token }, 'error', '<reason>')),
+    bashBlock(apiText(prefix, 'transition-task-status', { team_name: ctx.team, task_id: id, from: 'in_progress', to: 'failed', claim_token: token }, 'error', '<reason>')),
     '- Blocked or waiting:',
-    bashBlock(apiText('send-message', { team_name: ctx.team, from_worker: ctx.worker, to_worker: LEADER_MAILBOX, kind: 'question' }, 'body', '<what you need>')),
+    bashBlock(apiText(prefix, 'send-message', { team_name: ctx.team, from_worker: ctx.worker, to_worker: LEADER_MAILBOX, kind: 'question' }, 'body', '<what you need>')),
     '- Not finished: continue the task.',
-    'If omc is not on PATH, use the command prefix from your worker instructions.',
   ].join('\n');
 }
 
 /** The Stop block text once the lease has run out or its time is not a date: the task can no longer change status. */
-function expiredClaimReport(ctx, task) {
+function expiredClaimReport(ctx, task, prefix) {
   const id = String(task.id);
   const body = `Task ${id}: <finished, failed or blocked>. Changes: <what changed>. Checks: <checks run>. My claim expired, so the task still shows in_progress.`;
   return [
     `[TEAM WORKER REPORT] Task ${id} is still in progress and its claim has expired, so you can no longer change its status. Do one of these now:`,
     '- Finished, failed or blocked:',
-    bashBlock(apiText('send-message', { team_name: ctx.team, from_worker: ctx.worker, to_worker: LEADER_MAILBOX, kind: 'report' }, 'body', body)),
+    bashBlock(apiText(prefix, 'send-message', { team_name: ctx.team, from_worker: ctx.worker, to_worker: LEADER_MAILBOX, kind: 'report' }, 'body', body)),
     '- Not finished: continue the task, then send that message.',
-    'If omc is not on PATH, use the command prefix from your worker instructions.',
   ].join('\n');
 }
 
@@ -321,8 +351,9 @@ export function workerStopReport(data, env = process.env) {
     return null;
   }
 
+  const prefix = omcPrefix(env);
   const leasedUntilMs = Date.parse(task.claim.leased_until);
   return Number.isFinite(leasedUntilMs) && leasedUntilMs > Date.now()
-    ? activeClaimReport(ctx, task, config)
-    : expiredClaimReport(ctx, task);
+    ? activeClaimReport(ctx, task, config, prefix)
+    : expiredClaimReport(ctx, task, prefix);
 }

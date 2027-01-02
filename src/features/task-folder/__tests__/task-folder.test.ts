@@ -526,6 +526,27 @@ describe('task folder removal: blockers', () => {
     expect(existsSync(copy)).toBe(true);
   });
 
+  it('counts a change in a checked-out submodule, even when git ignores submodule changes by config', () => {
+    const workspace = makeWorkspace();
+    const submodule = join(root, 'submodule');
+    makeRepo(submodule);
+    const frontend = join(workspace, 'frontend');
+    git(frontend, '-c', 'protocol.file.allow=always', 'submodule', 'add', '-q', submodule, 'libsub');
+    git(frontend, 'commit', '-q', '-m', 'add submodule');
+    const created = createTask(workspace);
+    const copy = join(created.folder, 'frontend');
+    git(copy, '-c', 'protocol.file.allow=always', 'submodule', 'update', '--init', '-q');
+    git(copy, 'config', 'submodule.libsub.ignore', 'all');
+    write(join(copy, 'libsub', 'README.md'), 'changed\n');
+
+    const result = removeFrom(workspace, created.folder);
+
+    expect(result.removed).toBe(false);
+    expect(result.blockers).toContain('frontend: 1 uncommitted or untracked file');
+    expect(existsSync(copy)).toBe(true);
+    expect(readFileSync(join(copy, 'libsub', 'README.md'), 'utf8')).toBe('changed\n');
+  });
+
   it('keeps the folder when a copy holds an ignored file that exists only there', () => {
     const workspace = makeWorkspace();
     write(join(workspace, 'backend', '.gitignore'), '.env\n');

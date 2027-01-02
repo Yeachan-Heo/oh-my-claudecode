@@ -195,7 +195,10 @@ function parseRequest(body: unknown): { request: InvokeRequest } | { error: stri
   return { request: { tool, args, idempotencyKey } };
 }
 
-/** Whether a call to a memory tool writes. The arguments decide for the tools that also read, as in scripts/pre-tool-enforcer.mjs. */
+/**
+ * Whether a call to a memory tool writes. The arguments decide for the tools that also read, as in scripts/pre-tool-enforcer.mjs:
+ * wiki_evidence reads with get and with reconcile unless dryRun is false, so any other action writes.
+ */
 function isMemoryWriteCall(tool: string, args: Record<string, unknown>): boolean {
   if (MEMORY_WRITE_TOOL_NAMES.has(tool)) return true;
   const reads = MEMORY_READ_ACTIONS.get(tool);
@@ -204,7 +207,7 @@ function isMemoryWriteCall(tool: string, args: Record<string, unknown>): boolean
     case 'memory_save':
       return args.preview !== true;
     case 'wiki_evidence':
-      return args.action === 'attach' || (args.action === 'reconcile' && args.dryRun === false);
+      return !(args.action === 'get' || (args.action === 'reconcile' && args.dryRun !== false));
     case 'wiki_graph':
       return args.op === 'export';
     case 'wiki_merge':

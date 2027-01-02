@@ -358,7 +358,8 @@ function unreadableGateEnvWarnings(): string[] {
 }
 
 /**
- * Applies the gate to a team start. Call it before any state, lock, pane, or spend reservation is made.
+ * Applies the gate to a team start. startTeamV2 calls it first, before it writes any state or takes any lock or pane. The CLI start
+ * admits its spend and prepares provider hooks before that call, and releases its spend reservation when startTeamV2 throws.
  * off: returns without measuring the host. warn: writes one line to stderr when the host is saturated.
  * enforce: throws host_load_gate_refused with the reason.
  * In every mode, a gate variable that is set but unreadable gets one stderr line naming it.

@@ -11,6 +11,7 @@
  *   note:<id>                a note of this project's memory
  *   directive:<id>           a directive of this project's memory
  *   claude-note:<id>         a note of the Claude Code memory of this project
+ *   notes:<folder>:<id>      a note of an allowed Claude Code notes folder, by the folder's name and the note's file name
  *
  * A slug is the file name of a page without `.md`. parseEntryRef returns null for anything else, so a ref that would name a file outside
  * its wiki folder is never read.
@@ -28,7 +29,8 @@ export type EntryRef =
   | { kind: 'project' | 'library' | 'team'; slug: string }
   | { kind: 'branch'; branch: string; slug: string }
   | { kind: 'other'; project: string; slug: string }
-  | { kind: 'note' | 'directive' | 'claude-note'; id: string };
+  | { kind: 'note' | 'directive' | 'claude-note'; id: string }
+  | { kind: 'notes'; folder: string; id: string };
 
 /** The longest identifier part of a ref, in characters. */
 const ID_MAX = 400;
@@ -48,6 +50,8 @@ export function encodeEntryRef(ref: EntryRef): string {
     case 'directive':
     case 'claude-note':
       return `${ref.kind}:${encodePart(ref.id)}`;
+    case 'notes':
+      return `notes:${encodePart(ref.folder)}:${encodePart(ref.id)}`;
     case 'project':
     case 'library':
     case 'team':
@@ -82,6 +86,8 @@ export function parseEntryRef(text: string): EntryRef | null {
       return idRef('directive', parts);
     case 'claude-note':
       return idRef('claude-note', parts);
+    case 'notes':
+      return parts.length === 2 && isId(first) && isId(second) ? { kind: 'notes', folder: first, id: second } : null;
     default:
       return null;
   }

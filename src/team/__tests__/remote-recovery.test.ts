@@ -1,8 +1,9 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { execFileSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
-import { dirname, join } from 'node:path';
+import { delimiter, dirname, join } from 'node:path';
 
 type ServerIdentity = { socket_path: string; server_pid: number; process_started_at: string };
 
@@ -115,12 +116,12 @@ vi.mock('../../lib/ssh-hosts.js', async (importOriginal) => ({
   loadSshHosts: vi.fn(),
 }));
 
-import { canonicalRecoveryPayloadHash, readRecoveryOutcome, reserveRecoveryRequest as persistRecoveryRequest } from '../recovery-request-store.js';
+import { canonicalRecoveryPayloadHash, readRecoveryFinalState, readRecoveryOutcome, reserveRecoveryRequest as persistRecoveryRequest } from '../recovery-request-store.js';
 import { executeRecoverDeadWorkerV2Owner } from '../runtime-v2.js';
 import { syncRemoteWorker } from '../remote-bridge.js';
 import { fetchRemoteBranch } from '../remote-branch.js';
 import { buildRemoteLaunchDescriptor, isRemoteLaunch, readRemoteSpec, remoteSpecPath, writeRemoteSpec } from '../remote-launch.js';
-import { writeRemoteLink, type RemoteLinkRecord } from '../remote-link.js';
+import { readRemoteLink, writeRemoteLink, type RemoteLinkRecord } from '../remote-link.js';
 import { remoteWorkerId, type RemoteLaunchSpec } from '../remote-protocol.js';
 import { transfer } from '../remote-transfer.js';
 import { absPath, TeamPaths } from '../state-paths.js';
@@ -739,5 +740,84 @@ describe('remote worker recovery asks a host that does not know the worker only 
     expect(configOnDisk().active_recovery).toBeUndefined();
     expect(readRecoveryOutcome(cwd, REQUEST_ID)).toMatchObject({ kind: 'final' });
     expect(spawned).toHaveLength(0);
+  });
+});
+
+/** Puts a git that reports 2.30 first on PATH; every other call reaches the real git. Returns the restore of PATH. */
+function putOldGitOnPath(): () => void {
+  const realGit = execFileSync('sh', ['-c', 'command -v git'], { encoding: 'utf8' }).trim();
+  const binDir = join(cwd, 'old-git-bin');
+  mkdirSync(binDir);
+  writeFileSync(
+    join(binDir, 'git'),
+    ['#!/bin/sh', 'if [ "$1" = "version" ]; then', '  echo "git version 2.30.2"', '  exit 0', 'fi', `exec "${realGit}" "$@"`, ''].join('\n'),
+    { mode: 0o755 },
+  );
+  const previousPath = process.env.PATH;
+  process.env.PATH = `${binDir}${delimiter}${previousPath ?? ''}`;
+  return () => {
+    if (previousPath === undefined) delete process.env.PATH;
+    else process.env.PATH = previousPath;
+  };
+}
+
+describe.skipIf(process.platform === 'win32')('remote worker recovery on git older than 2.31', () => {
+  it('refuses a PR-flow worker before any pane is split, and closes the recovery record with the reason', async () => {
+    await setUpRemoteTeam();
+    patchConfig({ pr_flow_base_branch: 'main' });
+    const restore = putOldGitOnPath();
+    try {
+      await expect(recover()).resolves.toMatchObject({
+        outcome: 'failed',
+        committed: false,
+        error: 'launch_descriptor_unresolvable',
+        recoveryId: RECOVERY_ID,
+        message: expect.stringContaining('git 2.31 or newer is required'),
+      });
+    } finally {
+      restore();
+    }
+    expect(tmuxMocks.splitTeamWorkerPaneWithEvidence).not.toHaveBeenCalled();
+    expect(tmuxMocks.spawnOwnedWorkerInPane).not.toHaveBeenCalled();
+    expect(configOnDisk().active_recovery).toBeUndefined();
+    expect(readRecoveryFinalState(cwd, REQUEST_ID)).toMatchObject({
+      kind: 'valid',
+      final: { outcome: 'failed', error: { code: 'launch_descriptor_unresolvable' } },
+    });
+  });
+
+  it('still recovers a Claude worker outside the PR flow on git 2.30', async () => {
+    await setUpRemoteTeam();
+    hostState({ alive: true, drained: false, run: 2, head: HEAD, launch_attempt_id: 'attempt-live' });
+    const restore = putOldGitOnPath();
+    try {
+      await expect(recover()).resolves.toMatchObject({ outcome: 'recovered', committed: true, recoveryId: RECOVERY_ID });
+    } finally {
+      restore();
+    }
+    expect(spawned).toHaveLength(1);
+  });
+
+  it('saves the fetched head on the link read just before the save, keeping the verdicts stored meanwhile', async () => {
+    await setUpRemoteTeam();
+    hostState({ alive: false, drained: false, run: 2, head: HEAD, launch_attempt_id: 'attempt-dead' });
+    vi.mocked(syncRemoteWorker).mockImplementation(async () => {
+      hostState({ alive: false, drained: true, run: 2, head: HEAD, launch_attempt_id: 'attempt-dead' });
+      return 0;
+    });
+    const verdicts = [{ path: 'reviews/verdict.json', sha256: 'b'.repeat(64), head: HEAD }];
+    let linkAtSave: RemoteLinkRecord | null = null;
+    vi.mocked(fetchRemoteBranch).mockImplementation(async (spec) => {
+      // The bridge stores a verdict while the fetch runs, after the leader read the link for the fetch.
+      const link = await readRemoteLink(TEAM, WORKER, cwd);
+      await writeRemoteLink(TEAM, WORKER, cwd, { ...link!, held_verdicts: verdicts });
+      await spec.saveFetchedHead(HEAD);
+      linkAtSave = await readRemoteLink(TEAM, WORKER, cwd);
+      return { fetched_head: HEAD };
+    });
+
+    await recover();
+
+    expect(linkAtSave).toMatchObject({ fetched_head: HEAD, held_verdicts: verdicts });
   });
 });

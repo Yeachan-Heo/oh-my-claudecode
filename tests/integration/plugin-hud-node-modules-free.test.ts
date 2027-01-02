@@ -43,9 +43,8 @@ function getPluginDistEntrypoints(pluginRoot: string): string[] {
     // Imported by hook scripts through new URL(...), which the literal scan below does not see.
     join(pluginRoot, "dist", "features", "checkpoint", "index.js"),
     join(pluginRoot, "dist", "features", "session-archive", "hook.js"),
-    // Loaded by scripts/stale-run-reporter.mjs through new URL(...). That script is not a hooks.json entry, so the manifest scan does not reach it.
+    // Loaded by scripts/stale-run-reporter.mjs through pathToFileURL, with offers-read.js. That script is not a hooks.json entry, so the manifest scan does not reach it.
     join(pluginRoot, "dist", "features", "session-recovery", "scan.js"),
-    // Loads scripts/stale-run-reporter.mjs, which the manifest scan does not reach, so the module is listed explicitly.
     join(pluginRoot, "dist", "features", "session-recovery", "offers-read.js"),
     // Loaded by the wiki hook scripts through a dynamic import inside try/catch, so a load failure would go unseen.
     join(pluginRoot, "dist", "hooks", "wiki", "storage.js"),

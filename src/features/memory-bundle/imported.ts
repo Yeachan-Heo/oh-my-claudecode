@@ -1,7 +1,9 @@
 /**
  * The shared store of the imports from other memories (host auto memory, watch roots, provider APIs, Codex folder): each imported item
- * becomes a wiki page. A per-provider state file `<memory .omc>/state/memory-import/<provider>.json` keeps, for each source, the key of the
- * version last stored. A repeat import stores nothing new, and a file that goes back to an earlier version is stored again.
+ * becomes a wiki page. A per-provider state file keeps, for each source, the key of the version last stored and the path the source
+ * was read from. The state lies beside the project's memory (`<memory .omc>/state/memory-import/<provider>.json`), or beside the global
+ * library's wiki when the target is the library. A repeat import stores nothing new, and a file that goes back to an earlier version is
+ * stored again.
  *
  * One source owns the pages it wrote. A page of the same title written by another source, or a file that is not a readable page, is
  * never replaced: the new item takes the title with a number, as `title (2)`.
@@ -11,9 +13,9 @@ import { existsSync, mkdirSync, readFileSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import { atomicWriteFileSync } from '../../lib/atomic-write.js';
 import { STATE_KEYS } from '../../hooks/wiki/lifecycle.js';
-import { getWikiDir, readPage, resolvePageFilename, updateIndexUnsafe, withWikiLock, writePageUnsafe } from '../../hooks/wiki/storage.js';
+import { getWikiDir, readPage, resolvePageFilename, updateIndexUnsafe, withWikiLock, type WikiRoot, writePageUnsafe } from '../../hooks/wiki/storage.js';
 import type { WikiPage, WikiPageFrontmatter } from '../../hooks/wiki/types.js';
-import { assertNotBlacklisted } from '../../lib/memory-guard/blacklist.js';
+import { assertNotBlacklistedInWiki } from '../../lib/memory-guard/blacklist.js';
 import { memoryOmcRootOf } from './collect.js';
 import { stripPrivate } from '../../../scripts/lib/private-tags.mjs';
 
@@ -26,6 +28,8 @@ export interface ImportItem {
   content: string;
   /** The source recorded in the page, as `import:<provider>:<short digest>`. A source owns the pages it wrote. */
   source: string;
+  /** The file the item was read from. The state keeps it beside the version of the source. */
+  path?: string;
   confidence?: 'high' | 'medium' | 'low';
 }
 
@@ -48,30 +52,46 @@ export function importText(text: string, env: NodeJS.ProcessEnv = process.env): 
   return env.OMC_PRIVATE_TAGS === '1' ? stripPrivate(text) : text;
 }
 
-function stateFile(omcRoot: string, provider: string): string {
+/** The import state of a provider, beside the wiki it writes into: the project's memory, or the state of the global library. */
+function stateFileOf(target: WikiRoot, provider: string): string {
+  const omcRoot = typeof target === 'string' ? memoryOmcRootOf(target) : dirname(target.wikiDir);
   return join(omcRoot, 'state', 'memory-import', `${provider}.json`);
 }
 
-/** The key of the version last stored, per source. A missing or unreadable file means nothing is known as imported. */
-function readVersions(file: string): Map<string, string> {
-  const versions = new Map<string, string>();
-  if (!existsSync(file)) return versions;
-  try {
-    const parsed = JSON.parse(readFileSync(file, 'utf8')) as { versions?: unknown };
-    if (parsed.versions !== null && typeof parsed.versions === 'object') {
-      for (const [source, key] of Object.entries(parsed.versions as Record<string, unknown>)) {
-        if (typeof key === 'string') versions.set(source, key);
-      }
+/** What an import keeps of its sources: the key of the version last stored, and the path each source was read from. */
+interface ImportState {
+  versions: Map<string, string>;
+  paths: Map<string, string>;
+}
+
+/** The string entries of one object of the state file; anything else is left out. */
+function stringEntries(value: unknown): Map<string, string> {
+  const entries = new Map<string, string>();
+  if (value !== null && typeof value === 'object') {
+    for (const [source, text] of Object.entries(value as Record<string, unknown>)) {
+      if (typeof text === 'string') entries.set(source, text);
     }
+  }
+  return entries;
+}
+
+/** The state of a provider. A missing or unreadable file means nothing is known as imported. */
+function readState(file: string): ImportState {
+  const state: ImportState = { versions: new Map(), paths: new Map() };
+  if (!existsSync(file)) return state;
+  try {
+    const parsed = JSON.parse(readFileSync(file, 'utf8')) as { versions?: unknown; paths?: unknown };
+    state.versions = stringEntries(parsed.versions);
+    state.paths = stringEntries(parsed.paths);
   } catch {
     // An unreadable state file: the items are stored again, and each replaces only the page of its own source.
   }
-  return versions;
+  return state;
 }
 
 /** The key last stored for each source of a provider. */
-export function importedVersions(projectRoot: string, provider: string): Map<string, string> {
-  return readVersions(stateFile(memoryOmcRootOf(projectRoot), provider));
+export function importedVersions(target: WikiRoot, provider: string): Map<string, string> {
+  return readState(stateFileOf(target, provider)).versions;
 }
 
 /** Whether this version of the item is the one last stored for its source. */
@@ -124,13 +144,13 @@ function renewedPage(page: WikiPage, owner: WikiPage): WikiPage {
  * The page an item is written to: the page of its title when this source owns it (a new version), otherwise the first title of the
  * form `title (n)` that is free or owned by this source. Another source's page and an unreadable file are never replaced.
  */
-function pageFor(projectRoot: string, item: ImportItem, now: string): WikiPage {
-  const wikiDir = getWikiDir(projectRoot);
+function pageFor(target: WikiRoot, item: ImportItem, now: string): WikiPage {
+  const wikiDir = getWikiDir(target);
   for (let attempt = 1; attempt <= MAX_TITLE_ATTEMPTS; attempt++) {
     const title = attempt === 1 ? item.title : `${item.title} (${attempt})`;
-    const filename = resolvePageFilename(projectRoot, title);
+    const filename = resolvePageFilename(target, title);
     if (!existsSync(join(wikiDir, filename))) return pageOf(filename, title, item, now);
-    const owner = readPage(projectRoot, filename);
+    const owner = readPage(target, filename);
     if (owner !== null && (owner.frontmatter.sources ?? []).includes(item.source)) {
       return renewedPage(pageOf(filename, title, item, now), owner);
     }
@@ -138,31 +158,32 @@ function pageFor(projectRoot: string, item: ImportItem, now: string): WikiPage {
   throw new Error(`no free wiki page for "${item.title}"`);
 }
 
-/** Stores the items whose version is new as wiki pages, and records the key of each stored version. */
-export function storeImported(projectRoot: string, provider: string, items: ImportItem[]): StoreResult {
-  const file = stateFile(memoryOmcRootOf(projectRoot), provider);
-  const versions = readVersions(file);
-  const pending = items.filter((item) => !isImported(versions, item));
+/** Stores the items whose version is new as wiki pages, and records the key and the path of each stored version. */
+export function storeImported(target: WikiRoot, provider: string, items: ImportItem[]): StoreResult {
+  const file = stateFileOf(target, provider);
+  const state = readState(file);
+  const pending = items.filter((item) => !isImported(state.versions, item));
   const unchanged = items.length - pending.length;
   if (pending.length === 0) return { written: 0, unchanged };
   // Before the first write: one text on the blacklist refuses every pending item.
   for (const item of pending) {
     try {
-      assertNotBlacklisted(projectRoot, [item.title, item.content]);
+      assertNotBlacklistedInWiki(target, [item.title, item.content]);
     } catch (error) {
       // The source only: the title may be the blacklisted text itself.
       throw new Error(`${(error as Error).message} in import item ${item.source}`);
     }
   }
   const now = new Date().toISOString();
-  withWikiLock(projectRoot, () => {
+  withWikiLock(target, () => {
     for (const item of pending) {
-      writePageUnsafe(projectRoot, pageFor(projectRoot, item, now));
-      versions.set(item.source, item.key);
+      writePageUnsafe(target, pageFor(target, item, now));
+      state.versions.set(item.source, item.key);
+      if (item.path !== undefined) state.paths.set(item.source, item.path);
     }
-    updateIndexUnsafe(projectRoot);
+    updateIndexUnsafe(target);
   });
   mkdirSync(dirname(file), { recursive: true });
-  atomicWriteFileSync(file, `${JSON.stringify({ versions: Object.fromEntries(versions) }, null, 2)}\n`);
+  atomicWriteFileSync(file, `${JSON.stringify({ versions: Object.fromEntries(state.versions), paths: Object.fromEntries(state.paths) }, null, 2)}\n`);
   return { written: pending.length, unchanged };
 }

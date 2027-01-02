@@ -371,7 +371,7 @@ describe('omc features', () => {
     it('show of an unknown feature exits 2 and names the list command', async () => {
       await run('show', 'no-such-feature');
       expect(exitCodeNow()).toBe(2);
-      expect(stderr.join('\n')).toContain('unknown feature: no-such-feature; list them with: omc features list');
+      expect(stderr.join('\n')).toContain('unknown feature; list them with: omc features list');
     });
   });
 
@@ -550,6 +550,14 @@ describe('omc features', () => {
       expect(text).toContain('telegram in OMC_DISABLE_TOOLS (the shell): change it there.');
     });
 
+    it('names the variable when nothing else keeps a state the save did not change', async () => {
+      // The save is reported as done without a write, so no layer sets the state and the code default decides it.
+      vi.mocked(applyChangesWith).mockResolvedValueOnce([{ target: { feature: 'plan-reminder' }, status: 'changed', message: '' }]);
+      await run('disable', 'plan-reminder');
+      expect(exitCodeNow()).toBe(0);
+      expect(output()).toContain('plan-reminder: the state is not set, from the code default (OMC_PLAN_REMINDER).');
+    });
+
     it('says nothing when the saved value is the one that decides', async () => {
       await run('enable', 'telegram');
       expect(exitCodeNow()).toBe(0);
@@ -583,6 +591,17 @@ describe('omc features', () => {
       expect(exitCodeNow()).toBe(0);
       stdout = [];
     }
+
+    it('names each file that holds OMC_HOMEASSISTANT=1, not only the one that wins', async () => {
+      writeFileSync(settings, JSON.stringify({ env: { OMC_HOMEASSISTANT: '1' } }));
+      mkdirSync(join(home, '.claude'), { recursive: true });
+      writeFileSync(join(home, '.claude', 'settings.json'), JSON.stringify({ env: { OMC_HOMEASSISTANT: '1' } }));
+      await run('disable', TOOL_GROUP);
+      expect(exitCodeNow()).toBe(0);
+      expect(output()).toContain('OMC_HOMEASSISTANT=1 (settings.json): run omc features disable homeassistant.');
+      expect(output()).toContain('OMC_HOMEASSISTANT=1 (.claude/settings.json): change it there.');
+      expect(await stateOfNow(TOOL_GROUP)).toBe('on');
+    });
 
     it('disabling the group first and then the channel turns both off, and both values are off in the file', async () => {
       await enableBoth();
@@ -732,7 +751,7 @@ describe('omc features', () => {
         settings: {},
         env: { OMC_HOMEASSISTANT: '0' },
         state: ['on'],
-        says: ['OMC_HOMEASSISTANT=1 (a project settings file): change it there.'],
+        says: ['OMC_HOMEASSISTANT=1 (.claude/settings.json): change it there.'],
         absent: ['the shell'],
       },
       {
@@ -821,7 +840,7 @@ describe('omc features', () => {
         project: { OMC_ENABLE_TOOLS: 'homeassistant' },
         settings: { OMC_HOMEASSISTANT: '1' },
         state: ['on'],
-        says: ['homeassistant in OMC_ENABLE_TOOLS (a project settings file): change it there.'],
+        says: ['homeassistant in OMC_ENABLE_TOOLS (.claude/settings.json): change it there.'],
         absent: ['the shell'],
       },
       {
@@ -930,7 +949,7 @@ describe('omc features', () => {
       await run('disable', 'plan-reminder', '--force');
       expect(exitCodeNow()).toBe(0);
       expect(settingsEnv()).toEqual({ OMC_PLAN_REMINDER: '0' });
-      expect(output()).toContain('OMC_PLAN_REMINDER (a project settings file): change it there.');
+      expect(output()).toContain('OMC_PLAN_REMINDER (.claude/settings.json): change it there.');
       expect(output()).not.toContain(TOKEN);
     });
 
@@ -946,6 +965,16 @@ describe('omc features', () => {
         expect(existsSync(settings)).toBe(false);
       });
     }
+
+    it('resetting a depends default that settings.json sets removes the variable and names no state that is kept', async () => {
+      writeFileSync(settings, JSON.stringify({ env: { OMC_COST_FORECAST: '1' } }));
+      await run('reset', 'cost-forecast');
+      expect(exitCodeNow()).toBe(0);
+      expect(settingsEnv().OMC_COST_FORECAST).toBeUndefined();
+      expect(output()).toContain('OMC_COST_FORECAST removed');
+      expect(output()).not.toContain('still on');
+      expect(output()).not.toContain('because of');
+    });
   });
 
   describe('a project settings file that cannot be read', () => {
@@ -1174,7 +1203,15 @@ describe('omc features', () => {
     it('an unknown feature exits 2 and writes nothing', async () => {
       await run('enable', 'no-such-feature');
       expect(exitCodeNow()).toBe(2);
-      expect(stderr.join('\n')).toContain('unknown feature: no-such-feature; list them with: omc features list');
+      expect(stderr.join('\n')).toContain('unknown feature; list them with: omc features list');
+      expect(existsSync(settings)).toBe(false);
+    });
+
+    it('an id pasted by mistake is refused and is not printed back', async () => {
+      await run('enable', TOKEN);
+      expect(exitCodeNow()).toBe(2);
+      expect(stderr.join('\n')).toContain('unknown feature; list them with: omc features list');
+      expect(output()).not.toContain(TOKEN);
       expect(existsSync(settings)).toBe(false);
     });
 

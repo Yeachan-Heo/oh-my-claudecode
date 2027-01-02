@@ -4,7 +4,7 @@
  */
 
 import { invalidPlan } from './bundle-plan-assembly.js';
-import { planOff, planOn } from './bundle-plan-planning.js';
+import { planOff, planOn, retiredBundleProblem } from './bundle-plan-planning.js';
 import type { BundleEntry, Catalog, Change, Effect, PanelModel, SwitchId } from './types.js';
 
 /** Options of a plan. `picks` chooses routes of `one` and `any` (and of `uses` with several ids); `with` and `without` name parts and add-ons; `also` turns off what is kept. */
@@ -107,7 +107,7 @@ function problemOf(b: BundleEntry, to: 'on' | 'off', options: PlanOptions): stri
  */
 export function planBundle(model: PanelModel, catalog: Catalog, id: string, to: 'on' | 'off', options: PlanOptions = {}): BundlePlan {
   const b = catalog.bundles.find((candidate) => candidate.id === id);
-  if (b === undefined) return invalidPlan(id, to, `unknown bundle: ${id}; list them with: omc features bundle list`);
+  if (b === undefined) return invalidPlan(id, to, retiredBundleProblem(id) ?? `unknown bundle: ${id}; list them with: omc features bundle list`);
   const problem = problemOf(b, to, options);
   if (problem !== undefined) return invalidPlan(id, to, problem);
   return to === 'on' ? planOn(model, catalog, b, options) : planOff(model, catalog, b, options);

@@ -1,5 +1,5 @@
 /**
- * Load measurements for the shared memory library: how long the prompt hook takes with many approved entries, how long a
+ * Load measurements for the shared memory library: how long the prompt hook, a session start and a subagent start take with many approved entries, how long a
  * search takes (and, with vectors, how long the index build, an index refresh without vectors and a whole search after a
  * change take), how long a save takes while several processes write to the same library, and how large the standalone
  * server's tools/list answer is.
@@ -7,6 +7,7 @@
  * of the user is read or written and no setting of the user changes the numbers.
  *
  * The full measurement is started by hand: node --import tsx tests/memory-compare/load.ts
+ * The report also gives the rows of the measurement plan's thresholds that a run decides from its own numbers (thresholdChecksOf).
  * The small run in load.test.ts checks that each saved entry is stored and approved exactly once, and that the search finds
  * the seeded entries without a failed scope. It asserts no timing.
  */
@@ -23,7 +24,8 @@ import { approveGlobalEntry, isGlobalApproved } from '../../src/features/memory/
 import { listEntries, readEntry } from '../../src/features/memory/entries.js';
 import { globalWikiOf } from '../../src/features/memory/global.js';
 import { memoryEgress } from '../../src/lib/external-policy.js';
-import { recallDeterministic } from '../../src/hooks/memory-recall/bridge.js';
+import { subagentRulesText, taskDecisionsText } from '../../src/hooks/memory-context/index.js';
+import { recallDeterministic, sessionStartMemory } from '../../src/hooks/memory-recall/bridge.js';
 import { searchGlobalLibrary } from '../../src/hooks/wiki/memory-index.js';
 import { type GlobalWiki, updateIndexUnsafe, withWikiLock, writePageUnsafe } from '../../src/hooks/wiki/storage.js';
 import { WIKI_SCHEMA_VERSION, type WikiPage } from '../../src/hooks/wiki/types.js';
@@ -51,6 +53,8 @@ const STANDIN_DIMENSIONS = 16;
 const RECALL_LIMIT = 5;
 /** Removal of a run folder; Windows can hold a file of a child process for a moment, so removal is retried. */
 const REMOVE_OPTIONS = { recursive: true, force: true, maxRetries: 5, retryDelay: 200 } as const;
+/** Library size from which no search may name a failed scope: a threshold row of the measurement plan. */
+const SCOPE_ERROR_LIBRARY_SIZE = 5000;
 
 export interface LoadOptions {
   /** Approved entries in the library before the writes; one library per size and vector setting. */
@@ -61,7 +65,7 @@ export interface LoadOptions {
   writers: number[];
   /** Saves made by each process. */
   writesPerWriter: number;
-  /** Prompt hook calls timed per size. */
+  /** Calls timed per size for each moment: the prompt hook, the session start and the subagent start. */
   hookSamples: number;
   /** recall_search calls timed per size and program. */
   searchSamples: number;
@@ -89,10 +93,12 @@ export const FULL_LOAD: LoadOptions = {
   toolsList: true,
 };
 
-/** Milliseconds; nearest rank, with one decimal. Both are null when nothing was measured. */
+/** Milliseconds; nearest rank, with one decimal. All are null when nothing was measured. */
 export interface Timing {
   median: number | null;
+  p90: number | null;
   p95: number | null;
+  max: number | null;
 }
 
 /** Texts sent to a model by fetch in this process: the requests made and the items of their bodies. */
@@ -107,17 +113,18 @@ export interface WriteRun {
   attempted: number;
   /** Saves that returned and were approved. */
   saved: number;
-  errors: string[];
+  /** Saves that failed. Their messages are not kept: they may carry entry text. */
+  errors: number;
   /** Time of the whole save: memory_save, the read back and the approval. */
   callMs: Timing;
   entriesBefore: number;
   entriesAfter: number;
-  /** Saved titles that are not in the library exactly once. */
-  missing: string[];
+  /** Saved entries that are not in the library exactly once. */
+  missing: number;
   /** Titles that the library holds more than once. */
-  duplicates: string[];
+  duplicates: number;
   /** Saved entries that the library does not approve with their current text. */
-  unapproved: string[];
+  unapproved: number;
 }
 
 /** Search times of one program over the library of a size, with the counts of its replies. */
@@ -143,6 +150,14 @@ export interface EmbedReport {
   updateTexts: number;
 }
 
+/** Calls of one hook moment over the library of a size: the time of each call and the calls that injected text. */
+export interface HookReport {
+  samples: number;
+  injected: number;
+  ms: Timing;
+  modelTraffic: ModelTraffic;
+}
+
 export interface SizeReport {
   size: number;
   /** Whether the library had vectors from the stand-in endpoint. */
@@ -151,7 +166,11 @@ export interface SizeReport {
   consents: number;
   seedMs: number;
   embed: EmbedReport | null;
-  hook: { samples: number; injected: number; ms: Timing; modelTraffic: ModelTraffic };
+  hook: HookReport;
+  /** The session start: the memory blocks a start shows, timed as the start runs them. */
+  start: HookReport;
+  /** The subagent start: its rules, then the decisions of the hook prompt, timed as a subagent start runs them. */
+  subagent: HookReport;
   search: SearchReport;
   writeRuns: WriteRun[];
 }
@@ -166,8 +185,23 @@ export interface ToolsListReport {
 export interface LoadReport {
   node: string;
   platform: string;
+  arch: string;
+  /** The options of the run, as given. */
+  settings: LoadOptions;
   sizes: SizeReport[];
   toolsList: ToolsListReport[];
+  /** The rows of the thresholds that this run decides; see thresholdChecksOf. */
+  thresholds: ThresholdCheck[];
+}
+
+/** One row of the thresholds that a run decides from its own numbers, and whether the run meets it. */
+export interface ThresholdCheck {
+  rule: 'writes-stored-once' | 'no-scope-errors';
+  size: number;
+  vectors: boolean;
+  /** Writers of a write run; null for a search row. */
+  writers: number | null;
+  passed: boolean;
 }
 
 interface WriterReport {
@@ -220,10 +254,45 @@ function nearestRank(sorted: number[], fraction: number): number | null {
   return Math.round((sorted[rank - 1] as number) * 10) / 10;
 }
 
-/** Median and 95th percentile of measured times. */
+/** Median, 90th and 95th percentile, and maximum of measured times. */
 export function timingOf(values: number[]): Timing {
   const sorted = [...values].sort((a, b) => a - b);
-  return { median: nearestRank(sorted, 0.5), p95: nearestRank(sorted, 0.95) };
+  return {
+    median: nearestRank(sorted, 0.5),
+    p90: nearestRank(sorted, 0.9),
+    p95: nearestRank(sorted, 0.95),
+    max: nearestRank(sorted, 1),
+  };
+}
+
+/**
+ * The rows of the thresholds that a run decides from its own numbers: every save of every write run is stored and approved once, with no
+ * error, and no search of a library of SCOPE_ERROR_LIBRARY_SIZE entries or more names a failed scope. The search time against the other
+ * system is not decided here, and the start and the subagent have no row.
+ */
+export function thresholdChecksOf(sizes: SizeReport[]): ThresholdCheck[] {
+  const checks: ThresholdCheck[] = [];
+  for (const size of sizes) {
+    for (const run of size.writeRuns) {
+      checks.push({
+        rule: 'writes-stored-once',
+        size: size.size,
+        vectors: size.vectors,
+        writers: run.writers,
+        passed:
+          run.errors === 0 &&
+          run.saved === run.attempted &&
+          run.entriesAfter - run.entriesBefore === run.saved &&
+          run.missing === 0 &&
+          run.duplicates === 0 &&
+          run.unapproved === 0,
+      });
+    }
+    if (size.size >= SCOPE_ERROR_LIBRARY_SIZE) {
+      checks.push({ rule: 'no-scope-errors', size: size.size, vectors: size.vectors, writers: null, passed: !size.search.scopeErrors });
+    }
+  }
+  return checks;
 }
 
 /** Texts in a JSON request body: the items of its `input`, `texts` or `messages` array, or 1 for a string `input`. */
@@ -416,31 +485,54 @@ async function runWriters(project: string, wiki: GlobalWiki, writers: number, wr
     writesPerWriter,
     attempted: writers * writesPerWriter,
     saved: saved.length,
-    errors: reports.flatMap((report) => report.errors),
+    errors: reports.reduce((count, report) => count + report.errors.length, 0),
     callMs: timingOf(reports.flatMap((report) => report.callMs)),
     entriesBefore,
     entriesAfter: entries.length,
-    missing: saved.filter((title) => counts.get(title) !== 1),
-    duplicates: [...counts].filter(([, count]) => count > 1).map(([title]) => title),
-    unapproved: entries
-      .filter((entry) => savedTitles.has(entry.title) && !isGlobalApproved(entry.id, entry.sha256))
-      .map((entry) => entry.title),
+    missing: saved.filter((title) => counts.get(title) !== 1).length,
+    duplicates: [...counts.values()].filter((count) => count > 1).length,
+    unapproved: entries.filter((entry) => savedTitles.has(entry.title) && !isGlobalApproved(entry.id, entry.sha256)).length,
   };
 }
 
-/** Times the prompt hook's synchronous part, as the hook runs it on every prompt, and counts the model traffic of the calls. */
-async function timeHook(project: string, samples: number): Promise<SizeReport['hook']> {
+/** Times `samples` calls of one moment; `call` resolves true when the call injected text. Counts the model traffic of the calls. */
+async function timeMoment(samples: number, call: (index: number) => Promise<boolean>): Promise<HookReport> {
   const ms: number[] = [];
   let injected = 0;
   const { traffic } = await countModelTraffic(async () => {
     for (let index = 0; index < samples; index += 1) {
       const started = performance.now();
-      const context = await recallDeterministic({ cwd: project, sessionId: `load-session-${index}`, prompt: HOOK_PROMPT });
+      const injects = await call(index);
       ms.push(performance.now() - started);
-      if (context !== null) injected += 1;
+      if (injects) injected += 1;
     }
   });
   return { samples, injected, ms: timingOf(ms), modelTraffic: traffic };
+}
+
+/** Times the prompt hook's synchronous part, as the hook runs it on every prompt. */
+function timeHook(project: string, samples: number): Promise<HookReport> {
+  return timeMoment(samples, async (index) => {
+    const context = await recallDeterministic({ cwd: project, sessionId: `load-session-${index}`, prompt: HOOK_PROMPT });
+    return context !== null;
+  });
+}
+
+/** Times the session start as the SessionStart hook gets its memory blocks. Nothing is committed as shown, so every sample composes the whole start. */
+function timeStart(project: string, samples: number): Promise<HookReport> {
+  return timeMoment(samples, async (index) => {
+    const start = await sessionStartMemory({ cwd: project, sessionId: `load-start-${index}`, source: 'startup' });
+    return start !== null && start.blocks.length > 0;
+  });
+}
+
+/** Times the subagent start: its rules, then the decisions that match the hook prompt. */
+function timeSubagent(project: string, samples: number): Promise<HookReport> {
+  return timeMoment(samples, async () => {
+    const rules = await subagentRulesText({ cwd: project });
+    const decisions = await taskDecisionsText({ cwd: project, task: HOOK_PROMPT });
+    return rules !== null || decisions !== null;
+  });
 }
 
 /** Hits in a recall_search reply: one row of `[n] scope=` per hit. */
@@ -602,11 +694,13 @@ async function runSize(size: number, vectors: boolean, options: LoadOptions, dir
     const embed = standIn === null ? null : await timeVectorIndex(wiki, project, standIn);
     const search = await timeSearches(OMC_PROGRAM, project, seedQueries(size, options.searchSamples));
     const hook = await timeHook(project, options.hookSamples);
+    const start = await timeStart(project, options.hookSamples);
+    const subagent = await timeSubagent(project, options.hookSamples);
     const writeRuns: WriteRun[] = [];
     for (const writers of options.writers) {
       writeRuns.push(await runWriters(project, wiki, writers, options.writesPerWriter));
     }
-    return { size, vectors, consents, seedMs, embed, hook, search, writeRuns };
+    return { size, vectors, consents, seedMs, embed, hook, start, subagent, search, writeRuns };
   } finally {
     process.chdir(originalCwd);
     clearWorktreeCache();
@@ -725,7 +819,15 @@ export async function runLoad(options: LoadOptions): Promise<LoadReport> {
       }
     }
     const toolsList = options.toolsList ? await runToolsList(base) : [];
-    return { node: process.version, platform: process.platform, sizes, toolsList };
+    return {
+      node: process.version,
+      platform: process.platform,
+      arch: process.arch,
+      settings: options,
+      sizes,
+      toolsList,
+      thresholds: thresholdChecksOf(sizes),
+    };
   } finally {
     rmSync(base, REMOVE_OPTIONS);
   }

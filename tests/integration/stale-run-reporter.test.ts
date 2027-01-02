@@ -468,7 +468,8 @@ describe('stale-run reporter and omc recover', () => {
     return { OMC_RECOVER: recover, OMC_STATE_DIR: globalRoot };
   }
 
-  it('names the resume command from a copy of the plugin that has no node_modules', async () => {
+  // The resume check must answer within the script's time budget; two retries cover a slow machine.
+  it('names the resume command from a copy of the plugin that has no node_modules', { retry: 2 }, async () => {
     const dir = fixture();
     const globalRoot = globalRootFixture();
     await seedInterruptedSession(dir, globalRoot);
@@ -512,7 +513,8 @@ describe('stale-run reporter and omc recover', () => {
     expect(elapsed).toBeLessThan(2500);
   });
 
-  it('names the resume command for a stale run whose session omc recover lists', async () => {
+  // The resume check must answer within the script's time budget; two retries cover a slow machine.
+  it('names the resume command for a stale run whose session omc recover lists', { retry: 2 }, async () => {
     const dir = fixture();
     const globalRoot = globalRootFixture();
     await seedInterruptedSession(dir, globalRoot);

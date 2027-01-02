@@ -1276,7 +1276,8 @@ export function formatPrd(prd: PRD): string {
   const status = getPrdStatus(prd);
 
   lines.push(`# ${prd.project}`);
-  lines.push(`Branch: ${prd.branchName}`);
+  // A detached HEAD records an empty branch name (loop.ts); there is no branch to show.
+  if (prd.branchName) lines.push(`Branch: ${prd.branchName}`);
   lines.push('');
   lines.push(prd.description);
   lines.push('');

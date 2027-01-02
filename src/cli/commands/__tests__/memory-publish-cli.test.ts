@@ -188,6 +188,18 @@ describe('memory import --from gbrain', () => {
     expect(String(vi.mocked(console.error).mock.calls[0]?.[0])).toContain('gbrain get failed 5 times in a row');
     expect(calls().filter(line => line.startsWith('get '))).toHaveLength(5);
   });
+
+  it('refuses the preview and --apply when the project file sets disableExternalLLM, and starts no gbrain command', async () => {
+    listing(['people-ana']);
+    holdExternalServices(project);
+    expect(await memoryImportFromCommand('gbrain', { project, env: process.env, all: true })).toBe(1);
+    expect(String(vi.mocked(console.error).mock.calls[0]?.[0])).toContain(
+      'import from gbrain is refused: security.disableExternalLLM is set, so no gbrain command is started',
+    );
+    expect(await memoryImportFromCommand('gbrain', { project, env: process.env, apply: true, all: true })).toBe(1);
+    expect(calls()).toEqual([]);
+    expect(listPages(project)).toEqual([]);
+  });
 });
 
 describe('memory publish drain', () => {

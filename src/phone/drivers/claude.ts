@@ -20,6 +20,7 @@ import {
   writeSettings,
   type BackgroundCommandResult,
 } from '../../../scripts/lib/bg-session.mjs';
+import { callActiveIn } from '../process.js';
 import { CLAUDE_MINIMUM, compareVersions } from '../setup.js';
 import type { DriverContext, NotReadyReason, Readiness, SessionDriver } from '../session-driver.js';
 import { bridgeCommandText } from './bridge-access.js';
@@ -41,8 +42,6 @@ const FRESH_MS = 3_000;
 const POLL_MS = 2_000;
 const WAITING = 'agent-waiting';
 const INCOMING = 'incoming';
-/** The bridge file bridge.py writes during a call: the pid of the voice process. */
-const CALL = 'call';
 /** Managed settings that switch the hooks off, so the gate would not run. */
 const MANAGED_SWITCHES = ['disableAllHooks', 'allowManagedHooksOnly'] as const;
 const VERSION = /(\d+)\.(\d+)\.(\d+)/;
@@ -117,23 +116,6 @@ function managedSwitchOf(managedRoot: string | undefined): { key: string; file: 
     if (deciding !== undefined && valueAt(deciding.data, [key]) === true) return { key, file: deciding.file };
   }
   return null;
-}
-
-/** True while the bridge's `call` file names a live process: a call is running on the session (as process.ts callActive does). */
-function callRunning(ctx: DriverContext): boolean {
-  let pid: number;
-  try {
-    pid = Number(readFileSync(join(ctx.bridgeDir, CALL), 'utf8').trim());
-  } catch {
-    return false;
-  }
-  if (!Number.isInteger(pid) || pid <= 0) return false;
-  try {
-    process.kill(pid, 0);
-    return true;
-  } catch {
-    return false;
-  }
 }
 
 const READY: Readiness = { ok: true };
@@ -306,7 +288,7 @@ export function createClaudeDriver(deps: ClaudeDriverDeps): SessionDriver {
       : null;
     // A failed resume starts one new session, but never while a call runs on the session. The phone's own sessions are stopped first, so two never wait on one bridge.
     if (sent === null || sent.error || sent.status !== 0) {
-      if (callRunning(ctx)) return fail(ctx, 'start_failed');
+      if (callActiveIn(ctx.bridgeDir)) return fail(ctx, 'start_failed');
       stopOwn(ctx);
       return startNew(ctx, waits);
     }
@@ -329,9 +311,10 @@ export function createClaudeDriver(deps: ClaudeDriverDeps): SessionDriver {
         hint: `Managed settings in ${switched.file} set ${switched.key}, which switches the phone's gate off. Remove ${switched.key} from that file, or ask whoever manages it, then try again.`,
       };
     }
-    // A session started with other settings is replaced, unless a call runs on it. The host lists a session in wait as working,
-    // so a fresh marker, not the row, tells whether a working session can be replaced without dropping a turn.
-    const stale = outdated(ctx) && !callRunning(ctx);
+    // A session started with other settings is replaced, unless a call runs on it (outgoing or incoming, as process.ts callActive
+    // says). The host lists a session in wait as working, so a fresh marker, not the row, tells whether a working session can be
+    // replaced without dropping a turn.
+    const stale = outdated(ctx) && !callActiveIn(ctx.bridgeDir);
     if (!stale && isFresh(ctx)) return READY;
 
     const row = phoneRow(ctx, hostRows(ctx));

@@ -5,7 +5,7 @@
  */
 import { hostname } from 'os';
 import { z } from 'zod';
-import { loadSshHosts, type SshHost } from '../../lib/ssh-hosts.js';
+import type { SshHost } from '../../lib/ssh-hosts.js';
 import { terminalText } from '../../lib/terminal-text.js';
 import { addReplyPart, exchange, type RemoteEvent, type ReplyParts } from '../../lib/remote-exchange.js';
 import { clipOverview, renderOverviewText, type Overview } from './overview.js';
@@ -172,16 +172,17 @@ async function readNamed(name: string, registry: SshHost[], timeoutMs: number): 
 }
 
 /**
- * The overview of this computer and of the named registry computers, read in parallel. `names` null means every
- * computer of the registry. This computer comes first, then the others in the order given (or of the registry).
+ * The overview of this computer and of the named registry computers, read in parallel. `registry` is the ssh registry
+ * the caller has read; it is not read again here. `names` null means every computer of that registry. This computer
+ * comes first, then the others in the order given (or of the registry).
  */
 export async function collectMachines(
   names: string[] | null,
   local: Overview,
+  registry: SshHost[],
   options: { timeoutMs?: number } = {},
 ): Promise<MachineOverview[]> {
   const timeoutMs = options.timeoutMs ?? MACHINE_TIMEOUT_MS;
-  const registry = loadSshHosts();
   const remote = await Promise.all(
     names === null
       ? registry.map((host) => readMachine(host, timeoutMs))

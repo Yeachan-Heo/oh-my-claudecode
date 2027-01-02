@@ -1787,7 +1787,9 @@ def log_is_program():
             blocked = False   # a look that fails never costs the log
         unread = READ_FAILED[0] or any(label == UNSCANNED for label, _ in LAST_SCAN[0])
         LOG_LOOK[:] = [None if unread and not blocked else now, blocked]
-        if blocked and READ_FAILED[0]:
+        if blocked and not SCANNED[0]:
+            print(f'{ts()} nothing is appended to the log file {LOG}: {SETTINGS or default_settings()} cannot be read and no earlier read of it succeeded', flush=True)
+        elif blocked and READ_FAILED[0] and not holds_own_output(LOG):
             print(f'{ts()} nothing is appended to the log file {LOG}: {SETTINGS or default_settings()} cannot be read now, and the log holds something else than the lines of this guard, so a command there may run it', flush=True)
         elif blocked:
             print(f'{ts()} the log file {LOG} is a program that a command in {SETTINGS or default_settings()} runs: nothing is appended to it (change "log_file", or run five-hour-guard-settings.py add again for a hook entry of this guard; while a command there is not read to its end, a log file that holds other text than the lines of this guard counts as such a program; a file of the guard that a PATH directory of a command comes before the program of its name in, existing or not, is one that the command would run)', flush=True)
@@ -2255,6 +2257,7 @@ def check_wiring(where):
     if not SETTINGS:
         return
     LAST_WIRING_CHECK[0] = time.monotonic()
+    LOG_LOOK[0] = None   # this check reads settings.json anew: no line of it goes by a look made before
     try:
         with open(SETTINGS) as f:
             data = load_json(f)
@@ -2264,7 +2267,6 @@ def check_wiring(where):
         matchers = [g.get('matcher') for g, _h in entries]
         handlers = [h for _g, h in entries]
     except Exception as e:
-        LOG_LOOK[0] = None   # the look at the log made before may have read settings.json when it was readable: the log is looked at again
         log(f'WARNING ({where}): cannot read the hook entries of {SETTINGS}: {e!r}')
         return
     if not ours:

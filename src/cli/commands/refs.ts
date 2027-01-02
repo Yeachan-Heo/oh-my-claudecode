@@ -20,6 +20,7 @@ export interface RefsOptions {
 /** One line of `omc refs`: a session or a teleported worktree that holds the number, or a pull request bound by hand. */
 export interface RefLine {
   number: number;
+  /** The repository key: its lower-case name, or the full path of a project without origin. */
   repo: string;
   intent: WorkIntent;
   /** `live` and `no session` come from work-refs records; `bound` from a binding made by hand. */
@@ -47,9 +48,14 @@ function parseNumber(reference: string): number | null {
   return Number.isSafeInteger(number) && number > 0 ? number : null;
 }
 
-/** The repository name of a binding: the last part of `host/owner/repo`. */
-function repositoryName(repository: string): string {
-  return repository.split('/').pop() ?? repository;
+/** A repository key that is a directory path, not a name: a project without origin. Names hold no separator. */
+function isPathKey(key: string): boolean {
+  return /[\\/]/.test(key);
+}
+
+/** The last part of a repository key: of a path, or of `host/owner/repo`. */
+function lastPart(key: string): string {
+  return key.split(/[\\/]/).filter((part) => part !== '').pop() ?? key;
 }
 
 /** The names of the sessions in `ids`, read from `claude agents --json`. A read that fails gives no names. */
@@ -70,23 +76,27 @@ function sessionNames(ids: ReadonlySet<string>): Map<string, string> {
 
 /** The lines for `number` (any when undefined) in `repo` (any when undefined): work first, then mentions, newest first. */
 function collectLines(directory: string, number: number | undefined, repo: string | undefined): RefLine[] {
-  const found: RefLine[] = findWorkRefs({ number, repo }).map((ref): RefLine => ({
-    number: ref.number,
-    repo: ref.repo,
-    intent: ref.intent,
-    state: ref.sessionId === null ? 'no session' : 'live',
-    sessionId: ref.sessionId,
-    sessionName: null,
-    cwd: ref.cwd,
-    at: ref.at,
-    source: ref.source,
-  }));
-  // Bindings by hand are read only while their switch is on, as `omc pr list` requires.
+  // Compared as stored: findWorkRefs lower-cases its repository filter, which would miss a path with capitals.
+  const found: RefLine[] = findWorkRefs({ number })
+    .filter((ref) => repo === undefined || ref.repo === repo)
+    .map((ref): RefLine => ({
+      number: ref.number,
+      repo: ref.repo,
+      intent: ref.intent,
+      state: ref.sessionId === null ? 'no session' : 'live',
+      sessionId: ref.sessionId,
+      sessionName: null,
+      cwd: ref.cwd,
+      at: ref.at,
+      source: ref.source,
+    }));
+  // Bindings by hand are read only while their switch is on, as `omc pr list` requires. A binding names its GitHub repository, which
+  // cannot match a project without origin; a project keyed by its path keeps all its bindings, as its state holds only its own.
   const bound: RefLine[] = process.env[SESSION_PR_SWITCH] === '1'
     ? listPullRequestBindings({ directory, prNumber: number })
       .map(({ sessionId, binding }): RefLine => ({
         number: binding.number,
-        repo: repositoryName(binding.repository),
+        repo: lastPart(binding.repository),
         intent: 'work',
         state: 'bound',
         sessionId,
@@ -95,7 +105,7 @@ function collectLines(directory: string, number: number | undefined, repo: strin
         at: binding.boundAt,
         source: 'binding',
       }))
-      .filter((line) => repo === undefined || line.repo === repo)
+      .filter((line) => repo === undefined || isPathKey(repo) || line.repo === repo)
     : [];
 
   const lines = [...found, ...bound];
@@ -126,11 +136,22 @@ function lineText(line: RefLine): string {
   return terminalText(`  ${line.state.padEnd(10)}  ${rest.join('  ')}`);
 }
 
+/**
+ * The header name of each repository key: its last part, or the whole key when another key has the same last part (two projects
+ * of one name). A key is shown in full only then.
+ */
+function headerNames(keys: readonly string[]): Map<string, string> {
+  const count = new Map<string, number>();
+  for (const key of keys) count.set(lastPart(key), (count.get(lastPart(key)) ?? 0) + 1);
+  return new Map(keys.map((key): [string, string] => [key, count.get(lastPart(key)) === 1 ? lastPart(key) : key]));
+}
+
 /** The text of the lines, grouped under a `#number  repo` header per number and repository, in first-seen order. */
 function renderText(lines: RefLine[]): string[] {
+  const names = headerNames([...new Set(lines.map((line) => line.repo))]);
   const groups = new Map<string, RefLine[]>();
   for (const line of lines) {
-    const key = `#${line.number}  ${line.repo}`;
+    const key = `#${line.number}  ${names.get(line.repo) ?? line.repo}`;
     groups.set(key, [...(groups.get(key) ?? []), line]);
   }
   const out: string[] = [];
@@ -162,7 +183,7 @@ export function refsCommand(reference: string | undefined, options: RefsOptions 
     }
     if (lines.length === 0) {
       console.log(number === undefined
-        ? `Nobody is working on any number in ${terminalText(repo ?? 'any repository')}.`
+        ? `Nobody is working on any number in ${terminalText(repo === undefined ? 'any repository' : lastPart(repo))}.`
         : `Nobody is working on #${number}.`);
       return 0;
     }

@@ -450,8 +450,6 @@ async function panelQuotaPass(config: Required<DaemonConfig>): Promise<void> {
 interface CodeLifecycle {
   /** A successor polls the panels now; this process must not touch the PID or state files on exit. */
   handedOff: boolean;
-  /** Version of newer installed code already reported in the log. */
-  announcedVersion: string | null;
 }
 
 /** Whether background daemons may move to newer installed code; the same switch as in lib/daemon-code. */
@@ -549,6 +547,28 @@ async function takeServiceCode(state: DaemonState, config: Required<DaemonConfig
   return true;
 }
 
+/** Minimum time between two restart notices in the log. */
+const RESTART_NOTICE_INTERVAL_MS = 24 * 60 * 60 * 1000;
+
+/**
+ * Whether the restart notice may be written at `now`: it was never written, or its last write is a full interval old.
+ * An unreadable stored time, or one in the future, does not hold the notice back.
+ */
+export function restartNoticeDue(lastNoticeAt: string | undefined, now: number): boolean {
+  const elapsed = now - (lastNoticeAt === undefined ? Number.NaN : Date.parse(lastNoticeAt));
+  return Number.isNaN(elapsed) || elapsed < 0 || elapsed >= RESTART_NOTICE_INTERVAL_MS;
+}
+
+/**
+ * Take the panel changes another process saved to disk: a pane it resumed stays resumed, so it is not resumed twice, and
+ * a pane it found blocked stays blocked. Panes are matched by id.
+ */
+function mergePanelState(state: DaemonState, saved: DaemonState): void {
+  const known = new Set(state.blockedPanes.map((pane) => pane.id));
+  state.blockedPanes = [...state.blockedPanes, ...saved.blockedPanes.filter((pane) => !known.has(pane.id))];
+  state.resumedPaneIds = [...new Set([...state.resumedPaneIds, ...saved.resumedPaneIds])];
+}
+
 /**
  * Hand the panels to newer installed code. The state is saved first, so the successor reads every blocked pane. The
  * successor starts and this process only waits in watchSuccessor, without polling. 'up' and 'stopped' end this process.
@@ -602,6 +622,9 @@ async function handOff(
     state.pid = process.pid;
     try {
       writePidFile(process.pid, config);
+      // The successor may have polled while this process waited and saved its panel changes; keep them.
+      const saved = readDaemonState(config);
+      if (saved !== null) mergePanelState(state, saved);
       writeDaemonState(state, config);
     } catch (error) {
       log(`Could not restore PID ${process.pid}: ${errorText(error)}`, config);
@@ -626,15 +649,17 @@ async function takeNewerCode(
   config: Required<DaemonConfig>,
   detached: boolean,
   lifecycle: CodeLifecycle,
+  now: number,
 ): Promise<boolean> {
   try {
     if (process.env.OMC_SERVICE === '1') return await takeServiceCode(state, config);
     const next = nextDaemonCode();
     if (next === null) return false;
     if (detached) return await handOff(state, config, next, lifecycle);
-    if (lifecycle.announcedVersion !== next.version) {
-      lifecycle.announcedVersion = next.version;
+    if (restartNoticeDue(state.restartNoticeAt, now)) {
+      state.restartNoticeAt = new Date(now).toISOString();
       log(`OMC ${next.version} is installed. Restart this process to use it.`, config);
+      writeDaemonState(state, config);
     }
     return false;
   } catch (error) {
@@ -655,7 +680,7 @@ async function pollLoop(config: Required<DaemonConfig>, detached = false): Promi
     ? state.lastConfirmedLimited
     : !!state.rateLimitStatus?.isLimited;
 
-  const lifecycle: CodeLifecycle = { handedOff: false, announcedVersion: null };
+  const lifecycle: CodeLifecycle = { handedOff: false };
   if (handoffEnabled()) {
     state.version = RUNNING_VERSION;
     writeDaemonState(state, config);
@@ -672,7 +697,7 @@ async function pollLoop(config: Required<DaemonConfig>, detached = false): Promi
   while (state.isRunning) {
     // Newer code is acted on before any panel work, so a process that hands off never polls again.
     // Every path needs OMC_DAEMON_HANDOFF=1 or a service run; otherwise the loop takes no extra await.
-    if ((handoffEnabled() || process.env.OMC_SERVICE === '1') && (await takeNewerCode(state, config, detached, lifecycle))) {
+    if ((handoffEnabled() || process.env.OMC_SERVICE === '1') && (await takeNewerCode(state, config, detached, lifecycle, Date.now()))) {
       return;
     }
 

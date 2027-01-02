@@ -146,7 +146,8 @@ export async function attentionCommand(
   if (args.hosts !== undefined) {
     const listed = args.hosts?.map((name) => name.trim()).filter((name) => name !== '') ?? [];
     const names = listed.length === 0 ? null : [...new Set(listed)];
-    const registry = loadSshHosts().map((host) => host.name);
+    const hosts = loadSshHosts();
+    const registry = hosts.map((host) => host.name);
     if (names !== null) {
       const unknown = names.find((name) => !registry.includes(name));
       if (unknown !== undefined) {
@@ -155,7 +156,7 @@ export async function attentionCommand(
       }
     }
     const overview = await collectOverview({ cwd, env, hasPanel, excludeOffRecord: args.excludeOffRecord === true });
-    const machines = await collectMachines(names, overview);
+    const machines = await collectMachines(names, overview, hosts);
     const stdout = args.json
       ? JSON.stringify({ schema_version: 1, machines }, null, 2)
       : renderMachinesText(machines);

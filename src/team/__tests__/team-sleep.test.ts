@@ -95,6 +95,11 @@ vi.mock('../worker-launch-ack.js', async (importOriginal) => {
     retireAndCleanupCurrentWorkerLaunchAttempt: vi.fn(async (attempt: Parameters<typeof actual.retireAndCleanupCurrentWorkerLaunchAttempt>[0], reason: string, cleanup: () => Promise<boolean>, beforeProviderTermination?: Parameters<typeof actual.retireAndCleanupCurrentWorkerLaunchAttempt>[3]) => {
       state.events.push(`retire:${attempt.worker_name}`);
       if (state.realRetire.has(attempt.worker_name)) return actual.retireAndCleanupCurrentWorkerLaunchAttempt(attempt, reason, cleanup, beforeProviderTermination);
+      try {
+        await beforeProviderTermination?.();
+      } catch {
+        // As in the real retirement, a failed hook changes nothing about the provider or the cleanup.
+      }
       const cleaned = await cleanup();
       return cleaned && (state.cleanupReturns.get(attempt.worker_name) ?? true);
     }),

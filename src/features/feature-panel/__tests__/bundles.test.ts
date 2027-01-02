@@ -4,6 +4,11 @@ import { fileURLToPath } from 'node:url';
 import { describe, expect, it } from 'vitest';
 import { catalog } from '../catalog.js';
 import { REGISTRY } from '../registry.js';
+import { planBundle } from '../bundle-plan.js';
+import { retiredBundleProblem } from '../bundle-plan-planning.js';
+import { bundleView, viewOf } from '../bundle-plan-state.js';
+import { loadPanelWith } from '../panel.js';
+import { depsWith, useBundleSandbox, userEnv } from './bundle-plan-fixture.js';
 import {
   checkRules,
   ruleEight,
@@ -65,29 +70,138 @@ describe('bundle rules: the repo catalog', () => {
   });
 });
 
-describe('the decision memory bundle', () => {
-  const bundle = repo.bundles.find((item) => item.id === 'decision-memory');
+/** The four kinds of user who meet the project memory set, by the values in their settings file, with the rows of turning it on. */
+const MEMORY_USERS: Array<{ who: string; env: Record<string, string>; state: string; has: string[]; lacks: string[] }> = [
+  {
+    who: 'a new user',
+    env: {},
+    state: 'off',
+    has: ['memory', 'memory-recall', 'memory-index', 'memory-history', 'off-record'],
+    lacks: ['auto-memory'],
+  },
+  {
+    who: 'a user with only project-recall',
+    env: { OMC_MEMORY_RECALL: 'on' },
+    state: 'off',
+    has: ['memory', 'memory-index', 'off-record'],
+    lacks: ['memory-recall'],
+  },
+  {
+    who: 'a user with only decision-memory',
+    env: { OMC_MEMORY: '1' },
+    state: 'on',
+    has: ['memory-capture', 'memory-history'],
+    lacks: ['memory', 'memory-recall', 'memory-index', 'recall-search', 'off-record'],
+  },
+  {
+    who: 'a user with both',
+    env: { OMC_MEMORY: '1', OMC_MEMORY_RECALL: 'on' },
+    state: 'on',
+    has: ['memory-capture', 'memory-history'],
+    lacks: ['memory', 'memory-recall', 'memory-index', 'recall-search', 'off-record'],
+  },
+];
 
-  it('turns on the OMC_MEMORY switch and nothing else', () => {
+describe('the project memory bundle', () => {
+  useBundleSandbox();
+  const bundle = repo.bundles.find((item) => item.id === 'project-memory');
+
+  it('is one memory set: OMC_MEMORY as its core, and the parts that it turns on or that are added to it', () => {
     expect(bundle?.core.map((member) => member.feature)).toEqual(['memory']);
     expect(bundle?.choices).toEqual([]);
-    expect(bundle?.addons).toEqual([]);
     expect(bundle?.uses).toEqual([]);
+    expect(bundle?.addons.map((member) => member.feature)).toEqual([
+      'memory-recall',
+      'memory-index',
+      'memory-capture',
+      'memory-utility',
+      'memory-guard',
+      'recall-search',
+      'memory-history',
+      'off-record',
+      'project-memory-frame',
+      'top-of-mind-directives',
+      'tools-memory-directives',
+      'auto-memory',
+    ]);
     expect(repo.features.get('memory')?.switch).toEqual({ kind: 'env', env: 'OMC_MEMORY', on: '1', off: '0' });
   });
 
-  it('is not a starter, and project-recall keeps place 6', () => {
-    expect(bundle).toBeDefined();
-    expect(bundle?.starter).toBeUndefined();
-    expect(repo.bundles.filter((item) => item.starter === 6).map((item) => item.id)).toEqual(['project-recall']);
+  it('is the starter at place 6 that project-recall held, and no bundle keeps either old id', () => {
+    expect(repo.bundles.filter((item) => item.starter === 6).map((item) => item.id)).toEqual(['project-memory']);
+    expect(repo.bundles.filter((item) => item.id === 'project-recall' || item.id === 'decision-memory')).toEqual([]);
+  });
+
+  it('keeps memory-history in the memory set only, not in the copies bundle', () => {
+    const copies = repo.bundles.find((item) => item.id === 'memory-copies');
+    expect(copies?.choices.flatMap((choice) => choice.of.map((member) => member.feature))).not.toContain('memory-history');
+    expect(bundle?.addons.map((member) => member.feature)).toContain('memory-history');
   });
 
   it('says where the files are, how to turn it off and that the files stay', () => {
-    for (const after of [catalog.guides.bundles['decision-memory']?.after, catalog.guides.features.memory?.after]) {
+    const bundleAfter = catalog.guides.bundles['project-memory']?.after;
+    const featureAfter = catalog.guides.features.memory?.after;
+    expect(bundleAfter).toContain('omc features bundle disable project-memory');
+    expect(featureAfter).toContain('omc features disable memory');
+    for (const after of [bundleAfter, featureAfter]) {
       expect(after).toContain('.omc/wiki');
-      expect(after).toContain('omc features disable memory');
       expect(after).toMatch(/the files stay/i);
     }
+  });
+
+  it('says that the change record is an add-on, and that OMC_MEMORY=1 does not turn it on', () => {
+    expect(viewOf(loadPanelWith(depsWith({}, { OMC_MEMORY: '1' })), 'memory-history').state).toBe('off');
+    expect(catalog.guides.bundles['project-memory']?.after).toContain('This set adds the change record.');
+  });
+
+  it('names the set for an old id, and for no other id', () => {
+    expect(retiredBundleProblem('decision-memory')).toContain('project-memory');
+    expect(retiredBundleProblem('project-recall')).toContain('project-memory');
+    expect(retiredBundleProblem('project-memory')).toBeUndefined();
+    expect(retiredBundleProblem('no-such-bundle')).toBeUndefined();
+  });
+
+  for (const user of MEMORY_USERS) {
+    describe(user.who, () => {
+      it('has the state that its own switches give, and the update sets no switch', () => {
+        const model = loadPanelWith(depsWith({}, user.env));
+        expect(bundleView(model, catalog, 'project-memory').state).toBe(user.state);
+        expect(userEnv()).toEqual(user.env);
+      });
+
+      it('plans only the differences on turning on, and leaves the auto summaries off', () => {
+        const plan = planBundle(loadPanelWith(depsWith({}, user.env)), catalog, 'project-memory', 'on');
+        const rows = plan.rows.map((row) => row.id);
+        for (const id of user.has) expect(rows).toContain(id);
+        for (const id of user.lacks) expect(rows).not.toContain(id);
+        expect(plan.left.map((item) => item.id)).toContain('auto-memory');
+      });
+
+      it('shows the memory review in the plan, and a plan that is not applied writes nothing', () => {
+        const plan = planBundle(loadPanelWith(depsWith({}, user.env)), catalog, 'project-memory', 'on');
+        expect(plan.byHand.find((item) => item.id === 'memory')?.howTo).toContain('omc memory review');
+        planBundle(loadPanelWith(depsWith({}, user.env)), catalog, 'project-memory', 'off');
+        expect(userEnv()).toEqual(user.env);
+      });
+    });
+  }
+});
+
+describe('off-record: one set, project memory', () => {
+  const membersOf = (id: string): string[] => {
+    const item = repo.bundles.find((bundle) => bundle.id === id);
+    return [...(item?.core ?? []), ...(item?.choices.flatMap((choice) => choice.of) ?? []), ...(item?.addons ?? [])].map((member) => member.feature);
+  };
+
+  it('is a member of project-memory and of no other set', () => {
+    expect(repo.bundles.filter((bundle) => membersOf(bundle.id).includes('off-record')).map((bundle) => bundle.id)).toEqual(['project-memory']);
+  });
+
+  it('leaves the private-data set with its other parts and add-on, and its summary does not name off-record', () => {
+    const privateData = repo.bundles.find((bundle) => bundle.id === 'private-data');
+    expect(membersOf('private-data')).toEqual(['public-boundary', 'private-tags', 'redact-tool-output']);
+    expect(privateData?.choices.map((choice) => choice.pick)).toEqual(['all']);
+    expect(privateData?.summary).not.toMatch(/off-record/);
   });
 });
 

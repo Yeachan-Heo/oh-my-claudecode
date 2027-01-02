@@ -411,16 +411,16 @@ describe('teleportCommand', () => {
     });
 
     it.each([
-      [issueUrl, viewIssue, viewPR],
-      [mrUrl, viewPR, viewIssue],
-      [`${mrUrl}.patch`, viewPR, viewIssue],
-      ['group/repo!13', viewPR, viewIssue],
-    ])('does not switch types when %s is missing', async (ref, requested, other) => {
+      [issueUrl, 'group/sub/repo', viewIssue, viewPR],
+      [mrUrl, 'group/sub/repo', viewPR, viewIssue],
+      [`${mrUrl}.patch`, 'group/sub/repo', viewPR, viewIssue],
+      ['group/repo!13', 'group/repo', viewPR, viewIssue],
+    ])('does not switch types when %s is missing', async (ref, repoPath, requested, other) => {
       requested.mockReturnValue(null);
 
       const result = await teleportCommand(ref, options);
 
-      expect(result).toEqual({ success: false, error: expect.stringContaining('Could not fetch info for #13 from GitLab') });
+      expect(result).toEqual({ success: false, error: expect.stringContaining(`Could not fetch info for #13 in ${repoPath} from GitLab`) });
       expect(requested).toHaveBeenCalledTimes(1);
       expect(other).not.toHaveBeenCalled();
       expect(execFileSync).not.toHaveBeenCalledWith('git', expect.arrayContaining(['worktree', 'add']), expect.anything());

@@ -3,7 +3,7 @@ import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'fs'
 import { tmpdir } from 'os';
 import { join } from 'path';
 import type { IntakeRunner } from '../intake.js';
-import { appendHistoryRow, type CronHistoryRow, missedRuns, readHistoryRows, unrecordedRuns } from '../cron-history.js';
+import { appendHistoryRow, appendMissedRow, type CronHistoryRow, missedRuns, readHistoryRows, unrecordedRuns } from '../cron-history.js';
 
 // Dispatcher-level fake: the test never sends anything to a real channel.
 const dispatchNotifications = vi.fn(async (_config: unknown, event: string) => ({
@@ -263,12 +263,52 @@ describe('run history of omc cron run', () => {
     errors.mockRestore();
   });
 
+  it('a wake field that is null is refused as a wake object, and the run does not throw', async () => {
+    addJob('nullwake', "printf 'x\\n'\n");
+    const registry = JSON.parse(readFileSync(jobsPath(), 'utf8')) as { jobs: Array<Record<string, unknown>> };
+    registry.jobs[0].wake = null;
+    writeFileSync(jobsPath(), JSON.stringify(registry));
+
+    const result = await cron.runCronJob({ cwd, name: 'nullwake' });
+
+    expect(result.exitCode).toBe(1);
+    expect(result.message).toContain('wake is not an object');
+    expect(readHistoryRows(historyPath('nullwake'))[1]).toEqual(expect.objectContaining({ event: 'finished', status: 'failed' }));
+  });
+
+  it('a job added again does not show the last run of the earlier job with its name', async () => {
+    addJob('again', 'true\n');
+    const before = new Date(Date.now() - DAY_MS).toISOString();
+    writeFileSync(historyPath('again'), [
+      { event: 'started', run: 'old', at: before },
+      { event: 'finished', run: 'old', at: before, status: 'sent' },
+    ].map((row) => `${JSON.stringify(row)}\n`).join(''));
+
+    expect(cron.cronJobReports(cwd)[0].lastRun).toBeNull();
+
+    await cron.runCronJob({ cwd, name: 'again' });
+    expect(cron.cronJobReports(cwd)[0].lastRun).toEqual({ at: expect.any(String), status: 'quiet' });
+    expect(cron.cronJobReports(cwd)[0].lastRun?.at).not.toBe(before);
+  });
+
   it('a start with no finish row is interrupted once its time limit has passed', () => {
     addJob('stuck', 'true\n');
+    // The job was registered before the run it started, so its addedAt precedes the run's start row.
+    const registry = JSON.parse(readFileSync(jobsPath(), 'utf8')) as { jobs: Array<Record<string, unknown>> };
+    registry.jobs[0].addedAt = new Date(Date.now() - 2 * DAY_MS).toISOString();
+    writeFileSync(jobsPath(), JSON.stringify(registry));
     const at = new Date(Date.now() - DAY_MS).toISOString();
     writeFileSync(historyPath('stuck'), `${JSON.stringify({ event: 'started', run: 'dead', at })}\n`);
 
     expect(cron.cronJobReports(cwd)[0].lastRun).toEqual({ at, status: 'interrupted' });
+  });
+
+  it('an interrupted start of an earlier job with this name is not reported for the job added again', () => {
+    addJob('reborn', 'true\n');
+    const before = new Date(Date.now() - 2 * DAY_MS).toISOString();
+    writeFileSync(historyPath('reborn'), `${JSON.stringify({ event: 'started', run: 'old', at: before })}\n`);
+
+    expect(cron.cronJobReports(cwd)[0].lastRun).toBeNull();
   });
 
   it('keeps the last 400 run rows and every missed row younger than 7 days', () => {
@@ -285,6 +325,17 @@ describe('run history of omc cron run', () => {
     expect(kept.filter((row) => row.event === 'started')).toHaveLength(400);
     expect(kept.filter((row) => row.event === 'missed')).toHaveLength(1);
     expect(kept[kept.length - 1]).toEqual(expect.objectContaining({ event: 'started', run: 'new' }));
+  });
+
+  it('two writes of the same missed gap leave one missed row; a later gap is still written', () => {
+    const file = historyPath('twice');
+    const gap = { count: 2, first: new Date(Date.now() - 3 * 3600_000).toISOString(), last: new Date(Date.now() - 2 * 3600_000).toISOString() };
+
+    appendMissedRow(file, { event: 'missed', at: new Date().toISOString(), ...gap });
+    appendMissedRow(file, { event: 'missed', at: new Date(Date.now() + 5).toISOString(), ...gap });
+    appendMissedRow(file, { event: 'missed', at: new Date(Date.now() + 10).toISOString(), ...gap, last: new Date(Date.now() - 3600_000).toISOString() });
+
+    expect(readHistoryRows(file).filter((row) => row.event === 'missed')).toHaveLength(2);
   });
 
   it('a job without addedAt and without history is listed with the old-registry note and no WARNING', async () => {

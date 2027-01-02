@@ -126,6 +126,19 @@ export function installExternalPushGuard(options: {
   return env;
 }
 
+/** Whether a worker carries the push guard: a Claude worker outside the PR flow has only its PreToolUse guard. */
+function carriesPushGuard(agentType: string, prFlow: boolean): boolean {
+  return agentType !== "claude" || prFlow;
+}
+
+/**
+ * Refuses a worker that carries the push guard on git older than 2.31, before any pane is split for it.
+ * A worker without the guard is never checked.
+ */
+export function assertPushGuardGitVersion(args: { agentType: string; prFlow: boolean }): void {
+  if (carriesPushGuard(args.agentType, args.prFlow)) assertGitVersion();
+}
+
 /** The guard of a team worker: none for a Claude worker outside the PR flow, which has only its PreToolUse guard. */
 export function externalWorkerPushGuardEnv(args: {
   agentType: string;
@@ -137,7 +150,7 @@ export function externalWorkerPushGuardEnv(args: {
   inherited: Record<string, string | undefined>;
   refuseEverywhere?: boolean;
 }): Record<string, string> {
-  if (args.agentType === "claude" && !args.prFlow) return {};
+  if (!carriesPushGuard(args.agentType, args.prFlow)) return {};
   try {
     // The guard lives under the team state root of cwd. For a cwd that is not a directory, the state root is
     // resolved elsewhere (getOmcRoot), so the guard would be installed outside the team without any error.

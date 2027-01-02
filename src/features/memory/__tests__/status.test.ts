@@ -6,9 +6,10 @@ import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import { sha256Of } from '../../../hooks/memory-recall/candidates.js';
 import { inboxPathOf } from '../../../hooks/memory-capture/inbox.js';
 import { saveProjectMemory } from '../../../hooks/project-memory/storage.js';
-import { refreshIndex, memoryIndexPath } from '../../../hooks/wiki/memory-index.js';
+import { globalIndexPath, refreshIndex, memoryIndexPath } from '../../../hooks/wiki/memory-index.js';
 import { WIKI_SCHEMA_VERSION } from '../../../hooks/wiki/types.js';
-import { writePage, type WikiRoot } from '../../../hooks/wiki/storage.js';
+import { serializeClaim, type Claim } from '../../../hooks/wiki/claims.js';
+import { getWikiDir, writePage, type WikiRoot } from '../../../hooks/wiki/storage.js';
 import { memoryEgress } from '../../../lib/external-policy.js';
 import { memoryStateRoot } from '../../../lib/memory-location.js';
 import { getOmcRoot, getProjectOmcDir } from '../../../lib/worktree-paths.js';
@@ -79,6 +80,31 @@ function page(filename: string, recall: boolean, summary: string): void {
 /** A page of the global library, which every project reads. */
 function libraryPage(filename: string, recall: boolean, summary: string): void {
   pageIn(globalWikiOf(root), filename, recall, summary);
+}
+
+/** Writes a claim of the project to its claims folder, the way the wiki writes a claim record. */
+function writeClaim(id: string, summary: string, extra: Partial<Claim['frontmatter']> = {}): Claim {
+  const claim: Claim = {
+    frontmatter: {
+      format: 1,
+      revision: 1,
+      id,
+      lifecycle: 'active',
+      subject: 'deploy.md',
+      claim_kind: 'fact',
+      assertion_origin: 'source',
+      evidence: ['e1'],
+      recorded_at: '2026-12-01T00:00:00.000Z',
+      updated_at: '2026-12-01T00:00:00.000Z',
+      recall_summary: summary,
+      ...extra,
+    },
+    text: `${summary}.`,
+  };
+  const claimsDir = join(getWikiDir(root), 'claims');
+  mkdirSync(claimsDir, { recursive: true });
+  writeFileSync(join(claimsDir, `${id}.md`), serializeClaim(claim));
+  return claim;
 }
 
 function pageIn(wiki: WikiRoot, filename: string, recall: boolean, summary: string): void {
@@ -229,6 +255,20 @@ describe('memoryStatus', () => {
     expect(existsSync(memoryIndexPath(root))).toBe(false);
   });
 
+  it('gives the path and the size of the library index, and reports it absent while its file does not exist', async () => {
+    libraryPage('shared.md', true, SUMMARY);
+
+    expect((await memoryStatus(root, FULL_ENV)).libraryIndex).toEqual({ path: globalIndexPath(), present: false, bytes: null });
+    expect(existsSync(globalIndexPath())).toBe(false);
+
+    const content = 'library index bytes';
+    mkdirSync(dirname(globalIndexPath()), { recursive: true });
+    writeFileSync(globalIndexPath(), content);
+
+    expect((await memoryStatus(root, FULL_ENV)).libraryIndex)
+      .toEqual({ path: globalIndexPath(), present: true, bytes: Buffer.byteLength(content) });
+  });
+
   it('with the memory switch off, reports only that switch', async () => {
     const status = await memoryStatus(root, { ...FULL_ENV, OMC_MEMORY: undefined, OMC_MEMORY_INDEX: undefined });
 
@@ -276,6 +316,28 @@ describe('memoryStatus', () => {
     await saveProjectMemory(root, projectMemory({
       customNotes: [{ timestamp: Date.now() - 60_000, source: 'learned', category: 'runtime', content: 'Node 20 is pinned' }],
     }));
+
+    expect((await memoryStatus(root, FULL_ENV)).counts.waitingForConsent).toEqual([]);
+  });
+
+  it('counts the claims that no approval covers, and drops one once it is approved', async () => {
+    const claim = writeClaim('11111111-1111-4111-8111-111111111111', 'Deploy is on Thursday');
+
+    expect((await memoryStatus(root, FULL_ENV)).counts.waitingForConsent).toEqual(['claim']);
+
+    const approval = approvableOf({ kind: 'claim', claim });
+    approveEntry(root, approval.entryId, approval.sha256);
+
+    expect((await memoryStatus(root, FULL_ENV)).counts.waitingForConsent).toEqual([]);
+  });
+
+  it('does not count a claim that has expired or that a contradiction disputes', async () => {
+    writeClaim('22222222-2222-4222-8222-222222222222', 'Deploy was on Monday', { valid_until: '2000-01-01T00:00:00.000Z' });
+    writeClaim('33333333-3333-4333-8333-333333333333', 'Deploy is on Thursday');
+    writeClaim('44444444-4444-4444-8444-444444444444', 'Deploy is on Friday', {
+      relation: 'contradicts',
+      annotates: '33333333-3333-4333-8333-333333333333',
+    });
 
     expect((await memoryStatus(root, FULL_ENV)).counts.waitingForConsent).toEqual([]);
   });

@@ -262,7 +262,7 @@ describe('HUD watch mode initialization', () => {
 
     await hud.main(true, false);
 
-    expect(readJevStateForHud).toHaveBeenCalledWith(expect.anything(), expect.any(Number), settings);
+    expect(readJevStateForHud).toHaveBeenCalledWith(expect.anything(), expect.any(Number), settings, '/tmp/worktree');
   });
 
   it('does not read the Jev state while the element is switched off', async () => {

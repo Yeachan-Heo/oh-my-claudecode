@@ -164,16 +164,17 @@ jobs:
       - name: Run functional tests (unsharded, Node 24)
         run: npm test -- --run
 
-  # Required check. Passes only when every shard and the Node 22 fallback job succeeded; fails when one failed, was cancelled, or was skipped.
+  # Required check. Passes only when every shard and the Node 22 fallback job succeeded, and the Phone Python job succeeded or was
+  # skipped. The Phone Python job is skipped on tag pushes by its own condition; a failed or cancelled one fails this check.
   test:
     name: Test
     if: always() && (github.event_name != 'push' || github.ref_type != 'tag')
-    needs: [test-shard, sqlite-fallback]
+    needs: [test-shard, sqlite-fallback, phone-python]
     runs-on: ubuntu-latest
     timeout-minutes: 5
     steps:
-      - name: Require every test shard to succeed
-        run: test "${{ needs.test-shard.result }}" = "success" && test "${{ needs.sqlite-fallback.result }}" = "success"
+      - name: Require every test shard and the Phone Python job to succeed
+        run: test "${{ needs.test-shard.result }}" = "success" && test "${{ needs.sqlite-fallback.result }}" = "success" && { test "${{ needs.phone-python.result }}" = "success" || test "${{ needs.phone-python.result }}" = "skipped"; }
 
   # The stores fall back to node:sqlite when better-sqlite3 does not load (scripts/lib/sqlite-engine.mjs). The `test-shard` jobs
   # run on Node 20, where that fallback does not exist, so this job runs the fallback suites on Node 22. There they fail, not
@@ -301,6 +302,7 @@ jobs:
           src/__tests__/provider/provider-win32-path.test.mjs
           src/__tests__/provider/bash-guard-win32-paths.test.mjs
           src/__tests__/provider/bash-guard-win32-state-dirs.test.mjs
+          src/__tests__/provider/agent-model-alias.test.mjs
           src/__tests__/provider/starter-command.test.mjs
           src/__tests__/provider/quota-guard-darwin-win32.test.mjs
           src/__tests__/png-resize.test.ts

@@ -2,8 +2,8 @@
  * Sub-step c: import of the host auto memory, the watch roots, and the session-start launch of the watch import.
  */
 import { execFileSync } from 'node:child_process';
-import { mkdirSync, readFileSync, realpathSync, statSync, symlinkSync } from 'node:fs';
-import { join } from 'node:path';
+import { existsSync, mkdirSync, readFileSync, realpathSync, statSync, symlinkSync } from 'node:fs';
+import { dirname, join } from 'node:path';
 import { createHash } from 'node:crypto';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { memoryImportFromCommand } from '../../../cli/commands/memory-bundle.js';
@@ -11,8 +11,11 @@ import { encodeProjectPath } from '../../../utils/encode-project-path.js';
 import { readAllPages, withWikiLock, writePageUnsafe } from '../../../hooks/wiki/storage.js';
 import { startWatchRootsInBackground } from '../../../../scripts/lib/memory-session-launch.mjs';
 import { sessionStartLaunchArgs } from './session-start-launch.js';
+import { globalWikiOf } from '../../memory/global.js';
+import { addBlacklistEntry } from '../../../lib/memory-guard/blacklist.js';
+import { setOffRecord } from '../../../../scripts/lib/off-record-gate.mjs';
 import { importClaudeAutoMemory, watchRootsFromEnv } from '../claude-auto.js';
-import { storeImported } from '../imported.js';
+import { normalizedDigest, storeImported } from '../imported.js';
 import { tempDir, writeText } from './test-helpers.js';
 
 const sha = (path: string) => createHash('sha256').update(readFileSync(path)).digest('hex');
@@ -202,5 +205,145 @@ describe('omc memory import --from claude-auto and watch roots', () => {
     const contents = (await readAllPages(project)).map((page) => page.content).join('\n');
     expect(contents).toContain('The user writes Polish');
     expect(contents).not.toContain('outside body');
+  });
+
+  describe('--global: the import into the library', () => {
+    const ENV_KEYS = ['OMC_MEMORY', 'OMC_MEMORY_GUARD', 'OMC_OFF_RECORD', 'OMC_JEV_LOG_DIR', 'CLAUDE_CODE_SESSION_ID'];
+    const saved = new Map<string, string | undefined>();
+    let omcHome: string;
+
+    const library = () => globalWikiOf(project);
+    const noteFile = () => join(memoryDir, 'user_role.md');
+    const journalFile = () => join(dirname(library().wikiDir), 'state', 'memory-import', 'claude-auto.json');
+
+    beforeEach(() => {
+      for (const key of ENV_KEYS) {
+        saved.set(key, process.env[key]);
+        delete process.env[key];
+      }
+      omcHome = realpathSync.native(tempDir('omc-claude-library-home-'));
+      vi.stubEnv('OMC_HOME', omcHome);
+    });
+
+    afterEach(() => {
+      for (const [key, value] of saved) {
+        if (value === undefined) delete process.env[key];
+        else process.env[key] = value;
+      }
+      saved.clear();
+    });
+
+    it('previews the import into the library without writing a page, the state or the journal', async () => {
+      expect(await memoryImportFromCommand('claude-auto', { project, global: true })).toBe(0);
+      const out = logged.join('\n');
+      expect(out).toContain(`new: ${noteFile()}`);
+      expect(out).toContain('nothing written; add --apply to write');
+      expect(readAllPages(library())).toHaveLength(0);
+      expect(existsSync(journalFile())).toBe(false);
+    });
+
+    it('stores the note once, keeps its path and sum in the journal, and a second run stores nothing', async () => {
+      expect(await memoryImportFromCommand('claude-auto', { project, global: true, apply: true })).toBe(0);
+      const pages = readAllPages(library());
+      expect(pages).toHaveLength(1);
+      expect(pages[0].frontmatter.tags).toEqual(expect.arrayContaining(['imported', 'claude-auto']));
+      expect(pages[0].frontmatter.recall).toBeUndefined();
+      const journal = JSON.parse(readFileSync(journalFile(), 'utf8')) as { versions: Record<string, string>; paths: Record<string, string> };
+      expect(Object.values(journal.versions)).toEqual([normalizedDigest(readFileSync(noteFile(), 'utf8'))]);
+      expect(Object.values(journal.paths)).toEqual([noteFile()]);
+
+      const before = readFileSync(journalFile(), 'utf8');
+      logged.length = 0;
+      expect(await memoryImportFromCommand('claude-auto', { project, global: true, apply: true })).toBe(0);
+      expect(logged.join('\n')).toContain('0 new');
+      expect(readAllPages(library())).toHaveLength(1);
+      expect(readFileSync(journalFile(), 'utf8')).toBe(before);
+    });
+
+    it('after the note is edited, the preview marks the import stale, and --apply stores the new version in place', async () => {
+      expect(await memoryImportFromCommand('claude-auto', { project, global: true, apply: true })).toBe(0);
+      writeText(noteFile(), '---\nname: user role\n---\nThe user now writes German.\n');
+
+      logged.length = 0;
+      expect(await memoryImportFromCommand('claude-auto', { project, global: true })).toBe(0);
+      expect(logged.join('\n')).toContain(`stale (changed since the import): ${noteFile()}`);
+      expect(readAllPages(library())[0].content).toContain('The user writes Polish');
+
+      logged.length = 0;
+      expect(await memoryImportFromCommand('claude-auto', { project, global: true, apply: true })).toBe(0);
+      expect(logged.join('\n')).toContain('1 new (1 changed since the import)');
+      const pages = readAllPages(library());
+      expect(pages).toHaveLength(1);
+      expect(pages[0].content).toContain('The user now writes German.');
+      expect(pages[0].content).not.toContain('The user writes Polish');
+    });
+
+    it('keeps a library entry the user withdrew withdrawn when its note changes, and a repeat import does not bring it back', async () => {
+      expect(await memoryImportFromCommand('claude-auto', { project, global: true, apply: true })).toBe(0);
+      const [page] = readAllPages(library());
+      const withdrawn = { lifecycle: 'withdrawn' as const, lifecycle_at: '2027-01-02T00:00:00.000Z', lifecycle_reason: 'withdrawn by the user' };
+      withWikiLock(library(), () => writePageUnsafe(library(), { ...page, frontmatter: { ...page.frontmatter, ...withdrawn } }));
+
+      writeText(noteFile(), '---\nname: user role\n---\nThe user now writes German.\n');
+      expect(await memoryImportFromCommand('claude-auto', { project, global: true, apply: true })).toBe(0);
+      const [changed] = readAllPages(library());
+      expect(changed.content).toContain('The user now writes German.');
+      expect(changed.frontmatter).toMatchObject(withdrawn);
+
+      logged.length = 0;
+      expect(await memoryImportFromCommand('claude-auto', { project, global: true, apply: true })).toBe(0);
+      expect(logged.join('\n')).toContain('0 new');
+      expect(readAllPages(library())[0].frontmatter).toMatchObject(withdrawn);
+    });
+
+    it('imports the auto memory of the home directory into the library with OMC_MEMORY=1', async () => {
+      const homeDir = realpathSync.native(tempDir('omc-claude-dom-'));
+      vi.stubEnv('HOME', homeDir);
+      vi.stubEnv('USERPROFILE', homeDir);
+      vi.stubEnv('OMC_MEMORY', '1');
+      writeText(join(claudeDir, 'projects', encodeProjectPath(homeDir), 'memory', 'home_note.md'), '---\nname: home note\n---\nThe home directory note.\n');
+
+      expect(await memoryImportFromCommand('claude-auto', { project: homeDir, global: true, apply: true })).toBe(0);
+      expect(readAllPages(globalWikiOf(homeDir)).map((page) => page.content)).toEqual(['The home directory note.\n']);
+    });
+
+    it('imports the auto memory of every project into the library with --all, and a title two projects share gets a number', async () => {
+      const other = realpathSync.native(tempDir('omc-claude-other-'));
+      writeText(join(claudeDir, 'projects', encodeProjectPath(other), 'memory', 'user_role.md'), '---\nname: user role\n---\nThe other project note.\n');
+
+      expect(await memoryImportFromCommand('claude-auto', { project, global: true, all: true, apply: true })).toBe(0);
+      const pages = readAllPages(library());
+      expect(pages.map((page) => page.frontmatter.title).sort()).toEqual(['user role', 'user role (2)']);
+      expect(pages.map((page) => page.content).join('\n')).toContain('The other project note.');
+    });
+
+    it('refuses the whole library import when a note holds a text the library blacklist names, and writes nothing', async () => {
+      vi.stubEnv('OMC_MEMORY_GUARD', '1');
+      addBlacklistEntry(library(), { pattern: 'forbidden library phrase', kind: 'substring', reason: 'test' });
+      writeText(join(memoryDir, 'secret.md'), '---\nname: secret\n---\nA forbidden library phrase in a note.\n');
+
+      expect(await memoryImportFromCommand('claude-auto', { project, global: true, apply: true })).toBe(1);
+      expect(errored.join('\n')).toContain('BLACKLISTED:bl-');
+      expect(readAllPages(library())).toHaveLength(0);
+      expect(existsSync(journalFile())).toBe(false);
+    });
+
+    it('refuses the library import in an off-record session before anything is written', async () => {
+      const logDir = realpathSync.native(tempDir('omc-claude-off-record-'));
+      vi.stubEnv('OMC_MEMORY', '1');
+      vi.stubEnv('OMC_JEV_LOG_DIR', logDir);
+      vi.stubEnv('CLAUDE_CODE_SESSION_ID', 'claude-auto-off-record');
+      setOffRecord({ sessionId: 'claude-auto-off-record', offRecord: true });
+
+      expect(await memoryImportFromCommand('claude-auto', { project, global: true, apply: true })).toBe(1);
+      expect(errored.join('\n')).toContain('off-record');
+      expect(readAllPages(library())).toHaveLength(0);
+    });
+
+    it('refuses --apply together with --dry-run and writes nothing', async () => {
+      expect(await memoryImportFromCommand('claude-auto', { project, global: true, apply: true, dryRun: true })).toBe(1);
+      expect(errored.join('\n')).toContain('--apply and --dry-run cannot be given together');
+      expect(readAllPages(library())).toHaveLength(0);
+    });
   });
 });

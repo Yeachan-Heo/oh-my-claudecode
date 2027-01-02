@@ -10,12 +10,13 @@
  *      skill-active-state through the centralized OMC_STATE_DIR location
  */
 
-import { describe, it, expect, beforeEach, afterEach } from 'vitest';
+import { describe, it, expect, beforeAll, beforeEach, afterEach } from 'vitest';
 import { execFileSync } from 'node:child_process';
-import { existsSync, mkdtempSync, mkdirSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdtempSync, mkdirSync, readFileSync, realpathSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
-import { join, resolve } from 'node:path';
-import { getOmcRoot, clearWorktreeCache, validateWorkingDirectory } from '../lib/worktree-paths.js';
+import { delimiter, dirname, join, resolve } from 'node:path';
+import { pathToFileURL } from 'node:url';
+import { getOmcRoot, getProjectIdentifier, clearWorktreeCache, validateWorkingDirectory } from '../lib/worktree-paths.js';
 import { teamIdentityCwd, teamOmcRoot, teamStateRoot } from '../team/state-paths.js';
 
 const NODE = process.execPath;
@@ -898,6 +899,198 @@ describe('team state anchored at the repository root', () => {
 });
 
 /**
+ * A linked worktree without an origin takes the identity of its primary checkout on git before 2.31, which has no
+ * --path-format=absolute. The TypeScript resolver and state-root.mjs must name the same centralized state directory.
+ */
+describe.skipIf(process.platform === 'win32')('linked worktree identity on git without --path-format', () => {
+  const STATE_ROOT_MJS = join(REPO_ROOT, 'scripts', 'lib', 'state-root.mjs');
+  const MJS_PROGRAM = `const { repositoryIdentifierOfRoot } = await import(${JSON.stringify(STATE_ROOT_MJS)});\nconsole.log(repositoryIdentifierOfRoot(process.argv[1]));`;
+  const GIT_IDENTITY_ENV = {
+    GIT_AUTHOR_NAME: 'test',
+    GIT_AUTHOR_EMAIL: 'test@test.com',
+    GIT_COMMITTER_NAME: 'test',
+    GIT_COMMITTER_EMAIL: 'test@test.com',
+  };
+  let tempDir: string;
+  let primary: string;
+  let linked: string;
+  let previousPath: string | undefined;
+  let previousStateDir: string | undefined;
+
+  beforeEach(() => {
+    previousPath = process.env.PATH;
+    previousStateDir = process.env.OMC_STATE_DIR;
+    delete process.env.OMC_STATE_DIR;
+    tempDir = realpathSync.native(mkdtempSync(join(tmpdir(), 'omc-old-git-identity-')));
+    primary = join(tempDir, 'primary');
+    linked = join(tempDir, 'linked');
+    mkdirSync(primary, { recursive: true });
+    const gitEnv = { ...process.env, ...GIT_IDENTITY_ENV };
+    execFileSync('git', ['init', '-q'], { cwd: primary, stdio: 'pipe' });
+    execFileSync('git', ['commit', '-q', '--allow-empty', '-m', 'init'], { cwd: primary, stdio: 'pipe', env: gitEnv });
+    execFileSync('git', ['worktree', 'add', '-q', '-b', 'linked-branch', linked], { cwd: primary, stdio: 'pipe', env: gitEnv });
+    // A git wrapper first on PATH: it echoes --path-format=absolute as an unknown option, as git before 2.31 does, and runs
+    // git without that flag. The real git is looked up before PATH changes.
+    const realGit = execFileSync('sh', ['-c', 'command -v git'], { encoding: 'utf-8' }).trim();
+    const binDir = join(tempDir, 'old-git-bin');
+    mkdirSync(binDir);
+    writeFileSync(
+      join(binDir, 'git'),
+      [
+        '#!/bin/sh',
+        'left=$#',
+        'while [ "$left" -gt 0 ]; do',
+        '  arg=$1',
+        '  shift',
+        '  left=$((left - 1))',
+        '  if [ "$arg" = "--path-format=absolute" ]; then',
+        '    echo "unknown option: --path-format=absolute"',
+        '  else',
+        '    set -- "$@" "$arg"',
+        '  fi',
+        'done',
+        `exec "${realGit}" "$@"`,
+        '',
+      ].join('\n'),
+      { mode: 0o755 },
+    );
+    process.env.PATH = `${binDir}${delimiter}${previousPath ?? ''}`;
+    clearWorktreeCache();
+  });
+
+  afterEach(() => {
+    if (previousPath === undefined) delete process.env.PATH;
+    else process.env.PATH = previousPath;
+    if (previousStateDir === undefined) delete process.env.OMC_STATE_DIR;
+    else process.env.OMC_STATE_DIR = previousStateDir;
+    clearWorktreeCache();
+    rmSync(tempDir, { recursive: true, force: true });
+  });
+
+  it('gives a linked worktree the identity of its primary checkout in TypeScript and in state-root.mjs', () => {
+    const expected = getProjectIdentifier(primary);
+    expect(getProjectIdentifier(linked)).toBe(expected);
+    const identityOf = (dir: string): string => execFileSync(NODE, ['--input-type=module', '-e', MJS_PROGRAM, dir], {
+      encoding: 'utf-8',
+      env: buildHookEnv(),
+      timeout: 15000,
+    }).trim();
+    expect(identityOf(linked)).toBe(expected);
+    expect(identityOf(primary)).toBe(expected);
+  });
+
+  it('names one centralized state root for the primary checkout and its linked worktree', () => {
+    const env = { ...process.env, OMC_STATE_DIR: join(tempDir, 'central') };
+    expect(getOmcRoot(linked, env)).toBe(getOmcRoot(primary, env));
+    expect(getOmcRoot(linked, env).startsWith(join(tempDir, 'central'))).toBe(true);
+  });
+});
+
+/**
+ * The project identity of a repository is one value in getProjectIdentifier (src/lib/worktree-paths.ts), in repositoryIdentifierOfRoot
+ * (state-root.mjs) and in projectIdentifier (provider-task-log.cjs), for a plain checkout, a linked worktree, a linked worktree whose
+ * git directory is reached through a symlink, a symlink to a checkout, a checkout with an origin and a submodule.
+ */
+describe.skipIf(process.platform === 'win32')('project identity across the TypeScript, state-root.mjs and provider-task-log.cjs resolvers', () => {
+  const STATE_ROOT_MJS = join(REPO_ROOT, 'scripts', 'lib', 'state-root.mjs');
+  const PROVIDER_TASK_LOG = join(REPO_ROOT, 'scripts', 'provider', 'provider-task-log.cjs');
+  const MJS_PROGRAM = `const { repositoryIdentifierOfRoot } = await import(${JSON.stringify(STATE_ROOT_MJS)});\nconsole.log(repositoryIdentifierOfRoot(process.argv[1]));`;
+  const CJS_PROGRAM = `console.log(require(${JSON.stringify(PROVIDER_TASK_LOG)}).projectIdentifier(process.argv[1], null, process.env, {}));`;
+  const GIT_IDENTITY_ENV = {
+    GIT_AUTHOR_NAME: 'test',
+    GIT_AUTHOR_EMAIL: 'test@test.com',
+    GIT_COMMITTER_NAME: 'test',
+    GIT_COMMITTER_EMAIL: 'test@test.com',
+  };
+  let tempDir: string;
+
+  beforeEach(() => {
+    tempDir = realpathSync.native(mkdtempSync(join(tmpdir(), 'omc-identity-layouts-')));
+    clearWorktreeCache();
+  });
+
+  afterEach(() => {
+    clearWorktreeCache();
+    rmSync(tempDir, { recursive: true, force: true });
+  });
+
+  const git = (args: string[], cwd: string): void => {
+    execFileSync('git', args, { cwd, stdio: 'pipe', env: { ...process.env, ...GIT_IDENTITY_ENV } });
+  };
+  const makeRepo = (name: string): string => {
+    const repo = join(tempDir, name);
+    mkdirSync(repo, { recursive: true });
+    git(['init', '-q'], repo);
+    git(['commit', '-q', '--allow-empty', '-m', 'init'], repo);
+    return repo;
+  };
+  // The identity of one directory from each resolver: TypeScript, state-root.mjs, provider-task-log.cjs.
+  const identityOf = (dir: string): string => {
+    const ts = getProjectIdentifier(dir);
+    const mjs = execFileSync(NODE, ['--input-type=module', '-e', MJS_PROGRAM, dir], {
+      encoding: 'utf-8',
+      env: buildHookEnv(),
+      timeout: 15000,
+    }).trim();
+    const cjs = execFileSync(NODE, ['-e', CJS_PROGRAM, dir], {
+      encoding: 'utf-8',
+      env: buildHookEnv(),
+      timeout: 15000,
+    }).trim();
+    expect(mjs, `state-root.mjs names ${dir}`).toBe(ts);
+    expect(cjs, `provider-task-log.cjs names ${dir}`).toBe(ts);
+    return ts;
+  };
+
+  it('gives a plain checkout one identity in the three resolvers', () => {
+    expect(identityOf(makeRepo('primary'))).toMatch(/^primary-[0-9a-f]{16}$/);
+  });
+
+  it('gives a checkout with an origin one identity, the hash of the origin URL', () => {
+    const primary = makeRepo('primary');
+    git(['remote', 'add', 'origin', 'https://example.com/acme/repo.git'], primary);
+    const linked = join(tempDir, 'linked');
+    git(['worktree', 'add', '-q', '-b', 'linked-branch', linked], primary);
+    expect(identityOf(linked)).toBe(identityOf(primary));
+  });
+
+  it('gives a linked worktree the identity of its primary checkout', () => {
+    const primary = makeRepo('primary');
+    const linked = join(tempDir, 'linked');
+    git(['worktree', 'add', '-q', '-b', 'linked-branch', linked], primary);
+    expect(identityOf(linked)).toBe(identityOf(primary));
+  });
+
+  it('gives a linked worktree whose git directory is reached through a symlink the identity of its primary checkout', () => {
+    const primary = makeRepo('primary');
+    const alias = join(tempDir, 'alias');
+    symlinkSync(primary, alias, 'dir');
+    const linked = join(tempDir, 'linked');
+    git(['worktree', 'add', '-q', '-b', 'linked-branch', linked], primary);
+    // The worktree names its git directory through the symlink, as a `.git` file written from a symlinked path does.
+    writeFileSync(join(linked, '.git'), `gitdir: ${join(alias, '.git', 'worktrees', 'linked')}\n`);
+    expect(identityOf(linked)).toBe(identityOf(primary));
+  });
+
+  it('gives a symlink to a checkout the identity of the checkout', () => {
+    const primary = makeRepo('primary');
+    const alias = join(tempDir, 'alias');
+    symlinkSync(primary, alias, 'dir');
+    expect(identityOf(alias)).toBe(identityOf(primary));
+  });
+
+  it('gives a submodule its own identity, apart from the superproject', () => {
+    const library = makeRepo('library');
+    const superproject = makeRepo('super');
+    git(['-c', 'protocol.file.allow=always', 'submodule', 'add', '-q', library, 'sub'], superproject);
+    git(['commit', '-q', '-m', 'add submodule'], superproject);
+    const submodule = join(superproject, 'sub');
+    expect(identityOf(submodule)).toMatch(/^sub-[0-9a-f]{16}$/);
+    expect(identityOf(submodule)).not.toBe(identityOf(superproject));
+  });
+});
+
+/**
  * OMC_STATE_TMP_ROOTS_SENSITIVE=1 makes subdirectories of /tmp and /private/tmp sensitive for a workspace marker
  * (isSensitiveStateLocation in src/lib/worktree-paths.ts). The hook copy state-root.mjs reads the switch, and state-root.cjs
  * delegates to it, so a hook that runs without a built dist picks the state root the CLI picks.
@@ -993,10 +1186,14 @@ describe.skipIf(process.platform === 'win32')('workspace walk stops at $HOME', (
   let tempDir: string;
   let previousHome: string | undefined;
   let previousUserProfile: string | undefined;
+  let previousDisableMultirepo: string | undefined;
 
   beforeEach(() => {
     previousHome = process.env.HOME;
     previousUserProfile = process.env.USERPROFILE;
+    previousDisableMultirepo = process.env.OMC_DISABLE_MULTIREPO;
+    // A caller's disabled walk must not reach the child: every case below expects the walk to run.
+    process.env.OMC_DISABLE_MULTIREPO = '1';
     tempDir = realpathSync.native(mkdtempSync(join(tmpdir(), 'omc-home-stop-')));
   });
 
@@ -1005,15 +1202,20 @@ describe.skipIf(process.platform === 'win32')('workspace walk stops at $HOME', (
     else process.env.HOME = previousHome;
     if (previousUserProfile === undefined) delete process.env.USERPROFILE;
     else process.env.USERPROFILE = previousUserProfile;
+    if (previousDisableMultirepo === undefined) delete process.env.OMC_DISABLE_MULTIREPO;
+    else process.env.OMC_DISABLE_MULTIREPO = previousDisableMultirepo;
     rmSync(tempDir, { recursive: true, force: true });
   });
 
   const findFrom = (program: string, start: string, home: string): string => {
     process.env.HOME = home;
     process.env.USERPROFILE = home;
+    // An inherited OMC_DISABLE_MULTIREPO would turn the walk off and make these assertions test nothing.
+    const env = buildHookEnv();
+    delete env.OMC_DISABLE_MULTIREPO;
     return execFileSync(NODE, ['--input-type=module', '-e', program, start], {
       encoding: 'utf-8',
-      env: buildHookEnv(),
+      env,
       timeout: 15000,
     }).trim();
   };
@@ -1034,5 +1236,209 @@ describe.skipIf(process.platform === 'win32')('workspace walk stops at $HOME', (
     writeFileSync(join(home, '.omc-workspace'), '{}');
     // Only 'home' exists on disk, so the real path of the HOME spelled 'HOME' is that spelling and only the folded compare can match it.
     expect(findFrom(WINDOWS_FIND_PROGRAM, repo, join(tempDir, 'HOME'))).toBe('');
+  });
+});
+
+/**
+ * The hook and the provider journal name the same .omc root as the TypeScript resolver: the superproject's for a submodule,
+ * the centralized root under OMC_STATE_DIR, no anchor from a marker in $HOME, and USERPROFILE as the home directory on Windows.
+ */
+describe('hook and provider state root', () => {
+  const POST_TOOL_VERIFIER = join(REPO_ROOT, 'scripts', 'post-tool-verifier.mjs');
+  const PROVIDER_TASK_LOG = join(REPO_ROOT, 'scripts', 'provider', 'provider-task-log.cjs');
+  let tempDir: string;
+  let previousStateDir: string | undefined;
+
+  const git = (cwd: string, args: string[]): void => {
+    execFileSync('git', ['-c', 'user.name=omc-test', '-c', 'user.email=omc-test@example.invalid', ...args], { cwd, stdio: 'pipe' });
+  };
+
+  const initRepo = (dir: string): void => {
+    mkdirSync(dir, { recursive: true });
+    git(dir, ['init', '-q']);
+    git(dir, ['commit', '-q', '--allow-empty', '-m', 'init']);
+  };
+
+  // Writes the skill state that a Skill call finishes under omcRoot, runs the PostToolUse hook on that completion and returns the state file.
+  const completeSkill = (omcRoot: string, cwd: string, sessionId: string, env: Record<string, string>): string => {
+    const statePath = join(omcRoot, 'state', 'sessions', sessionId, 'skill-active-state.json');
+    mkdirSync(dirname(statePath), { recursive: true });
+    writeFileSync(statePath, JSON.stringify({ skill_name: 'plan', active: true }));
+    execFileSync(NODE, [POST_TOOL_VERIFIER], {
+      input: JSON.stringify({ session_id: sessionId, cwd, tool_name: 'Skill', tool_input: { skill: 'plan' }, tool_response: 'ok' }),
+      encoding: 'utf-8',
+      env: buildHookEnv({ HOME: tempDir, USERPROFILE: tempDir, CLAUDE_CONFIG_DIR: join(tempDir, '.claude'), ...env }),
+      timeout: 15000,
+    });
+    return statePath;
+  };
+
+  beforeEach(() => {
+    previousStateDir = process.env.OMC_STATE_DIR;
+    delete process.env.OMC_STATE_DIR;
+    tempDir = realpathSync.native(mkdtempSync(join(tmpdir(), 'omc-hook-root-')));
+  });
+
+  afterEach(() => {
+    if (previousStateDir === undefined) delete process.env.OMC_STATE_DIR;
+    else process.env.OMC_STATE_DIR = previousStateDir;
+    clearWorktreeCache();
+    rmSync(tempDir, { recursive: true, force: true });
+  });
+
+  it('a Skill completion in a submodule clears the state in the superproject .omc', () => {
+    const source = join(tempDir, 'source');
+    const parent = join(tempDir, 'parent');
+    initRepo(source);
+    initRepo(parent);
+    git(parent, ['-c', 'protocol.file.allow=always', 'submodule', 'add', '-q', source, 'mysub']);
+    const statePath = completeSkill(join(parent, '.omc'), join(parent, 'mysub'), 'hook-submodule', {});
+    expect(existsSync(statePath)).toBe(false);
+  });
+
+  it('a .omc-workspace marker in HOME does not anchor a repository below HOME', () => {
+    const home = join(tempDir, 'home');
+    const repo = join(home, 'code', 'repo');
+    initRepo(repo);
+    writeFileSync(join(home, '.omc-workspace'), '{}');
+    const statePath = completeSkill(join(repo, '.omc'), repo, 'hook-home-marker', { HOME: home, USERPROFILE: home });
+    expect(existsSync(statePath)).toBe(false);
+  });
+
+  it('a Skill completion uses the centralized root when OMC_STATE_DIR is set', () => {
+    const repo = join(tempDir, 'repo');
+    const central = join(tempDir, 'central');
+    initRepo(repo);
+    const statePath = completeSkill(getCentralizedOmcRoot(repo, central), repo, 'hook-central', { OMC_STATE_DIR: central });
+    expect(existsSync(statePath)).toBe(false);
+  });
+
+  describe.skipIf(process.platform === 'win32')('provider task journal', () => {
+    const TASK_ID = 'state-root-task';
+    const TEAM = 'ptask-state-root';
+    const BASE = 'a'.repeat(40);
+    const OTHER = 'b'.repeat(40);
+    const TIP = 'c'.repeat(40);
+    let fixtureDir: string;
+    let home: string;
+    let userProfile: string;
+    let project: string;
+    let profilesFile: string;
+    let fakeGit: string;
+    let windowsPlatform: string;
+    let userOmcDir: (homeDir: string) => string;
+
+    beforeAll(async () => {
+      // The home .omc of the state-root module the journal mirrors (userOmcDir), loaded by path so the .mjs stays out of the type check.
+      const stateRootPath = join(REPO_ROOT, 'scripts', 'lib', 'state-root.mjs');
+      ({ userOmcDir } = await import(pathToFileURL(stateRootPath).href));
+    });
+
+    // The worker branch is at TIP, BASE (the worktree baseCommit) is its ancestor and the merge-base with HEAD is OTHER, so the row's
+    // base_sha is BASE when the state root holds worktrees.json and OTHER when it does not.
+    const writeWorktrees = (omcRoot: string): void => {
+      const file = join(omcRoot, 'state', 'team', TEAM, 'worktrees.json');
+      mkdirSync(dirname(file), { recursive: true });
+      writeFileSync(file, JSON.stringify([{ workerName: 'executor', baseCommit: BASE }]));
+    };
+
+    // Runs the journal for the task; preload, when given, runs first with process.platform reported as Windows.
+    const rowOf = (preload?: string): { base_sha: string | null } => {
+      const args = preload ? ['-r', preload, PROVIDER_TASK_LOG, TASK_ID] : [PROVIDER_TASK_LOG, TASK_ID];
+      const out = execFileSync(NODE, args, {
+        cwd: project,
+        encoding: 'utf-8',
+        env: {
+          PATH: process.env.PATH ?? '',
+          HOME: home,
+          USERPROFILE: userProfile,
+          OMC_PROVIDER_PROFILES_FILE: profilesFile,
+          OMC_PROVIDER_TASK_GIT_BIN: fakeGit,
+        },
+        timeout: 30000,
+      });
+      return JSON.parse(out) as { base_sha: string | null };
+    };
+
+    beforeEach(() => {
+      fixtureDir = join(tempDir, 'provider');
+      home = join(fixtureDir, 'home');
+      userProfile = join(fixtureDir, 'user-profile');
+      project = join(fixtureDir, 'work', 'project');
+      const state = join(fixtureDir, 'state');
+      mkdirSync(home, { recursive: true });
+      mkdirSync(userProfile, { recursive: true });
+      mkdirSync(project, { recursive: true });
+      mkdirSync(join(state, 'tasks'), { recursive: true });
+
+      const keyFile = join(fixtureDir, 'fake.key');
+      writeFileSync(keyFile, 'FAKE-KEY-0123456789\n', { mode: 0o600 });
+      profilesFile = join(fixtureDir, 'providers.json');
+      const acme = {
+        baseUrl: 'https://llm.acme.example/anthropic',
+        apiKey: { file: keyFile },
+        shimNames: [],
+        stateDir: state,
+        models: {
+          opus: { id: 'acme-large[1m]' },
+          sonnet: { id: 'acme-large[1m]' },
+          haiku: { id: 'acme-small[1m]' },
+          default: 'sonnet',
+        },
+        modelIdPrefixes: ['acme-'],
+        roles: ['executor'],
+        limits: { maxSessions: 6 },
+      };
+      writeFileSync(profilesFile, JSON.stringify({ defaultProfile: 'acme', profiles: { acme } }));
+      writeFileSync(join(state, 'tasks', `${TASK_ID}.json`), JSON.stringify({
+        id: TASK_ID,
+        team: TEAM,
+        start: new Date(Date.now() - 60_000).toISOString(),
+        cwd: project,
+        verdict: { status: 'success' },
+      }));
+      writeFileSync(join(state, 'workers.jsonl'), `${JSON.stringify({
+        ts: new Date(Date.now() - 60_000).toISOString(),
+        point: 'team-worker',
+        team: TEAM,
+        name: `${TEAM}/executor`,
+        session_id: 'state-root-session',
+        started_with: { model: 'acme-small[1m]' },
+      })}\n`);
+
+      // Answers the git calls of the journal for this fixture only; every other call exits 1, which the journal reads as no data.
+      fakeGit = join(fixtureDir, 'fake-git.cjs');
+      writeFileSync(fakeGit, [
+        `#!${process.execPath}`,
+        'const args = process.argv.slice(2);',
+        `const BASE = '${BASE}';`,
+        `const OTHER = '${OTHER}';`,
+        `const TIP = '${TIP}';`,
+        'const answer = (text) => { console.log(text); process.exit(0); };',
+        "if (args[0] === 'rev-parse' && args.includes('--verify')) {",
+        '  const ref = args[args.length - 1];',
+        '  if (ref === `${BASE}^{commit}`) answer(BASE);',
+        "  if (ref.startsWith('refs/heads/')) answer(TIP);",
+        '}',
+        "if (args[0] === 'merge-base') {",
+        "  if (args[1] === '--is-ancestor') process.exit(0);",
+        '  answer(OTHER);',
+        '}',
+        'process.exit(1);',
+      ].join('\n') + '\n', { mode: 0o755 });
+
+      windowsPlatform = join(fixtureDir, 'windows-platform.cjs');
+      writeFileSync(windowsPlatform, "Object.defineProperty(process, 'platform', { value: 'win32' });\n");
+    });
+
+    it('takes the home of a Windows run from USERPROFILE, not from HOME', () => {
+      writeWorktrees(userOmcDir(userProfile));
+      expect(rowOf(windowsPlatform).base_sha).toBe(BASE.slice(0, 12));
+    });
+
+    it('takes the home of a POSIX run from HOME', () => {
+      writeWorktrees(userOmcDir(home));
+      expect(rowOf().base_sha).toBe(BASE.slice(0, 12));
+    });
   });
 });

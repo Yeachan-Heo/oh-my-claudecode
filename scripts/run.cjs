@@ -1137,10 +1137,20 @@ function stopFailureRecordPreCheck(targetPath, env = process.env) {
   return 0;
 }
 
+// The Claude Code configuration directory as getClaudeConfigDir() in src/utils/config-dir.ts reads it: CLAUDE_CONFIG_DIR, then
+// OMC_CLAUDE_CONFIG_DIR (a blank value counts as unset), with ~ and ~/ expanded to the home directory, else ~/.claude.
+// run.cjs loads no build output, so the rule is repeated here; keep the two in step.
+function claudeConfigDirOf(env) {
+  const configured = String(env.CLAUDE_CONFIG_DIR ?? '').trim() || String(env.OMC_CLAUDE_CONFIG_DIR ?? '').trim();
+  if (!configured) return join(userHomeDir(env), '.claude');
+  if (configured === '~') return userHomeDir(env);
+  if (configured.startsWith('~/') || configured.startsWith('~\\')) return join(userHomeDir(env), configured.slice(2));
+  return configured;
+}
+
 // Whether notify() would send turn-failed for these variables: the sections and the hook-file rule of sessionStopSwitchedOn
 // (scripts/persistent-mode.mjs), with events['turn-failed'] in place of session-stop. A missing or unreadable file counts as off.
 function turnFailedEntryOn(env) {
-  const { homedir } = require('os');
   const { readFileSync } = require('fs');
   const readJson = (file) => {
     try {
@@ -1149,7 +1159,7 @@ function turnFailedEntryOn(env) {
       return undefined;
     }
   };
-  const configDir = String(env.CLAUDE_CONFIG_DIR ?? '').trim() || String(env.OMC_CLAUDE_CONFIG_DIR ?? '').trim() || join(homedir(), '.claude');
+  const configDir = claudeConfigDirOf(env);
   const config = readJson(join(configDir, '.omc-config.json'));
   const profiles = config?.notificationProfiles;
   const profileName = String(env.OMC_NOTIFY_PROFILE ?? '').trim();
@@ -1232,10 +1242,35 @@ function checkQueueDir(env = process.env) {
   return join(env.XDG_STATE_HOME || join(homedir(), '.local', 'state'), 'omc', 'check-queue');
 }
 
-// check-queue-release.mjs frees tool tickets only when the queue holds a tool ticket file (tool-*.json). Without one it exits here.
+// Whether the background limit may be set: OMC_MAX_BACKGROUND_TASKS is not blank, or the project or user config file names
+// maxBackgroundTasks. The limit rule is the one of backgroundTaskLimit in scripts/lib/background-limit.mjs; run.cjs loads no ESM module,
+// so it only names the key, and the script reads the limit exactly. The project file is read from CLAUDE_PROJECT_DIR and the process
+// directory, as the script reads it when the payload names no other directory.
+function backgroundLimitNamedOf(env = process.env) {
+  if (String(env.OMC_MAX_BACKGROUND_TASKS ?? '').trim() !== '') return true;
+  const { homedir } = require('os');
+  const { readFileSync } = require('fs');
+  const configDir = process.platform === 'win32'
+    ? env.APPDATA || join(homedir(), 'AppData', 'Roaming')
+    : env.XDG_CONFIG_HOME || join(homedir(), '.config');
+  const files = [env.CLAUDE_PROJECT_DIR, process.cwd()].filter(Boolean).map((dir) => join(dir, '.claude', 'omc.jsonc'));
+  files.push(join(configDir, 'claude-omc', 'config.jsonc'));
+  return files.some((file) => {
+    try {
+      return readFileSync(file, 'utf8').includes('maxBackgroundTasks');
+    } catch {
+      return false;
+    }
+  });
+}
+
+// check-queue-release.mjs frees tool tickets only when the queue holds a tool ticket file (tool-*.json). Without one it exits here, except
+// for the PermissionDenied entry (its argument names the event, see hooks/hooks.json) while the background limit may be set: the script
+// then drops the reservation of the denied call (scripts/lib/background-limit.mjs), and it exits at once when there is none.
 // Returns 0 to exit without starting it, or null to run it.
-function checkQueueReleasePreCheck(targetPath, env = process.env) {
+function checkQueueReleasePreCheck(targetPath, env = process.env, extraArgs = []) {
   if (basename(targetPath) !== 'check-queue-release.mjs') return null;
+  if (extraArgs[0] === 'PermissionDenied' && backgroundLimitNamedOf(env)) return null;
   const { readdirSync } = require('fs');
   try {
     return readdirSync(checkQueueDir(env)).some((name) => name.startsWith('tool-')) ? null : 0;
@@ -1532,7 +1567,7 @@ if (require.main === module) {
     else process.exitCode = 0;
   } else if (!target) {
     process.exit(0);
-  } else if (disableOmcPreCheck(target) === 0 || grepContextPreCheck(target) === 0 || channelStreamPreCheck(target) === 0 || stopFailureRecordPreCheck(target) === 0 || accountsNoticePreCheck(target) === 0 || deliveryCheckPreCheck(target) === 0 || visionBridgePreCheck(target) === 0 || memoryHookPreCheck(target) === 0 || observationsPreCheck(target) === 0 || prWatchWakePreCheck(target) === 0 || budgetGuardPreCheck(target) === 0 || checkQueuePreCheck(target) === 0 || checkQueueReleasePreCheck(target) === 0 || turnFailedPreCheck(target) === 0) {
+  } else if (disableOmcPreCheck(target) === 0 || grepContextPreCheck(target) === 0 || channelStreamPreCheck(target) === 0 || stopFailureRecordPreCheck(target) === 0 || accountsNoticePreCheck(target) === 0 || deliveryCheckPreCheck(target) === 0 || visionBridgePreCheck(target) === 0 || memoryHookPreCheck(target) === 0 || observationsPreCheck(target) === 0 || prWatchWakePreCheck(target) === 0 || budgetGuardPreCheck(target) === 0 || checkQueuePreCheck(target) === 0 || checkQueueReleasePreCheck(target, process.env, process.argv.slice(3)) === 0 || turnFailedPreCheck(target) === 0) {
     process.exitCode = 0;
   } else if (codeSimplifierPreCheck(target) === 0) {
     process.stdout.write(CONTINUE_LINE);

@@ -6,7 +6,7 @@
 import { describe, it, expect } from 'vitest';
 import { execFileSync, execSync, spawn } from 'child_process';
 import { isAbsolute, join } from 'path';
-import { existsSync, mkdtempSync, mkdirSync, readFileSync, realpathSync, rmSync, writeFileSync, cpSync, utimesSync } from 'fs';
+import { existsSync, mkdtempSync, mkdirSync, readdirSync, readFileSync, realpathSync, rmSync, writeFileSync, cpSync, utimesSync } from 'fs';
 import { createHash, randomUUID } from 'crypto';
 import { pathToFileURL } from 'url';
 import { tmpdir } from 'os';
@@ -15,6 +15,7 @@ import { detectAnnouncedBackgroundLaunch, detectBashFailure, detectWriteFailure,
 import { acquireStateFileLockAtPathSync, releaseStateFileLockSync } from '../../scripts/lib/state-lock.mjs';
 import { claimAdvisoryMark, sweepSessionAdvisories } from '../../scripts/lib/advisory-marks.mjs';
 import { memoryOmcRoot } from '../../scripts/lib/memory-root.mjs';
+import { resolveOmcStateRoot } from '../../scripts/lib/state-root.mjs';
 const TEMPLATE_ROOT = mkdtempSync(join(tmpdir(), 'post-tool-template-'));
 const TEMPLATE_HOOK_PATH = join(TEMPLATE_ROOT, 'hooks', 'post-tool-use.mjs');
 cpSync(join(process.cwd(), 'scripts', 'lib'), join(TEMPLATE_ROOT, 'hooks', 'lib'), { recursive: true });
@@ -1285,6 +1286,40 @@ describe('post-tool hook structured Write/Edit envelopes (issue #2840)', () => {
   });
 });
 
+describe('a refused edit_file call does not count as an edit for discipline', () => {
+  const EDIT_FILE = 'mcp__plugin_oh-my-claudecode_t__edit_file';
+  const EDIT_INPUT = '[src/a.ts#QX]\n+ export const b = 2;\n';
+  // The discipline counts the hook wrote under the temp home; an empty object when the hook wrote none.
+  const disciplineCounts = (home) => {
+    const found = [];
+    const walk = (dir) => {
+      for (const entry of readdirSync(dir, { withFileTypes: true })) {
+        const child = join(dir, entry.name);
+        if (entry.isDirectory()) walk(child);
+        else if (entry.name === 'discipline.json') found.push(child);
+      }
+    };
+    walk(home);
+    return found.length === 0 ? {} : JSON.parse(readFileSync(found[0], 'utf8'));
+  };
+  const runEditFile = (home, toolResponse) => runPostToolVerifier(
+    { tool_name: EDIT_FILE, tool_input: { input: EDIT_INPUT }, tool_response: toolResponse, session_id: 'edit-file-refused-count', cwd: home },
+    { HOME: home, USERPROFILE: home, OMC_DISCIPLINE: '1' },
+  );
+
+  it('a refused edit_file call leaves the edit count alone, and an accepted one counts', () => {
+    const home = realpathSync.native(mkdtempSync(join(tmpdir(), 'post-tool-verifier-edit-file-')));
+    try {
+      runEditFile(home, { content: [{ type: 'text', text: 'path: src/a.ts: the text does not match' }], isError: true });
+      expect(disciplineCounts(home).lastEditSeq).toBeUndefined();
+      runEditFile(home, { content: [{ type: 'text', text: '[src/a.ts#QX]\nfirstChangedLine: 1' }] });
+      expect(disciplineCounts(home).lastEditSeq).toBe(1);
+    } finally {
+      rmSync(home, { recursive: true, force: true });
+    }
+  });
+});
+
 describe('OMC_QUIET hook message suppression (issue #1646)', () => {
   it('suppresses routine success/advice messages at OMC_QUIET=1 while keeping failures', () => {
     const edit = runPostToolVerifier(
@@ -1531,6 +1566,56 @@ describe('Skill active state cleanup on PostToolUse (issue #2103)', () => {
       expect(out).toEqual({ continue: true });
       expect(existsSync(skillStatePath(tempDir, sessionId))).toBe(false);
       expect(existsSync(legacySkillStatePath(tempDir))).toBe(false);
+    });
+  });
+});
+
+describe('skill and ralplan state live in the state root of the project', () => {
+  it('clears the skill state and deactivates the ralplan state under OMC_STATE_DIR', async () => {
+    await withRepoAndHome(async ({ repo, home }) => {
+      const stateDir = join(home, 'omc-state');
+      execFileSync('git', ['init', '--quiet'], { cwd: repo, stdio: 'pipe' });
+      const omcRoot = await withProcessEnv({ OMC_STATE_DIR: stateDir, CLAUDE_PLUGIN_ROOT: '' }, () => resolveOmcStateRoot(repo));
+      expect(omcRoot.startsWith(stateDir)).toBe(true);
+
+      const sessionId = 'skill-state-dir-ralplan';
+      const sessionDir = join(omcRoot, 'state', 'sessions', sessionId);
+      mkdirSync(sessionDir, { recursive: true });
+      writeFileSync(join(sessionDir, 'skill-active-state.json'), JSON.stringify({ active: true, skill_name: 'ralplan', session_id: sessionId }));
+      writeFileSync(join(sessionDir, 'ralplan-state.json'), JSON.stringify({ active: true, session_id: sessionId, current_phase: 'ralplan' }));
+
+      runPostToolVerifier({
+        tool_name: 'Skill',
+        tool_input: { skill: 'oh-my-claudecode:ralplan' },
+        tool_response: { ok: true },
+        session_id: sessionId,
+        cwd: repo,
+      }, { HOME: home, USERPROFILE: home, CLAUDE_CONFIG_DIR: join(home, '.claude'), OMC_STATE_DIR: stateDir });
+
+      expect(existsSync(join(sessionDir, 'skill-active-state.json'))).toBe(false);
+      const ralplan = JSON.parse(readFileSync(join(sessionDir, 'ralplan-state.json'), 'utf-8'));
+      expect(ralplan.active).toBe(false);
+      expect(ralplan.current_phase).toBe('complete');
+    });
+  });
+
+  it('clears the skill state in the repository .omc when a workspace marker sits in HOME', async () => {
+    await withRepoAndHome(async ({ repo, home }) => {
+      execFileSync('git', ['init', '--quiet'], { cwd: repo, stdio: 'pipe' });
+      writeFileSync(join(home, '.omc-workspace'), '{}');
+      const sessionId = 'skill-home-marker';
+      writeSkillStateFixtures(repo, sessionId, 'deep-interview');
+
+      runPostToolVerifier({
+        tool_name: 'Skill',
+        tool_input: { skill: 'oh-my-claudecode:deep-interview' },
+        tool_response: { ok: true },
+        session_id: sessionId,
+        cwd: repo,
+      }, { HOME: home, USERPROFILE: home, CLAUDE_CONFIG_DIR: join(home, '.claude') });
+
+      expect(existsSync(skillStatePath(repo, sessionId))).toBe(false);
+      expect(existsSync(legacySkillStatePath(repo))).toBe(false);
     });
   });
 });
@@ -2018,6 +2103,40 @@ describe('Agent is handled like Task', () => {
         expect(context).not.toContain('.omc/notepad.md');
         expect(context).not.toContain('.omc/state');
       }
+    });
+  });
+
+  it('names notepad_write_working, and no path, in the warning when OMC_STATE_DIR is set', () => {
+    withTempDir((tempDir) => {
+      const dir = realpathSync.native(tempDir);
+      const stateDir = join(dir, 'omc-state');
+      mkdirSync(stateDir);
+      const sessionId = 'preemptive-notepad-state-dir';
+      const transcriptPath = join(dir, `${sessionId}.jsonl`);
+      writeFileSync(transcriptPath, `${JSON.stringify({ message: { usage: { input_tokens: 72, context_window: 100 } } })}\n`);
+
+      const out = runPostToolVerifier(
+        {
+          cwd: dir,
+          transcript_path: transcriptPath,
+          tool_name: 'Read',
+          tool_input: {},
+          tool_response: 'read output',
+          session_id: sessionId,
+        },
+        {
+          OMC_QUIET: '2',
+          OMC_STATE_DIR: stateDir,
+          OMC_PREEMPTIVE_COMPACTION_WARNING_PERCENT: '70',
+          OMC_PREEMPTIVE_COMPACTION_CRITICAL_PERCENT: '90',
+        },
+      );
+
+      const context = out.hookSpecificOutput?.additionalContext ?? '';
+      expect(context).toContain('[OMC WARNING] Context at 72%');
+      expect(context).toContain('save work state with notepad_write_working.');
+      expect(context).not.toContain(stateDir);
+      expect(context).not.toContain('notepad.md');
     });
   });
 

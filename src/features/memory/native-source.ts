@@ -37,7 +37,14 @@ export interface NativeMemoryEntry {
 export function readNativeMemoryEntries(directory: string, env?: Env): NativeMemoryEntry[] {
   const dir = ownMemoryDir(directory, env);
   if (dir === null || borrowsForeignGitDir(directory)) return [];
+  return readNotesFolderEntries(dir);
+}
 
+/**
+ * The notes of one memory folder, ordered by file name. The caller decides which folder it is: this reads the folder as it is named, with
+ * the same file rules as readNativeMemoryEntries. A folder that does not exist has no notes; a file that cannot be read is logged and left out.
+ */
+export function readNotesFolderEntries(dir: string): NativeMemoryEntry[] {
   let names: string[];
   try {
     names = readdirSync(dir);

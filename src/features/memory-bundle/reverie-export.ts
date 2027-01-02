@@ -766,7 +766,8 @@ function withdrawImported(target: Target, item: Item, counts: Counts): void {
 
 /**
  * An imported page whose row the export withdrew, and whose page is back: the row is written again as the page says. The links the row had
- * before the withdrawal were removed with it, so they are not written back; the report says so.
+ * before the withdrawal were removed with it, and so was any private block the import removed from it; neither is written back, and the
+ * report says so.
  */
 function restoreImported(target: Target, item: Item, now: PageState, counts: Counts, skipped: string[]): void {
   if (now.kind === 'withdrawn') {
@@ -780,7 +781,10 @@ function restoreImported(target: Target, item: Item, now: PageState, counts: Cou
   }
   count(counts, upsert(target, item, undefined, values, 'all'));
   recordWrite(target, item.layer, item.id, values);
-  skipped.push(`${item.page.filename}: the row is written again; the links it had before it was withdrawn are not written back`);
+  skipped.push(
+    `${item.page.filename}: the row is written again; the links it had before it was withdrawn, and any private block the import removed ` +
+      'from it, are not written back',
+  );
 }
 
 function repeatedHeadingReason(filename: string): string {

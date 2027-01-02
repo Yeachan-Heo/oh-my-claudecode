@@ -3,6 +3,8 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { filterDisabledTools, filterOnlyTools, parseOnlyTools } from '../disable-tools.js';
+import { buildAllTools } from '../tool-registry.js';
+import { optInInstructions, type OptInEnv } from '../../tools/opt-in-tools.js';
 import { TOOL_CATEGORIES, type ToolCategory } from '../../constants/index.js';
 
 interface NamedTool {
@@ -57,6 +59,29 @@ describe('filterOnlyTools', () => {
     expect(grouped.map(tool => tool.name)).toContain('recall_search');
     expect(filterDisabledTools(grouped, 'recall').map(tool => tool.name)).toEqual(['memory_save', 'memory_entry']);
     expect(filterDisabledTools(grouped, 'memory').map(tool => tool.name)).toEqual(['recall_search']);
+  });
+});
+
+describe('memory instruction under OMC_ONLY_TOOLS=memory', () => {
+  const MEMORY_ON: OptInEnv = { OMC_MEMORY: '1' };
+
+  it('names only the tools of the group, which are all it exposes', () => {
+    const tools = filterOnlyTools(buildAllTools(MEMORY_ON), 'memory');
+    expect(tools.map((tool) => tool.name).sort()).toEqual(['memory_entry', 'memory_save', 'recall_search']);
+    const text = optInInstructions(tools, MEMORY_ON) ?? '';
+    expect(text).toContain('memory_save');
+    expect(text).toContain('recall_search');
+    expect(text).not.toContain('notepad_write_working');
+    expect(text).not.toContain('project_memory_add_directive');
+  });
+
+  it('names only the search tool when OMC_DISABLE_TOOLS hides the save tools of the group', () => {
+    const tools = filterDisabledTools(filterOnlyTools(buildAllTools(MEMORY_ON), 'memory'), 'memory');
+    expect(tools.map((tool) => tool.name)).toEqual(['recall_search']);
+    const text = optInInstructions(tools, MEMORY_ON) ?? '';
+    expect(text).toContain('recall_search');
+    expect(text.split('\n')).toHaveLength(1);
+    expect(text).not.toContain('memory_save');
   });
 });
 

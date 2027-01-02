@@ -134,6 +134,7 @@ import {
   type OrchestratorConfig,
 } from '../merge-orchestrator.js';
 import { sanitizeName } from '../tmux-session.js';
+import { leaderInboxPath } from '../leader-inbox.js';
 import { atomicWriteJson } from '../fs-utils.js';
 import { configureHarnessMergeAttributes, removeHarnessMergeAttributes } from '../merge-coordinator.js';
 
@@ -1341,6 +1342,11 @@ describe('drainAndStop', () => {
       const auditContent = readFileSync(auditPath, 'utf-8');
       expect(auditContent).toContain('"type":"unmerged_at_shutdown"');
       expect(auditContent).toContain('"worker":"alice"');
+
+      // The leader inbox names the branch the unmerged work is on.
+      const inbox = readFileSync(leaderInboxPath(cfg.teamName, cfg.cwd), 'utf-8');
+      expect(inbox).toContain('## Teardown audit');
+      expect(inbox).toContain(`- alice (branch ${branchName}): `);
     } finally {
       rmSync(repoRoot, { recursive: true, force: true });
     }
@@ -1984,8 +1990,179 @@ describe('leader reflog ancestry batching', () => {
 });
 
 // ---------------------------------------------------------------------------
+// Former leader tip search on a long leader reflog
+// ---------------------------------------------------------------------------
+
+describe('former leader tip on a long leader reflog', () => {
+  it('merges a worker whose base is not among the first 200 leader reflog entries', async () => {
+    const repoRoot = makeRepoRoot();
+    try {
+      const cfg = { ...defaultConfig(repoRoot), pollIntervalMs: 10000 };
+      defaultHappyPath(repoRoot, cfg.leaderBranch);
+
+      const workerSha = 'a'.repeat(40);
+      const branchName = `omc-team/${cfg.teamName}/${sanitizeName('alice')}`;
+      // 201 entries, none of them a tip the worker lacks: the worker is only held by a scan that stops early.
+      const reflog = Array.from({ length: 201 }, (_, i) => (i + 1).toString(16).padStart(40, '0'));
+      let revParseCount = 0;
+      on(
+        (args) => args[0] === 'rev-parse' && args[1] === `refs/heads/${branchName}`,
+        () => {
+          revParseCount += 1;
+          return revParseCount === 1 ? `${leaderHeadSha}\n` : `${workerSha}\n`;
+        },
+      );
+      // Git finds no single fork point, so the former tip is searched for in the leader reflog.
+      mocks.handlers.unshift({
+        match: (args) => args[0] === 'merge-base' && args[1] === '--fork-point',
+        handler: () => ({ throwStatus: 1 }),
+      });
+      on(
+        (args) => args[0] === 'reflog' && args[1] === 'show',
+        (args) => {
+          // As with Git, --max-count limits the listing.
+          const limit = args.find((arg) => arg.startsWith('--max-count='));
+          const entries = limit ? reflog.slice(0, Number(limit.slice('--max-count='.length))) : reflog;
+          return `${entries.join('\n')}\n`;
+        },
+      );
+      on((args) => args[0] === 'merge-tree', () => '');
+
+      const handle = await startMergeOrchestrator(cfg);
+      await handle.registerWorker('alice');
+      await handle.pollOnce();
+
+      // The worker commit is merged: the former tip search did not stop at the entry limit.
+      expect(mocks.calls.filter((c) => c.args[0] === 'merge' && c.args[1] === '--no-ff').map((c) => c.args.at(-1)))
+        .toEqual([workerSha]);
+      await handle.drainAndStop();
+    } finally {
+      rmSync(repoRoot, { recursive: true, force: true });
+    }
+  });
+});
+
+// ---------------------------------------------------------------------------
+// Repeated Git failure in the merge step
+// ---------------------------------------------------------------------------
+
+describe('repeated Git failure in the merge step', () => {
+  it('tells the leader once about the same failure, and again when the failure changes', async () => {
+    const repoRoot = makeRepoRoot();
+    try {
+      const cfg = { ...defaultConfig(repoRoot), pollIntervalMs: 10000 };
+      defaultHappyPath(repoRoot, cfg.leaderBranch);
+
+      const workerSha = 'a'.repeat(40);
+      const branchName = `omc-team/${cfg.teamName}/${sanitizeName('alice')}`;
+      let revParseCount = 0;
+      on(
+        (args) => args[0] === 'rev-parse' && args[1] === `refs/heads/${branchName}`,
+        () => {
+          revParseCount += 1;
+          return revParseCount === 1 ? `${leaderHeadSha}\n` : `${workerSha}\n`;
+        },
+      );
+      on((args) => args[0] === 'merge-tree', () => '');
+      // Resetting the merger worktree, which the merge step does, fails with the error the test sets.
+      let resetError = 'index.lock exists';
+      mocks.handlers.unshift({
+        match: (args, cwd) => args[0] === 'reset' && args[1] === '--hard' && cwd?.endsWith('merger') === true,
+        handler: () => ({ throw: true, message: resetError }),
+      });
+
+      const handle = await startMergeOrchestrator(cfg);
+      await handle.registerWorker('alice');
+      const inbox = leaderInboxPath(cfg.teamName, cfg.cwd);
+      const notices = (): number => (existsSync(inbox) ? readFileSync(inbox, 'utf-8') : '')
+        .split('## Auto-merge held: Git failed repeatedly').length - 1;
+
+      for (let poll = 0; poll < 8; poll += 1) await handle.pollOnce();
+      expect(notices()).toBe(1);
+
+      // A different error is a new failure, so the leader hears about it too.
+      resetError = 'merger worktree is locked by another process';
+      for (let poll = 0; poll < 3; poll += 1) await handle.pollOnce();
+      expect(notices()).toBe(2);
+      await handle.drainAndStop();
+    } finally {
+      rmSync(repoRoot, { recursive: true, force: true });
+    }
+  });
+});
+
+// ---------------------------------------------------------------------------
 // Worker reflog read
 // ---------------------------------------------------------------------------
+
+describe('carried dropped commits while the worker state is unknown', () => {
+  it('records the dropped commit the worker carries without holding the worker', async () => {
+    const repoRoot = makeRepoRoot();
+    try {
+      const cfg = { ...defaultConfig(repoRoot), pollIntervalMs: 10000 };
+      defaultHappyPath(repoRoot, cfg.leaderBranch);
+
+      // The leader dropped this commit, and the worker carries its edited change under its own commit id.
+      const droppedSha = 'd'.repeat(40);
+      const parentSha = 'c'.repeat(40);
+      const workerSha = '4'.repeat(40);
+      const branchName = `omc-team/${cfg.teamName}/${sanitizeName('alice')}`;
+      undoneChange.droppedCommit = droppedSha;
+      try {
+        // The worker does not descend from the leader base, so no base is known and its state stays unknown.
+        mocks.handlers.unshift({
+          match: (args) => args[0] === 'merge-base' && args[1] === '--is-ancestor' && args[3] === leaderHeadSha && args[4] === workerSha,
+          handler: () => ({ throwStatus: 1 }),
+        });
+        // Matched before the generic merge-base handler: the base must be a commit id to be kept.
+        mocks.handlers.unshift({
+          match: (args) => args[0] === 'merge-base' && args[1] === '--all',
+          handler: () => `${'f'.repeat(40)}\n`,
+        });
+        on(
+          (args) => args[0] === 'rev-parse' && args[1] === `refs/heads/${branchName}`,
+          () => `${workerSha}\n`,
+        );
+        on(
+          (args) => args[0] === 'reflog' && args[1] === 'show',
+          () => `${droppedSha}\n`,
+        );
+        on(
+          (args) => args[0] === 'rev-parse' && args[1] === '--verify' && args[3] === `${droppedSha}^`,
+          () => `${parentSha}\n`,
+        );
+        on(
+          (args) => args[0] === 'cat-file' && args[1] === '--batch-check',
+          (_args, _cwd, options) => (options?.input ?? '').split('\n').filter(Boolean).map((sha) => `${sha} commit 123`).join('\n'),
+        );
+        on(
+          (args) => args[0] === 'rev-list' && args[1] === '--no-walk',
+          () => `${droppedSha}\n`,
+        );
+        on(
+          (args) => args[0] === 'log' && args.includes('-g'),
+          () => `${droppedSha}\n`,
+        );
+
+        const handle = await startMergeOrchestrator(cfg);
+        await handle.registerWorker('alice', leaderHeadSha);
+
+        // The dropped commit is recorded under the worker branch, so the record stays when the worker reflog expires.
+        const carriedPins = mocks.calls.filter((call) => call.args[0] === 'update-ref'
+          && String(call.options?.input).includes(`carried/${branchName}/${droppedSha}`));
+        expect(carriedPins.length).toBeGreaterThan(0);
+        // Unknown is not withdrawn: no held ref is written for the worker.
+        expect(mocks.calls.some((call) => call.args[0] === 'update-ref' && call.args.some((arg) => arg.includes('/held/')))).toBe(false);
+
+        await handle.drainAndStop();
+      } finally {
+        undoneChange.droppedCommit = undefined;
+      }
+    } finally {
+      rmSync(repoRoot, { recursive: true, force: true });
+    }
+  });
+});
 
 describe('worker reflog read', () => {
   it('reads a worker reflog longer than the default 1 MiB output buffer', async () => {

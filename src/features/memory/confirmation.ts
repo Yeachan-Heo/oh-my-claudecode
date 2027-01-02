@@ -176,8 +176,9 @@ export function recordUserRequest(root: string, sessionId: string | undefined, p
 
 /**
  * Makes the library mark of a directory in no project (the home directory, a filesystem root or a folder outside git) when the prompt
- * asks to remember. Its key is GLOBAL_STORAGE_KEY, so only a save to the library consumes it. A prompt that is not such a request ends
- * the library mark of its session and returns false. Returns false, and writes nothing, when there is no valid session.
+ * asks to remember. Its key is GLOBAL_STORAGE_KEY: a save from a directory in no project consumes it, to the library or to the folder's
+ * own memory, and a save in a project does not. A prompt that is not such a request ends the library mark of its session and returns
+ * false. Returns false, and writes nothing, when there is no valid session.
  */
 export function recordLibraryRequest(sessionId: string | undefined, prompt: string): boolean {
   if (sessionId === undefined || !SESSION_ID_PATTERN.test(sessionId)) return false;

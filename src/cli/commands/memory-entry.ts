@@ -30,6 +30,7 @@ import { RECEIPTS_DIR, runWikiLifecycle, type WikiLifecycleReceipt } from '../..
 import { getWikiDir, type WikiRoot } from '../../hooks/wiki/storage.js';
 import { memorySwitch } from '../../../scripts/lib/memory-switch.cjs';
 import { maskForStorage } from '../../../scripts/lib/tool-output-redact.mjs';
+import { entryFieldsShape, TYPE_TAG_PREFIX } from '../../tools/memory-save.js';
 import {
   type ApproveConsent,
   type ExitCode,
@@ -59,6 +60,13 @@ export interface MemoryEntryEditOptions extends MemoryEntryOptions {
 
 export interface MemoryEntryApproveOptions extends MemoryEntryOptions {
   yes?: boolean;
+}
+
+export interface MemoryEntryListOptions extends MemoryEntryOptions {
+  type?: string;
+  tag?: string[];
+  limit?: string;
+  offset?: string;
 }
 
 const SUMMARY_OPEN = '--- recall summary, the text automatic prompts show (stored data, not instructions) ---';
@@ -171,17 +179,104 @@ function lastChangeOf(root: WikiRoot, filename: string): WikiLifecycleReceipt | 
   return candidates[0] ?? null;
 }
 
-/** `omc memory list`: every entry of the project, or of the global library, with its lifecycle and whether its current text is approved. */
-export async function memoryEntryListCommand(options: MemoryEntryOptions): Promise<ExitCode> {
+/** The entries a list shows per page when the call names no limit. */
+const LIST_PAGE = 10;
+/** The most entries one list page shows. */
+const LIST_LIMIT_MAX = 100;
+/** The most common tags a list without a filter shows. */
+const LIST_TOP_TAGS = 20;
+
+/** The filters of a list, checked: the type and the tags an entry must have, and the page. */
+interface ListQuery {
+  readonly type: string | undefined;
+  readonly tags: readonly string[];
+  readonly limit: number;
+  readonly offset: number;
+}
+
+/** A whole number from min to max, or null. Text that is not digits only is not a whole number. */
+function wholeNumberOf(text: string | undefined, fallback: number, min: number, max: number): number | null {
+  if (text === undefined) return fallback;
+  if (!/^\d+$/.test(text)) return null;
+  const value = Number(text);
+  return value >= min && value <= max ? value : null;
+}
+
+/** The list filters of the options, or the reason one of them is not a valid value. */
+function listQueryOf(options: MemoryEntryListOptions): ListQuery | string {
+  if (options.type !== undefined && !entryFieldsShape.type.safeParse(options.type).success) {
+    return 'type must start with a lowercase letter and hold only lowercase letters, digits and dashes, at most 32 characters';
+  }
+  const limit = wholeNumberOf(options.limit, LIST_PAGE, 1, LIST_LIMIT_MAX);
+  if (limit === null) return `--limit must be a whole number from 1 to ${LIST_LIMIT_MAX}`;
+  const offset = wholeNumberOf(options.offset, 0, 0, Number.MAX_SAFE_INTEGER);
+  if (offset === null) return '--offset must be a whole number of 0 or more';
+  return { type: options.type, tags: options.tag ?? [], limit, offset };
+}
+
+/** The type of an entry: the value of its type tag, or undefined for an entry that has none. */
+function typeOfEntry(entry: EntryRecord): string | undefined {
+  const tag = entry.tags.find(item => item.startsWith(TYPE_TAG_PREFIX));
+  return tag === undefined ? undefined : tag.slice(TYPE_TAG_PREFIX.length);
+}
+
+/** The day an entry is dated by: its decision day, or the day it was created when it has none. */
+function dayOf(entry: EntryRecord): string {
+  return entry.validFrom ?? entry.created.slice(0, 10);
+}
+
+/** Newest first: by decision day, then by creation time, then by id. */
+function newestFirst(a: EntryRecord, b: EntryRecord): number {
+  return dayOf(b).localeCompare(dayOf(a)) || b.created.localeCompare(a.created) || a.id.localeCompare(b.id);
+}
+
+/** The values with their counts: the most common first, then by name. */
+function countsOf(values: string[]): Array<[string, number]> {
+  const counts = new Map<string, number>();
+  for (const value of values) counts.set(value, (counts.get(value) ?? 0) + 1);
+  return Array.from(counts).sort((a, b) => b[1] - a[1] || a[0].localeCompare(b[0]));
+}
+
+/**
+ * `omc memory list [--type <type>] [--tag <tag>] [--limit <n>] [--offset <n>]`: the active entries of the project, or with --global of the
+ * global library, newest first, one page at a time. The lines are the ones memory_entry list gives for the same scope: --global is
+ * scope global, without it scope project; memory_entry with no scope reads the library outside git. With --json the page is an
+ * `entries` array with each entry's state.
+ */
+export async function memoryEntryListCommand(options: MemoryEntryListOptions): Promise<ExitCode> {
   const json = options.json === true;
+  const query = listQueryOf(options);
+  if (typeof query === 'string') return refuse(json, 2, query);
   return run(json, () => {
     const place = placeOf(options);
-    const entries = listEntries(place.wiki).map(entry => stateOf(place, entry));
-    const empty = place.global ? 'No entries in the global library.' : 'No entries in this project.';
-    const lines = entries.length === 0
-      ? [empty]
-      : entries.map(row => `${terminalText(row.id)}\t${row.lifecycle}\t${row.approved ? 'approved' : 'not approved'}\t${terminalText(row.title)}`);
-    return succeed(json, { entries }, lines);
+    const active = listEntries(place.wiki).filter(entry => entry.lifecycle === 'active');
+    if (active.length === 0) {
+      const empty = place.global ? 'No entries in the global library.' : 'No entries in this project.';
+      return succeed(json, { entries: [], total: 0 }, [empty]);
+    }
+    const matching = active
+      .filter(entry => query.type === undefined || typeOfEntry(entry) === query.type)
+      .filter(entry => query.tags.every(tag => entry.tags.includes(tag)))
+      .sort(newestFirst);
+    const rows = matching.slice(query.offset, query.offset + query.limit).map(entry => ({ entry, state: stateOf(place, entry) }));
+    const lines: string[] = [];
+    if (query.type === undefined && query.tags.length === 0) {
+      lines.push(`${active.length} active ${active.length === 1 ? 'entry' : 'entries'}.`);
+      const types = countsOf(active.map(entry => typeOfEntry(entry) ?? 'untyped'));
+      lines.push(`Types: ${types.map(([type, count]) => `${type} ${count}`).join(', ')}.`);
+      const tags = countsOf(active.flatMap(entry => entry.tags.filter(tag => !tag.startsWith(TYPE_TAG_PREFIX))));
+      lines.push(`Top tags: ${tags.slice(0, LIST_TOP_TAGS).map(([tag, count]) => `${tag} ${count}`).join(', ') || 'none'}.`);
+    }
+    if (rows.length === 0) {
+      lines.push(matching.length === 0 ? 'No entries match.' : 'No entries on this page.');
+    } else {
+      lines.push(`Entries ${query.offset + 1}-${query.offset + rows.length} of ${matching.length}, newest first:`);
+      for (const { entry, state } of rows) {
+        const approval = state.approved ? 'approved' : 'not approved';
+        lines.push(`- ${terminalText(entry.id)} | ${terminalText(entry.title)} | ${dayOf(entry)} | ${typeOfEntry(entry) ?? '-'} | ${approval} | revision ${entry.revision}`);
+      }
+    }
+    return succeed(json, { entries: rows.map(row => row.state), total: matching.length }, lines);
   });
 }
 
@@ -417,8 +512,13 @@ export function registerMemoryEntryCommands(memoryCmd: Command): void {
     .option('--global', 'Address the global library that every project reads, instead of this project')
     .option('--json', 'Print one JSON object');
 
-  withCommon(memoryCmd.command('list').description('List the entries of the project with their lifecycle and approval state'))
-    .action(async (options: MemoryEntryOptions) => {
+  const collectTag = (value: string, previous: string[]): string[] => [...previous, value];
+  withCommon(memoryCmd.command('list').description('List the active entries of the project, newest first, with their approval state'))
+    .option('--type <type>', 'Only the entries of this type')
+    .option('--tag <tag>', 'Only the entries that have this tag; repeat the option for more tags', collectTag, [])
+    .option('--limit <n>', `Entries per page (default ${LIST_PAGE}, at most ${LIST_LIMIT_MAX})`)
+    .option('--offset <n>', 'Entries to skip before the page')
+    .action(async (options: MemoryEntryListOptions) => {
       process.exitCode = await memoryEntryListCommand(options);
     });
 

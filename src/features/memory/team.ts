@@ -12,7 +12,7 @@
  */
 
 import { existsSync, lstatSync, mkdirSync, readdirSync, readFileSync, unlinkSync } from 'fs';
-import { join } from 'path';
+import { basename, join } from 'path';
 import { maskSecrets } from '../../../scripts/lib/jev-mask.mjs';
 import { stripPrivate } from '../../../scripts/lib/private-tags.mjs';
 import { maskStoredSecretsIn } from '../../../scripts/lib/secret-literals.mjs';
@@ -31,8 +31,10 @@ import {
   parseFrontmatter,
   readAllPages,
   readPage,
+  readPageFile,
   serializePage,
   titleToSlug,
+  type WikiRoot,
   withWikiLock,
 } from '../../hooks/wiki/storage.js';
 import { WIKI_SCHEMA_VERSION, type WikiCategory, type WikiLifecycle, type WikiPage } from '../../hooks/wiki/types.js';
@@ -79,7 +81,12 @@ interface SharedFile {
   path: string;
   page: WikiPage | null;
   tag: string | null;
+  /** True when a line starts a git conflict marker. Such a file is never rewritten or removed: its text belongs to the merge. */
+  conflicted: boolean;
 }
+
+/** A line that starts a git conflict marker. */
+const CONFLICT_START = /^<<<<<<< /m;
 
 function rootOf(project: string): string {
   if (project.trim() === '') throw new Error('team entries need a project directory, not an empty path');
@@ -154,11 +161,11 @@ function sharedFilesIn(dir: string): SharedFile[] {
       try {
         text = readFileSync(path, 'utf-8');
       } catch {
-        return { name, path, page: null, tag: null };
+        return { name, path, page: null, tag: null, conflicted: false };
       }
       const parsed = parseFrontmatter(text);
       const page = parsed === null ? null : { filename: name, frontmatter: parsed.frontmatter, content: parsed.content };
-      return { name, path, page, tag: teamTagIn(text) };
+      return { name, path, page, tag: teamTagIn(text), conflicted: CONFLICT_START.test(text) };
     });
 }
 
@@ -181,19 +188,18 @@ function copyNameOf(maskedTitle: string, tag: string): string {
 }
 
 /**
- * The name an entry has in the wiki folder, or in its archive, when the name given differs from it only in letter case and both name
- * the same file (a system that ignores case). Otherwise the id as given. A copy's tag is computed from this name, so the same entry
- * keeps its tag whatever case the name was typed in.
+ * The id of an entry in the wiki folder or its archive. An id that is on disk as written is returned as it is. An id that differs from a
+ * file name on disk only in letter case is refused, and the name on disk is given in the message, as the purge refuses it: a copy's tag
+ * is computed from this id, so a second spelling would tag the same entry differently. Otherwise the id is returned as given.
  */
-function storedIdOf(root: string, id: string): string {
+export function storedIdOf(root: WikiRoot, id: string): string {
   const wikiDir = getWikiDir(root);
-  for (const dir of [wikiDir, join(wikiDir, ARCHIVE_DIR)]) {
-    if (!existsSync(dir)) continue;
-    const names = readdirSync(dir);
-    if (names.includes(id)) return id;
-    const variant = names.find(name => name.toLowerCase() === id.toLowerCase() && isSameFile(join(dir, name), join(dir, id)));
-    if (variant !== undefined) return variant;
-  }
+  const names = [wikiDir, join(wikiDir, ARCHIVE_DIR)]
+    .filter(dir => existsSync(dir))
+    .flatMap(dir => readdirSync(dir));
+  if (names.includes(id)) return id;
+  const onDisk = names.find(name => name.toLowerCase() === id.toLowerCase());
+  if (onDisk !== undefined) throw new Error(`no entry ${id}: the entry is named ${onDisk} on disk, so give that name`);
   return id;
 }
 
@@ -226,10 +232,11 @@ function maskForRepository(text: string, literals: string[]): string {
 }
 
 /**
- * Marks the own copies of the superseded and withdrawn entries of the project with their state. A page that a merge removed (its
- * name is in merged_from of a page that stays) counts as superseded. Each copy is matched by its tag under every key, so a copy of
- * another project is never changed. Only a copy in another state is written; a copy that does not parse, or has a lifecycle this
- * version does not know, is left as it is. Nothing is set back to active. Returns the copies it wrote.
+ * Marks the own copies of the superseded and withdrawn entries of the project with their state. A page that a merge removed counts as
+ * superseded: a name in merged_from of a page that stays, and a page of wiki/archive that the wiki does not hold. Each copy is matched
+ * by its tag under every key, so a copy of another project is never changed. Only a copy in another state is written; a copy that does
+ * not parse, holds a git conflict marker, or has a lifecycle this version does not know, is left as it is. Nothing is set back to
+ * active. Returns the copies it wrote.
  */
 function markInactive(root: string, dir: string, keys: readonly string[]): EntryRef[] {
   const states = new Map<string, { lifecycle: WikiLifecycle; validUntil: string | undefined }>();
@@ -240,6 +247,13 @@ function markInactive(root: string, dir: string, keys: readonly string[]): Entry
       if (!pageFileExists(root, name)) states.set(name, { lifecycle: 'superseded', validUntil: undefined });
     }
   }
+  // Without OMC_MEMORY=1 a merge does not carry the merged_from names of an earlier merge, so an archived page can be in no merged_from.
+  const archiveDir = join(getWikiDir(root), ARCHIVE_DIR);
+  if (existsSync(archiveDir)) {
+    for (const name of readdirSync(archiveDir)) {
+      if (isPageFilename(name) && !pageFileExists(root, name)) states.set(name, { lifecycle: 'superseded', validUntil: undefined });
+    }
+  }
   const now = new Date().toISOString();
   const updated: EntryRef[] = [];
   const files = sharedFilesIn(dir);
@@ -247,7 +261,7 @@ function markInactive(root: string, dir: string, keys: readonly string[]): Entry
     const tags = teamTagsOf(keys, [id]);
     for (const file of files) {
       const page = file.page;
-      if (file.tag === null || !tags.has(file.tag) || page === null || hasUnknownLifecycle(page)) continue;
+      if (file.tag === null || !tags.has(file.tag) || page === null || file.conflicted || hasUnknownLifecycle(page)) continue;
       if (page.frontmatter.lifecycle === state.lifecycle) continue;
       const frontmatter = {
         ...page.frontmatter,
@@ -263,17 +277,23 @@ function markInactive(root: string, dir: string, keys: readonly string[]): Entry
 }
 
 /**
- * A superseded or withdrawn entry gets no copy. Its own copy, if there is one, is marked with the state of the entry, and the other
- * copies of the project are marked by their entries. Without a copy the share is refused and nothing is created.
+ * A superseded or withdrawn entry gets no copy. Its copies are marked with the state of the entry, and the other copies of the project
+ * are marked by their entries. Without a copy the share is refused and nothing is created. Every copy of the entry must carry the state
+ * afterwards; a copy that cannot be marked refuses the share, with its path.
  */
 function shareInactive(root: string, entry: EntryRecord): ShareResult {
   return withWikiLock(root, () => {
     requireUnchanged(entry);
     const dir = sharedDirOf(root, false);
     const keys = dir === null ? [] : readTeamKeys(root);
-    const copy = dir === null ? undefined : linkedFiles(sharedFilesIn(dir), keys, entry.id)[0];
+    const [copy] = dir === null ? [] : linkedFiles(sharedFilesIn(dir), keys, entry.id);
     if (dir === null || copy === undefined) throw new Error(`${entry.id} is ${entry.lifecycle}: only an active entry is shared`);
     const updated = markInactive(root, dir, keys);
+    for (const file of linkedFiles(sharedFilesIn(dir), keys, entry.id)) {
+      if (file.page?.frontmatter.lifecycle !== entry.lifecycle) {
+        throw new Error(`team entries refused: ${file.path} is not marked ${entry.lifecycle}; fix or remove it, then share again`);
+      }
+    }
     return { id: copy.name, path: copy.path, lifecycle: entry.lifecycle, removed: [], updated };
   });
 }
@@ -283,7 +303,8 @@ function shareInactive(root: string, entry: EntryRecord): ShareResult {
  * values, private blocks and secret shapes. The copy is then checked against the memory blacklist. Under the wiki lock the entry
  * must still be the file that was read; the copy takes the tag of the entry's own copy, or a new one, and the name of its masked
  * title. Own copies under any other name are removed once the new one is written, and the copies of the other superseded or
- * withdrawn entries are marked. Superseded, withdrawn and unknown lifecycles get no new copy. Nothing is committed.
+ * withdrawn entries are marked. An own copy that holds a git conflict marker refuses the share before anything is written. Superseded,
+ * withdrawn and unknown lifecycles get no new copy. Nothing is committed.
  */
 export function shareEntry(project: string, id: string): ShareResult {
   const root = rootOf(project);
@@ -309,6 +330,10 @@ export function shareEntry(project: string, id: string): ShareResult {
     const keys = ensureTeamKeysUnsafe(root);
     const files = sharedFilesIn(dir);
     const linked = linkedFiles(files, keys, entry.id);
+    const conflicted = linked.find(copy => copy.conflicted);
+    if (conflicted !== undefined) {
+      throw new Error(`team entries refused: ${conflicted.path} has a git conflict marker; resolve it, then share again`);
+    }
     const tag = linked[0]?.tag ?? teamTagOf(keys[0], entry.id);
     const filename = copyNameOf(title, tag);
     const path = join(dir, filename);
@@ -374,13 +399,42 @@ export function readTeamEntries(project: string): TeamEntry[] {
 }
 
 /**
- * The team entries of a project, left out the copies of the given own ids: the copies of other projects and of files without a tag
- * are kept. A folder that does not exist has none. Reads the keys only when the folder exists.
+ * The ids that the given ids took in through merges: the names in the merged_from of each one, followed through the archived pages.
+ * Without the memory switch a merge does not carry the names of an earlier merge into the survivor, so the page that the earlier merge
+ * archived is reached only through the archived page that named it.
+ */
+function mergeChainOf(root: WikiRoot, ids: Iterable<string>): Set<string> {
+  const archiveDir = join(getWikiDir(root), ARCHIVE_DIR);
+  const chain = new Set<string>();
+  const pending = [...ids];
+  for (let id = pending.pop(); id !== undefined; id = pending.pop()) {
+    if (chain.has(id)) continue;
+    chain.add(id);
+    if (!isPageFilename(id) || basename(id) !== id) continue;
+    const archived = readPageFile(join(archiveDir, id), id);
+    if (archived !== null) pending.push(...(archived.frontmatter.merged_from ?? []));
+  }
+  return chain;
+}
+
+/**
+ * The team entries of a project, left out the copies of the given own ids and of the entries those took in through merges: the copies of
+ * other projects and of files without a tag are kept. A folder that does not exist has none. Reads the keys only when the folder exists.
  */
 export function readOtherTeamEntries(project: string, ownIds: Iterable<string>): TeamEntry[] {
   const root = rootOf(project);
   const dir = sharedDirOf(root, false);
   if (dir === null) return [];
-  const own = teamTagsOf(readTeamKeys(root), ownIds);
+  const own = teamTagsOf(readTeamKeys(root), mergeChainOf(root, ownIds));
   return entriesOf(sharedFilesIn(dir).filter(file => file.tag === null || !own.has(file.tag)));
+}
+
+/**
+ * The page files of the shared folder of a project that carry no team tag. They are copies of no entry, so no delete removes them; a
+ * delete names them as left in place. A folder that does not exist has none. Refused when the folder or a page in it is a link.
+ */
+export function untaggedTeamFiles(project: string): EntryRef[] {
+  const dir = sharedDirOf(rootOf(project), false);
+  if (dir === null) return [];
+  return sharedFilesIn(dir).filter(file => file.tag === null).map(refOf);
 }

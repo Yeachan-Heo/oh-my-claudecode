@@ -20,6 +20,7 @@ import { getGitTopLevel, getOmcRoot, getWorktreeRoot, resolveSessionStateAnchor 
 import { cdCommand, openAsks, openWishes, sharedProjectDir, type AskRecord, type WishRecord } from '../../../scripts/lib/wishlist.mjs';
 import { globalStateRoot } from '../../../scripts/lib/session-recover.mjs';
 import { type RecoverCandidate, scanRecoverableSessions } from '../session-recovery/scan.js';
+import { isDismissed, readOffers } from '../session-recovery/offers-read.js';
 import {
   listUltragoalPlanIds,
   readUltragoalPlan,
@@ -393,14 +394,12 @@ function interruptedSummary(candidate: RecoverCandidate): string {
  * and a claude host that is gone). An interruption the operator dismissed is left out, as in
  * `omc recover list`. Recovery records exist only while OMC_RECOVER=1. A scan that fails adds no items.
  */
-async function recoverItems(env: NodeJS.ProcessEnv): Promise<AttentionItem[]> {
+function recoverItems(env: NodeJS.ProcessEnv): AttentionItem[] {
   let candidates: RecoverCandidate[];
   try {
     const globalRoot = globalStateRoot(env);
     candidates = scanRecoverableSessions({ globalRoot });
     if (candidates.length > 0) {
-      // Loaded only when needed: the offers module loads zod, and the status line loads this file.
-      const { isDismissed, readOffers } = await import('../session-recovery/offers.js');
       const offers = readOffers(globalRoot);
       candidates = candidates.filter((candidate) => !isDismissed(offers, candidate));
     }
@@ -529,7 +528,7 @@ export async function collectAttention(options: CollectAttentionOptions): Promis
   }
 
   const missions = missionItemsOf(read, host, hasPanel, guarded, options.migrateLegacyMissions !== false);
-  const items = [...hostItems, ...ultragoal, ...missions, ...(await recoverItems(env))]
+  const items = [...hostItems, ...ultragoal, ...missions, ...recoverItems(env)]
     .filter((entry) => options.all === true || entry.location === here)
     .sort(compareItems);
   let wishes: AttentionWish[] = [];

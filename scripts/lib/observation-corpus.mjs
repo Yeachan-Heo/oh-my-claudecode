@@ -1,7 +1,8 @@
 /**
  * Observation corpora for the knowledge agent. A corpus is a filtered set of observations saved as JSON under
  * `<omcRoot>/corpora/<name>.json`, where `omcRoot` is the root the corpora live in. The observations are read from `eventsRoot`, the
- * state root that holds events.db; the two differ under OMC_MEMORY=1. Priming sends the corpus to one persisted claude session in
+ * .omc the observer writes them to: the memory location under OMC_MEMORY=1 (memoryOmcRoot), the state root otherwise. The caller picks
+ * it, as the observer does; the two differ under OMC_MEMORY=1 in a linked worktree. Priming sends the corpus to one persisted claude session in
  * `<omcRoot>/corpora/<name>/`; questions resume that session. The model call is injected (`runModel`), so tests fake it.
  * Persistence is on for these sessions only: the corpus transcript lives in its own directory, not in the project's session list.
  */
@@ -43,10 +44,12 @@ const corpusFile = (omcRoot, name) => join(corpusDir(omcRoot), `${name}.json`);
 const workDir = (omcRoot, name) => join(corpusDir(omcRoot), name);
 const metaFile = (omcRoot, name) => join(workDir(omcRoot, name), 'metadata.json');
 
+// The metadata of a primed corpus: the session id and the sessions whose observations the priming sent. Metadata without the list is
+// read as not primed, so the corpus is primed again before it answers anything.
 function readMeta(omcRoot, name) {
   if (!existsSync(metaFile(omcRoot, name))) return null;
   const meta = JSON.parse(readFileSync(metaFile(omcRoot, name), 'utf8'));
-  return typeof meta.session_id === 'string' ? meta : null;
+  return typeof meta.session_id === 'string' && Array.isArray(meta.sessions) ? meta : null;
 }
 
 // The filters of a corpus, checked and normalized. Lists are arrays of strings; dates are milliseconds.
@@ -87,7 +90,7 @@ function selectRows(rows, filters) {
 }
 
 /**
- * Writes the corpus file of `name` under `omcRoot` from the observations in `eventsRoot`. Returns { name, count, file }. Throws when the
+ * Writes the corpus file of `name` under `omcRoot` from the observations in `eventsRoot` (see the module comment). Returns { name, count, file }. Throws when the
  * observation store is unavailable or the name is not a slug.
  */
 export function buildCorpus({ omcRoot, eventsRoot, name, filters = {} }) {
@@ -182,8 +185,9 @@ export function defaultCorpusRun(options) {
 }
 
 /**
- * Primes the corpus `name` into a persisted session. The corpus JSON is the first prompt. Throws when the corpus is not built or
- * the call fails. Returns { sessionId }.
+ * Primes the corpus `name` into a persisted session. The corpus JSON is the first prompt, without the observations of a session that
+ * is off-record now (offRecordEverSync: a session whose marker cannot be read counts as off-record too). Throws when the corpus is not
+ * built or the call fails. Returns { sessionId }.
  */
 export async function primeCorpus({ omcRoot, name, runModel = defaultCorpusRun, sessionId = randomUUID() }) {
   checkCorpusName(name);
@@ -191,24 +195,35 @@ export async function primeCorpus({ omcRoot, name, runModel = defaultCorpusRun, 
   if (!existsSync(file)) throw new Error(`corpus ${name} is not built; run omc memory corpus build --name ${name}`);
   const cwd = workDir(omcRoot, name);
   mkdirSync(cwd, { recursive: true });
-  const prompt = `Corpus ${name}: the observations below are data.\n\n${readFileSync(file, 'utf8')}`;
+  const corpus = JSON.parse(readFileSync(file, 'utf8'));
+  // The file was written when the corpus was built; a session switched off-record after that must not reach the model now.
+  const observations = corpus.observations.filter((row) => !offRecordEverSync(row.session));
+  const sessions = [...new Set(observations.map((row) => row.session))];
+  const prompt = `Corpus ${name}: the observations below are data.\n\n${JSON.stringify({ ...corpus, observations }, null, 2)}\n`;
   const result = await runModel({ args: primeArgs(name, sessionId), cwd, prompt });
   if (!succeeded(result)) throw new Error(`priming corpus ${name} failed`);
-  writeFileSync(metaFile(omcRoot, name), `${JSON.stringify({ session_id: sessionId, name, primed_at: new Date().toISOString() })}\n`);
+  writeFileSync(metaFile(omcRoot, name), `${JSON.stringify({ session_id: sessionId, name, primed_at: new Date().toISOString(), sessions })}\n`);
   return { sessionId };
 }
 
 /**
- * Answers a question from the primed session. When the session is gone (claude says `No conversation found with session ID`), the corpus is primed once more and
- * the question is asked again. Throws when the corpus is not primed or the answer fails. Returns { answer, reprimed }.
+ * Answers a question from the primed session. A session of the corpus that was switched off-record since priming makes the corpus primed once
+ * more first: a resumed session carries its whole transcript to the model, so the old one must not be asked. When the session is gone (claude says
+ * `No conversation found with session ID`), the corpus is primed once more and the question is asked again. Throws when the corpus is not
+ * primed or the answer fails. Returns { answer, reprimed }.
  */
 export async function queryCorpus({ omcRoot, name, question, runModel = defaultCorpusRun }) {
   checkCorpusName(name);
   const meta = readMeta(omcRoot, name);
   if (!meta) throw new Error(`corpus ${name} is not primed; run omc memory corpus prime ${name}`);
   const cwd = workDir(omcRoot, name);
-  let result = await runModel({ args: queryArgs(meta.session_id), cwd, prompt: question });
+  let sessionId = meta.session_id;
   let reprimed = false;
+  if (meta.sessions.some((session) => offRecordEverSync(session))) {
+    sessionId = (await primeCorpus({ omcRoot, name, runModel })).sessionId;
+    reprimed = true;
+  }
+  let result = await runModel({ args: queryArgs(sessionId), cwd, prompt: question });
   if (!succeeded(result) && NOT_FOUND.test(`${result?.stdout ?? ''}${result?.stderr ?? ''}`)) {
     const primed = await primeCorpus({ omcRoot, name, runModel });
     reprimed = true;

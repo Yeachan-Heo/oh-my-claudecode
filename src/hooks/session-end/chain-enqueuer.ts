@@ -15,7 +15,7 @@ import { join } from 'path';
 import { decideNextStage, gradeGate, normalizeRouteTable, type ChainOutcome, type GateFacts, type GateName, type RouteTable } from './routing.js';
 import { acquireChainSlot, releaseChainSlot, INTENT_ID_PATTERN } from './guardrails.js';
 import { verifyCheckEvidence } from './check-evidence.js';
-import { validateChainFields, LABEL_PATTERN, type SpawnNextChain, type SpawnNextTracker } from './spawn-next.js';
+import { validateChainFields, LABEL_PATTERN, stopMarkerHaltingLedger, type SpawnNextChain, type SpawnNextTracker } from './spawn-next.js';
 import { getOmcRoot, validateSessionId } from '../../lib/worktree-paths.js';
 
 export interface ChainLedger {
@@ -147,6 +147,11 @@ export function planChainEnqueue(directory: string, sessionId: string, reason: s
     // halt marker, lock, or handoff path is built from them.
     if (!INTENT_ID_PATTERN.test(intentId)) {
       record('invalid-ledger', { error: `invalid intentId: ${intentId}` });
+      return null;
+    }
+    const stop = stopMarkerHaltingLedger(factoryStateDir(directory), intentId, sessionId);
+    if (stop) {
+      record('chain-halted', { haltReason: stop.reason, haltedAt: stop.stoppedAt });
       return null;
     }
     // Project file is authoritative. A ledger copy is a spawn-time snapshot kept

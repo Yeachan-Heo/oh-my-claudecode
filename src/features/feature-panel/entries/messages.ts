@@ -137,7 +137,7 @@ const group: GroupFile = {
       switch: { kind: 'env', env: 'OMC_OPENCLAW', on: '1', off: '0' },
       whenUnset: { state: 'off' },
       effects: [
-        { kind: 'sends-data', when: 'on', text: 'With omc_config.openclaw.json enabled, prompts, tool names, Bash commands, questions, session events and terminal lines of the mapped events are sent unmasked; OMC_PRIVATE_TAGS=1 strips private tags from prompts.' },
+        { kind: 'sends-data', when: 'on', text: 'Once you set up an OpenClaw gateway, it gets your prompts, tool names, Bash commands, questions, session events and, in tmux, the last terminal lines, for the events you chose. Values saved with the OMC secrets tools are masked while those tools are on, except in terminal lines. Nothing else is masked. OMC_PRIVATE_TAGS=1 strips private tags from prompts.' },
         { kind: 'runs-program', when: 'on', text: 'A command gateway runs its command through sh for each event.' },
       ],
       surface: 'session',
@@ -157,6 +157,8 @@ const group: GroupFile = {
         { kind: 'sends-data', when: 'on', text: 'The call audio goes to LiveKit and OpenAI, and each answer of the session goes to Fish Audio to be spoken.' },
         { kind: 'runs-program', when: 'on', text: 'A voice process runs in the background from omc phone start until omc phone stop.' },
         { kind: 'writes-files', when: 'on', text: 'Settings and keys are kept in the phone folder under the OMC state directory; the words of calls stay in the session transcript.' },
+        { kind: 'sends-data', when: 'on', text: 'With incoming calls on, LiveKit Cloud gets your own number and your Twilio number, and creates the inbound trunk and the dispatch rule named omc-phone-incoming.' },
+        { kind: 'sends-data', when: 'on', text: 'With incoming calls on, Twilio moves your Twilio number onto the trunk omc-phone, so its calls reach LiveKit Cloud; omc phone incoming-call off puts the number back.' },
       ],
       surface: 'cli',
       needs: [{ kind: 'command', run: 'omc phone setup' }],
@@ -1454,6 +1456,11 @@ const group: GroupFile = {
     },
     {
       kind: 'value',
+      name: 'OMC_PHONE_INCOMING_PIN',
+      feature: 'phone',
+    },
+    {
+      kind: 'value',
       name: 'OMC_PRESENCE_ACTIVE_SECONDS',
       feature: 'presence-gate',
     },
@@ -1586,21 +1593,6 @@ const group: GroupFile = {
       switch: { kind: 'env', env: 'OMC_DISABLE_TELEMETRY', on: '1', off: '0' },
       whenUnset: { state: 'off' },
       effects: [],
-    },
-    {
-      kind: 'value',
-      name: 'OMC_EMBED_KEY_ENV',
-      feature: 'semantic-index',
-    },
-    {
-      kind: 'value',
-      name: 'OMC_EMBED_MODEL',
-      feature: 'semantic-index',
-    },
-    {
-      kind: 'value',
-      name: 'OMC_EMBED_URL',
-      feature: 'semantic-index',
     },
     {
       kind: 'value',

@@ -1,5 +1,7 @@
 // Types of lib/auto-memory-store.mjs for the TypeScript feature panel and tests. Only the exports they use are declared.
 
+import type { EventsDb } from './observation-store.mjs';
+
 type Env = Record<string, string | undefined>;
 
 /** The project a directory belongs to: the primary checkout of its git repository, or its memory root outside git. */
@@ -38,3 +40,9 @@ export function autoMemoryEnabled(env?: Env, cwd?: string): boolean;
  * another caller holds the lock of the lease file.
  */
 export function acquireLease(dir: string, owner: string, now?: number): boolean;
+
+/**
+ * Stores the extracts of the store (raw/<session>.md) in the events database, one row per session. A session that was ever off-record is skipped.
+ * The raw files stay. Returns the number of rows written or changed.
+ */
+export function importExtracts(db: EventsDb, dir: string, env?: Env): number;

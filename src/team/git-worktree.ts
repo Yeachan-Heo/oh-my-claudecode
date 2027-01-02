@@ -13,7 +13,7 @@
  * worker changes.
  */
 
-import { existsSync, lstatSync, realpathSync, readFileSync, readdirSync, readlinkSync, rmdirSync, rmSync, statSync, symlinkSync, unlinkSync, writeFileSync } from 'node:fs';
+import { existsSync, lstatSync, realpathSync, readFileSync, readdirSync, readlinkSync, renameSync, rmdirSync, rmSync, statSync, symlinkSync, unlinkSync, writeFileSync } from 'node:fs';
 import { basename, dirname, isAbsolute, join, relative, resolve, sep } from 'node:path';
 import { execFileSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
@@ -369,6 +369,21 @@ function isWorktreeDirtyExcept(wtPath: string, ignoredRootPaths: string[] = []):
   }
 }
 
+/**
+ * Whether git holds the worktree's root AGENTS.md exactly as committed, with no modified, untracked or ignored copy. An install
+ * writes text that differs from the committed file, so git reports it; a file git reports as unchanged holds no unsaved work.
+ */
+function rootAgentsUnchangedInGit(wtPath: string): boolean {
+  // A folder without its own .git is not a worktree: git would read the repository it sits in.
+  if (!existsSync(join(wtPath, '.git'))) return false;
+  try {
+    // --no-optional-locks: the check reads the status and does not rewrite the index.
+    return execFileSync('git', ['--no-optional-locks', 'status', '--porcelain', '--ignored', '--', 'AGENTS.md'], { cwd: wtPath, encoding: 'utf-8', stdio: 'pipe', windowsHide: true }).trim() === '';
+  } catch {
+    return false;
+  }
+}
+
 /** Get worktree metadata path. */
 function getMetadataPath(repoRoot: string, teamName: string): string {
   return join(teamOmcRoot(repoRoot), 'state', 'team', sanitizeName(teamName), 'worktrees.json');
@@ -406,30 +421,72 @@ function readRootAgentsBackup(
 }
 
 /**
- * The root AGENTS.md a worker reads: the worker overlay block first, then the repository's own AGENTS.md. Without an
- * original (missing or blank), the overlay alone.
+ * A complete worker block that an earlier install left in the repository's AGENTS.md. A start marker without an end marker
+ * before the next start marker is not matched, so the text after it is never cut.
+ */
+const WORKER_BLOCK = /<!-- OMC:TEAM:WORKER:START -->(?:(?!<!-- OMC:TEAM:WORKER:START -->)[\s\S])*?<!-- OMC:TEAM:WORKER:END -->\r?\n?/g;
+
+/** The line that opens the repository rules inside a worker block, after the overlay. */
+const RULES_LEAD = 'The rules of this repository follow this block. Follow them for code, style, tests and safety. For how to claim, report and finish team tasks, follow this block.';
+
+/**
+ * The root AGENTS.md a worker reads: the worker overlay block first, then the repository's own AGENTS.md without any worker
+ * block, so a reinstall never holds two. Without an original (missing or blank), the overlay alone.
  */
 export function composeRootAgents(overlay: string, original: string | undefined): string {
-  if (original === undefined || original.trim() === '') return overlay;
+  const rules = original?.replace(WORKER_BLOCK, '');
+  if (rules === undefined || rules.trim() === '') return overlay;
   return [
     '<!-- OMC:TEAM:WORKER:START -->',
     overlay.trimEnd(),
     '',
-    'The rules of this repository follow this block. Follow them for code, style, tests and safety. For how to claim, report and finish team tasks, follow this block.',
+    RULES_LEAD,
     'If the rules look cut off at the end, read the rest of AGENTS.md from disk.',
     'Do not edit or commit AGENTS.md in this copy; report a needed change to the leader.',
     '<!-- OMC:TEAM:WORKER:END -->',
     '',
-    original,
+    rules,
   ].join('\n');
+}
+
+/**
+ * The overlay a saved root AGENTS.md was composed from: the text of its worker block between the start marker and the rules.
+ * A saved file without a worker block is the overlay itself.
+ */
+function overlayOfSavedContent(saved: string): string {
+  const block = saved.match(WORKER_BLOCK)?.[0];
+  if (block === undefined) return saved;
+  const start = '<!-- OMC:TEAM:WORKER:START -->\n';
+  const rulesAt = block.indexOf(`\n\n${RULES_LEAD}`);
+  if (!block.startsWith(start) || rulesAt < 0) return saved;
+  return block.slice(start.length, rulesAt);
+}
+
+/**
+ * The overlay a backup reinstalls. A backup saved without overlayContent keeps it only inside installedContent, so it is taken from there.
+ */
+function savedOverlay(backup: WorktreeRootAgentsBackup): string {
+  return backup.overlayContent ?? overlayOfSavedContent(backup.installedContent);
+}
+
+/** Whether a path stays inside its base once any link in it is followed. */
+function resolvesInside(path: string, base: string): boolean {
+  try {
+    validateResolvedPath(path, base);
+    return true;
+  } catch {
+    return false;
+  }
 }
 
 /**
  * Install the generated worker overlay into the root of a native worker worktree.
  * Existing root AGENTS.md content is backed up under leader-owned state so cleanup
  * can safely restore it. Reinstalling preserves the first original backup instead
- * of treating an older managed overlay as user content. The file holds the overlay
- * followed by the original, so the worker still gets the repository rules.
+ * of treating an older managed overlay as user content. A copy left by an earlier
+ * worktree, whose root AGENTS.md git holds unchanged, blocks nothing: it is set aside
+ * under a new name and the install starts from the file in this worktree. The file
+ * holds the overlay followed by the original, so the worker still gets the repository rules.
  */
 export function installWorktreeRootAgents(
   teamName: string,
@@ -445,19 +502,28 @@ export function installWorktreeRootAgents(
   const omcRoot = teamOmcRoot(repoRoot);
   validateResolvedPath(worktreePath, omcRoot);
   const agentsPath = join(worktreePath, 'AGENTS.md');
-  validateResolvedPath(agentsPath, worktreePath);
   const backupPath = getRootAgentsBackupPath(repoRoot, teamName, workerName);
   validateResolvedPath(backupPath, omcRoot);
   ensureDirWithMode(getWorkerStateDir(repoRoot, teamName, workerName));
 
-  const previous = readRootAgentsBackup(repoRoot, teamName, workerName);
+  const copy = readRootAgentsBackup(repoRoot, teamName, workerName);
+  // A copy with no unsaved change in its root AGENTS.md describes an earlier worktree: an earlier team's folder that went away,
+  // or an install stopped before the file was written. It is kept aside, never deleted, and the install starts from the file here.
+  const orphaned = copy !== null && rootAgentsUnchangedInGit(worktreePath);
+  const previous = orphaned ? null : copy;
+  // A link is judged by its own target before validateResolvedPath and any read, which both follow it. A link moved off the
+  // target saved at install is a change, even when the new target is missing; without a backup, a link must stay in the worktree.
   const linkTarget = lstatSync(agentsPath, { throwIfNoEntry: false })?.isSymbolicLink()
     ? readlinkSync(agentsPath)
     : undefined;
+  if (linkTarget !== undefined && (previous ? linkTarget !== previous.originalLink : !resolvesInside(agentsPath, worktreePath))) {
+    const error = new Error(`agents_dirty: preserving modified worktree root AGENTS.md at ${agentsPath}`);
+    (error as Error & { code?: string }).code = 'agents_dirty';
+    throw error;
+  }
+  validateResolvedPath(agentsPath, worktreePath);
   const currentContent = existsSync(agentsPath) ? readFileSync(agentsPath, 'utf-8') : undefined;
-  // A link moved off its original target is a change, even when the new target is missing.
-  const relinked = linkTarget !== undefined && linkTarget !== previous?.originalLink;
-  if (previous && (relinked || (currentContent !== undefined && currentContent !== previous.installedContent))) {
+  if (previous && currentContent !== undefined && currentContent !== previous.installedContent) {
     const error = new Error(`agents_dirty: preserving modified worktree root AGENTS.md at ${agentsPath}`);
     (error as Error & { code?: string }).code = 'agents_dirty';
     throw error;
@@ -477,6 +543,11 @@ export function installWorktreeRootAgents(
       installedContent: composed,
       installedAt: new Date().toISOString(),
     };
+  if (orphaned) {
+    const keptPath = `${backupPath}.orphan-${Date.now()}`;
+    renameSync(backupPath, keptPath);
+    process.stderr.write(`[omc] warning: kept the root AGENTS backup of an earlier worktree at ${keptPath}\n`);
+  }
   atomicWriteJson(backupPath, backup);
   // Never write through a symlinked AGENTS.md (e.g. one pointing at the user's CLAUDE.md):
   // drop the link first so the composed file is written to the worktree file itself.
@@ -1158,7 +1229,7 @@ export function advanceWorkerWorktreeToBase(
     // installed again from the saved copy. When that fails, the error names the saved copy and what to do with it.
     if (current === undefined && !backup.hadOriginal) {
       try {
-        installWorktreeRootAgents(teamName, workerName, repoRoot, wtPath, backup.overlayContent ?? backup.installedContent);
+        installWorktreeRootAgents(teamName, workerName, repoRoot, wtPath, savedOverlay(backup));
       } catch (error) {
         const reason = error instanceof Error ? error.message : String(error);
         fail(`agents_dirty: the managed root AGENTS.md of ${workerName} is missing and could not be installed again (${reason}). `
@@ -1187,7 +1258,7 @@ export function advanceWorkerWorktreeToBase(
     try {
       git(repoRoot, ['merge', '--ff-only', baseRef], wtPath);
     } finally {
-      installWorktreeRootAgents(teamName, workerName, repoRoot, wtPath, backup.overlayContent ?? backup.installedContent);
+      installWorktreeRootAgents(teamName, workerName, repoRoot, wtPath, savedOverlay(backup));
     }
     return;
   }
@@ -1379,7 +1450,7 @@ function removeWorkspaceCopies(
       throw codedError('worktree_foreign_registration', `preserving ${copy.path}, its .git file names ${owner} rather than ${copy.repoRoot}; check that the directory holds nothing you need, remove that directory by hand, then retry the team shutdown`);
     }
     if (hasCommitsOnlyOnWorkerRefs(copy.repoRoot, copy.path, branch, copy.baseCommit)) {
-      throw codedError('worktree_unmerged', `preserving ${copy.path} and branch ${branch} because they hold commits that only worker branches have; merge or discard the commits, then retry`);
+      throw codedError('worktree_unmerged', `preserving ${copy.path} because it holds commits that only worker branches have; nothing merges them at shutdown, so merge them by hand with ${mergeByHandCommands(copy.repoRoot, copy.path, branch)} run in ${copy.repoRoot}, or discard the commits, then retry`);
     }
   }
   prepareWorkerWorktreeForRemoval(teamName, workerName, repoRoot, wtPath);
@@ -1429,6 +1500,19 @@ function removeEmptyDirectory(dir: string): void {
   }
 }
 
+/**
+ * The git commands that merge by hand the commits a worker worktree holds outside every other ref, run in gitRoot. A named
+ * worktree has its branch. A detached one has none, so its HEAD commit is named by its SHA.
+ */
+function mergeByHandCommands(gitRoot: string, wtPath: string, branch: string): string {
+  const branchExists = localBranchExists(gitRoot, branch);
+  const commands = branchExists ? [`\`git merge ${branch}\``] : [];
+  if (!branchExists || isDetached(wtPath)) {
+    commands.push(`\`git merge ${git(gitRoot, ['rev-parse', 'HEAD'], wtPath)}\``);
+  }
+  return commands.join(' and ');
+}
+
 /** Remove a worker's worktree and branch, preserving dirty worktrees and unmerged commits. */
 export function removeWorkerWorktree(
   teamName: string,
@@ -1459,7 +1543,7 @@ export function removeWorkerWorktree(
     }
     const baseCommit = entry?.baseCommit;
     if (hasCommitsOnlyOnWorkerRefs(gitRoot, wtPath, branch, baseCommit)) {
-      const error = new Error(`worktree_unmerged: preserving worker worktree at ${wtPath} and branch ${branch} because they hold commits that only worker branches have; nothing merges this branch at shutdown, so merge it by hand with \`git merge ${branch}\` run in ${gitRoot}, or discard the commits, then retry`);
+      const error = new Error(`worktree_unmerged: preserving worker worktree at ${wtPath} because it holds commits that only worker branches have; nothing merges them at shutdown, so merge them by hand with ${mergeByHandCommands(gitRoot, wtPath, branch)} run in ${gitRoot}, or discard the commits, then retry`);
       (error as Error & { code?: string }).code = 'worktree_unmerged';
       throw error;
     }

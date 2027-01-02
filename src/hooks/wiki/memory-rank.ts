@@ -74,8 +74,8 @@ const DIACRITICS = /([\p{Script=Latin}\p{Script=Greek}\p{Script=Cyrillic}\p{Scri
  * characters). A one-letter Latin, Greek or Cyrillic word is a preposition or an article, and it finds only noise.
  */
 const KEPT_SINGLE_CHAR = /^(?![\p{Script=Latin}\p{Script=Greek}\p{Script=Cyrillic}])\p{L}$/u;
-/** A run of hiragana alone is mostly a particle or an inflection, so it is not taken for a word (see cjkWordsOf). */
-const HIRAGANA_ONLY = /^[\u3040-\u309F]+$/u;
+/** A run that opens with hiragana is a particle, a copula or a polite phrase, not a word of the topic (see cjkWordsOf). */
+const HIRAGANA_LEAD = /^[\u3040-\u309F]/u;
 /** A katakana letter or the long vowel mark. */
 const KATAKANA = /[\u30A1-\u30FA\u30FC-\u30FF]/u;
 /** Two katakana are often a part of a longer loanword (see holdsWord). */
@@ -84,6 +84,8 @@ const KATAKANA_PAIR = /^[\u30A1-\u30FA\u30FC-\u30FF]{2}$/u;
 const LEADING_KANA = /(?<![\u3040-\u30FF\u4E00-\u9FFF\uAC00-\uD7AF])[\u3040-\u309F]+(?=[\u30A0-\u30FF\u4E00-\u9FFF])/gu;
 /** A Korean word of two or more syllables that ends in a polite verb ending: its stem is the topic (see queryTextOf). */
 const POLITE_ENDING = /([\uAC00-\uD7AF]{2,})(?:합니까|합니다|습니까|습니다|입니까|입니다|이에요|예요|세요|해요)(?![\uAC00-\uD7AF])/gu;
+/** A Korean run that ends in a polite form of 니다, 니까 or 세요 is not a word (see cjkWordsOf). */
+const POLITE_TAIL = /(?:니다|니까|세요)$/u;
 
 export type MemoryRankScope = 'project' | 'team' | 'global';
 /** Notes and the notepad are working entries: their order score falls with age. Wiki pages never lose score with age. */
@@ -137,6 +139,22 @@ export interface MemoryRankQuery {
    * caller passes it only for a model with a calibrated threshold.
    */
   meaningMin?: number;
+  /**
+   * Counts of the whole index for the search filter (see MemoryRankCorpus). The word weights read these, and each word's count
+   * is the larger of its count here and its count among the candidates (see rankWith). Without it the candidates are counted, as before.
+   */
+  corpus?: MemoryRankCorpus;
+}
+
+/** The counts of an index that the word weights read (see wordWeight). */
+export interface MemoryRankCorpus {
+  /** Entries that the search filter admits in the index. */
+  entries: number;
+  /**
+   * Entries of the index that hold each query word exactly, by the word's text (see queryWordsOf). A word missing here is held by
+   * no entry exactly; the ranking still counts it among the candidates, where a trigram fragment can hold it (see rankWith).
+   */
+  words: ReadonlyMap<string, number>;
 }
 
 export interface MemoryRankReason {
@@ -215,7 +233,7 @@ const STOP_WORDS = new Set(
 );
 
 /** Stop words of a question that count only under OMC_MEMORY=1: without the switch these words are topic words, as before. */
-const MEMORY_STOP_WORDS = new Set(['can', 'it']);
+const MEMORY_STOP_WORDS = new Set(['can', 'it', 'is', 'in', 'on', 'to', 'of', 'a', 'an', 'be', 'me', 'my']);
 
 /**
  * A stop word of a question: it says nothing about the topic, so it never counts as a word of a title or of an entry. `memory`
@@ -277,6 +295,14 @@ function queryTermsOf(text: string): QueryTerm[] {
 }
 
 /**
+ * Every word a ranking of the question may weigh: the words of the question as written and of the question the memory switch
+ * reads (see queryTextOf). The index counts these words, so each word a ranking weighs has a count in MemoryRankCorpus.
+ */
+export function queryWordsOf(text: string): string[] {
+  return [...new Set([...queryTermsOf(text), ...queryTermsOf(queryTextOf(text, true))].map(term => term.text))];
+}
+
+/**
  * A term that may admit an entry. A single kana, syllable or ideograph is a word part too common to admit an entry on
  * its own: it adds to the total of the query, never to an entry's share. It does not count against an entry that holds the
  * whole word it is from (see heldCharsOf).
@@ -285,10 +311,20 @@ function admits(term: string): boolean {
   return Array.from(term).length > 1 || !CJK_CHAR.test(term);
 }
 
-/** The CJK words of a query: its CJK runs of two or more characters, each once, without the runs of hiragana alone. */
-function cjkWordsOf(text: string): string[] {
-  const runs = text.match(TOKEN_RUN) ?? [];
-  return [...new Set(runs)].filter(run => run.length > 1 && CJK_CHAR.test(run) && !HIRAGANA_ONLY.test(run));
+/**
+ * The CJK words of a question as written, each once. A run of two or more characters that opens with hiragana is not a word, even
+ * after queryTextOf has dropped that kana, and neither is a run that ends in 니다, 니까 or 세요: a polite phrase says nothing about
+ * the topic. With the memory switch, the stem of a Korean run before its polite ending is a word (see queryTextOf).
+ */
+function cjkWordsOf(text: string, memory: boolean): string[] {
+  const words = new Set<string>();
+  for (const run of text.match(TOKEN_RUN) ?? []) {
+    if (!CJK_CHAR.test(run) || HIRAGANA_LEAD.test(run)) continue;
+    const stem = memory ? run.replace(POLITE_ENDING, '$1') : run;
+    if (stem === run && POLITE_TAIL.test(run)) continue;
+    if (stem.length > 1) words.add(stem);
+  }
+  return [...words];
 }
 
 /**
@@ -315,8 +351,8 @@ function heldCharsOf(candidate: MemoryRankCandidate, words: readonly string[]): 
 }
 
 /**
- * Weight of a query word: 1 + ln((N + 1) / n) / ln(N + 1), where n is the number of entries of the current project, team
- * and library that have the word, and N is the number of those entries that set the weights (see rankMemory). A word that
+ * Weight of a query word: 1 + ln((N + 1) / n) / ln(N + 1), where n is the number of entries that have the word, and N is the
+ * number of entries that set the weights, both counted as MemoryRankCorpus says (see rankWith). A word that
  * no entry has counts as one entry, so it weighs as the rarest word does. Every weight lies between 1 and 2. With no entry
  * to weigh against, N counts as one.
  */
@@ -594,9 +630,10 @@ function meaningAdmits(candidate: MemoryRankCandidate, meaningMin: number | unde
  *
  * Which entries are returned is decided by the word share: the weight of the query terms an entry matches, divided by
  * the weight of all query terms, including those no entry has. A term weighs by wordWeight, counting only the entries of
- * the current project, team and library. An entry that no query word matches and that only its similarity admits does not
- * count, so neither another project's entries nor such an entry change it. A term none of them has weighs as
- * the rarest. An entry is also returned when an exact title, alias or tag word of it weighs at least
+ * the current project, team and library, or, when the query gives its corpus, the whole index with each word counted at least as
+ * often among those entries (see MemoryRankCorpus). An entry
+ * that no query word matches and that only its similarity admits does not count, so neither another project's entries nor such
+ * an entry change it. A term none of them has weighs as the rarest. An entry is also returned when an exact title, alias or tag word of it weighs at least
  * HEAD_WORD_MIN_WEIGHT, and its exact words make up enough of that text (see headFieldOf). With the memory switch, so is an entry
  * whose CJK title or alias the query holds whole (see titleHeldWhole). An entry with no word match is
  * returned when its similarity reaches `meaningMin`, and it is then ordered by that similarity. The field weights and the age
@@ -616,6 +653,34 @@ export function rankMemory(query: MemoryRankQuery, candidates: readonly MemoryRa
     ? new Map(rankWith(query, candidates, false, NO_AS_WRITTEN).map(hit => [hit.candidate, hit.byWords] as [MemoryRankCandidate, boolean]))
     : NO_AS_WRITTEN;
   return rankWith(query, candidates, memory, asWritten);
+}
+
+/**
+ * The entries of the rows that set the word weights, and how many of them hold each word: the current project, team and library
+ * entries, without those that only their similarity admits (see rankWith). They are the word counts without a corpus, and with one
+ * they are merged into it (see withPooledCounts).
+ */
+function candidateCountsOf(rows: readonly Row[], meaningMin: number | undefined): MemoryRankCorpus {
+  const words = new Map<string, number>();
+  let entries = 0;
+  for (const row of rows) {
+    if (!WEIGHING_GROUPS.includes(row.group)) continue;
+    if (row.matches.length === 0 && meaningAdmits(row.candidate, meaningMin)) continue;
+    entries++;
+    for (const match of row.matches) words.set(match.term, (words.get(match.term) ?? 0) + 1);
+  }
+  return { entries, words };
+}
+
+/**
+ * The counts of the whole index, with each word counted at least as often as among the candidates. The entries stay those of the
+ * index. A word that a candidate holds only through a trigram fragment can be held by no entry of the index exactly, so the index
+ * alone would weigh it as an absent word.
+ */
+function withPooledCounts(corpus: MemoryRankCorpus, pooled: MemoryRankCorpus): MemoryRankCorpus {
+  const words = new Map(corpus.words);
+  for (const [word, n] of pooled.words) words.set(word, Math.max(words.get(word) ?? 0, n));
+  return { entries: corpus.entries, words };
 }
 
 /** The ranking of rankMemory, for a memory switch given and the hits of the question as written (see rankMemory). */
@@ -648,23 +713,17 @@ function rankWith(
     rows.push({ candidate, group: groupOf(candidate, query.project), key, matches });
   }
 
-  const docs = new Map<string, number>();
-  let weighing = 0;
-  for (const row of rows) {
-    if (!WEIGHING_GROUPS.includes(row.group)) continue;
-    if (row.matches.length === 0 && meaningAdmits(row.candidate, query.meaningMin)) continue;
-    weighing++;
-    for (const match of row.matches) docs.set(match.term, (docs.get(match.term) ?? 0) + 1);
-  }
+  const pooled = candidateCountsOf(rows, query.meaningMin);
+  const counted = query.corpus ? withPooledCounts(query.corpus, pooled) : pooled;
   const weights = new Map<string, number>();
   let total = 0;
   for (const term of terms) {
-    const weight = wordWeight(docs.get(term.text) ?? 0, weighing);
+    const weight = wordWeight(counted.words.get(term.text) ?? 0, counted.entries);
     weights.set(term.text, weight);
     total += weight;
   }
 
-  const cjkWords = cjkWordsOf(text);
+  const cjkWords = cjkWordsOf(query.text, memory);
   const pairs: Array<{ hit: MemoryRankHit; key: string | null }> = [];
   for (const row of rows) {
     let matched = 0;

@@ -1509,7 +1509,7 @@ export type DirectMailboxEffectResult =
       kind: "attempted_unconfirmed";
       transport: "tmux_send_keys";
       reason: "notification_delivery_uncertain";
-      cause: "returned_false" | "threw";
+      cause: "returned_false" | "threw" | "vanished";
     };
 
 export interface DirectMailboxEffectOptions {
@@ -4660,7 +4660,8 @@ async function submittedEvidence(
 
 /**
  * Presses Enter for the text `typed` on the input line, at most INPUT_SUBMIT_ATTEMPTS times. Each round checks
- * the pane first. The text counts as submitted when it leaves the field.
+ * the pane first. The text counts as submitted when it leaves the field and the pane shows that Enter sent it.
+ * Without that evidence it is `vanished`: it may have been sent or deleted.
  */
 async function submitTypedText(
   paneId: string,
@@ -4702,7 +4703,13 @@ async function submitTypedText(
     }
     // Still waiting after this round: the next round presses Enter once more; after the last round, held.
     if (inputTextWaits(last, before, typed)) continue;
-    if (before.kind === "text" || sawWaiting) return { kind: "submitted" };
+    // The text left the field. Enter sent it when the pane shows it; otherwise it may be sent or deleted.
+    if (before.kind === "text" || sawWaiting) {
+      const evidence = await submittedEvidence(paneId, identity, serverIdentityDependencies, typed);
+      if (evidence === "sent") return { kind: "submitted" };
+      // Not typed again: it may already have been sent.
+      return { kind: "uncertain", cause: "vanished" };
+    }
     return { kind: "uncertain", cause: "returned_false" };
   }
   return { kind: "held" };
@@ -4722,7 +4729,13 @@ type GuardedInputResult =
       /** When a person added text to ours: the hash of the whole field. */
       draftSha256?: string;
     }
-  | { kind: "uncertain"; cause: "returned_false" | "threw" };
+  // vanished: the text left the field after Enter and the pane shows no sign it was sent. It may have been sent or deleted.
+  | { kind: "uncertain"; cause: "returned_false" | "threw" | "vanished" };
+
+/** The text left the field after Enter, and the pane shows no sign that it was sent. */
+function textVanished(result: GuardedInputResult): boolean {
+  return result.kind === "uncertain" && result.cause === "vanished";
+}
 
 type TypeAndSubmitRequest = DirectMailboxEffectOptions & {
   paneId: string;
@@ -4783,7 +4796,8 @@ async function typeAndSubmitSteps(
       field.text,
       protectDraft,
     );
-    if (residue.kind !== "submitted")
+    // An earlier OMC text that vanished after Enter is not this text's outcome: it is typed as before.
+    if (residue.kind !== "submitted" && !textVanished(residue))
       return { kind: "not_attempted", reason: "pane_input_busy" };
     field = await readInputField(paneId, identity);
   }
@@ -4831,12 +4845,11 @@ async function typeAndSubmitGuarded(
       request.lockWaitMs,
       async () => {
         const result = await typeAndSubmitSteps(request);
-        // A submitted text leaves no hash for the next text to take for residue.
-        if (result.kind === "submitted")
-          setTypedHash(request.identity, request.paneId, undefined);
+        // A text that left the field leaves no hash for the next text to take for residue.
+        const left = result.kind === "submitted" || textVanished(result);
+        if (left) setTypedHash(request.identity, request.paneId, undefined);
         if (request.protectDraft !== true) return { result, notify: undefined };
-        if (result.kind === "submitted")
-          setPaneWait(request.identity, request.paneId, undefined);
+        if (left) setPaneWait(request.identity, request.paneId, undefined);
         return {
           result,
           notify: recordLeaderWait(request.identity, request.paneId, result),
@@ -5996,7 +6009,8 @@ export async function sendToWorker(
       identity: tmuxServerIdentity,
       lockWaitMs: PANE_LOCK_SHORT_WAIT_MS,
     });
-    return result.kind === "submitted";
+    // A text that left the field with no sign of Enter counts as sent, as before: a retry could send it twice.
+    return result.kind === "submitted" || textVanished(result);
   }
   try {
     const sendKey = async (key: string) => {

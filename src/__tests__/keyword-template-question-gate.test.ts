@@ -95,6 +95,19 @@ describe('templates/hooks/keyword-detector.mjs question gate', () => {
 
       expect(context).toContain('[MAGIC KEYWORD: RALPH]');
     });
+
+    it('still stops the modes for an emergency stop that opens a question, and starts no mode', () => {
+      const { context } = runTemplate('stopomc it keeps looping, why is it still running?', '1');
+
+      expect(context).toContain('[MAGIC KEYWORD: CANCEL]');
+      expect(context).not.toContain('[MAGIC KEYWORD: RALPH]');
+    });
+
+    it('does not stop the modes for a question that names the emergency stop mid-sentence', () => {
+      const { context } = runTemplate('what does cancelomc do?', '1');
+
+      expect(context).not.toContain('[MAGIC KEYWORD: CANCEL]');
+    });
   });
 
   describe.each([
@@ -105,6 +118,26 @@ describe('templates/hooks/keyword-detector.mjs question gate', () => {
       const { context } = runTemplate('should I use ralph to fix src/auth.ts?', gate);
 
       expect(context).toContain('[MAGIC KEYWORD: RALPH]');
+    });
+  });
+
+  describe('Polish quotes', () => {
+    it('does not start autopilot for a keyword inside a Polish quote that holds a nested quote pair', () => {
+      const { context } = runTemplate('The old ticket said „please “use autopilot” on this task“ and closed.', undefined);
+
+      expect(context).not.toContain('[MAGIC KEYWORD: AUTOPILOT]');
+    });
+
+    it('still starts autopilot after a Polish quote that holds a nested quote pair', () => {
+      const { context } = runTemplate('Check „see “the FAQ” here“ first, then use autopilot on this task.', undefined);
+
+      expect(context).toContain('[MAGIC KEYWORD: AUTOPILOT]');
+    });
+
+    it('still starts autopilot next to a Polish quote without a nested pair', () => {
+      const { context } = runTemplate('Check „the FAQ” first, then use autopilot on this task.', undefined);
+
+      expect(context).toContain('[MAGIC KEYWORD: AUTOPILOT]');
     });
   });
 });

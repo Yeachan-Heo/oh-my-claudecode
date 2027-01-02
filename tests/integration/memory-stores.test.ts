@@ -10,14 +10,17 @@
  */
 import { execFileSync } from 'node:child_process';
 import { mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
-import { tmpdir } from 'node:os';
+import { homedir, tmpdir } from 'node:os';
 import { isAbsolute, join, relative, resolve, sep } from 'node:path';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 // @ts-expect-error branch-note.mjs has no declaration file
 import { recordBranchNote } from '../../scripts/lib/branch-note.mjs';
 import { recordMemoryChanges } from '../../scripts/lib/memory-history.mjs';
+import { replanHintsStorePath } from '../../scripts/lib/replan-hints.mjs';
 import { OPT_IN_GROUPS } from '../../scripts/lib/tool-groups.mjs';
+import { wishStatusCommand } from '../../src/cli/commands/wish.js';
 import { memoryPalaceCommand } from '../../src/cli/commands/memory-palace.js';
+import { hintCommand } from '../../src/cli/hint.js';
 import { TOOL_CATEGORIES } from '../../src/constants/index.js';
 import { MEMORY_STORES } from '../../src/features/memory/stores.js';
 import { notReviewedItemsOf } from '../../src/features/memory/transition.js';
@@ -25,6 +28,7 @@ import { getNotepadPath } from '../../src/hooks/notepad/index.js';
 import { initProgress } from '../../src/hooks/ralph/progress.js';
 import { clearWorktreeCache, getOmcRoot } from '../../src/lib/worktree-paths.js';
 import { buildAllTools, type ToolDef } from '../../src/mcp/tool-registry.js';
+import { recallForPrompt } from '../../src/hooks/memory-recall/bridge.js';
 import { emptyState, writeState } from '../../src/hooks/memory-recall/state.js';
 import { appendInboxRows, withInboxLock } from '../../src/hooks/memory-capture/inbox.js';
 import { resolveSessionMemoryRoot } from '../../src/hooks/project-memory/root.js';
@@ -36,6 +40,7 @@ import { projectMemoryAddDirectiveTool, projectMemoryWriteTool } from '../../src
 import { notepadPruneTool, notepadWriteManualTool, notepadWritePriorityTool, notepadWriteWorkingTool } from '../../src/tools/notepad-tools.js';
 import { sharedMemoryWriteTool } from '../../src/tools/shared-memory-tools.js';
 import { wikiAddTool, wikiIngestTool, wikiLifecycleTool } from '../../src/tools/wiki-tools.js';
+import { wishCaptureTool } from '../../src/tools/wish-tools.js';
 
 const ENV_KEYS = [
   'HOME', 'USERPROFILE', 'OMC_HOME', 'CLAUDE_CONFIG_DIR', 'OMC_MEMORY', 'OMC_MEMORY_INDEX', 'OMC_STATE_DIR',
@@ -243,6 +248,73 @@ const RUNS: readonly Run[] = [
       }
     },
   },
+  {
+    writer: 'module:memory-recall/state',
+    store: 'global-recall-state',
+    // A prompt turn in the home directory, which is in no project: the recall takes the approved library entries only and
+    // writes its state under the global state folder, as the recall hook does.
+    run: async () => {
+      await recallForPrompt({
+        cwd: homedir(),
+        sessionId: 'register-global-session',
+        prompt: 'What did the team decide about the orders cache?',
+      });
+      return { content: [] };
+    },
+  },
+  {
+    writer: 'cli:omc hint add',
+    store: 'replan-hints',
+    run: async (project) => {
+      await silently(() => hintCommand(['add', '--kind', 'prefer', '--summary', 'Split the plan into small steps.', '--source-ref', 'run:register'], project));
+      return { content: [] };
+    },
+  },
+  {
+    writer: 'cli:omc hint edit',
+    store: 'replan-hints',
+    run: async (project) => {
+      await silently(() => hintCommand(['add', '--kind', 'avoid', '--summary', 'Avoid unbounded refactors.', '--source-ref', 'run:register'], project));
+      await silently(() => hintCommand(['edit', lastHintIdOf(project), '--summary', 'Avoid refactors without a test.'], project));
+      return { content: [] };
+    },
+  },
+  {
+    writer: 'cli:omc hint retire',
+    store: 'replan-hints',
+    run: async (project) => {
+      await silently(() => hintCommand(['retire', lastHintIdOf(project)], project));
+      return { content: [] };
+    },
+  },
+  {
+    writer: 'tool:wish_capture',
+    store: 'wishes',
+    run: (project) => wishCaptureTool.handler({
+      wish_key: 'ux:register',
+      kind: 'question',
+      text: 'Keep the menu?',
+      evidence: 'src/menu.ts:3',
+      workingDirectory: project,
+    }),
+  },
+  {
+    // The run above captured this wish; the close appends a record with the new status, as the command does.
+    writer: 'cli:omc wish done',
+    store: 'wishes',
+    run: (project) => {
+      const result = wishStatusCommand('ux:register', 'done', { cwd: project, env: { OMC_WISHLIST: '1' } });
+      return result.code === 0 ? { content: [] } : { isError: true, content: [{ text: result.stdout }] };
+    },
+  },
+  {
+    writer: 'cli:omc wish drop',
+    store: 'wishes',
+    run: (project) => {
+      const result = wishStatusCommand('ux:register', 'dropped', { cwd: project, env: { OMC_WISHLIST: '1' } });
+      return result.code === 0 ? { content: [] } : { isError: true, content: [{ text: result.stdout }] };
+    },
+  },
 ];
 
 /**
@@ -299,13 +371,14 @@ const UNRUN: Readonly<Record<string, string>> = {
   'cli:omc memory review': 'a CLI command; not run in-process',
   'cli:omc memory changes': 'a CLI command that records the history before it lists, undoes or clears it; not run in-process',
   'cli:omc memory relocate': 'a CLI command that records the history of the memory it moves; not run in-process',
+  'cli:omc memory consolidate': 'a CLI command that writes the run file of a preview and, with --apply, the wiki pages and the marks on the notes; not run in-process',
   'hook:session-archive': 'the SessionStart hook that copies old transcripts into the archive with OMC_SESSION_ARCHIVE=1; not run here',
   'module:subagent-tracker/session-replay': 'appends the replay log of an agent run as the agents run, from the subagent tracker hook; not run here',
   'module:memory-provider/remote-ingest': 'queues a tool call envelope when a memory service is configured with OMC_MEMORY_REMOTE_URL; needs a service; not run here',
   'module:media-understanding': 'caches the understanding text of a media file under state/media-cache; not run here',
   'hook:observer': 'a hook with a model call; not run here',
   'script:auto-memory.mjs': 'a script with a model call; not run here',
-  'script:memory-recall.mjs': 'a hook script; not run here',
+  'script:memory-recall.mjs': 'a hook script that loads the bridge bundle dist/hooks/memory-recall-bridge.cjs, which this harness does not build; the run above calls recallForPrompt, the function the script calls through that bundle',
   'skill:ralph': 'a skill run by the agent; not run here',
   'skill:team': 'a skill run by the agent; not run here',
   'skill:skillify': 'a skill run by the agent; not run here',
@@ -316,6 +389,10 @@ const UNRUN: Readonly<Record<string, string>> = {
   'cli:omc memory corpus': 'needs OMC_OBSERVATIONS=1 and an events database with observation rows; not run here',
   'module:learner/curator': 'needs OMC_SKILL_CURATOR=1 and a learned skill old enough to be archived; the curator tests cover it; not run here',
   'module:tuner/skills': 'makes one model call per tuned skill; the tuner tests use a fake model; not run here',
+  'cli:omc ultragoal reward apply': 'needs a goal started in the ultragoal ledger and a terminal (applyRefusal refuses any other stdin); the reward tests cover it; not run here',
+  'cli:omc dream submit': 'needs a dry-run proposal read from the git history and the .omc state; the dream tests cover it; not run here',
+  'cli:omc dream promote': 'needs a dry-run proposal submitted in an earlier turn; the dream tests cover it; not run here',
+  'cli:omc dream reject': 'needs a dry-run proposal submitted in an earlier turn; the dream tests cover it; not run here',
 };
 
 /** Categories of the memory groups: the tools of these categories are checked against the register. */
@@ -395,6 +472,25 @@ async function firstEntryOf(dir: string): Promise<{ id: string; revision: number
   return { id: match[1], revision: Number(match[2]) };
 }
 
+/** Runs an in-process CLI command with its console output set aside, so the register run prints nothing. */
+async function silently(command: () => Promise<void>): Promise<void> {
+  const log = console.log;
+  console.log = () => {};
+  try {
+    await command();
+  } finally {
+    console.log = log;
+  }
+}
+
+/** The id of the last hint the replan store of the project holds: the one the run above added. */
+function lastHintIdOf(project: string): string {
+  const store = JSON.parse(readFileSync(replanHintsStorePath(getOmcRoot(project)), 'utf-8')) as { hints: Array<{ id: string }> };
+  const hint = store.hints.at(-1);
+  if (hint === undefined) throw new Error('the replan hint store holds no hint');
+  return hint.id;
+}
+
 /** The text of a tool reply, its parts joined by new lines. */
 function textOf(reply: Reply): string {
   return (reply.content ?? []).map((part) => part.text ?? '').join('\n');
@@ -456,12 +552,14 @@ function storesHolding(file: string, dir: string = project): string[] {
 /**
  * Files OMC writes beside a store that hold no memory text, so no store's locate() lists them: the .gitignore of the OMC folder
  * of the project and of the global library, and the lock table state-lock.mjs keeps in the global state folder. The memory
- * history is written under that lock; the table file stays after the lock is released.
+ * history is written under that lock; the table file stays after the lock is released. The turn counter of the wishes holds two
+ * numbers and no text, so it is listed here too.
  */
 const NO_MEMORY_TEXT_FILES: ReadonlySet<string> = new Set([
   'project/.omc/.gitignore',
   'omc-home/global-memory/.gitignore',
   'omc-home/state/.state-mutation-locks.db',
+  'project/.omc/state/wishes-turn.json',
 ]);
 
 function holdsNoMemoryText(file: string): boolean {

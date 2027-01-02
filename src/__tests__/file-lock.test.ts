@@ -163,6 +163,35 @@ describe('file-lock', () => {
       }
     });
 
+    it('should keep a fresh lock that takes the path of an unreadable dead-owner lock after it was judged', () => {
+      const lockPath = join(testDir, 'test.lock');
+      writeFileSync(lockPath, JSON.stringify({ pid: 999999999, timestamp: Date.now() - 60_000 }));
+      const oldTime = new Date(Date.now() - 60_000);
+      utimesSync(lockPath, oldTime, oldTime);
+      const freshPayload = JSON.stringify({ pid: process.pid, timestamp: Date.now() });
+      const openSyncMock = fsModule.openSync as unknown as ReturnType<typeof vi.fn>;
+      const actualOpen = openSyncMock.getMockImplementation() as (...args: unknown[]) => unknown;
+      let replaced = false;
+      // The judging read fails because the stale lock is gone, and a live lock is created at the path before that failure is returned.
+      openSyncMock.mockImplementation((...args: unknown[]) => {
+        if (!replaced && args[0] === lockPath && (Number(args[1]) & fsModule.constants.O_CREAT) === 0) {
+          replaced = true;
+          rmSync(lockPath);
+          writeFileSync(lockPath, freshPayload);
+          throw Object.assign(new Error('ENOENT: no such file or directory'), { code: 'ENOENT' });
+        }
+        return actualOpen(...args);
+      });
+      try {
+        expect(acquireFileLockSync(lockPath, { staleLockMs: 1000 })).toBeNull();
+        expect(replaced).toBe(true);
+        expect(readFileSync(lockPath, 'utf-8')).toBe(freshPayload);
+        expect(readdirSync(testDir)).toEqual(['test.lock']);
+      } finally {
+        openSyncMock.mockImplementation(actualOpen);
+      }
+    });
+
     it.skipIf(process.platform === 'win32')('should throw when a dead-owner lock cannot be removed because the directory is read-only', () => {
       const lockPath = join(testDir, 'test.lock');
       writeFileSync(lockPath, JSON.stringify({ pid: 999999999, timestamp: Date.now() - 60_000 }));
@@ -877,6 +906,85 @@ describe('file-lock', () => {
 
       releaseFileLockSync(handle!);
       expect(existsSync(lockPath)).toBe(false);
+    });
+
+    it.skipIf(process.platform === 'win32')('should rethrow EPERM when a stale FIFO at the lock path cannot be removed', () => {
+      const lockPath = join(testDir, 'fifo-eperm.lock');
+      execFileSync('mkfifo', [lockPath]);
+      const oldTime = new Date(Date.now() - 60_000);
+      utimesSync(lockPath, oldTime, oldTime);
+      const renameMock = fsModule.renameSync as unknown as ReturnType<typeof vi.fn>;
+      const actualRename = renameMock.getMockImplementation() as (...args: unknown[]) => unknown;
+      renameMock.mockImplementation((...args: unknown[]) => {
+        if (args[0] === lockPath) throw Object.assign(new Error('EPERM: operation not permitted'), { code: 'EPERM' });
+        return actualRename(...args);
+      });
+      try {
+        let thrown: unknown = null;
+        try {
+          acquireFileLockSync(lockPath, { staleLockMs: 1000 });
+        } catch (err) {
+          thrown = err;
+        }
+        expect((thrown as NodeJS.ErrnoException | null)?.code).toBe('EPERM');
+        expect(statSync(lockPath).isFIFO()).toBe(true);
+      } finally {
+        renameMock.mockImplementation(actualRename);
+      }
+    });
+
+    it('should keep a stale directory at the lock path and report the lock held', () => {
+      const lockPath = join(testDir, 'test.lock');
+      mkdirSync(lockPath);
+      const oldTime = new Date(Date.now() - 60_000);
+      utimesSync(lockPath, oldTime, oldTime);
+      const unlinkMock = fsModule.unlinkSync as unknown as ReturnType<typeof vi.fn>;
+      const actualUnlink = unlinkMock.getMockImplementation() as (...args: unknown[]) => unknown;
+      unlinkMock.mockImplementation((...args: unknown[]) => {
+        if (args[0] === lockPath) throw Object.assign(new Error('EPERM: operation not permitted'), { code: 'EPERM' });
+        return actualUnlink(...args);
+      });
+      try {
+        expect(acquireFileLockSync(lockPath, { staleLockMs: 1000 })).toBeNull();
+        expect(statSync(lockPath).isDirectory()).toBe(true);
+      } finally {
+        unlinkMock.mockImplementation(actualUnlink);
+      }
+    });
+
+    it.skipIf(process.platform === 'win32')('should rethrow EPERM when a stale regular file that cannot be read cannot be removed', () => {
+      const lockPath = join(testDir, 'test.lock');
+      writeFileSync(lockPath, JSON.stringify({ pid: 999999999, timestamp: Date.now() - 60_000 }));
+      const oldTime = new Date(Date.now() - 60_000);
+      utimesSync(lockPath, oldTime, oldTime);
+      const openSyncMock = fsModule.openSync as unknown as ReturnType<typeof vi.fn>;
+      const actualOpen = openSyncMock.getMockImplementation() as (...args: unknown[]) => unknown;
+      openSyncMock.mockImplementation((...args: unknown[]) => {
+        // Reads of the lock path are refused; the exclusive create still reaches the real open.
+        if (args[0] === lockPath && (Number(args[1]) & fsModule.constants.O_CREAT) === 0) {
+          throw Object.assign(new Error('EPERM: operation not permitted'), { code: 'EPERM' });
+        }
+        return actualOpen(...args);
+      });
+      const renameMock = fsModule.renameSync as unknown as ReturnType<typeof vi.fn>;
+      const actualRename = renameMock.getMockImplementation() as (...args: unknown[]) => unknown;
+      renameMock.mockImplementation((...args: unknown[]) => {
+        if (args[0] === lockPath) throw Object.assign(new Error('EPERM: operation not permitted'), { code: 'EPERM' });
+        return actualRename(...args);
+      });
+      try {
+        let thrown: unknown = null;
+        try {
+          acquireFileLockSync(lockPath, { staleLockMs: 1000 });
+        } catch (err) {
+          thrown = err;
+        }
+        expect((thrown as NodeJS.ErrnoException | null)?.code).toBe('EPERM');
+        expect(existsSync(lockPath)).toBe(true);
+      } finally {
+        openSyncMock.mockImplementation(actualOpen);
+        renameMock.mockImplementation(actualRename);
+      }
     });
 
     it('should fail after timeout expires', () => {

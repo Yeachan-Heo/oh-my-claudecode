@@ -5,6 +5,8 @@ import { spawn, type SpawnOptions } from 'child_process';
 import { decideNextStage, VERIFY_COMMAND_PATTERN, MAX_VERIFY_COMMAND_LENGTH, MAX_VERIFY_COMMANDS, type ChainOutcome, type RouteTable } from './routing.js';
 import { getOmcRoot, validateSessionId } from '../../lib/worktree-paths.js';
 import { quoteForCmd } from '../../cli/tmux-utils.js';
+import { readChainStopMarker } from './guardrails.js';
+import { recordChainDecision } from './chain-enqueuer.js';
 
 export interface SpawnNextTracker {
   repo: string;
@@ -177,11 +179,43 @@ export function planSpawnNext(chain: SpawnNextChain, omcRoot: string): SpawnNext
   };
 }
 
+/**
+ * A stop marker halts every ledger that existed when it was written: a session
+ * resumed after the halt, or a sibling link of the same intent, must not start
+ * the next link. A ledger written after the marker is a new run and is not
+ * stopped by it. Ledgers are created once and never rewritten, so mtime is the
+ * creation time.
+ */
+function ledgerPredatesStop(stateDir: string, sessionId: string, stoppedAt: string): boolean {
+  const stoppedMs = Date.parse(stoppedAt);
+  // A stop time that cannot be parsed cannot prove the ledger is newer, so the chain stays stopped.
+  if (!Number.isFinite(stoppedMs)) return true;
+  try {
+    return fs.statSync(path.join(stateDir, `chain-${sessionId}.json`)).mtimeMs <= stoppedMs;
+  } catch {
+    // A ledger that is gone cannot prove it is newer than the stop, so the chain stays stopped.
+    return true;
+  }
+}
+
+/** The stop marker that halts the chain of `sessionId` under `intentId`, or null when the chain may run. Shared by the enqueuer and the spawn. */
+export function stopMarkerHaltingLedger(stateDir: string, intentId: string, sessionId: string): { reason: string; stoppedAt: string } | null {
+  const stop = readChainStopMarker(intentId, stateDir);
+  return stop && ledgerPredatesStop(stateDir, sessionId, stop.stoppedAt) ? stop : null;
+}
+
 /** IO orchestration only: the routing decision comes from the T1 pure function via planSpawnNext. */
 export function executeSpawnNext(chain: SpawnNextChain, directory: string, spawnFn: SpawnFn = defaultSpawnFn): void {
   const omcRoot = getOmcRoot(directory);
   const plan = planSpawnNext(chain, omcRoot);
   if (!plan) return;
+  // A stop written after this link was queued halts it here, as it halts the enqueue. Recorded like the enqueue halt; not an error.
+  const intentId = chain.intentId ?? `chain-${chain.sessionId}`;
+  const stop = stopMarkerHaltingLedger(path.join(omcRoot, 'state', 'factory'), intentId, chain.sessionId);
+  if (stop) {
+    recordChainDecision(directory, { decision: 'chain-halted', sessionId: chain.sessionId, outcome: chain.outcome, reason: chain.reason, intentId, haltReason: stop.reason, haltedAt: stop.stoppedAt });
+    return;
+  }
   fs.mkdirSync(path.dirname(plan.handoffPath), { recursive: true });
   fs.writeFileSync(plan.handoffPath, JSON.stringify({
     sessionId: chain.sessionId,

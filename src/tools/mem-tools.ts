@@ -1,5 +1,5 @@
 /**
- * The mem tool group (OMC_ENABLE_TOOLS=mem): search prior transcripts in three steps. mem_search returns row ids and titles,
+ * The mem tool group (OMC_ENABLE_TOOLS=mem): search prior transcripts (and, under OMC_MEMORY=1, summaries and extracts) in three steps. mem_search returns row ids and titles,
  * mem_timeline the rows around one id, mem_get the whole rows that were chosen. The index of the project is updated before
  * each call. Every output is framed as untrusted text, since transcripts hold outside content.
  */
@@ -59,10 +59,12 @@ function withIndex<T>(workingDirectory: string | undefined, use: (store: FtsStor
 }
 
 const memSearchSchema = {
-  query: z.string().min(1).describe('Words to find in prior transcripts'),
+  query: z.string().min(1).describe('Words to find in prior transcripts, and with OMC_MEMORY=1 also in summaries and extracts'),
   since: z.string().optional().describe('Only rows since a duration (7d, 24h) or a date'),
   limit: z.number().int().min(1).max(20).optional().describe('Rows to return, 1 to 20 (default 10)'),
-  layer: z.enum(['observation', 'summary']).optional().describe('Search observer rows instead of transcripts'),
+  layer: z.enum(['observation', 'summary']).optional().describe(
+    'observation: the observer rows (OMC_OBSERVATIONS=1). summary: the observer summaries (OMC_OBSERVATIONS=1 or OMC_MEMORY=1), and with OMC_MEMORY=1 also the extracts. Default: transcripts, and with OMC_MEMORY=1 also summaries and extracts.',
+  ),
 };
 
 const memTimelineSchema = {
@@ -82,7 +84,7 @@ const renderEntry = (entry: MemEntry): string =>
 export function createMemTools(workingDirectory?: string) {
   const memSearchTool: ToolDefinition<typeof memSearchSchema> = {
     name: 'mem_search',
-    description: 'Search prior transcripts. Step 1 of 3: returns row ids with time and title. Then mem_timeline for neighbours, mem_get for whole rows.',
+    description: 'Search prior transcripts. With OMC_MEMORY=1 the default also covers the summaries and extracts of the project; an extract starts with "Automatically generated extract:" and is found only while autonomous memory is on for the project. Step 1 of 3: returns row ids with time, kind and title. Then mem_timeline for neighbours, mem_get for whole rows.',
     annotations: { readOnlyHint: false, openWorldHint: false },
     schema: memSearchSchema,
     handler: async (args) => {

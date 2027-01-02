@@ -5,9 +5,10 @@
  * The day is a local calendar day, as localDay in lifecycle.ts gives it. Each page of the wiki, archived pages included,
  * is answered by the version that held on the day: the newest version that had started by then. A version that an in-place
  * replacement replaced ends on the day the replacement starts. A version that an undo reverted never answers, and a page that
- * an undo removed as a creation answers nothing. A version that a supersede took over answers nothing before the takeover day,
- * and an archived page ends on the day of its merge. Its world-time days come from heldDays in past-time.ts. A withdrawn page
- * counts as recorded but is never listed.
+ * an undo removed as a creation answers nothing. A page with no valid_from of its own answers nothing before the day a supersede
+ * took it over; a page with one keeps the days it held. An archived page ends on the day of its merge. A version folded out of
+ * the history is not kept, so a day it would answer is reported as notRetained. Its world-time days come from heldDays in
+ * past-time.ts. A withdrawn page counts as recorded but is never listed.
  */
 
 import { existsSync } from 'fs';
@@ -33,6 +34,8 @@ export interface EntriesAt {
   recorded: boolean;
   /** Pages that hold a version whose text cannot be read: a file that does not parse, or a stored version that is missing */
   unreadable: string[];
+  /** Pages whose version for the day was folded out of the history, so nothing keeps the day */
+  notRetained: string[];
 }
 
 interface HeldVersion {
@@ -43,9 +46,9 @@ interface HeldVersion {
 
 /**
  * What answers for a page: the version that held, 'undone' for a page an undo removed as a creation, 'unrecorded' when no
- * version had started by the day, or null when unreadable.
+ * version had started by the day, 'notRetained' when a version on the way was folded out of the history, or null when unreadable.
  */
-type PageAnswer = HeldVersion | 'undone' | 'unrecorded' | null;
+type PageAnswer = HeldVersion | 'undone' | 'unrecorded' | 'notRetained' | null;
 
 /** The decisions of a project that held on a day, given as RRRR-MM-DD. Throws for any other text. */
 export function entriesAt(project: string, asOf: string): EntriesAt {
@@ -54,14 +57,18 @@ export function entriesAt(project: string, asOf: string): EntriesAt {
   const location = resolveMemoryLocation(project, process.env);
   if (!location.ok) throw new Error(location.reason);
   const root = location.projectRoot;
-  if (!existsSync(getWikiDir(root))) return { asOf, entries: [], recorded: false, unreadable: [] };
+  if (!existsSync(getWikiDir(root))) return { asOf, entries: [], recorded: false, unreadable: [], notRetained: [] };
   return withWikiLock(root, () => {
-    const result: EntriesAt = { asOf, entries: [], recorded: false, unreadable: [] };
+    const result: EntriesAt = { asOf, entries: [], recorded: false, unreadable: [], notRetained: [] };
     for (const filename of allPageFilenames(root)) {
       const held = heldVersion(root, filename, day);
       if (held === 'undone' || held === 'unrecorded') continue;
       if (held === null) {
         result.unreadable.push(filename);
+        continue;
+      }
+      if (held === 'notRetained') {
+        result.notRetained.push(filename);
         continue;
       }
       result.recorded = true;
@@ -89,12 +96,13 @@ function requireDay(asOf: string): string {
  * after it starts: an in-place replacement ends the version it replaced on its decision day. Null when a version on the way
  * cannot be read, or when the current file does not parse, so an old version never answers for it. A version an undo reverted
  * is passed over. An undo that removed a page it had created stores that page as its last version, with no file left: the
- * page never held a day, so it answers 'undone'.
+ * page never held a day, so it answers 'undone'. A version folded out of the history answers 'notRetained'.
  */
 function heldVersion(root: string, filename: string, day: string): PageAnswer {
   const versions = listPageVersions(root, filename);
   const newest = versions[versions.length - 1];
-  if (newest === undefined || newest.folded !== null) return null;
+  if (newest === undefined) return null;
+  if (newest.folded !== null) return 'notRetained';
   if (!newest.current && pageFileExists(root, filename)) return null;
   if (!newest.current && newest.op === 'undo') return 'undone';
   // The versions are read newest first. `newer` is the version read just before this one when it starts after the day; its
@@ -103,7 +111,8 @@ function heldVersion(root: string, filename: string, day: string): PageAnswer {
   let nextStart: string | null = null;
   for (let index = versions.length - 1; index >= 0; index--) {
     const version = versions[index];
-    if (version.folded !== null) return null;
+    // The folded rows are the oldest: a day that reaches them is older than the history that is kept.
+    if (version.folded !== null) return 'notRetained';
     // A version an undo reverted never held a day.
     if (version.op === 'undo') continue;
     const read = readStoredVersion(root, filename, version.revision);
@@ -118,8 +127,9 @@ function heldVersion(root: string, filename: string, day: string): PageAnswer {
       continue;
     }
     if (newer === null) return { page: read.page, days, withdrawn };
-    // The takeover moved the start of the newer version past the day, so this version, which it took over, does not hold on it.
-    if (tookOver(newer, read.page)) return 'unrecorded';
+    // The takeover moved the start of the newer version past the day, so a version without a valid_from of its own, which it took
+    // over, does not hold on it. A version with its own valid_from held from that day, and an archived version ended on its merge.
+    if (version.op !== 'merge' && read.page.frontmatter.valid_from === undefined && tookOver(newer, read.page)) return 'unrecorded';
     // An archive ends the version it archived on the archive day. Any other version ends where the newer one starts.
     const own = read.page.frontmatter.valid_until === undefined ? null : worldDayOf(read.page.frontmatter.valid_until);
     const archivedAt = version.op === 'merge' && version.supersededAt !== null ? worldDayOf(version.supersededAt) : null;

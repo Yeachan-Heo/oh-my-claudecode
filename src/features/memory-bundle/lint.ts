@@ -28,7 +28,7 @@ export interface LintResult {
   code: 0 | 1 | 2;
 }
 
-const KNOWN_KINDS = new Set(['note', 'directive', 'wiki', 'skill', 'notepad', 'observation', 'summary']);
+const KNOWN_KINDS = new Set(['note', 'directive', 'wiki', 'claim', 'skill', 'notepad', 'observation', 'summary']);
 
 /** The names an index lists: the lines `- <name>` of its body. */
 function listedNames(body: string): string[] {

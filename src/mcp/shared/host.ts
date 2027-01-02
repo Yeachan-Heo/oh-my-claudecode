@@ -21,12 +21,16 @@ export const MCP_SHARED_PROTOCOL_VERSION = 1;
 /** The `op` of a handshake that asks a shared process for its status. Such a query opens no session. */
 export const SHARED_STATUS_OP = 'status';
 
-/** The one-line answer of a shared process to a status query. `oldest_call_at` is epoch milliseconds or null. */
+/**
+ * The one-line answer of a shared process to a status query. `oldest_call_at` is epoch milliseconds or null.
+ * `name` is the server's name when the process knows it.
+ */
 export interface SharedStatus {
   ok: true;
   pid: number;
   sessions: number;
   oldest_call_at: number | null;
+  name?: string;
 }
 
 /** The message of every refusal on a platform without Unix sockets. */
@@ -259,10 +263,11 @@ function parseSharedStatus(line: string): SharedStatus | null {
   try {
     const value: unknown = JSON.parse(line);
     if (!isObject(value) || value.ok !== true) return null;
-    const { pid, sessions, oldest_call_at: oldest } = value;
+    const { pid, sessions, oldest_call_at: oldest, name } = value;
     if (typeof pid !== 'number' || typeof sessions !== 'number') return null;
     if (oldest !== null && typeof oldest !== 'number') return null;
-    return { ok: true, pid, sessions, oldest_call_at: oldest };
+    if (name !== undefined && typeof name !== 'string') return null;
+    return { ok: true, pid, sessions, oldest_call_at: oldest, ...(name === undefined ? {} : { name }) };
   } catch {
     return null;
   }

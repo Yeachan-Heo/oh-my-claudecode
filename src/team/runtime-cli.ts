@@ -13,12 +13,14 @@ import { rename, unlink, writeFile } from 'fs/promises';
 import { basename, join } from 'path';
 import type { TeamConfig as PersistedTeamConfig } from './types.js';
 import { appendTeamEvent } from './events.js';
-import { buildTeamLeaderGuidanceInput, deriveTeamLeaderGuidance } from './leader-nudge-guidance.js';
-import { deriveWorkerAttention, formatWorkerAttention } from './worker-attention.js';
+import { buildTeamLeaderGuidanceInput, deriveTeamLeaderGuidance, type TeamLeaderGuidance } from './leader-nudge-guidance.js';
+import { deriveWorkerAttention, formatWorkerAttention, type WorkerAttention } from './worker-attention.js';
+import { isTeamWaitRunning } from './team-wait.js';
 import { waitForSentinelReadiness } from './sentinel-gate.js';
 import { sentinelLogPath } from '../hooks/factcheck/sentinel.js';
+import { getWorktreeRoot } from '../lib/worktree-paths.js';
 import { isRuntimeV2Enabled, startTeamV2, monitorTeamV2, shutdownTeamV2, executeRecoverDeadWorkerV2Owner, prepareRecoveryOwnerBootstrap, reconcileCommittedTeamServices, runAutoMergeServiceLoop, type AutoMergeServiceInput } from './runtime-v2.js';
-import type { TeamSnapshotV2 } from './runtime-v2.js';
+import type { ShutdownTeamV2Result, TeamSnapshotV2 } from './runtime-v2.js';
 import { createSwallowedErrorLogger } from '../lib/swallowed-error.js';
 import { parseRecoveryIntent, setRuntimeOwnerDispatch, type RecoverDeadWorkerOwnerInput } from './runtime-owner-client.js';
 import {
@@ -46,6 +48,72 @@ hardenWindowsExeSearch();
 export interface RuntimeWorkerPaneRefresh {
   authoritativePaneIds: string[];
   allWorkerPaneIdsKnown: boolean;
+}
+
+function workerPaneIds(workers: PersistedTeamConfig['workers']): string[] {
+  return workers
+    .map(worker => worker.pane_id)
+    .filter((paneId): paneId is string => typeof paneId === 'string' && paneId.length > 0);
+}
+
+/**
+ * Pane evidence for the workers that have to run. A worker parked by a sleep or a restart has no provider by design
+ * and has no pane, so it does not count toward the evidence.
+ */
+function votingWorkerPaneRefresh(workers: PersistedTeamConfig['workers']): RuntimeWorkerPaneRefresh {
+  const voting = workers.filter(worker => worker.parked === undefined);
+  const authoritativePaneIds = workerPaneIds(voting);
+  return { authoritativePaneIds, allWorkerPaneIdsKnown: authoritativePaneIds.length === voting.length };
+}
+
+/** The error a runtime-exit shutdown throws when it does not clean up: it names the workers or the cause. */
+export function shutdownNotCleanedError(result: Exclude<ShutdownTeamV2Result, { outcome: 'cleaned' }>): Error {
+  if (result.outcome === 'preserved') {
+    return new Error(`team_shutdown_preserved:${result.reason}:workers=${result.workers.join(',') || 'none'}`);
+  }
+  return new Error(`team_shutdown_failed:${result.reason}:${result.detail}`);
+}
+
+/**
+ * The leader's next step for a team. The wait it names is this team's, so the message carries the team name, not a placeholder.
+ */
+export async function leaderGuidanceFor(
+  teamName: string,
+  cwd: string,
+  snapshot: Pick<TeamSnapshotV2, 'tasks' | 'workers' | 'nonReportingWorkers'>,
+  failureLimit: number,
+): Promise<TeamLeaderGuidance> {
+  return deriveTeamLeaderGuidance({
+    ...buildTeamLeaderGuidanceInput(snapshot, failureLimit),
+    wait: { teamName, running: await isTeamWaitRunning(teamName, cwd) },
+  });
+}
+
+/**
+ * Writes a worker attention line only when its key was not in the previous poll, so a line is not repeated on every poll.
+ * A key that left the list is written again when it comes back.
+ */
+export function createWorkerAttentionReporter(
+  write: (line: string) => void = line => { process.stderr.write(line); },
+): (entries: WorkerAttention[]) => void {
+  let shown = new Set<string>();
+  return entries => {
+    const next = new Set<string>();
+    for (const entry of entries) {
+      next.add(entry.key);
+      if (!shown.has(entry.key)) write(`[runtime-cli/v2] ${formatWorkerAttention(entry)}\n`);
+    }
+    shown = next;
+  };
+}
+
+/**
+ * The workspace and sentinel log of the team gate: the project root of the team directory (its git worktree root, or the
+ * directory itself outside git), the same root `omc factcheck` uses, so a team started from a subdirectory reads the root's log.
+ */
+export function sentinelGateTarget(cwd: string): { workspace: string; logPath: string } {
+  const workspace = getWorktreeRoot(cwd) ?? cwd;
+  return { workspace, logPath: sentinelLogPath(workspace) };
 }
 
 function normalizeRuntimeInstanceId(value: unknown): TeamInstanceId | null {
@@ -107,14 +175,8 @@ export async function refreshRuntimeWorkerPaneIds(
     if (!current.config.instance_id || current.config.instance_id.toLowerCase() !== normalized) {
       throw new Error('team_instance_identity_mismatch');
     }
-    const authoritativePaneIds = current.config.workers
-      .map(worker => worker.pane_id)
-      .filter((paneId): paneId is string => typeof paneId === 'string' && paneId.length > 0);
-    runtime.workerPaneIds = [...new Set([...runtime.workerPaneIds, ...authoritativePaneIds])];
-    return {
-      authoritativePaneIds,
-      allWorkerPaneIdsKnown: authoritativePaneIds.length === current.config.workers.length,
-    };
+    runtime.workerPaneIds = [...new Set([...runtime.workerPaneIds, ...workerPaneIds(current.config.workers)])];
+    return votingWorkerPaneRefresh(current.config.workers);
   });
 }
 
@@ -129,9 +191,9 @@ export function classifyAllDeadRecoveryEvidence(
   // A worker stopped on purpose by a sleep or a parked record has no provider by design: it does not vote.
   // A team where every worker is stopped on purpose is not all-dead either, so any grace is released before the pane checks.
   if (workers.length > 0 && workers.every(worker => worker.stoppedOnPurpose)) return 'clear';
-  if (!refresh.allWorkerPaneIdsKnown || refresh.authoritativePaneIds.length === 0
-    || workers.length !== refresh.authoritativePaneIds.length) return 'unknown';
   const voting = workers.filter(worker => !worker.stoppedOnPurpose);
+  if (!refresh.allWorkerPaneIdsKnown || refresh.authoritativePaneIds.length === 0
+    || voting.length !== refresh.authoritativePaneIds.length) return 'unknown';
   // The pane is an interactive shell that outlives its provider, so a known
   // provider state outranks pane liveness; unknown falls back to the pane.
   const liveness = voting.map(worker =>
@@ -628,8 +690,7 @@ export async function runPersistentRecoveryOwnerLoop(
       continue;
     }
 
-    const panes = afterIntents.config.workers.map(worker => worker.pane_id).filter((pane): pane is string => Boolean(pane));
-    const refresh = { authoritativePaneIds: panes, allWorkerPaneIdsKnown: panes.length === afterIntents.config.workers.length };
+    const refresh = votingWorkerPaneRefresh(afterIntents.config.workers);
     let snapshot: TeamSnapshotV2 | null = null;
     try {
       if (!await assertRuntimeInstance(input.teamName, input.cwd, expectedInstanceId)) return;
@@ -683,6 +744,8 @@ interface CliOutput {
   taskResults: TaskResult[];
   duration: number;
   workerCount: number;
+  /** Set only for a terminal phase that preserves team state; the same text is written to stderr. */
+  notice?: string;
 }
 
 export type TerminalPhaseResult = 'complete' | 'failed' | 'cancelled';
@@ -744,10 +807,11 @@ export function buildTerminalCliResult(
   instanceId: string,
 ): TerminalCliResult {
   const status = phase === 'complete' ? 'completed' : 'failed';
+  const notice = `[runtime-cli] phase=${phase} reached terminal state; preserving team state for inspection. Run "omc team shutdown ${teamName}" when explicit cleanup is desired.\n`;
   return {
-    output: buildCliOutput(stateRoot, teamName, status, workerCount, startTimeMs, instanceId),
+    output: { ...buildCliOutput(stateRoot, teamName, status, workerCount, startTimeMs, instanceId), notice },
     exitCode: status === 'completed' ? 0 : 1,
-    notice: `[runtime-cli] phase=${phase} reached terminal state; preserving team state for inspection. Run "omc team shutdown ${teamName}" when explicit cleanup is desired.\n`,
+    notice,
   };
 }
 
@@ -1071,9 +1135,7 @@ export async function main(): Promise<void> {
             timeoutMs: 2_000,
             closedBy: 'runtime-exit',
           });
-          if (shutdown.outcome !== 'cleaned') {
-            throw new Error(`team_shutdown_${shutdown.outcome}:${shutdown.reason}`);
-          }
+          if (shutdown.outcome !== 'cleaned') throw shutdownNotCleanedError(shutdown);
         } catch (err) {
           process.stderr.write(`[runtime-cli] shutdown error: ${err}\n`);
           throw err;
@@ -1179,6 +1241,7 @@ export async function main(): Promise<void> {
   // ── V2 event-driven poll loop (no watchdog) ────────────────────────────
   process.stderr.write('[runtime-cli] Using runtime v2 (event-driven, no watchdog)\n');
   let lastLeaderNudgeReason = '';
+  const reportWorkerAttention = createWorkerAttentionReporter();
   // Recovery grace is persisted in revisioned config and survives owner restart.
 
   while (pollActive) {
@@ -1222,16 +1285,14 @@ export async function main(): Promise<void> {
         `[runtime-cli/v2] phase=${snap.phase} pending=${snap.tasks.pending} blocked=${snap.tasks.blocked} in_progress=${snap.tasks.in_progress} completed=${snap.tasks.completed} failed=${snap.tasks.failed} dead=${snap.deadWorkers.length} totalMs=${snap.performance.total_ms}\n`,
       );
       const failureLimit = resolveTaskFailureLimit((await readTeamConfig(teamName, cwd))?.task_failure_limit);
-      const leaderGuidance = deriveTeamLeaderGuidance(buildTeamLeaderGuidanceInput(snap, failureLimit));
+      const leaderGuidance = await leaderGuidanceFor(teamName, cwd, snap, failureLimit);
       process.stderr.write(
         `[runtime-cli/v2] leader_next_action=${leaderGuidance.nextAction} reason=${leaderGuidance.reason}\n`,
       );
       for (const recommendation of snap.recommendations) {
         process.stderr.write(`[runtime-cli/v2] recommendation=${recommendation}\n`);
       }
-      for (const entry of deriveWorkerAttention(snap)) {
-        process.stderr.write(`[runtime-cli/v2] ${formatWorkerAttention(entry)}\n`);
-      }
+      reportWorkerAttention(deriveWorkerAttention(snap));
       if (leaderGuidance.nextAction === 'wait-for-team') {
         lastLeaderNudgeReason = '';
       }
@@ -1283,8 +1344,7 @@ export async function main(): Promise<void> {
         if (!hasFailures) {
           // Sentinel gate before declaring success
           const gateResult = await waitForSentinelReadiness({
-            workspace: cwd,
-            logPath: sentinelLogPath(cwd),
+            ...sentinelGateTarget(cwd),
             timeoutMs: sentinelGateTimeoutMs,
             pollIntervalMs: sentinelGatePollIntervalMs,
           });

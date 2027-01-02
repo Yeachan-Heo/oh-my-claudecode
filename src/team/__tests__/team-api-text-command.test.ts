@@ -115,9 +115,9 @@ const withBody = (head: string, body: string) => `${head}\n${body}\nOMC_TEXT`;
 const TEXT_FORM_CASES: Array<[string, string]> = [
   ['invalid JSON in --input', withBody(TEXT_HEAD('{"team_name":"demo"'), 'hello')],
   ['empty --input', withBody(TEXT_HEAD(''), 'hello')],
-  ['non-object JSON written with spaces', withBody(TEXT_HEAD('[ 1 ]'), 'hello')],
-  ['JSON with spaces', withBody(TEXT_HEAD('{ "team_name": "demo" }'), 'hello')],
-  ['JSON with an escape for an ordinary character', withBody(TEXT_HEAD('{"team_name":"\\u0064emo"}'), 'hello')],
+  ['non-object JSON in --input written with spaces', withBody(TEXT_HEAD('[ 1 ]'), 'hello')],
+  ['JSON in --input with spaces', withBody(TEXT_HEAD('{ "team_name": "demo" }'), 'hello')],
+  ['JSON in --input with an escape for an ordinary character', withBody(TEXT_HEAD('{"team_name":"\\u0064emo"}'), 'hello')],
   ['an apostrophe written as a literal quote', withBody(TEXT_HEAD(`{"team_name":"it's"}`), 'hello')],
   ['a field name with an uppercase letter', withBody(TEXT_HEAD(TEXT_INPUT, 'Body'), 'hello')],
   ['--input in double quotes', withBody(`${OMC} team api send-message --input "{}" --text-stdin body <<'OMC_TEXT'`, 'hello')],
@@ -127,25 +127,25 @@ const TEXT_FORM_CASES: Array<[string, string]> = [
   ['--json twice', withBody(`${OMC} team api send-message --input '${TEXT_INPUT}' --text-stdin body --json --json <<'OMC_TEXT'`, 'hello')],
   ['--input with --json', withBody(`${OMC} team api send-message --input '${TEXT_INPUT}' --json <<'OMC_TEXT'`, 'hello')],
   ['a text line equal to the marker', withBody(TEXT_HEAD(TEXT_INPUT), 'hello\nOMC_TEXT\nworld')],
-  ['a non-object JSON array written without spaces', withBody(TEXT_HEAD('[1]'), 'hello')],
+  ['a non-object JSON array in --input written without spaces', withBody(TEXT_HEAD('[1]'), 'hello')],
   ['a non-object JSON string written without spaces', withBody(TEXT_HEAD('"demo"'), 'hello')],
-  ['a non-object JSON null', withBody(TEXT_HEAD('null'), 'hello')],
-  ['an operation name with a shell character', withBody(`${OMC} team api x;sh --input '${TEXT_INPUT}' --text-stdin body <<'OMC_TEXT'`, 'hello')],
+  ['a non-object JSON null in --input', withBody(TEXT_HEAD('null'), 'hello')],
+  ['an operation name with a shell character, text form', withBody(`${OMC} team api x;sh --input '${TEXT_INPUT}' --text-stdin body <<'OMC_TEXT'`, 'hello')],
 ];
 
 const JSON_FORM_CASES: Array<[string, string]> = [
   ['invalid JSON in the body', withBody(JSON_HEAD, '{"team_name":"demo"')],
   ['an empty body', withBody(JSON_HEAD, '')],
   ['a body with a line equal to the marker', withBody(JSON_HEAD, '{"a":1}\nOMC_TEXT')],
-  ['JSON with spaces', withBody(JSON_HEAD, '{ "team_name": "demo" }')],
-  ['JSON with an escape for an ordinary character', withBody(JSON_HEAD, '{"team_name":"\\u0064emo"}')],
+  ['JSON body with spaces', withBody(JSON_HEAD, '{ "team_name": "demo" }')],
+  ['JSON body with an escape for an ordinary character', withBody(JSON_HEAD, '{"team_name":"\\u0064emo"}')],
   ['JSON followed by a blank line', withBody(JSON_HEAD, '{"a":1}\n')],
-  ['non-object JSON written with spaces', withBody(JSON_HEAD, '[ 1 ]')],
+  ['non-object JSON body written with spaces', withBody(JSON_HEAD, '[ 1 ]')],
   ['--json before --input -', `${OMC} team api send-message --json --input - <<'OMC_TEXT'\n{"a":1}\nOMC_TEXT`],
   ['--input with a value and --json', `${OMC} team api send-message --input '{"a":1}' --json <<'OMC_TEXT'\n{"a":1}\nOMC_TEXT`],
-  ['a non-object JSON array written without spaces', withBody(JSON_HEAD, '[1]')],
-  ['a non-object JSON null', withBody(JSON_HEAD, 'null')],
-  ['an operation name with a shell character', `${OMC} team api x;sh --input - --json <<'OMC_TEXT'\n{"a":1}\nOMC_TEXT`],
+  ['a non-object JSON array body written without spaces', withBody(JSON_HEAD, '[1]')],
+  ['a non-object JSON null body', withBody(JSON_HEAD, 'null')],
+  ['an operation name with a shell character, JSON form', `${OMC} team api x;sh --input - --json <<'OMC_TEXT'\n{"a":1}\nOMC_TEXT`],
 ];
 
 const MUTATIONS: Array<[string, (command: string) => string]> = [

@@ -3,10 +3,10 @@
 import { spawnSync } from 'node:child_process';
 import { createReadStream, existsSync, readdirSync, readFileSync } from 'node:fs';
 import { createInterface } from 'node:readline';
-import { join, sep } from 'node:path';
+import { join, resolve, sep } from 'node:path';
 import { maskSecrets } from '../../../../scripts/lib/jev-mask.mjs';
 import { listTranscripts, readTranscript } from '../../../../scripts/lib/transcript-reader.mjs';
-import { findWorkspaceRoot, repositoryIdentifierOf, resolveOmcStateRoot, workspaceIdentifier } from '../../../../scripts/lib/state-root.mjs';
+import { findWorkspaceRoot, gitTopOf, repositoryIdentifierOfRoot, resolveOmcStateRoot, workspaceIdentifier } from '../../../../scripts/lib/state-root.mjs';
 import { agentWrittenPrompts, isOwnerTyped, normalizeText, ownerTextOf, stripMemoryTags, unescapeJsonText } from '../../../owner-goals/scripts/lib/owner-prompts.mjs';
 import { projectRootOf } from '../../../owner-goals/scripts/lib/store.mjs';
 
@@ -175,7 +175,7 @@ export async function readSessions({ since = 0, root = null, includeSubagents = 
 // The legacy `<omc root>/state` is read there too: no other repository writes it, so it is this repository's history from before the marker.
 export async function stateDirsOf(root) {
   const omcRoot = await resolveOmcStateRoot(root);
-  const id = repositoryIdentifierOf(root);
+  const id = repositoryIdentifierOfRoot(gitTopOf(root) ?? resolve(root));
   const own = join(omcRoot, id, 'state');
   const ownRoot = omcRoot === join(root, '.omc');
   const workspace = findWorkspaceRoot(root);

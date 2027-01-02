@@ -155,7 +155,7 @@ function deriveStateGuidance(input: TeamLeaderGuidanceInput): TeamLeaderGuidance
     return {
       nextAction: 'check-attention',
       reason: `workers_need_attention:count=${attentionWorkers}`,
-      message: 'Check the workers listed under attention first. Healthy workers keep running.',
+      message: `Check the workers listed under attention first. Healthy workers keep running. ${teamWaitGuidance(input.wait?.teamName ?? '<team-name>', input.wait?.running ?? false)}`,
     };
   }
 

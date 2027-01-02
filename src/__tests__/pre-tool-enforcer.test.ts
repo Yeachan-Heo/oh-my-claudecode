@@ -1377,6 +1377,71 @@ describe('pre-tool-enforcer fallback gating (issue #970)', () => {
     ).toBe(true);
   });
 
+  it.each(['ralph', 'oh-my-claudecode:ralph', 'omc:ralph'])(
+    'clears awaiting confirmation when the skill is invoked as %s',
+    (skill) => {
+      const sessionId = `session-confirm-${skill.replace(/[^a-z]/g, '-')}`;
+      const sessionStateDir = join(tempDir, '.omc', 'state', 'sessions', sessionId);
+      writeJson(join(sessionStateDir, 'ralph-state.json'), {
+        active: true,
+        awaiting_confirmation: true,
+        session_id: sessionId,
+      });
+
+      runPreToolEnforcer({
+        tool_name: 'Skill',
+        toolInput: { skill },
+        cwd: tempDir,
+        session_id: sessionId,
+      });
+
+      expect(
+        JSON.parse(readFileSync(join(sessionStateDir, 'ralph-state.json'), 'utf-8')).awaiting_confirmation,
+      ).toBeUndefined();
+    },
+  );
+
+  it('keeps awaiting confirmation when another plugin skill with the same name is invoked', () => {
+    const sessionId = 'session-confirm-other-plugin';
+    const sessionStateDir = join(tempDir, '.omc', 'state', 'sessions', sessionId);
+    writeJson(join(sessionStateDir, 'ralph-state.json'), {
+      active: true,
+      awaiting_confirmation: true,
+      session_id: sessionId,
+    });
+
+    runPreToolEnforcer({
+      tool_name: 'Skill',
+      toolInput: { skill: 'other:ralph' },
+      cwd: tempDir,
+      session_id: sessionId,
+    });
+
+    expect(
+      JSON.parse(readFileSync(join(sessionStateDir, 'ralph-state.json'), 'utf-8')).awaiting_confirmation,
+    ).toBe(true);
+  });
+
+  it('leaves a shared mode state tagged with another session byte-for-byte unchanged', () => {
+    const sessionId = 'session-confirm-shared';
+    const sharedStatePath = join(tempDir, '.omc', 'state', 'ralph-state.json');
+    writeJson(sharedStatePath, {
+      active: true,
+      awaiting_confirmation: true,
+      session_id: 'session-owned-elsewhere',
+    });
+    const before = readFileSync(sharedStatePath, 'utf-8');
+
+    runPreToolEnforcer({
+      tool_name: 'Skill',
+      toolInput: { skill: 'oh-my-claudecode:ralph' },
+      cwd: tempDir,
+      session_id: sessionId,
+    });
+
+    expect(readFileSync(sharedStatePath, 'utf-8')).toBe(before);
+  });
+
   // === Model routing / forceInherit tests (issue #1868 catch-22) ===
 
   it('allows tier alias "sonnet" through when OMC_SUBAGENT_MODEL is set and forceInherit is enabled', () => {

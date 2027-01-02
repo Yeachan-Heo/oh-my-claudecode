@@ -2646,6 +2646,24 @@ describe('keyword-detector Polish paths and quotes', () => {
 
     expect(context).toContain('[MAGIC KEYWORD: AUTOPILOT]');
   });
+
+  it('does not start autopilot for a keyword inside a Polish quote that holds a nested quote pair', () => {
+    const context = runKeywordDetector('The old ticket said „please “use autopilot” on this task“ and closed.').hookSpecificOutput?.additionalContext ?? '';
+
+    expect(context).not.toContain('[MAGIC KEYWORD: AUTOPILOT]');
+  });
+
+  it('still starts autopilot after a Polish quote that holds a nested quote pair', () => {
+    const context = runKeywordDetector('Check „see “the FAQ” here“ first, then use autopilot on this task.').hookSpecificOutput?.additionalContext ?? '';
+
+    expect(context).toContain('[MAGIC KEYWORD: AUTOPILOT]');
+  });
+
+  it('still starts autopilot next to a Polish quote without a nested pair', () => {
+    const context = runKeywordDetector('Check „the FAQ” first, then use autopilot on this task.').hookSpecificOutput?.additionalContext ?? '';
+
+    expect(context).toContain('[MAGIC KEYWORD: AUTOPILOT]');
+  });
 });
 
 describe('keyword-detector hand-over of an answer with a systemMessage', () => {

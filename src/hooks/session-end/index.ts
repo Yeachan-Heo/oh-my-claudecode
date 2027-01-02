@@ -1003,11 +1003,12 @@ async function refreshOwnLeaderProcesses(
   const { teamNames } = await scanSessionOwnedTeams(root, sessionId);
   if (teamNames.length === 0) return;
   const stateTeamName = sessionStateTeamName(root, sessionId);
-  const reading = readLeader();
   for (const teamName of teamNames) {
     if (isAbandoned()) return;
     // A team that only the mode state names has no leader record to refresh while it has no config: it is skipped without a message.
     if (teamName === stateTeamName && !fs.existsSync(path.join(getOmcRoot(root), 'state', 'team', teamName, 'config.json'))) continue;
+    // The process is read for the first team that has a config; readLeader is memoized by the caller, so it is read once.
+    const reading = readLeader();
     try {
       await rebindTeamLeaderSession(teamName, root, sessionId, sessionId, reading);
     } catch (error) {

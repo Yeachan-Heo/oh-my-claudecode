@@ -32,9 +32,10 @@ import { encodeProjectPath } from './lib/encode-project-path.mjs';
 import { evaluateForceAgentDelegation } from './lib/force-agent-delegation-preflight.mjs';
 import { evaluateReadBudget, evaluateReadHistoryContext, skeletonMayShow } from './lib/read-budget-preflight.mjs';
 import { readDedupDenial } from './lib/read-dedup.mjs';
-import { fileObservationRows, HISTORY_CONTEXT_BYTES, timelineText } from './lib/read-gate-history.mjs';
+import { fileObservationRows, HISTORY_CONTEXT_BYTES, readGateHistoryOn, timelineText } from './lib/read-gate-history.mjs';
 import { writeReadSkeleton } from './lib/code-skeleton.mjs';
-import { findWorkspaceRoot, projectRootOf, resolveOmcStateRoot, resolveSessionStatePathsForHook, resolveTddRulesRoot } from './lib/state-root.mjs';
+import { observationMemoryRoot } from './lib/memory-root.mjs';
+import { projectRootOf, resolveOmcStateRoot, resolveSessionStatePathsForHook, resolveTddRulesRoot } from './lib/state-root.mjs';
 import { readStdin } from './lib/stdin.mjs';
 import { isBackgroundCall } from './lib/background-call.mjs';
 import { loadSecretLiterals } from './lib/secret-literals.mjs';
@@ -2026,55 +2027,6 @@ function getQuietLevel() {
 }
 
 /**
- * Resolve the .omc root directory for a given starting directory.
- *
- * Resolution order (mirrors src/lib/worktree-paths.ts getOmcRoot):
- *   1) OMC_STATE_DIR env — log a warning and fall through (full project-id
- *      derivation lives in the TS layer; use resolveOmcStateRoot() for async
- *      TS-backed OMC_STATE_DIR support in main()).
- *   2) Walk up from startDir looking for a .omc-workspace marker file.
- *      The first directory containing that file is the workspace anchor.
- *   3) git rev-parse --show-toplevel from startDir.
- *   4) Fallback to startDir itself.
- *
- * @param {string} startDir - Directory to resolve from (usually cwd from hook payload)
- * @returns {string} Absolute path to the .omc root directory
- */
-function resolveOmcRoot(startDir) {
-  const dir = startDir || process.cwd();
-
-  // 1) OMC_STATE_DIR: full project-id derivation is TS-only; warn and fall through.
-  if (process.env.OMC_STATE_DIR) {
-    process.stderr.write(
-      '[omc] OMC_STATE_DIR is set; resolveOmcRoot() falling through to workspace-marker ' +
-      'resolution. Use resolveOmcStateRoot() for full OMC_STATE_DIR support.\n'
-    );
-  }
-
-  // 2) The .omc-workspace marker, found by the shared walk that stops at $HOME before it tests a marker
-  const workspaceRoot = findWorkspaceRoot(dir);
-  if (workspaceRoot) return join(workspaceRoot, '.omc');
-
-  // 3) git rev-parse --show-toplevel
-  try {
-    const top = execFileSync('git', ['rev-parse', '--show-toplevel'], {
-      cwd: dir,
-      encoding: 'utf-8',
-      stdio: ['pipe', 'pipe', 'pipe'],
-      timeout: BOUNDED_GIT_TIMEOUT_MS,
-      windowsHide: true,
-    }).trim();
-    if (top) return join(top, '.omc');
-  } catch {
-    // not in a git repo — fall through
-  }
-
-  // 4) Fallback to startDir
-  return join(dir, '.omc');
-}
-
-
-/**
  * Resolve transcript path in worktree environments.
  * Mirrors logic used by context safety/guard hooks.
  */
@@ -2980,6 +2932,13 @@ function isSkillOffByState(name, directory) {
   return skillStatesEnabled() && skillStateOf(name, skillStateListsForHook(directory)).state === 'off';
 }
 
+// True for a bare skill name or one in the OMC namespace (oh-my-claudecode: or omc:), case-insensitive.
+function isOmcSkillReference(rawSkillName) {
+  if (typeof rawSkillName !== 'string') return false;
+  const lower = rawSkillName.toLowerCase();
+  return !lower.includes(':') || lower.startsWith('oh-my-claudecode:') || lower.startsWith('omc:');
+}
+
 // The skill name a Skill tool call gives, as the call gives it; undefined when it gives none.
 function rawSkillNameOf(data) {
   const toolInput = data.toolInput || data.tool_input || {};
@@ -3104,6 +3063,8 @@ function clearAwaitingConfirmationFlag(stateDir, stateName, sessionId) {
       if (pathHasSymbolicLink(stateDir, statePath) || !existsSync(statePath)) continue;
       const state = JSON.parse(readFileSync(statePath, 'utf-8'));
       if (!state || typeof state !== 'object' || !state.awaiting_confirmation) continue;
+      // A state tagged with another session belongs to that session: it is left as it is.
+      if (state.session_id && state.session_id !== safeSessionId) continue;
       delete state.awaiting_confirmation;
       atomicWriteFileSync(statePath, JSON.stringify(state, null, 2));
     } catch {
@@ -4262,7 +4223,7 @@ function powerShellMutatesBaseline(text) {
 // Hook integrity (OMC_HOOK_INTEGRITY=warn|enforce): the baseline directory <integrityStateDir()>/hook-integrity is written by the hooks
 // and by omc hook-integrity only. A write tool call, or a shell command (Bash, Monitor with a command), that writes into that
 // directory, into one of its parents (rm -rf of the state root) or by a wildcard that matches one of them is refused. So is a Bash command
-// with a target the scanner cannot place (a variable, ~user, a relative path after a cd it cannot follow) when it names the baseline or .omc.
+// with a target the scanner cannot place (a variable, ~user, a relative path after a cd it cannot follow) when it names the baseline or the whole .omc directory.
 // A PowerShell command has no scanner: powerShellMutatesBaseline judges its words. Fail-open: an error gives no refusal.
 async function evaluateHookIntegrityGuard(toolName, data, directory) {
   const toolInput = data?.tool_input ?? data?.toolInput;
@@ -4279,7 +4240,7 @@ async function evaluateHookIntegrityGuard(toolName, data, directory) {
       : isWriteTool(toolName) ? absoluteWriteTargets(toolName, data, cwd).map((target) => target.path) : [];
     const inside = paths.some((path) => overlapsBaseline(path, baselineDir));
     const unreadNamed = scanned.some((target) => target.unread || !isAbsolute(target.path) || target.path.includes('\u0000'))
-      && /hook-integrity|\.omc/.test(command);
+      && (/hook-integrity/.test(command) || OMC_WHOLE_DIRECTORY.test(command));
     // `omc hook-integrity store` replaces the baseline from the current files, so a shell command that runs it is refused too, PowerShell included.
     const storesBaseline = typeof command === 'string' && runsBaselineStore(command);
     const psRefused = powershell && typeof command === 'string' && powerShellMutatesBaseline(command);
@@ -4833,8 +4794,8 @@ function endsOrReadsVoiceCall(input) {
   if (input?.action === 'get_status') return true;
   return input?.action === 'end_call' && input.text === undefined && input.task === undefined && input.pane === undefined;
 }
-// Whether a call to a memory tool writes. memory_save previews with preview: true; wiki_evidence writes on attach and on reconcile
-// with dryRun false (its default is a report); wiki_graph writes on export, wiki_merge on apply, wiki_relation_audit with verdicts and
+// Whether a call to a memory tool writes. memory_save previews with preview: true; wiki_evidence reads with get and with reconcile unless
+// dryRun is false, so any other action writes; wiki_graph writes on export, wiki_merge on apply, wiki_relation_audit with verdicts and
 // wiki_lint with writeReports. Everything else reads.
 function isMemoryWriteCall(tool, toolInput) {
   const input = toolInput !== null && typeof toolInput === 'object' ? toolInput : {};
@@ -4842,7 +4803,7 @@ function isMemoryWriteCall(tool, toolInput) {
   if (MEMORY_READ_ACTIONS.has(tool)) return !MEMORY_READ_ACTIONS.get(tool).includes(input.action);
   switch (tool) {
     case 'memory_save': return input.preview !== true;
-    case 'wiki_evidence': return input.action === 'attach' || (input.action === 'reconcile' && input.dryRun === false);
+    case 'wiki_evidence': return !(input.action === 'get' || (input.action === 'reconcile' && input.dryRun !== false));
     case 'wiki_graph': return input.op === 'export';
     case 'wiki_merge': return input.op === 'apply';
     case 'wiki_relation_audit': return Array.isArray(input.verdicts);
@@ -5590,7 +5551,8 @@ async function main() {
         // Pass rawSkillName to distinguish OMC skills from project custom skills (issue #1581)
         const rawSkillName = rawSkillNameOf(data);
         writeSkillActiveState(stateDir, skillName, sid, rawSkillName);
-        confirmSkillModeStates(stateDir, skillName, sid);
+        // Only a bare name or an OMC-namespaced one confirms the mode; another plugin's skill named alike does not.
+        if (isOmcSkillReference(rawSkillName)) confirmSkillModeStates(stateDir, skillName, sid);
       }
     }
 
@@ -6070,7 +6032,13 @@ async function main() {
     // allowlisted paths, and OMC_READ_BUDGET=off pass through.
     // OMC_READ_GATE_HISTORY=1: the warning and the denial quote the observations of the file (see read-gate-history.mjs).
     // Relative spellings of the file are read from the project root, not from the cwd, which may be a subdirectory of it.
-    const historyLookup = (absolutePath) => fileObservationRows({ omcRoot, absolutePath, projectRoot: projectRootOf(directory) ?? directory });
+    // The observations are read from the .omc the observer writes to: under OMC_MEMORY=1 the memory location of the folder that owns them
+    // (observationMemoryRoot), else omcRoot. It is resolved
+    // once, and only when the timeline is on for a Read or a Bash call, since this hook runs before every tool. A refused location (null) reads nothing.
+    const historyRoot = readGateHistoryOn() && (toolName === 'Read' || toolName === 'Bash')
+      ? (memorySwitch('memory') ? await observationMemoryRoot(directory) : omcRoot)
+      : null;
+    const historyLookup = (absolutePath) => historyRoot === null ? null : fileObservationRows({ omcRoot: historyRoot, absolutePath, projectRoot: projectRootOf(directory) ?? directory });
     // Not in auto mode: a Read input changed without a decision may be rejected there, as the image copy and the Bash rewrite are skipped too.
     let readBudget = evaluateReadBudget({
       toolName,

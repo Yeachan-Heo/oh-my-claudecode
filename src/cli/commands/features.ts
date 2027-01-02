@@ -40,9 +40,10 @@ import { keptOnByReset, resetViewOf } from '../features-screen/state.js';
 import { loadedFromSettings } from '../settings-env.js';
 import { bundleCommand, conflictsOfFeature, controlOf, placeText, placesOfFeature, settingDetails, stateWord, titleOf } from './features-bundle.js';
 import type { Control, FeatureDetails, SettingDetails } from './features-bundle.js';
+import { RESTART_NOTE } from './features-bundle-save.js';
 
 const APPLY_NOTE: Record<FeatureView['appliesAfter'], string> = {
-  restart: 'A change applies to the next Claude Code session.',
+  restart: RESTART_NOTE,
   'next-command': 'A change applies to the next omc command.',
   now: 'A change applies now.',
 };
@@ -145,7 +146,7 @@ function loadModel(): PanelModel | undefined {
 /** The view of one feature; prints an error and returns undefined when the id is not a feature. */
 function featureOf(model: PanelModel, id: string): FeatureView | undefined {
   const view = model.features.find((candidate) => candidate.id === id);
-  if (view === undefined) fail(`unknown feature: ${id}; list them with: omc features list`, 2);
+  if (view === undefined) fail('unknown feature; list them with: omc features list', 2);
   return view;
 }
 
@@ -446,11 +447,12 @@ function switchAfter(deps: PanelDeps, target: Change['target']): SwitchView | un
   return model.features.flatMap((view) => view.settings).find((setting) => setting.name === target.option)?.control;
 }
 
-/** One keeper as a line: its name, the place it sits in, and what removes it. */
+/** One keeper as a line: its name, the place it sits in, and what removes it. A project keeper's name already gives its file. */
 function keeperLine(keeper: Keeper): string {
   const place = SOURCE_TEXT[keeper.source];
   if (keeper.command !== undefined) return `${keeper.name} (${place}): run ${keeper.command}.`;
-  if (keeper.source === 'shell' || keeper.source === 'project') return `${keeper.name} (${place}): change it there.`;
+  if (keeper.source === 'project') return `${keeper.name}: change it there.`;
+  if (keeper.source === 'shell') return `${keeper.name} (${place}): change it there.`;
   return `${keeper.name} (${place}): change it by hand.`;
 }
 
@@ -458,8 +460,8 @@ function keeperLine(keeper: Keeper): string {
 function reportKeptBy(deps: PanelDeps, intent: Intent, after: SwitchView, wanted: 'on' | 'off'): void {
   const keepers = keepersOf(deps, intent.target, wanted);
   if (keepers.length === 0) {
-    const note = after.note === undefined ? '' : ` ${after.note}`;
-    say(`${intent.label}: the state is ${stateWord(after)}, from ${SOURCE_TEXT[after.source]}.${note}`);
+    const named = variableOfSwitch(intent.sw);
+    say(`${intent.label}: the state is ${stateWord(after)}, from ${SOURCE_TEXT[after.source]}${named && named !== intent.label ? ` (${named})` : ''}.${after.note === undefined ? '' : ` ${after.note}`}`);
     return;
   }
   say(`${intent.label} is still ${stateWord(after)} because of:`);

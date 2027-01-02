@@ -1,6 +1,6 @@
 import { afterEach, describe, expect, it } from 'vitest';
 import { execFileSync } from 'node:child_process';
-import { chmodSync, mkdtempSync, mkdirSync, readFileSync, readdirSync, rmSync, writeFileSync } from 'node:fs';
+import { chmodSync, mkdtempSync, mkdirSync, readFileSync, readdirSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 
@@ -212,5 +212,48 @@ cmd_feature demo 'Demo Feature'
         expect(body.indexOf(sideEffect)).toBeGreaterThan(validatorOffset);
       }
     }
+  });
+
+  it('cmd_review returns 1 with no side effects when the worktree creator prints nothing and exits 1', () => {
+    const root = realpathSync.native(mkdtempSync(join(tmpdir(), 'omc-psm-review-empty-')));
+    tempDirs.push(root);
+    const repo = join(root, 'repo');
+    const markers = join(root, 'markers');
+    mkdirSync(repo, { recursive: true });
+    mkdirSync(markers, { recursive: true });
+    const prJson = JSON.stringify({
+      title: 'Demo',
+      author: { login: 'alice' },
+      headRefName: 'feature',
+      baseRefName: 'main',
+      url: 'https://github.com/owner/repo/pull/42',
+      body: '',
+      files: [],
+    });
+
+    const execution = commandExit(`
+source "$PSM"
+unset OMC_PSM_REVIEW_SANDBOX OMC_PSM_PR_PRECHECK
+psm_consent_enabled() { return 1; }
+psm_parse_ref() { printf 'pr|demo|owner/repo|42|%s|main|github|owner/repo#42' "$REPO"; }
+provider_github_available() { return 0; }
+provider_call() { printf '%s' "$PR_JSON"; }
+psm_review_escalations() { return 0; }
+psm_review_decide() { printf 'ok|host|'; }
+psm_create_pr_worktree() { return 1; }
+psm_write_worktree_file() { touch "$MARKERS/context"; }
+psm_create_tmux_session() { touch "$MARKERS/tmux"; }
+psm_launch_claude() { touch "$MARKERS/claude"; }
+psm_add_session() { touch "$MARKERS/session"; }
+cmd_review 'owner/repo#42'
+`, {
+      ...process.env,
+      PSM: PSM_PATH,
+      REPO: repo,
+      MARKERS: markers,
+      PR_JSON: prJson,
+    });
+    expect(execution.status).toBe(1);
+    expect(readdirSync(markers)).toEqual([]);
   });
 });

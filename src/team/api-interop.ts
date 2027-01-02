@@ -596,7 +596,7 @@ const LAUNCH_MARKER_TRIGGER_LIMIT = 200;
 export function withLaunchMarker(trigger: string, worker: WorkerInfo, conversation: WorkerConversation | null): string {
   const attemptId = worker.launch_attempt_id;
   if (worker.worker_cli !== 'codex' || !attemptId) return trigger;
-  if (conversation?.launch_attempt_id === attemptId) return trigger;
+  if (conversation?.provider === 'codex' && conversation.launch_attempt_id === attemptId) return trigger;
   const marked = `${trigger} [launch:${attemptId.slice(0, 12)}]`;
   return marked.length >= LAUNCH_MARKER_TRIGGER_LIMIT ? trigger : marked;
 }

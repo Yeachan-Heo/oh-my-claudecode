@@ -798,6 +798,18 @@ describe('team leader process: pid source, liveness and hand-over order', () => 
     expect(calls).toContainEqual({ team: OWN_TEAM, from: NEW_SESSION, to: NEW_SESSION });
   });
 
+  it('a resume that hands a team over and then refreshes the teams of the session reads the leader process once', async () => {
+    const reading = vi.fn((): LeaderReading => ({ pid: process.pid }));
+    leaderMocks.reading = reading;
+    writeTeam(OLD_SESSION);
+    writeTeam(NEW_SESSION, undefined, OWN_TEAM, OWN_INSTANCE);
+    recordTeamLeaderTransition(dir, OLD_SESSION, 'resume');
+
+    await expect(rebindSessionOwnedTeamsOnTransition(dir, NEW_SESSION, 'resume')).resolves.toEqual([TEAM]);
+    expect(handoverMocks.rebinds).toContainEqual({ team: OWN_TEAM, from: NEW_SESSION, to: NEW_SESSION });
+    expect(reading).toHaveBeenCalledTimes(1);
+  });
+
   it('readLeaderReading takes the leader pid from OMC_SESSION_OWNER_PID', () => {
     process.env.OMC_SESSION_OWNER_PID = String(process.pid);
     expect(readLeaderReading().pid).toBe(process.pid);

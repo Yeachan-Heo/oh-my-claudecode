@@ -21,7 +21,7 @@ import { buildAllTools, buildListToolsResponse } from '../../../mcp/tool-registr
 import { parseFrontmatter, readPage, serializePage, writePage } from '../storage.js';
 import { WIKI_SCHEMA_VERSION, type WikiPage, type WikiPageFrontmatter, type WikiRelation } from '../types.js';
 import { lintWiki } from '../lint.js';
-import { liveRelations, neighborsOf, runWikiGraph } from '../graph.js';
+import { liveRelations, NEIGHBOR_LIMIT, neighborhoodOf, neighborsOf, runWikiGraph } from '../graph.js';
 import { deletePage, readLog } from '../storage.js';
 import { runWikiRelationAudit } from '../audit.js';
 import { runWikiMerge } from '../merge.js';
@@ -1759,6 +1759,51 @@ describe('explicit relations: one-step neighbours and the relation vocabulary', 
 
     expect(neighborsOf(tempDir, 'a.md')).toEqual([]);
     expect(neighborsOf(tempDir, 'missing.md')).toEqual([]);
+  });
+
+  it('neighborhoodOf lists each relation once, at the hop it is reached, and a loop ends', () => {
+    writeLinked('a.md', 'A', [{ rel: 'CAUSES', to: 'b.md', source: 'memory_entry', evidence: 'evidence for a.md' }]);
+    writeLinked('b.md', 'B', [{ rel: 'CAUSES', to: 'c.md', source: 'memory_entry', evidence: 'evidence for b.md' }]);
+    writeLinked('c.md', 'C', [{ rel: 'CAUSES', to: 'd.md', source: 'memory_entry', evidence: 'evidence for c.md' }]);
+    writeLinked('d.md', 'D', [{ rel: 'CAUSES', to: 'a.md', source: 'memory_entry', evidence: 'evidence for d.md' }]);
+    const around = (hops: number) => neighborhoodOf(tempDir, 'a.md', { hops, visible: () => true }).edges
+      .map(({ hop, edge }) => `${hop} ${edge.from}>${edge.to}`);
+
+    expect(around(1)).toEqual(['1 a.md>b.md', '1 d.md>a.md']);
+    expect(around(2)).toEqual(['1 a.md>b.md', '1 d.md>a.md', '2 b.md>c.md', '2 c.md>d.md']);
+    expect(around(3)).toEqual(around(2));
+  });
+
+  it('neighborhoodOf neither lists nor walks through a page it does not show', () => {
+    writeLinked('a.md', 'A', [{ rel: 'CAUSES', to: 'b.md', source: 'memory_entry', evidence: 'evidence for a.md' }]);
+    writeLinked('b.md', 'B', [{ rel: 'CAUSES', to: 'c.md', source: 'memory_entry', evidence: 'evidence for b.md' }]);
+    writeLinked('c.md', 'C', []);
+
+    expect(neighborhoodOf(tempDir, 'a.md', { hops: 3, visible: file => file !== 'b.md' })).toEqual({ edges: [], limited: false });
+    // The page the query starts from is not checked: its relations still show.
+    expect(neighborhoodOf(tempDir, 'a.md', { hops: 2, visible: file => file !== 'a.md' }).edges).toHaveLength(2);
+  });
+
+  it('neighborhoodOf cuts the list at NEIGHBOR_LIMIT and says so only when it leaves some out', () => {
+    writeLinked('hub.md', 'Hub', []);
+    for (let i = 0; i < NEIGHBOR_LIMIT; i++) {
+      writeLinked(`spoke-${i}.md`, `Spoke ${i}`, [{ rel: 'SUPPORTS', to: 'hub.md', source: 'memory_entry', evidence: `evidence for spoke-${i}.md` }]);
+    }
+    const full = neighborhoodOf(tempDir, 'hub.md', { hops: 1, visible: () => true });
+    expect(full.edges).toHaveLength(NEIGHBOR_LIMIT);
+    expect(full.limited).toBe(false);
+
+    writeLinked('spoke-extra.md', 'Spoke Extra', [{ rel: 'SUPPORTS', to: 'hub.md', source: 'memory_entry', evidence: 'evidence for spoke-extra.md' }]);
+    const cut = neighborhoodOf(tempDir, 'hub.md', { hops: 1, visible: () => true });
+    expect(cut.edges).toHaveLength(NEIGHBOR_LIMIT);
+    expect(cut.limited).toBe(true);
+  });
+
+  it('neighborhoodOf refuses a hop count outside 1 to 3', () => {
+    writeLinked('a.md', 'A', []);
+
+    expect(() => neighborhoodOf(tempDir, 'a.md', { hops: 0, visible: () => true })).toThrow('hops must be 1 to 3');
+    expect(() => neighborhoodOf(tempDir, 'a.md', { hops: 4, visible: () => true })).toThrow('hops must be 1 to 3');
   });
 
   it('uses the built-in relations when the wiki has no Relations table', () => {

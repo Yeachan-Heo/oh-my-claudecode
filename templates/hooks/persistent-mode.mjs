@@ -2085,16 +2085,11 @@ async function main() {
           const currentCount = autopilot.state.reinforcement_count || 0;
           // autopilot.maxIterations (1 to 19): at the cap this Stop does not block for autopilot and does not count. It falls through
           // to the other modes, which may still block; the release that ends this Stop carries autopilotCapNote. The state stays for
-          // resume; its heartbeat is refreshed under the same snapshot check.
+          // resume, and its last_checked_at is not refreshed here, so the state turns stale two hours after its last counted resumption.
           const userCap = autopilotIterationCap(directory);
           const capReached = userCap !== null && currentCount >= userCap;
           if (capReached) {
-            withStateFileLockSync(autopilot.path, () => {
-              const current = readJsonFile(autopilot.path);
-              if (!current || JSON.stringify(current) !== loadedSnapshot) return;
-              writeJsonFile(autopilot.path, { ...autopilot.state, last_checked_at: new Date().toISOString() });
-            });
-            autopilotCapNote = `[AUTOPILOT] autopilot.maxIterations reached (${userCap} resumptions). The autopilot state is kept. Raise or remove autopilot.maxIterations in the config to continue.`;
+            autopilotCapNote = `[AUTOPILOT] autopilot.maxIterations reached (${userCap} resumptions). The autopilot state is kept. Raise or remove autopilot.maxIterations in the config, then send the next message in this session: the run continues, counting on from ${userCap}, while its state is within 2 hours of its last resumption; after that, /autopilot starts a new run and its resumption count starts at 0.`;
           }
           const newCount = currentCount + 1;
           if (!capReached && newCount <= 20) {

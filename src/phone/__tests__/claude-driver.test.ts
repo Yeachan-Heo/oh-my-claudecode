@@ -226,7 +226,9 @@ const CONFIG: PhoneConfig = {
   fishVoiceId: '',
   language: 'pl-PL',
   livekitUrl: '',
+  livekitSipUri: '',
   port: 8092,
+  missedCallPort: 8093,
   model: 'agent',
   session: { model: 'sonnet', effort: 'medium' },
   directories: [],
@@ -234,6 +236,8 @@ const CONFIG: PhoneConfig = {
   pronunciation: {},
   storeText: true,
   missedCall: false,
+  incomingCall: false,
+  callNote: false,
 };
 
 function ctxOf(f: Fixture, sessionName = 'omc-phone'): DriverContext {
@@ -460,6 +464,33 @@ describe('settings of a start and of a wake', () => {
     expect(startsOf(f)).toHaveLength(1);
     expect(calls(f).some((argv) => argv.includes('--resume'))).toBe(true);
     expect(readRecord(f).id).toBe('cccccccc');
+  });
+
+  it('leaves the session alone while an incoming call runs, even when its settings are out of date', async () => {
+    const f = fixture();
+    const ctx = ctxOf(f);
+    expect(await driverOf(f).ensureWaiting(ctx, WAITS)).toEqual({ ok: true });
+    writeFileSync(join(f.bridgeDir, 'incoming-call'), String(process.pid));
+    expect(await finishedThen(f, opusOf(ctx))).toEqual({ ok: true });
+    expect(calls(f).some((argv) => argv[0] === 'stop')).toBe(false);
+    expect(startsOf(f)).toHaveLength(1);
+    expect(calls(f).some((argv) => argv.includes('--resume'))).toBe(true);
+    expect(readRecord(f).id).toBe('cccccccc');
+  });
+
+  it('starts no session when the resume fails while an incoming call runs, and stops none', async () => {
+    const f = fixture();
+    const ctx = ctxOf(f);
+    currentRecord(f, ctx, 'aaaaaaaa');
+    writeFileSync(join(f.bridgeDir, 'incoming-call'), String(process.pid));
+    setFake(f, {
+      rows: [row('aaaaaaaa', 'omc-phone', 'done')],
+      resume: { status: 1, output: 'no such session' },
+      start: { status: 0, id: 'dddddddd', rowState: 'done', wait: true },
+    });
+    expect(await driverOf(f).ensureWaiting(ctx, WAITS)).toMatchObject({ ok: false, reason: 'start_failed' });
+    expect(calls(f).some((argv) => argv[0] === 'stop')).toBe(false);
+    expect(startsOf(f)).toHaveLength(0);
   });
 
   it('starts one new session when the resume of the saved session fails', async () => {

@@ -316,7 +316,7 @@ vi.mock('../worker-launch-ack.js', async (importOriginal) => ({
 
 import { containerNameFor } from '../container-launch.js';
 import { scaleDown, scaleUp } from '../scaling.js';
-import type { TeamConfig, TeamScaleUpAttempt, TeamSleepState } from '../types.js';
+import type { TeamConfig, TeamScaleDownAttempt, TeamScaleUpAttempt, TeamSleepState } from '../types.js';
 
 const TEAM_INSTANCE_ID = '11111111-1111-4111-8111-111111111111';
 const SLEEP_STATE: TeamSleepState = {
@@ -571,6 +571,28 @@ describe('scaleUp duplicate worker guard', () => {
     expect(teamOpsMocks.teamWriteWorkerIdentity).not.toHaveBeenCalled();
   });
 
+  it.skipIf(process.platform === 'win32')('refuses a worker whose push guard needs git 2.31 before it splits a pane', async () => {
+    // The guard's git check runs `git version` from PATH; a fake git 2.30 in <cwd>/bin goes first, and PATH is restored after the test.
+    const previousPath = process.env.PATH;
+    process.env.PATH = `${join(cwd, 'bin')}${delimiter}${previousPath ?? ''}`;
+    onTestFinished(() => {
+      if (previousPath === undefined) delete process.env.PATH;
+      else process.env.PATH = previousPath;
+    });
+    await mkdir(join(cwd, 'bin'), { recursive: true });
+    const fakeGit = join(cwd, 'bin', 'git');
+    await writeFile(fakeGit, '#!/bin/sh\necho "git version 2.30.2"\n', 'utf-8');
+    await chmod(fakeGit, 0o755);
+    config = makeConfig({ agent_type: 'codex', next_worker_index: 2 });
+
+    const result = await scaleUp('demo-team', 1, 'codex', [{ subject: 'demo', description: 'demo task' }], cwd,
+      { OMC_TEAM_SCALING_ENABLED: '1', OMC_TEAM_SKIP_READY_WAIT: '1' } as NodeJS.ProcessEnv);
+
+    expect(result).toMatchObject({ ok: false });
+    expect(JSON.stringify(result)).toContain('git 2.31 or newer is required');
+    expect(tmuxUtilsMocks.tmuxSpawn.mock.calls.some(([args]) => args[0] === 'split-window')).toBe(false);
+  });
+
   describe('ACP transport of a scaled-up worker', () => {
     const tasks = [{ subject: 'demo', description: 'demo task' }];
 
@@ -626,6 +648,17 @@ describe('scaleUp duplicate worker guard', () => {
       const launch = spawnedLaunch();
       expect(launch.launchArgs).not.toContain('--acp-worker');
       expect(launch.envVars).not.toHaveProperty('OMC_TEAM_WORKER_TRANSPORT');
+    });
+
+    it('writes the overlay of a scaled-up ACP worker with its task and the ACP answer protocol', async () => {
+      const result = await scaleUp('demo-team', 1, 'gemini', tasks, cwd,
+        { OMC_TEAM_SCALING_ENABLED: '1', OMC_TEAM_SKIP_READY_WAIT: '1', OMC_TEAM_ACP: 'gemini' } as NodeJS.ProcessEnv);
+
+      expect(result).toMatchObject({ ok: true });
+      const overlay = await readFile(join(teamStateRoot(cwd, 'demo-team'), 'workers', 'worker-2', 'AGENTS.md'), 'utf-8');
+      expect(overlay).toContain('- **Task 1**: demo');
+      expect(overlay).toContain('The answer arrives as a mailbox message in this session.');
+      expect(overlay).not.toContain('every 30 seconds');
     });
 
     it('refuses an unknown OMC_TEAM_ACP value before any worker is reserved or launched', async () => {
@@ -2659,6 +2692,122 @@ describe('scaleUp duplicate worker guard', () => {
     expect(result).toEqual({ ok: false, error: 'task_release_failed:5', returnedTaskIds: ['3'] });
     expect(config.workers.map((worker) => worker.name)).toEqual(['worker-1', 'worker-2']);
     expect(config.active_scale_down).toMatchObject({ phase: 'failed', failure_reason: 'task_release_failed:5' });
+  });
+
+  it('a plain scale-down refuses to resume a failed release: only a release finishes it', async () => {
+    config = makeConfig({
+      state_revision: 4,
+      worker_count: 2,
+      workers: [
+        { name: 'worker-1', index: 1, role: 'claude', assigned_tasks: [], pane_id: '%1' },
+        { name: 'worker-2', index: 2, role: 'claude', assigned_tasks: [], pane_id: '%2' },
+      ],
+      active_scale_down: {
+        operation_id: 'failed-release', phase: 'failed', instance_id: TEAM_INSTANCE_ID, pid: 999_999,
+        process_started_at: 'dead-process', workers: [{ name: 'worker-2', pane_id: '%2' }],
+        state_revision: 4, failure_reason: 'task_release_failed:3', release: true,
+        created_at: new Date().toISOString(), updated_at: new Date().toISOString(),
+      } as TeamScaleDownAttempt,
+    });
+    processIdentityMocks.isProcessIdentityDead.mockReturnValue(true);
+    processIdentityMocks.currentProcessStartIdentity.mockReturnValue('linux:live');
+    stubLiveDrainedWorker();
+
+    const result = await scaleDown('demo-team', cwd, { workerNames: ['worker-2'], drainTimeoutMs: 1_000 });
+
+    expect(result).toEqual({ ok: false, error: 'release_unfinished:worker-2' });
+    expect(teamOpsMocks.teamReturnTasksOfReleasedWorker).not.toHaveBeenCalled();
+    expect(monitorMocks.saveTeamConfigAtRevision).not.toHaveBeenCalled();
+    expect(config.workers.map((worker) => worker.name)).toEqual(['worker-1', 'worker-2']);
+    expect(config.active_scale_down).toMatchObject({ operation_id: 'failed-release', phase: 'failed' });
+  });
+
+  it('a plain scale-down does not replace the drain of a dead owner that names another worker', async () => {
+    config = makeConfig({
+      state_revision: 4,
+      worker_count: 2,
+      workers: [
+        { name: 'worker-1', index: 1, role: 'claude', assigned_tasks: [], pane_id: '%1' },
+        { name: 'worker-2', index: 2, role: 'claude', assigned_tasks: [], pane_id: '%2' },
+      ],
+      active_scale_down: {
+        operation_id: 'draining-worker-2', phase: 'draining', instance_id: TEAM_INSTANCE_ID, pid: 999_999,
+        process_started_at: 'dead-process', workers: [{ name: 'worker-2', pane_id: '%2' }],
+        state_revision: 4, created_at: new Date().toISOString(), updated_at: new Date().toISOString(),
+      },
+    });
+    processIdentityMocks.isProcessIdentityDead.mockReturnValue(true);
+    processIdentityMocks.currentProcessStartIdentity.mockReturnValue('linux:live');
+
+    const result = await scaleDown('demo-team', cwd, { workerNames: ['worker-1'], drainTimeoutMs: 1_000 });
+
+    expect(result).toEqual({ ok: false, error: 'release_unfinished:worker-2' });
+    expect(monitorMocks.saveTeamConfigAtRevision).not.toHaveBeenCalled();
+    expect(config.active_scale_down).toMatchObject({ operation_id: 'draining-worker-2', phase: 'draining' });
+  });
+
+  it('a resumed release reports the tasks its interrupted run returned, and returns none of them again', async () => {
+    config = makeConfig({
+      state_revision: 4,
+      worker_count: 2,
+      workers: [
+        { name: 'worker-1', index: 1, role: 'claude', assigned_tasks: [], pane_id: '%1' },
+        { name: 'worker-2', index: 2, role: 'claude', assigned_tasks: [], pane_id: '%2', worker_cli: 'claude',
+          launch_attempt_id: 'attempt-2', launch_descriptor: FIXTURE_LAUNCH_DESCRIPTOR },
+      ],
+    });
+    stubLiveDrainedWorker();
+    teamOpsMocks.teamReturnTasksOfReleasedWorker.mockRejectedValueOnce(
+      Object.assign(new Error('task_release_lock_failed:5'), { taskId: '5', returnedTaskIds: ['3'] }),
+    );
+
+    const interrupted = await scaleDown('demo-team', cwd, { workerNames: ['worker-2'], drainTimeoutMs: 1_000, release: true });
+
+    expect(interrupted).toEqual({ ok: false, error: 'task_release_failed:5', returnedTaskIds: ['3'] });
+    expect(config.active_scale_down).toMatchObject({ phase: 'failed', returned_task_ids: ['3'] });
+
+    // Task 3 is no longer owned by the worker, so the resumed return hands back task 5 only.
+    teamOpsMocks.teamReturnTasksOfReleasedWorker.mockResolvedValueOnce(['5']);
+    const resumed = await scaleDown('demo-team', cwd, { workerNames: ['worker-2'], drainTimeoutMs: 1_000, release: true });
+
+    expect(resumed).toMatchObject({ ok: true, removedWorkers: ['worker-2'], newWorkerCount: 1, returnedTaskIds: ['3', '5'] });
+    expect(teamOpsMocks.teamReturnTasksOfReleasedWorker).toHaveBeenCalledTimes(2);
+    const record = teamOpsMocks.writeAtomic.mock.calls.find(([path]) => String(path).includes('releases/worker-2-'));
+    expect(JSON.parse(String(record?.[1]))).toMatchObject({ returned_task_ids: ['3', '5'] });
+  });
+
+  it('a resumed release keeps the tasks returned before its record could not be written', async () => {
+    config = makeConfig({
+      state_revision: 4,
+      worker_count: 2,
+      workers: [
+        { name: 'worker-1', index: 1, role: 'claude', assigned_tasks: [], pane_id: '%1' },
+        { name: 'worker-2', index: 2, role: 'claude', assigned_tasks: [], pane_id: '%2', worker_cli: 'claude',
+          launch_attempt_id: 'attempt-2', launch_descriptor: FIXTURE_LAUNCH_DESCRIPTOR },
+      ],
+    });
+    stubLiveDrainedWorker();
+    teamOpsMocks.teamReturnTasksOfReleasedWorker.mockResolvedValueOnce(['3', '5']);
+    teamOpsMocks.writeAtomic.mockImplementation(async (path: string) => {
+      if (String(path).includes('releases/')) throw new Error('record write failed');
+    });
+    let interrupted: unknown;
+    try {
+      interrupted = await scaleDown('demo-team', cwd, { workerNames: ['worker-2'], drainTimeoutMs: 1_000, release: true });
+    } finally {
+      teamOpsMocks.writeAtomic.mockReset();
+    }
+
+    expect(interrupted).toEqual({ ok: false, error: 'release_record_failed:worker-2', returnedTaskIds: ['3', '5'] });
+    expect(config.active_scale_down).toMatchObject({ phase: 'failed', returned_task_ids: ['3', '5'] });
+
+    // Every task is already back in the queue, so the resumed return finds none.
+    teamOpsMocks.teamReturnTasksOfReleasedWorker.mockResolvedValueOnce([]);
+    const resumed = await scaleDown('demo-team', cwd, { workerNames: ['worker-2'], drainTimeoutMs: 1_000, release: true });
+
+    expect(resumed).toMatchObject({ ok: true, removedWorkers: ['worker-2'], returnedTaskIds: ['3', '5'] });
+    const record = teamOpsMocks.writeAtomic.mock.calls.find(([path]) => String(path).includes('releases/worker-2-'));
+    expect(JSON.parse(String(record?.[1]))).toMatchObject({ returned_task_ids: ['3', '5'] });
   });
 
   it('a release whose authority is lost after the retirement refuses with release_interrupted_after_stop, before it returns tasks or drops the worker', async () => {

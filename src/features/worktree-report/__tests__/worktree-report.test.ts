@@ -38,6 +38,20 @@ vi.mock('../../../lib/local-only-files.js', async (importOriginal) => {
   };
 });
 
+// Records the arguments of each spawnSync call, so a test can see which copies git ran in.
+const spawned = vi.hoisted(() => ({ argv: [] as string[][] }));
+vi.mock('node:child_process', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('node:child_process')>();
+  return {
+    ...actual,
+    spawnSync: (...args: Parameters<typeof actual.spawnSync>) => {
+      const argv = args[1];
+      if (Array.isArray(argv)) spawned.argv.push(argv.map(String));
+      return actual.spawnSync(...args);
+    },
+  };
+});
+
 // Replaces the process list: verdicts and `processCheck` must not depend on the processes running on this machine.
 const processState = vi.hoisted(() => ({ cwds: [] as string[], complete: true }));
 vi.mock('../../../lib/process-cwd.js', () => ({
@@ -276,6 +290,19 @@ describe('worktree report verdicts', () => {
     }
   });
 
+  it('counts a rebased copy as merged when the repository abbreviates commit ids in git log', () => {
+    const repo = makeRepo('app');
+    const copy = branchCopy(repo, 'rebased-abbrev', 'feat/rebased-abbrev');
+    commitIn(copy, 'a.txt', 'one\n', 'first');
+    commitIn(copy, 'b.txt', 'two\n', 'second');
+    ageCopy(copy);
+    commitIn(repo, 'a.txt', 'one\n', 'first on base');
+    commitIn(repo, 'b.txt', 'two\n', 'second on base');
+    git(repo, 'config', 'log.abbrevCommit', 'true');
+
+    expect(entryAt(report(repo), copy).reason).toBe('merged');
+  });
+
   it('does not count a commit as merged when the base has the same change with other indentation', () => {
     const repo = makeRepo('app');
     const copy = detachedCopy(repo, 'indent');
@@ -483,6 +510,23 @@ describe('worktree report safety', () => {
     const entry = entryAt(report(repo), copy);
     expect(entry.verdict).toBe('keep');
     expect(entry.reason).toBe('submodules');
+  });
+
+  it('keeps a copy with an unsaved change in a checked-out submodule, even when git ignores submodule changes by config', () => {
+    const sub = makeRepo('lib');
+    const repo = makeRepo('app');
+    git(repo, '-c', 'protocol.file.allow=always', 'submodule', 'add', '-q', sub, 'libsub');
+    git(repo, 'commit', '-q', '-m', 'add submodule');
+    git(repo, 'config', 'diff.ignoreSubmodules', 'all');
+    const copy = detachedCopy(repo, 'submodule-edit');
+    git(copy, '-c', 'protocol.file.allow=always', 'submodule', 'update', '--init', '-q');
+    write(join(copy, 'libsub', 'README.md'), 'unsaved\n');
+    ageCopy(copy);
+
+    const entry = entryAt(report(repo), copy);
+    expect(entry.verdict).toBe('keep');
+    expect(entry.reason).toBe('dirty');
+    expect(entry.detail).toBe('1 uncommitted or untracked file');
   });
 
   it('keeps a copy whose submodule was deinitialized but left its modules directory', () => {
@@ -784,6 +828,20 @@ describe('worktree report task folders', () => {
       expect(entryAt(result, copy).detail).toBe('the current directory is inside this task folder');
     }
   });
+
+  it('does not run git in a copy of another repository that no chosen task folder needs', () => {
+    const frontend = makeRepo('frontend');
+    const backend = makeRepo('backend');
+    const task = taskFolder('login', [frontend, backend]);
+    const extra = detachedCopy(backend, 'extra');
+    ageCopy(extra);
+    spawned.argv = [];
+
+    const result = runWorktreeReport({ repos: [frontend], cwd: root });
+    expect(result.report.entries.map((entry) => entry.path)).toEqual([task.copies[0]]);
+    expect(entryAt(result, task.copies[0]).verdict).toBe('removable');
+    expect(spawned.argv.filter((argv) => argv.includes(extra))).toEqual([]);
+  });
 });
 
 describe('worktree report team worker folders', () => {
@@ -994,6 +1052,25 @@ describe('worktree report workspace state', () => {
     expect(entry.verdict).toBe('keep');
     expect(entry.reason).toBe('grouped');
     expect(entry.detail).toBe('another copy in this folder must stay: .github');
+  });
+
+  it('lists the copies of a sibling repository of the workspace when cwd is another of its repositories', () => {
+    const frontend = makeRepo('frontend');
+    const backend = makeRepo('backend');
+    const copy = workerCopy(getOmcRoot(root), backend);
+
+    const result = runWorktreeReport({ cwd: frontend, idleDays: 0 });
+    expect(result.report.entries.map((entry) => entry.path)).toContain(copy);
+  });
+
+  it('finds a repository whose name starts with a dot, without --scan', () => {
+    const dotted = makeRepo('.dotrepo');
+    // The copy lies outside the workspace, so only the repository itself can lead the report to it.
+    const copy = join(home, 'dotrepo-copy');
+    git(dotted, 'worktree', 'add', '-q', '--detach', copy, 'main');
+
+    const result = runWorktreeReport({ cwd: root, idleDays: 0 });
+    expect(result.report.entries.map((entry) => entry.path)).toContain(copy);
   });
 });
 

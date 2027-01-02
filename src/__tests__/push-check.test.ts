@@ -596,6 +596,26 @@ describe.skipIf(!POSIX)('checkPush and gh (posix)', () => {
     expect(readFileSync(ghLog, 'utf8')).toBe('auth status --active --hostname github.com\n');
   });
 
+  it('reports gh unresolved, and names it in the warning, when an ssh alias of the remote cannot be resolved', async () => {
+    const work = commitRepo();
+    git(['remote', 'add', 'origin', 'git@github-work:acme/app.git'], work);
+    const ghLog = join(tempDir('gh-log'), 'gh.log');
+    const sshBin = join(tempDir('ssh'), 'bin');
+    mkdirSync(sshBin);
+    const ssh = join(sshBin, 'ssh');
+    writeFileSync(ssh, '#!/bin/sh\nexit 1\n');
+    chmodSync(ssh, 0o755);
+    const gh = ghEnv('ok', ghLog);
+
+    const result = await checkPush({ cwd: work, pr: true, env: { ...gh, PATH: `${sshBin}${delimiter}${gh.PATH}` }, timeoutMs: 10_000 });
+
+    expect(result).toMatchObject({ gh: 'unresolved', host: null });
+    expect(existsSync(ghLog)).toBe(false);
+    expect(pushCheckWarnings(result)).toContain(
+      'Push check: the SSH alias of the remote could not be resolved, so gh was not checked and pull request access is unknown.',
+    );
+  });
+
   it('does not call gh when no pull request is expected', async () => {
     const work = githubRepo();
     const ghLog = join(tempDir('gh-log'), 'gh.log');

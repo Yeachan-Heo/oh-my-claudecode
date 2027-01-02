@@ -368,8 +368,11 @@ type JsonReadResult =
   | { kind: 'unreadable' }
   | { kind: 'value'; value: unknown };
 
-/** Thrown by loadWorkerLaunchAttempt when its record is unreadable and the caller asked for the refusal. */
+/** Thrown by loadWorkerLaunchAttempt when its record cannot be read now (a system error such as EMFILE or EIO) and the caller asked for the refusal. */
 export const WORKER_LAUNCH_RECORD_UNREADABLE = 'worker_launch_record_unreadable' as const;
+
+/** Thrown by loadWorkerLaunchAttempt when its record is read but is not JSON, and the caller asked for the refusal. Reading it again gives the same content. */
+export const WORKER_LAUNCH_RECORD_CORRUPT = 'worker_launch_record_corrupt' as const;
 
 function sleep(ms: number): Promise<void> {
   return new Promise(resolve => setTimeout(resolve, ms));
@@ -833,7 +836,8 @@ export async function prepareWorkerLaunchAttempt(input: {
 
 /**
  * The launch attempt a record names. A missing or malformed record is null. An unreadable one is null too, unless `throwIfUnreadable` is set:
- * then it throws WORKER_LAUNCH_RECORD_UNREADABLE, so a caller that must not treat the attempt as absent can refuse.
+ * then it throws WORKER_LAUNCH_RECORD_UNREADABLE. A malformed one is null too, unless `throwIfMalformed` is set: then it throws
+ * WORKER_LAUNCH_RECORD_CORRUPT. A caller that must not treat the attempt as absent can refuse with either option.
  */
 export async function loadWorkerLaunchAttempt(
   input: {
@@ -846,12 +850,13 @@ export async function loadWorkerLaunchAttempt(
     attemptId: string;
     runtimeCliPath: string;
   },
-  options: { throwIfUnreadable?: boolean } = {},
+  options: { throwIfUnreadable?: boolean; throwIfMalformed?: boolean } = {},
 ): Promise<WorkerLaunchAttempt | null> {
   if (!isValidTeamInstanceId(input.instanceId)) return null;
   const expectedPath = absPath(input.cwd, TeamPaths.workerLaunchExpected(input.teamName, input.workerName, input.attemptId));
   const expected = await readJson(expectedPath);
-  if (expected.kind === 'unreadable' && options.throwIfUnreadable) throw new Error(WORKER_LAUNCH_RECORD_UNREADABLE);
+  if (options.throwIfUnreadable && expected.kind === 'unreadable') throw new Error(WORKER_LAUNCH_RECORD_UNREADABLE);
+  if (options.throwIfMalformed && expected.kind === 'malformed') throw new Error(WORKER_LAUNCH_RECORD_CORRUPT);
   if (expected.kind !== 'value' || !isValidIdentity(expected.value)) return null;
   const identity = expected.value;
   if (identity.attempt_id !== input.attemptId || identity.team_name !== input.teamName
@@ -2595,6 +2600,7 @@ async function publishProviderStarted(
   supervisorCompletionPath?: string,
   processGroupId?: number,
 ): Promise<boolean> {
+  // readBootId is null where the platform has no boot id: neither Linux, macOS nor Windows. The field is then left out.
   const bootId = readBootId();
   const record: WorkerLaunchProviderStarted = {
     schema_version: spec.schema_version,

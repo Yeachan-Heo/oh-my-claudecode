@@ -58,7 +58,9 @@ async function runModel(prompt) {
 
 async function main() {
   const request = JSON.parse(await readStdin(5000));
-  if (typeof request?.cwd !== 'string' || typeof request?.root !== 'string' || typeof request?.runId !== 'string') return;
+  // The root is the project memory root, or null for a directory in no project. The bridge derives the scope from cwd.
+  const rootOk = request?.root === null || typeof request?.root === 'string';
+  if (typeof request?.cwd !== 'string' || !rootOk || typeof request?.runId !== 'string') return;
   const bridge = loadRecallBridge();
   if (!bridge) return;
   await bridge.recallAsyncRun({

@@ -30,6 +30,9 @@ import { teamWorkspaceHash } from './state-paths.js';
 const MERGED_TIP_REF_PREFIX = 'refs/omc/team-merge/';
 const MERGED_TIP_SHA = /^(?:[0-9a-f]{40}|[0-9a-f]{64})$/;
 
+/** Reflog reason for every ref transaction this module and the merge orchestrator write. */
+export const AUTO_MERGE_REF_REASON = 'omc auto-merge';
+
 function gitOutput(cwd: string, ...args: string[]): string {
   return execFileSync('git', args, {
     cwd,
@@ -144,13 +147,16 @@ export function loadWithdrawnCommits(cwd: string, teamName: string): string[] {
 /** Records withdrawn commits before the merge that contains them can land. Throws when Git refuses, so the merge must not land. */
 export function pinWithdrawnCommits(cwd: string, teamName: string, shas: string[]): void {
   const prefix = withdrawnRefPrefix(cwd, teamName);
-  execFileSync('git', ['update-ref', '--stdin'], {
-    cwd,
-    input: shas.map((sha) => `update ${prefix}${sha} ${sha}\n`).join(''),
-    encoding: 'utf-8',
-    stdio: 'pipe',
-    windowsHide: true,
-  });
+  updateRefTransaction(cwd, shas.map((sha) => `update ${prefix}${sha} ${sha}\n`));
+}
+
+/** Best effort: a withdrawn record that stays only keeps a commit out of the merge-tip check for a while. */
+export function unpinWithdrawnCommit(cwd: string, teamName: string, sha: string): void {
+  try {
+    updateRefTransaction(cwd, [`delete ${withdrawnRefPrefix(cwd, teamName)}${sha}\n`]);
+  } catch {
+    // Left in place.
+  }
 }
 
 function heldWorkerRefPrefix(cwd: string, teamName: string): string {
@@ -182,13 +188,7 @@ export function pinDroppedLeaderCommits(cwd: string, teamName: string, shas: str
   const unique = Array.from(new Set(shas));
   if (unique.length === 0) return;
   const prefix = droppedLeaderCommitRefPrefix(cwd, teamName);
-  execFileSync('git', ['update-ref', '--stdin'], {
-    cwd,
-    input: unique.map((sha) => `update ${prefix}${sha} ${sha}\n`).join(''),
-    encoding: 'utf-8',
-    stdio: 'pipe',
-    windowsHide: true,
-  });
+  updateRefTransaction(cwd, unique.map((sha) => `update ${prefix}${sha} ${sha}\n`));
 }
 
 function carriedCommitRefPrefix(cwd: string, teamName: string): string {
@@ -212,20 +212,27 @@ export function loadCarriedCommits(cwd: string, teamName: string): Map<string, S
 
 /** Records that a held worker branch had these dropped commits. Throws when Git refuses. */
 export function pinCarriedCommits(cwd: string, teamName: string, workerBranch: string, shas: string[]): void {
-  updateCarriedCommits(cwd, shas.map((sha) => `update ${carriedCommitRefPrefix(cwd, teamName)}${workerBranch}/${sha} ${sha}\n`));
+  updateRefTransaction(cwd, shas.map((sha) => `update ${carriedCommitRefPrefix(cwd, teamName)}${workerBranch}/${sha} ${sha}\n`));
 }
 
 /** Best effort: a record that stays can only hold a branch of the same name that adds lines of these commits. */
 export function unpinCarriedCommits(cwd: string, teamName: string, workerBranch: string, shas: string[]): void {
   try {
-    updateCarriedCommits(cwd, shas.map((sha) => `delete ${carriedCommitRefPrefix(cwd, teamName)}${workerBranch}/${sha}\n`));
+    updateRefTransaction(cwd, shas.map((sha) => `delete ${carriedCommitRefPrefix(cwd, teamName)}${workerBranch}/${sha}\n`));
   } catch {
     // Left in place.
   }
 }
 
-function updateCarriedCommits(cwd: string, commands: string[]): void {
-  execFileSync('git', ['update-ref', '--stdin'], { cwd, input: commands.join(''), encoding: 'utf-8', stdio: 'pipe', windowsHide: true });
+/** One reflog-labelled ref transaction; every command applies or none does. Throws when Git refuses. */
+function updateRefTransaction(cwd: string, commands: string[]): void {
+  execFileSync('git', ['update-ref', '-m', AUTO_MERGE_REF_REASON, '--stdin'], {
+    cwd,
+    input: commands.join(''),
+    encoding: 'utf-8',
+    stdio: 'pipe',
+    windowsHide: true,
+  });
 }
 
 /** Records that a worker is held. Returns false when Git refuses the ref, so the caller can try again. */
@@ -362,13 +369,7 @@ export function pinPendingMergedTip(
   // The common case is a new record: create it in one Git call. A failure
   // (existing ref or a blocked path) is classified with a read before refusing.
   try {
-    execFileSync('git', ['update-ref', '--stdin'], {
-      cwd,
-      input: `create ${ref} ${mergeCommit}\n`,
-      encoding: 'utf-8',
-      stdio: 'pipe',
-      windowsHide: true,
-    });
+    updateRefTransaction(cwd, [`create ${ref} ${mergeCommit}\n`]);
     return 'pending';
   } catch {
     // classify below

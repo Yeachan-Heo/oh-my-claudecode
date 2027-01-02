@@ -4,13 +4,15 @@ import { mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSy
 import { tmpdir } from 'os';
 import { dirname, join } from 'path';
 import { nativeMemoryDir } from '../../../scripts/lib/native-memory-dir.mjs';
-import { createEntry, listEntries, readEntry } from '../../features/memory/entries.js';
+import { approveEntry, approveGlobalEntry } from '../../features/memory/approvals.js';
+import { createEntry, listEntries, readEntry, replaceEntry } from '../../features/memory/entries.js';
 import { encodeEntryRef, type EntryRef, parseEntryRef } from '../../features/memory/entry-ref.js';
 import { globalWikiOf } from '../../features/memory/global.js';
-import { grantProjectConsent, resolveProject, revokeProjectConsent } from '../../features/memory/projects.js';
+import { grantProjectConsent, resolveProject, revokeProjectConsent, setNotesConsent } from '../../features/memory/projects.js';
 import { teamSharedFolderOf } from '../../features/memory/team.js';
 import { noteId } from '../../hooks/project-memory/note-id.js';
 import { getMemoryPath } from '../../hooks/project-memory/storage.js';
+import { NEIGHBOR_LIMIT } from '../../hooks/wiki/graph.js';
 import { globalWikiDir } from '../../hooks/wiki/memory-index.js';
 import { deletePage, readPage } from '../../hooks/wiki/storage.js';
 import { clearWorktreeCache, getOmcRoot } from '../../lib/worktree-paths.js';
@@ -27,7 +29,7 @@ const REFUSAL = 'Memory writes are off. Turn them on with omc memory on, then st
 
 let base: string;
 let saved: Record<string, string | undefined>;
-const KEYS = ['HOME', 'USERPROFILE', 'OMC_HOME', 'OMC_MEMORY', 'OMC_WIKI_HISTORY', 'OMC_WIKI_GRAPH', 'OMC_MEMORY_GUARD', 'OMC_STATE_DIR', 'CLAUDE_CODE_PROJECT_DIR_NAME'] as const;
+const KEYS = ['HOME', 'USERPROFILE', 'OMC_HOME', 'OMC_MEMORY', 'OMC_WIKI_HISTORY', 'OMC_WIKI_GRAPH', 'OMC_MEMORY_GUARD', 'OMC_STATE_DIR', 'CLAUDE_CODE_PROJECT_DIR_NAME', 'CLAUDE_CONFIG_DIR'] as const;
 
 beforeEach(() => {
   saved = Object.fromEntries(KEYS.map(key => [key, process.env[key]]));
@@ -72,6 +74,11 @@ function seedEntry(dir: string, body = 'Use 30 seconds.'): string {
 
 function textOf(result: { content: Array<{ type: 'text'; text: string }> }): string {
   return result.content.map(item => item.text).join('\n');
+}
+
+/** The list line of one entry, or undefined when the list has none. */
+function listLineOf(result: { content: Array<{ type: 'text'; text: string }> }, id: string): string | undefined {
+  return textOf(result).split('\n').find(line => line.startsWith(`- ${id} | `));
 }
 
 describe('memory_entry', () => {
@@ -296,7 +303,7 @@ describe('memory_entry link and unlink', () => {
     expect(readFileSync(join(dir, '.omc', 'wiki', to))).toEqual(targetBefore);
   });
 
-  it('the wiki own Relations table decides what a link may use, and a page without the from tag is refused', async () => {
+  it('a link may name a relation the wiki table lacks, and a table relation keeps the tags of its table', async () => {
     const dir = project('own-schema');
     const from = seed(dir, 'Cache TTL', 'Use 30 seconds.', ['decision']);
     const to = seed(dir, 'Cache Warmup', 'Warm the cache at boot.', ['service']);
@@ -322,10 +329,10 @@ describe('memory_entry link and unlink', () => {
       action: 'link', id: plain, relation: 'contributed_to', to, evidence: 'A plain note.', workingDirectory: dir,
     });
 
-    expect(builtIn.isError).toBe(true);
-    expect(textOf(builtIn)).toContain('relation type not in schema: CAUSES');
+    expect(builtIn.isError).toBeUndefined();
     expect(own.isError).toBeUndefined();
     expect(readPage(dir, from)?.frontmatter.relations).toEqual([
+      { rel: 'CAUSES', to, source: 'memory_entry', evidence: 'Use 30 seconds.' },
       { rel: 'CONTRIBUTED_TO', to, source: 'memory_entry', evidence: 'Use 30 seconds.' },
     ]);
     expect(wrongDomain.isError).toBe(true);
@@ -405,7 +412,26 @@ describe('memory_entry link and unlink', () => {
     expect(readFileSync(join(dir, '.omc', 'wiki', from))).toEqual(before);
   });
 
-  it('link refuses a missing argument, a self link, an unknown relation, a quote not in the entry, and a missing entry', async () => {
+  it('link accepts any relation name, stores it in uppercase, and refuses a name that is not a word', async () => {
+    const dir = project('any-relation');
+    const from = seed(dir, 'Cache TTL', 'Use 30 seconds.');
+    const to = seed(dir, 'Cache Warmup', 'Warm the cache at boot.');
+
+    const linked = await memoryEntryTool.handler({
+      action: 'link', id: from, relation: 'informs', to, evidence: 'Use 30 seconds.', workingDirectory: dir,
+    });
+    const spaced = await memoryEntryTool.handler({
+      action: 'link', id: from, relation: 'depends on', to, evidence: 'Use 30 seconds.', workingDirectory: dir,
+    });
+
+    expect(linked.isError).toBeUndefined();
+    expect(textOf(linked)).toBe(`Linked ${from} -[INFORMS]-> ${to}.`);
+    expect(relationsOf(dir, from)).toEqual([{ rel: 'INFORMS', to, source: 'memory_entry', evidence: 'Use 30 seconds.' }]);
+    expect(spaced.isError).toBe(true);
+    expect(textOf(spaced)).toContain('relation name not allowed: DEPENDS ON');
+  });
+
+  it('link refuses a missing argument, a self link, a vague relation name, a quote not in the entry, and a missing entry', async () => {
     const dir = project('refused-link-input');
     const from = seed(dir, 'Cache TTL', 'Use 30 seconds.');
     const to = seed(dir, 'Cache Warmup', 'Warm the cache at boot.');
@@ -429,7 +455,7 @@ describe('memory_entry link and unlink', () => {
 
     expect(textOf(missingRelation)).toContain('link needs relation');
     expect(textOf(self)).toContain('an entry cannot relate to itself');
-    expect(textOf(unknown)).toContain('relation type not in schema: RELATED_TO');
+    expect(textOf(unknown)).toContain('relation name not allowed: RELATED_TO');
     expect(textOf(quote)).toContain('evidence not found');
     expect(textOf(missingEntry)).toContain('entry not found: missing.md');
     for (const result of [missingRelation, self, unknown, quote, missingEntry]) expect(result.isError).toBe(true);
@@ -452,6 +478,154 @@ describe('memory_entry link and unlink', () => {
   });
 });
 
+describe('memory_entry neighbors', () => {
+  type Letter = 'A' | 'B' | 'C' | 'D';
+
+  /** Entries A to D in a project, each with the body "Step X holds.", by the id each got. */
+  function entries(name: string): { dir: string; ids: Record<Letter, string> } {
+    const dir = project(name);
+    const letters: Letter[] = ['A', 'B', 'C', 'D'];
+    const ids = Object.fromEntries(letters.map(letter => [
+      letter,
+      createEntry(dir, { title: `Step ${letter}`, body: `Step ${letter} holds.`, decidedOn: '2026-03-04' }).id,
+    ])) as Record<Letter, string>;
+    return { dir, ids };
+  }
+
+  /** A `causes` link from an entry, with its own quote as evidence. */
+  async function causes(dir: string, from: string, fromLetter: Letter, to: string): Promise<void> {
+    const linked = await memoryEntryTool.handler({
+      action: 'link', id: from, relation: 'causes', to, evidence: `Step ${fromLetter} holds.`, workingDirectory: dir,
+    });
+    expect(linked.isError).toBeUndefined();
+  }
+
+  /** The line neighbors gives for a `causes` relation from an entry, listed at a hop. */
+  function causesLine(hop: number, from: string, to: string, fromLetter: Letter): string {
+    return `hop ${hop}: ${from} -[CAUSES]-> ${to} | source: memory_entry | evidence: "Step ${fromLetter} holds."`;
+  }
+
+  /** The lines neighbors gives, sorted: the order of the files is not part of the answer. */
+  async function neighborLines(dir: string, id: string, hops?: number): Promise<string[]> {
+    const result = await memoryEntryTool.handler({ action: 'neighbors', id, hops, workingDirectory: dir });
+    expect(result.isError).toBeUndefined();
+    return textOf(result).split('\n').sort();
+  }
+
+  /** Entries A to D with A causes B, B causes C and C causes D. */
+  async function chain(name: string): Promise<{ dir: string; ids: Record<Letter, string> }> {
+    const made = entries(name);
+    await causes(made.dir, made.ids.A, 'A', made.ids.B);
+    await causes(made.dir, made.ids.B, 'B', made.ids.C);
+    await causes(made.dir, made.ids.C, 'C', made.ids.D);
+    return made;
+  }
+
+  /** Approves the entry as the user does, which the neighbors answer needs before it shows the entry. */
+  function approve(dir: string, id: string): void {
+    const sha256 = readEntry(dir, id)?.sha256;
+    if (sha256 === undefined) throw new Error('the entry is missing');
+    approveEntry(dir, id, sha256);
+  }
+
+  it('one step lists the relations of an entry in both directions, and a call without hops walks one step', async () => {
+    const { dir, ids } = await chain('neighbors-one-step');
+    for (const id of [ids.A, ids.B, ids.C, ids.D]) approve(dir, id);
+
+    expect(await neighborLines(dir, ids.B, 1)).toEqual([
+      causesLine(1, ids.A, ids.B, 'A'),
+      causesLine(1, ids.B, ids.C, 'B'),
+    ].sort());
+    const defaulted = await memoryEntryTool.handler({ action: 'neighbors', id: ids.A, workingDirectory: dir });
+    expect(textOf(defaulted)).toBe(causesLine(1, ids.A, ids.B, 'A'));
+  });
+
+  it('two and three steps reach further, and a hop count past three is refused', async () => {
+    const { dir, ids } = await chain('neighbors-steps');
+    for (const id of [ids.A, ids.B, ids.C, ids.D]) approve(dir, id);
+
+    expect(await neighborLines(dir, ids.A, 2)).toEqual([
+      causesLine(1, ids.A, ids.B, 'A'),
+      causesLine(2, ids.B, ids.C, 'B'),
+    ].sort());
+    expect(await neighborLines(dir, ids.A, 3)).toEqual([
+      causesLine(1, ids.A, ids.B, 'A'),
+      causesLine(2, ids.B, ids.C, 'B'),
+      causesLine(3, ids.C, ids.D, 'C'),
+    ].sort());
+    const tooFar = await memoryEntryTool.handler({ action: 'neighbors', id: ids.A, hops: 4, workingDirectory: dir });
+    expect(tooFar.isError).toBe(true);
+  });
+
+  it('a loop ends, and each relation is listed once', async () => {
+    const { dir, ids } = entries('neighbors-loop');
+    await causes(dir, ids.A, 'A', ids.B);
+    await causes(dir, ids.B, 'B', ids.C);
+    await causes(dir, ids.C, 'C', ids.A);
+    for (const id of [ids.A, ids.B, ids.C]) approve(dir, id);
+
+    expect(await neighborLines(dir, ids.A, 3)).toEqual([
+      causesLine(1, ids.A, ids.B, 'A'),
+      causesLine(1, ids.C, ids.A, 'C'),
+      causesLine(2, ids.B, ids.C, 'B'),
+    ].sort());
+  });
+
+  it('the list stops at the limit and says so', async () => {
+    const dir = project('neighbors-limit');
+    const hub = createEntry(dir, { title: 'Hub', body: 'The hub holds.', decidedOn: '2026-03-04' }).id;
+    for (let i = 0; i <= NEIGHBOR_LIMIT; i++) {
+      const spoke = createEntry(dir, { title: `Spoke ${i}`, body: `Spoke ${i} holds.`, decidedOn: '2026-03-04' }).id;
+      const linked = await memoryEntryTool.handler({
+        action: 'link', id: spoke, relation: 'supports', to: hub, evidence: `Spoke ${i} holds.`, workingDirectory: dir,
+      });
+      expect(linked.isError).toBeUndefined();
+      approve(dir, spoke);
+    }
+
+    const lines = await neighborLines(dir, hub);
+    expect(lines.filter(line => line.startsWith('hop 1: '))).toHaveLength(NEIGHBOR_LIMIT);
+    expect(lines).toContain(`Limit of ${NEIGHBOR_LIMIT} relations reached: more neighbors exist and are not shown.`);
+  });
+
+  it('a withdrawn entry is neither listed nor walked through', async () => {
+    const { dir, ids } = await chain('neighbors-withdrawn');
+    for (const id of [ids.A, ids.B, ids.C, ids.D]) approve(dir, id);
+    const withdrawn = await memoryEntryTool.handler({
+      action: 'withdraw', id: ids.B, expected_revision: 2, reason: 'no longer true', workingDirectory: dir,
+    });
+    expect(withdrawn.isError).toBeUndefined();
+    // The withdrawal changes the file, so B is approved again with its new text: only the withdrawal can hide it now.
+    approve(dir, ids.B);
+
+    expect(await neighborLines(dir, ids.A, 3)).toEqual([`No neighbors of ${ids.A} within 3 steps.`]);
+    expect(await neighborLines(dir, ids.C, 3)).toEqual([causesLine(1, ids.C, ids.D, 'C')]);
+  });
+
+  it('an entry the user has not approved is neither listed nor walked through', async () => {
+    const { dir, ids } = await chain('neighbors-unapproved');
+    for (const id of [ids.A, ids.C, ids.D]) approve(dir, id);
+
+    expect(await neighborLines(dir, ids.A, 3)).toEqual([`No neighbors of ${ids.A} within 3 steps.`]);
+
+    approve(dir, ids.B);
+    expect(await neighborLines(dir, ids.A, 3)).toEqual([
+      causesLine(1, ids.A, ids.B, 'A'),
+      causesLine(2, ids.B, ids.C, 'B'),
+      causesLine(3, ids.C, ids.D, 'C'),
+    ].sort());
+  });
+
+  it('neighbors of a missing entry is refused', async () => {
+    const dir = project('neighbors-missing');
+
+    const result = await memoryEntryTool.handler({ action: 'neighbors', id: 'missing.md', workingDirectory: dir });
+
+    expect(result.isError).toBe(true);
+    expect(textOf(result)).toBe('Entry not found: missing.md');
+  });
+});
+
 describe('memory_entry on the global library', () => {
   /** A project and its global library, each with an entry under the same file name and a different text. */
   function seedBoth(name: string): { dir: string; id: string } {
@@ -465,6 +639,13 @@ describe('memory_entry on the global library', () => {
   /** The file of a library entry, as the library keeps it. */
   function libraryFile(id: string): string {
     return join(globalWikiDir(), id);
+  }
+
+  /** Approves the library entry as the user does. Call it after a link, which changes the entry text; neighbors shows only approved entries. */
+  function approveLibrary(dir: string, id: string): void {
+    const sha256 = readEntry(globalWikiOf(dir), id)?.sha256;
+    if (sha256 === undefined) throw new Error('the library entry is missing');
+    approveGlobalEntry(id, sha256);
   }
 
   it('show with scope global reads the library text, and without it the project text', async () => {
@@ -488,8 +669,8 @@ describe('memory_entry on the global library', () => {
     const inLibrary = await memoryEntryTool.handler({ action: 'list', scope: 'global', workingDirectory: dir });
     const inProject = await memoryEntryTool.handler({ action: 'list', workingDirectory: dir });
 
-    expect(textOf(inLibrary)).toBe(`- ${id} | Cache TTL | active | revision 1`);
-    expect(textOf(inProject)).toContain(`- ${id} | Cache TTL | active | revision 1`);
+    expect(listLineOf(inLibrary, id)).toMatch(/ \| Cache TTL \| \S+ \| - \| not approved \| revision 1$/);
+    expect(listLineOf(inProject, id)).toMatch(/ \| Cache TTL \| \S+ \| - \| not approved \| revision 1$/);
     expect(textOf(inProject)).toContain(`- ${bakery} | Bakery hours`);
     expect(textOf(inLibrary)).not.toContain('Bakery hours');
   });
@@ -617,23 +798,65 @@ describe('memory_entry on the global library', () => {
     expect(textOf(projectHistory)).not.toContain('req-global-withdraw');
   });
 
-  it('link and unlink with scope global are refused, and the library entry does not change', async () => {
+  it('link, unlink and neighbors with scope global work on the library, and leave the project entry of the same name alone', async () => {
     const { dir, id } = seedBoth('links-global');
     const other = createEntry(globalWikiOf(dir), { title: 'Cache Warmup', body: 'Warm the cache at boot.', decidedOn: '2026-03-04' }).id;
-    const before = readFileSync(libraryFile(id));
 
     const linked = await memoryEntryTool.handler({
       action: 'link', scope: 'global', id, relation: 'supports', to: other, evidence: 'Use 90 seconds everywhere.', workingDirectory: dir,
     });
+    approveLibrary(dir, id);
+    approveLibrary(dir, other);
+    const around = await memoryEntryTool.handler({ action: 'neighbors', scope: 'global', id, workingDirectory: dir });
+    const aroundProject = await memoryEntryTool.handler({ action: 'neighbors', id, workingDirectory: dir });
     const unlinked = await memoryEntryTool.handler({
       action: 'unlink', scope: 'global', id, relation: 'supports', to: other, workingDirectory: dir,
     });
 
-    for (const result of [linked, unlinked]) {
+    expect(linked.isError).toBeUndefined();
+    expect(textOf(around)).toBe(`hop 1: ${id} -[SUPPORTS]-> ${other} | source: memory_entry | evidence: "Use 90 seconds everywhere."`);
+    expect(textOf(aroundProject)).toBe(`No neighbors of ${id} within 1 step.`);
+    expect(unlinked.isError).toBeUndefined();
+    expect(textOf(unlinked)).toContain('1 relation removed');
+    expect(readPage(dir, id)?.frontmatter.relations ?? []).toEqual([]);
+  });
+
+  it('a relation between a project entry and a library entry is refused in either direction, and nothing changes', async () => {
+    const { dir, id } = seedBoth('cross-scope');
+    const libraryOnly = createEntry(globalWikiOf(dir), { title: 'Library Only', body: 'Only the library has this.', decidedOn: '2026-03-04' }).id;
+    const projectOnly = createEntry(dir, { title: 'Project Only', body: 'Only the project has this.', decidedOn: '2026-03-04' }).id;
+    const projectBefore = readFileSync(join(dir, '.omc', 'wiki', id));
+    const libraryBefore = readFileSync(libraryFile(id));
+
+    const fromProject = await memoryEntryTool.handler({
+      action: 'link', id, relation: 'supports', to: libraryOnly, evidence: 'Use 30 seconds.', workingDirectory: dir,
+    });
+    const fromLibrary = await memoryEntryTool.handler({
+      action: 'link', scope: 'global', id, relation: 'supports', to: projectOnly, evidence: 'Use 90 seconds everywhere.', workingDirectory: dir,
+    });
+
+    for (const result of [fromProject, fromLibrary]) {
       expect(result.isError).toBe(true);
-      expect(textOf(result)).toContain('link and unlink do not work on the global library');
+      expect(textOf(result)).toBe('A relation between a project entry and a global library entry is refused. Nothing changed.');
     }
-    expect(readFileSync(libraryFile(id))).toEqual(before);
+    expect(readFileSync(join(dir, '.omc', 'wiki', id))).toEqual(projectBefore);
+    expect(readFileSync(libraryFile(id))).toEqual(libraryBefore);
+  });
+
+  it('in a directory in no project, link and neighbors act on the global library', async () => {
+    const home = join(base, 'home');
+    const first = createEntry(globalWikiOf(home), { title: 'Library First', body: 'First library note.', decidedOn: '2026-03-04' }).id;
+    const second = createEntry(globalWikiOf(home), { title: 'Library Second', body: 'Second library note.', decidedOn: '2026-03-04' }).id;
+
+    const linked = await memoryEntryTool.handler({
+      action: 'link', id: first, relation: 'causes', to: second, evidence: 'First library note.', workingDirectory: home,
+    });
+    approveLibrary(home, first);
+    approveLibrary(home, second);
+    const around = await memoryEntryTool.handler({ action: 'neighbors', id: second, workingDirectory: home });
+
+    expect(linked.isError).toBeUndefined();
+    expect(textOf(around)).toBe(`hop 1: ${first} -[CAUSES]-> ${second} | source: memory_entry | evidence: "First library note."`);
   });
 
   it('a write to the library is refused while off-record, and reads of the library still work', async () => {
@@ -910,6 +1133,251 @@ describe('memory_entry show opens a ref that recall_search prints', () => {
     }
   });
 
+  it('edit stores the fields of memory_save, and the type as one tag', async () => {
+    const dir = project('edit-fields');
+    const id = seedEntry(dir);
+
+    const edited = await memoryEntryTool.handler({
+      action: 'edit',
+      id,
+      type: 'decision',
+      tags: ['cache', 'ttl'],
+      aliases: ['TTL rule'],
+      source: 'session-9',
+      confidence: 'high',
+      about: ['src/cache.ts'],
+      movedFromNote: 'note:7',
+      expected_revision: 1,
+      request_id: 'req-edit-fields',
+      reason: 'record the fields',
+      workingDirectory: dir,
+    });
+
+    expect(edited.isError).toBeUndefined();
+    expect(readEntry(dir, id)).toMatchObject({
+      revision: 2,
+      tags: ['type:decision', 'cache', 'ttl'],
+      aliases: ['TTL rule'],
+      sources: ['session-9', 'moved-note:note:7'],
+      confidence: 'high',
+      about: ['src/cache.ts'],
+      movedFromNote: 'note:7',
+    });
+  });
+
+  it('a type tag given among the tags is refused, and a type field replaces the type the entry had', async () => {
+    const dir = project('edit-type-tag');
+    const id = createEntry(dir, { title: 'Cache TTL', body: 'Use 30 seconds.', tags: ['type:decision', 'cache'], decidedOn: '2026-03-04' }).id;
+
+    const refused = await memoryEntryTool.handler({
+      action: 'edit', id, tags: ['type:episode'], expected_revision: 1, request_id: 'req-type-refused', reason: 'wrong way', workingDirectory: dir,
+    });
+    expect(refused.isError).toBe(true);
+    expect(textOf(refused)).toContain('set with type, not with a type: tag');
+    expect(readEntry(dir, id)?.revision).toBe(1);
+
+    const retyped = await memoryEntryTool.handler({
+      action: 'edit', id, type: 'feedback', expected_revision: 1, request_id: 'req-type-replaced', reason: 'retype', workingDirectory: dir,
+    });
+    expect(retyped.isError).toBeUndefined();
+    expect(readEntry(dir, id)?.tags).toEqual(['type:feedback', 'cache']);
+  });
+
+  it('an episode is four named parts of the text, typed episode; a partial episode and content with an episode are refused', async () => {
+    const dir = project('episode');
+    const id = seedEntry(dir);
+
+    const partial = await memoryEntryTool.handler({
+      action: 'edit', id, episode_situation: 'Deploy cleared the cache', expected_revision: 1, request_id: 'req-episode-partial', reason: 'partial', workingDirectory: dir,
+    });
+    expect(partial.isError).toBe(true);
+    expect(textOf(partial)).toContain('an episode needs all four parts');
+
+    const edited = await memoryEntryTool.handler({
+      action: 'edit',
+      id,
+      episode_situation: 'Deploy cleared the cache',
+      episode_action: 'Warmed it by hand',
+      episode_outcome: 'Latency back in five minutes',
+      episode_preemptive: 'Warm the cache in the deploy script',
+      expected_revision: 1,
+      request_id: 'req-episode-full',
+      reason: 'record the episode',
+      workingDirectory: dir,
+    });
+    expect(edited.isError).toBeUndefined();
+    const entry = readEntry(dir, id);
+    expect(entry?.tags).toContain('type:episode');
+    expect(entry?.content).toContain('## Situation\n\nDeploy cleared the cache');
+    expect(entry?.content).toContain('## Preemptive\n\nWarm the cache in the deploy script');
+    expect(entry?.content).not.toContain('Use 30 seconds.');
+
+    const both = await memoryEntryTool.handler({
+      action: 'edit',
+      id,
+      content: 'Plain text.',
+      episode_situation: 'a',
+      episode_action: 'b',
+      episode_outcome: 'c',
+      episode_preemptive: 'd',
+      expected_revision: 2,
+      request_id: 'req-episode-both',
+      reason: 'both',
+      workingDirectory: dir,
+    });
+    expect(both.isError).toBe(true);
+    expect(textOf(both)).toContain('not both');
+    expect(readEntry(dir, id)?.revision).toBe(2);
+  });
+
+  it('an edit that names neither content nor a field is refused; a field edit keeps the text', async () => {
+    const dir = project('edit-fields-only');
+    const id = seedEntry(dir);
+
+    const empty = await memoryEntryTool.handler({ action: 'edit', id, expected_revision: 1, request_id: 'req-edit-empty', reason: 'nothing', workingDirectory: dir });
+    expect(empty.isError).toBe(true);
+    expect(textOf(empty)).toContain('edit needs content, episode parts, or a field to change');
+
+    const tagged = await memoryEntryTool.handler({
+      action: 'edit', id, tags: ['cache'], expected_revision: 1, request_id: 'req-edit-tags', reason: 'tag it', workingDirectory: dir,
+    });
+    expect(tagged.isError).toBeUndefined();
+    expect(readEntry(dir, id)).toMatchObject({ revision: 2, title: 'Cache TTL', tags: ['cache'] });
+    expect(readEntry(dir, id)?.content).toContain('Use 30 seconds.');
+  });
+
+  it('a moved note is set by a value and cleared by an empty one', async () => {
+    const dir = project('edit-moved-note');
+    const id = seedEntry(dir);
+
+    await memoryEntryTool.handler({
+      action: 'edit', id, movedFromNote: 'note:3', expected_revision: 1, request_id: 'req-moved-set', reason: 'moved', workingDirectory: dir,
+    });
+    expect(readEntry(dir, id)).toMatchObject({ movedFromNote: 'note:3', sources: ['moved-note:note:3'] });
+
+    await memoryEntryTool.handler({
+      action: 'edit', id, movedFromNote: '', expected_revision: 2, request_id: 'req-moved-clear', reason: 'not moved', workingDirectory: dir,
+    });
+    expect(readEntry(dir, id)?.movedFromNote).toBeUndefined();
+  });
+
+  it('an unknown field is refused by its name, and nothing is written', async () => {
+    const dir = project('unknown-field');
+    const id = seedEntry(dir);
+
+    const refused = await memoryEntryTool.handler({
+      action: 'edit', id, content: 'Use 60 seconds.', expected_revision: 1, reason: 'typo', tag: 'cache', workingDirectory: dir,
+    } as never);
+
+    expect(refused.isError).toBe(true);
+    expect(textOf(refused)).toContain('unknown field "tag"');
+    expect(readEntry(dir, id)?.revision).toBe(1);
+  });
+
+  it('show gives every field, the approval, and the replacement in both directions', async () => {
+    const dir = project('show-fields');
+    const old = createEntry(dir, {
+      title: 'Cache TTL',
+      body: 'Use 30 seconds.',
+      tags: ['type:decision', 'cache'],
+      aliases: ['TTL rule'],
+      sources: ['session-1'],
+      confidence: 'high',
+      evidence: 'Cache TTL 30',
+      decidedOn: '2026-03-04',
+    });
+
+    const shownOld = textOf(await memoryEntryTool.handler({ action: 'show', id: old.id, workingDirectory: dir }));
+    expect(shownOld).toContain('approval: not approved');
+    expect(shownOld).toContain('created: ');
+    expect(shownOld).toContain('tags: type:decision, cache');
+    expect(shownOld).toContain('aliases: TTL rule');
+    expect(shownOld).toContain('sources: session-1');
+    expect(shownOld).toContain('confidence: high');
+    expect(shownOld).toContain('evidence: Cache TTL 30');
+
+    const before = readEntry(dir, old.id);
+    if (before === null) throw new Error('the entry is missing');
+    const replacement = replaceEntry(dir, old.id, { title: 'Cache TTL daily', body: 'Use 60 seconds.', decidedOn: '2026-03-10' }, {
+      expectedRevision: 1,
+      expectedSha256: before.sha256,
+      requestId: 'req-show-replace',
+    });
+
+    const replaced = textOf(await memoryEntryTool.handler({ action: 'show', id: old.id, workingDirectory: dir }));
+    expect(replaced).toContain('state: superseded');
+    expect(replaced).toContain(`replaced by: ${replacement.id}`);
+    const successor = textOf(await memoryEntryTool.handler({ action: 'show', id: replacement.id, workingDirectory: dir }));
+    expect(successor).toContain(`replaces: ${old.id}`);
+  });
+
+  it('the review leaves out withdrawn entries, and shows an entry as approved only with its approval of this text', async () => {
+    const dir = project('list-approval');
+    const kept = seedEntry(dir);
+    const withdrawn = createEntry(dir, { title: 'Old rule', body: 'Never.', decidedOn: '2026-03-04' }).id;
+    const withdrew = await memoryEntryTool.handler({
+      action: 'withdraw', id: withdrawn, expected_revision: 1, request_id: 'req-withdraw-review', reason: 'no longer true', workingDirectory: dir,
+    });
+    expect(withdrew.isError).toBeUndefined();
+    const sha256 = readEntry(dir, kept)?.sha256;
+    if (sha256 === undefined) throw new Error('the entry is missing');
+    approveEntry(dir, kept, sha256);
+
+    const listed = await memoryEntryTool.handler({ action: 'list', workingDirectory: dir });
+    expect(textOf(listed)).toContain('1 active entry.');
+    expect(textOf(listed)).not.toContain('Old rule');
+    expect(listLineOf(listed, kept)).toMatch(/ \| approved \| revision 1$/);
+    const shownWithdrawn = textOf(await memoryEntryTool.handler({ action: 'show', id: withdrawn, workingDirectory: dir }));
+    expect(shownWithdrawn).toContain('state: withdrawn');
+  });
+
+  it('list without a filter starts with the counts, the top tags and the newest entries; a filter narrows and pages them', async () => {
+    const dir = project('list-review');
+    const older = createEntry(dir, { title: 'Queue retries', body: 'Retry twice.', tags: ['type:decision', 'cache'], decidedOn: '2026-03-01' }).id;
+    const episode = createEntry(dir, { title: 'Cache miss after deploy', body: '## Situation\n\nCold cache.', tags: ['type:episode', 'cache'], decidedOn: '2026-06-05' }).id;
+    const plain = createEntry(dir, { title: 'Bakery hours', body: 'Open at six.', decidedOn: '2026-01-10' }).id;
+
+    const overview = textOf(await memoryEntryTool.handler({ action: 'list', workingDirectory: dir }));
+    expect(overview).toContain('3 active entries.');
+    expect(overview).toContain('Types: decision 1, episode 1, untyped 1.');
+    expect(overview).toContain('Top tags: cache 2.');
+    const ids = overview.split('\n').filter(line => line.startsWith('- ')).map(line => line.slice(2).split(' | ')[0]);
+    expect(ids).toEqual([episode, older, plain]);
+
+    const episodes = textOf(await memoryEntryTool.handler({ action: 'list', type: 'episode', workingDirectory: dir }));
+    expect(episodes).not.toContain('Types:');
+    expect(episodes.split('\n').filter(line => line.startsWith('- '))).toEqual([
+      `- ${episode} | Cache miss after deploy | 2026-06-05 | episode | not approved | revision 1`,
+    ]);
+
+    const cached = textOf(await memoryEntryTool.handler({ action: 'list', tags: ['cache'], workingDirectory: dir }));
+    expect(cached.split('\n').filter(line => line.startsWith('- '))).toHaveLength(2);
+
+    const secondPage = textOf(await memoryEntryTool.handler({ action: 'list', limit: 1, offset: 1, workingDirectory: dir }));
+    expect(secondPage).toContain('Entries 2-2 of 3, newest first:');
+    expect(secondPage).toContain(`- ${older} | Queue retries | 2026-03-01 | decision | not approved | revision 1`);
+
+    const pastEnd = textOf(await memoryEntryTool.handler({ action: 'list', limit: 1, offset: 5, workingDirectory: dir }));
+    expect(pastEnd).toContain('No entries on this page.');
+    expect(textOf(await memoryEntryTool.handler({ action: 'list', type: 'feedback', workingDirectory: dir }))).toBe('No entries match.');
+  });
+
+  it('an empty project lists no entries, and an entry without the new fields reads as before', async () => {
+    const dir = project('list-empty');
+    expect(textOf(await memoryEntryTool.handler({ action: 'list', workingDirectory: dir }))).toBe('No memory entries.');
+
+    const id = seedEntry(dir);
+    const shown = textOf(await memoryEntryTool.handler({ action: 'show', id, workingDirectory: dir }));
+    expect(shown).toContain('title: Cache TTL');
+    expect(shown).toContain('approval: not approved');
+    expect(shown).not.toContain('tags:');
+    expect(shown).not.toContain('aliases:');
+    expect(shown).not.toContain('moved from note:');
+    expect(shown.endsWith('Use 30 seconds.')).toBe(true);
+    expect(listLineOf(await memoryEntryTool.handler({ action: 'list', workingDirectory: dir }), id))
+      .toMatch(/ \| - \| not approved \| revision 1$/);
+  });
+
   it('gives each kind of source its own ref, and parses each ref back to the source it names', () => {
     const sources: EntryRef[] = [
       { kind: 'project', slug: 'a' },
@@ -928,5 +1396,172 @@ describe('memory_entry show opens a ref that recall_search prints', () => {
     for (const [index, source] of sources.entries()) {
       expect(parseEntryRef(refs[index] ?? '')).toEqual(source);
     }
+  });
+});
+
+describe('memory_entry shows a note of an allowed Claude Code notes folder, and changes none', () => {
+  const NOTE_FOLDER = '-home-me-app';
+
+  beforeEach(() => {
+    // The notes folders of the test are under this directory, so the machine's own Claude Code folders are not read.
+    process.env.CLAUDE_CONFIG_DIR = join(base, 'claude');
+  });
+
+  /** A notes folder of the test's Claude Code config directory, holding the notes given by file name. Returns its memory folder. */
+  function notesFolder(name: string, notes: Record<string, string>): string {
+    const dir = join(base, 'claude', 'projects', name, 'memory');
+    mkdirSync(dir, { recursive: true });
+    for (const [file, body] of Object.entries(notes)) {
+      writeFileSync(join(dir, file), `---\nname: Port note\n---\n\n${body}\n`);
+    }
+    return dir;
+  }
+
+  /** The hits recall_search gives for the query, run inside the project as its own session runs it. */
+  async function searchFrom(dir: string) {
+    const previous = process.cwd();
+    process.chdir(dir);
+    clearWorktreeCache();
+    try {
+      return await recallSearch({ query: 'reservations port', workingDirectory: dir });
+    } finally {
+      // Windows cannot remove the current directory, so leave it before afterEach does.
+      process.chdir(previous);
+      clearWorktreeCache();
+    }
+  }
+
+  const notesRef = (id: string) => encodeEntryRef({ kind: 'notes', folder: NOTE_FOLDER, id });
+
+  it('opens a note by the ref that recall_search prints for it, once its folder is allowed', async () => {
+    const dir = project('note-open');
+    notesFolder(NOTE_FOLDER, { 'port.md': 'Reservations keep port 5555.' });
+    setNotesConsent(NOTE_FOLDER, true);
+
+    const hit = (await searchFrom(dir)).hits.find(item => item.text.includes('5555'));
+    expect(hit?.ref).toBe(notesRef('port.md'));
+
+    const shown = await memoryEntryTool.handler({ action: 'show', id: notesRef('port.md'), workingDirectory: dir });
+    expect(shown.isError).toBeUndefined();
+    expect(textOf(shown)).toContain('Reservations keep port 5555.');
+  });
+
+  it.skipIf(process.platform === 'win32')('opens a note whose file name holds a colon, by its ref', async () => {
+    const dir = project('note-colon');
+    notesFolder(NOTE_FOLDER, { 'port:2.md': 'Reservations keep port 6666.' });
+    setNotesConsent(NOTE_FOLDER, true);
+
+    const shown = await memoryEntryTool.handler({ action: 'show', id: notesRef('port:2.md'), workingDirectory: dir });
+
+    expect(shown.isError).toBeUndefined();
+    expect(textOf(shown)).toContain('Reservations keep port 6666.');
+  });
+
+  it('refuses a note whose folder is not allowed, and does not read its text', async () => {
+    const dir = project('note-refused');
+    notesFolder(NOTE_FOLDER, { 'port.md': 'Reservations keep port 7777.' });
+
+    const shown = await memoryEntryTool.handler({ action: 'show', id: notesRef('port.md'), workingDirectory: dir });
+
+    expect(shown.isError).toBe(true);
+    expect(textOf(shown)).toContain('not allowed on this computer');
+    expect(textOf(shown)).not.toContain('7777');
+  });
+
+  it('stops opening a note whose folder is withdrawn after the search printed its ref', async () => {
+    const dir = project('note-withdrawn');
+    notesFolder(NOTE_FOLDER, { 'port.md': 'Reservations keep port 8888.' });
+    setNotesConsent(NOTE_FOLDER, true);
+    const hit = (await searchFrom(dir)).hits.find(item => item.text.includes('8888'));
+    expect(hit?.ref).toBe(notesRef('port.md'));
+    const before = await memoryEntryTool.handler({ action: 'show', id: hit?.ref ?? '', workingDirectory: dir });
+    expect(before.isError).toBeUndefined();
+
+    setNotesConsent(NOTE_FOLDER, false);
+    const after = await memoryEntryTool.handler({ action: 'show', id: hit?.ref ?? '', workingDirectory: dir });
+
+    expect(after.isError).toBe(true);
+    expect(textOf(after)).not.toContain('8888');
+  });
+
+  it('refuses to edit, withdraw or link a note, and leaves the note file and the entries as they were', async () => {
+    const dir = project('note-write');
+    const memory = notesFolder(NOTE_FOLDER, { 'port.md': 'Reservations keep port 9999.' });
+    setNotesConsent(NOTE_FOLDER, true);
+    const before = readFileSync(join(memory, 'port.md'));
+    const ref = notesRef('port.md');
+
+    const edited = await memoryEntryTool.handler({ action: 'edit', id: ref, content: 'Changed.', expected_revision: 1, reason: 'try', workingDirectory: dir });
+    const withdrawn = await memoryEntryTool.handler({ action: 'withdraw', id: ref, expected_revision: 1, reason: 'try', workingDirectory: dir });
+    const linked = await memoryEntryTool.handler({ action: 'link', id: ref, relation: 'supports', to: 'cache-ttl.md', evidence: 'Reservations', workingDirectory: dir });
+
+    for (const result of [edited, withdrawn, linked]) {
+      expect(result.isError).toBe(true);
+      expect(textOf(result)).toContain('read only');
+    }
+    expect(readFileSync(join(memory, 'port.md'))).toEqual(before);
+    expect(listEntries(dir)).toEqual([]);
+  });
+});
+
+describe('memory_entry edit changes the mirror of an entry', () => {
+  let dir: string;
+  let file: string;
+
+  beforeEach(() => {
+    dir = project('mirror-edit');
+    mkdirSync(join(dir, 'docs'), { recursive: true });
+    file = join(dir, 'docs', 'spec.md');
+    writeFileSync(file, 'Refunds go to the card.\n');
+  });
+
+  it('adds a mirror, changes it, and removes it, and keeps the source the entry has', async () => {
+    const id = seedEntry(dir);
+
+    const added = await memoryEntryTool.handler({ action: 'edit', id, source: 'session-9', mirrors: file, expected_revision: 1, reason: 'mirror the spec', workingDirectory: dir });
+    expect(added.isError).toBeUndefined();
+    expect(readEntry(dir, id)?.sources).toEqual(['session-9', `mirror:${file}`]);
+    expect(textOf(await memoryEntryTool.handler({ action: 'show', id, workingDirectory: dir }))).toContain(`mirror: ${file} (present)`);
+
+    const other = join(dir, 'docs', 'other.md');
+    writeFileSync(other, 'Refunds go to the card within 30 days.\n');
+    const changed = await memoryEntryTool.handler({ action: 'edit', id, mirrors: other, expected_revision: 2, reason: 'point at the newer spec', workingDirectory: dir });
+    expect(changed.isError).toBeUndefined();
+    expect(readEntry(dir, id)?.sources).toEqual(['session-9', `mirror:${other}`]);
+
+    const removed = await memoryEntryTool.handler({ action: 'edit', id, mirrors: '', expected_revision: 3, reason: 'the spec is no longer mirrored', workingDirectory: dir });
+    expect(removed.isError).toBeUndefined();
+    expect(readEntry(dir, id)?.sources).toEqual(['session-9']);
+    expect(textOf(await memoryEntryTool.handler({ action: 'show', id, workingDirectory: dir }))).not.toContain('mirror:');
+  });
+
+  it('removes the mirror of an entry moved from a note, and keeps the note it was moved from', async () => {
+    const id = createEntry(dir, { title: 'Cache TTL', body: 'Use 30 seconds.', decidedOn: '2026-03-04', movedFromNote: 'note:5' }).id;
+
+    const added = await memoryEntryTool.handler({ action: 'edit', id, mirrors: file, expected_revision: 1, reason: 'mirror the spec', workingDirectory: dir });
+    expect(added.isError).toBeUndefined();
+    expect(readEntry(dir, id)?.sources).toEqual([`mirror:${file}`, 'moved-note:note:5']);
+
+    const removed = await memoryEntryTool.handler({ action: 'edit', id, mirrors: '', expected_revision: 2, reason: 'the spec is no longer mirrored', workingDirectory: dir });
+    expect(removed.isError).toBeUndefined();
+    expect(readEntry(dir, id)).toMatchObject({ movedFromNote: 'note:5', sources: ['moved-note:note:5'] });
+    expect(textOf(await memoryEntryTool.handler({ action: 'show', id, workingDirectory: dir }))).not.toContain('mirror:');
+  });
+
+  it('refuses a file outside the project and a file that is not there, and changes nothing', async () => {
+    const id = seedEntry(dir);
+    const before = readEntry(dir, id);
+    const outside = join(base, 'outside.md');
+    writeFileSync(outside, 'Refunds go to the card.\n');
+
+    const outsideResult = await memoryEntryTool.handler({ action: 'edit', id, mirrors: outside, expected_revision: 1, reason: 'mirror a file elsewhere', workingDirectory: dir });
+    expect(outsideResult.isError).toBe(true);
+    expect(textOf(outsideResult)).toContain('outside the project directory');
+
+    const missingResult = await memoryEntryTool.handler({ action: 'edit', id, mirrors: join(dir, 'docs', 'gone.md'), expected_revision: 1, reason: 'mirror a missing file', workingDirectory: dir });
+    expect(missingResult.isError).toBe(true);
+    expect(textOf(missingResult)).toContain('does not exist');
+
+    expect(readEntry(dir, id)).toEqual(before);
   });
 });

@@ -314,6 +314,18 @@ describe('sharedCheckoutRefusal: sessions in the checkout', () => {
     expect(await refuse(switchTo('other'))).toBeNull();
   });
 
+  it('keeps every session named by an earlier refusal, so an absent one that returns is not named again and a later one passes', async () => {
+    const real = realpathSync(repo);
+    setAgents([row(OTHER, 'api-fix', 4242, repo)]);
+    expect(await refuse(switchTo('other'))).toBe(switchText(real, '"api-fix" (busy, pid 4242)', 'other'));
+    setAgents([row(THIRD, 'docs', 4300, repo, 'idle')]);
+    expect(await refuse(switchTo('other'))).toBe(switchText(real, '"docs" (idle, pid 4300)', 'other'));
+    setAgents([row(THIRD, 'docs', 4300, repo, 'idle')]);
+    expect(await refuse(switchTo('other'))).toBeNull();
+    setAgents([row(OTHER, 'api-fix', 4242, repo), row(THIRD, 'docs', 4300, repo, 'idle')]);
+    expect(await refuse(switchTo('other'))).toBeNull();
+  });
+
   it('lets the command through when the hook deadline leaves no time for the call', async () => {
     setAgents([row(OTHER, 'api-fix', 4242, repo)]);
     // The hook runner kills the hook at OMC_HOOK_DEADLINE_MS: a call with no time left before it passes the command.

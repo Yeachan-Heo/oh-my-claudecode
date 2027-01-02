@@ -1,10 +1,25 @@
-import { describe, it, expect, beforeEach, afterEach } from 'vitest';
+import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest';
 import { mkdirSync, mkdtempSync, realpathSync, rmSync, writeFileSync, readFileSync, existsSync } from 'fs';
 import { join } from 'path';
 import { tmpdir } from 'os';
 import { execFileSync } from 'child_process';
 import { checkMergeConflicts, mergeWorkerBranch, mergeAllWorkerBranches, configureHarnessMergeAttributes, removeHarnessMergeAttributes, HARNESS_MERGE_PATHS } from '../merge-coordinator.js';
 import { createWorkerWorktree, cleanupTeamWorktrees } from '../git-worktree.js';
+
+const mergeTree = vi.hoisted(() => ({ unsupported: false }));
+vi.mock('node:child_process', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('node:child_process')>();
+  return {
+    ...actual,
+    execFileSync: (...args: Parameters<typeof actual.execFileSync>) => {
+      const [file, argv] = args;
+      if (mergeTree.unsupported && file === 'git' && Array.isArray(argv) && argv[0] === 'merge-tree') {
+        throw Object.assign(new Error('git merge-tree is not supported'), { status: 129 });
+      }
+      return actual.execFileSync(...args);
+    },
+  };
+});
 
 describe('harness merge ledger', () => {
   let repoDir: string;
@@ -246,6 +261,27 @@ describe('merge-coordinator', () => {
       execFileSync('git', ['commit', '-am', 'Main renames file1 and edits README'], { cwd: repoDir, stdio: 'pipe' });
 
       expect(checkMergeConflicts(wt.branch, main, repoDir).sort()).toEqual(['README.md', 'main-name.ts', 'worker-name.ts']);
+    });
+
+    it('reads a base diff larger than the default stdout buffer when merge-tree is unavailable', () => {
+      const main = getMainBranch();
+      const wt = createWorkerWorktree(teamName, 'worker1', repoDir);
+
+      writeFileSync(join(wt.path, 'file1.ts'), 'export const x = 100;\n');
+      execFileSync('git', ['commit', '-am', 'Worker changes file1'], { cwd: wt.path, stdio: 'pipe' });
+
+      // Over 1 MiB of changed path names on the base branch, in one commit. The names stay near the path limit of Windows.
+      for (let i = 0; i < 6000; i += 1) writeFileSync(join(repoDir, `${'f'.repeat(180)}-${i}.txt`), 'base\n');
+      writeFileSync(join(repoDir, 'file1.ts'), 'export const x = 200;\n');
+      execFileSync('git', ['add', '.'], { cwd: repoDir, stdio: 'pipe' });
+      execFileSync('git', ['commit', '-m', 'Main adds many files and changes file1'], { cwd: repoDir, stdio: 'pipe' });
+
+      mergeTree.unsupported = true;
+      try {
+        expect(checkMergeConflicts(wt.branch, main, repoDir)).toEqual(['file1.ts']);
+      } finally {
+        mergeTree.unsupported = false;
+      }
     });
   });
 

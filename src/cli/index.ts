@@ -149,6 +149,7 @@ import { resolveSessionStateAnchor } from '../lib/worktree-paths.js';
 import {
   commandGlobalWiki,
   commandMemoryRoot,
+  registerMemoryConsolidateCommand,
   memoryDiagnoseCommand,
   memoryHistoryCommand,
   memoryReportCommand,
@@ -1157,7 +1158,7 @@ Examples:
     console.log(chalk.blue('\nEnabled Features:'));
     const features = session.config.features;
     if (features) {
-      console.log(`  Parallel Execution:      ${features.parallelExecution ? chalk.green('enabled') : chalk.gray('disabled')} (informational only)`);
+      console.log(`  Parallel Execution:      ${features.parallelExecution ? chalk.green('enabled') : chalk.gray('disabled')} (retired: changes no agent)`);
       console.log(`  LSP Tools:               ${features.lspTools ? chalk.green('enabled') : chalk.gray('disabled')}`);
       console.log(`  AST Tools:               ${features.astTools ? chalk.green('enabled') : chalk.gray('disabled')}`);
       console.log(`  Continuation Enforcement:${features.continuationEnforcement ? chalk.green('enabled') : chalk.gray('disabled')}`);
@@ -1217,7 +1218,7 @@ program
   .option('-q, --quiet', 'Suppress output except for errors')
   .option('--standalone', 'Force npm update even in plugin context')
   .option('--clean', 'Purge old plugin cache versions immediately (bypass 24h grace period)')
-  .option('--agents', 'Update the agent CLIs that omc team has used and that are not running')
+  .option('--agents', 'Update the agent CLIs that omc team has used and that are not running (with none used yet, every installed agent with a release source)')
   .addOption(new Option('--background', 'Silent update run by the SessionStart hook; prints nothing').hideHelp())
   .addHelpText('after', `
 Examples:
@@ -2039,7 +2040,7 @@ recoverCmd
 
 recoverCmd
   .command('dismiss [sessionIds...]')
-  .description('Drop sessions from list and auto until their record changes (resume <session-id> still works)')
+  .description('Drop sessions from list and auto until their record changes (resume <session-id> still works); dismissing a team leader dismisses its team')
   .option('--all', 'Dismiss every interrupted session')
   .action(async (sessionIds: string[] = [], options: { all?: boolean }) => {
     if (sessionIds.length === 0 && !options.all) {
@@ -2052,7 +2053,7 @@ recoverCmd
 
 recoverCmd
   .command('auto')
-  .description('Resume every session and team a boot change interrupted (needs OMC_RECOVER=1)')
+  .description('Resume the sessions and teams a boot change interrupted; asleep teams, teams too old, and sessions too old or stopped before the restart are skipped (needs OMC_RECOVER=1)')
   .action(async () => {
     process.exitCode = await recoverAutoCommand({});
   });
@@ -2128,10 +2129,11 @@ memoryCmd
   .command('index')
   .description('Build or refresh the memory index')
   .option('--force', 'Rebuild from nothing, which also re-embeds after a model change')
+  .option('--dry-run', 'Print the documents each index would hold; write nothing and send no embedding request')
   .action(async (options) => {
     const root = commandMemoryRoot(memoryProjectRoot);
     if (root === null) process.exit(1);
-    const exitCode = await memoryIndexCommand(root, { force: options.force });
+    const exitCode = await memoryIndexCommand(root, { force: options.force, dryRun: options.dryRun });
     if (exitCode !== 0) process.exit(exitCode);
   });
 
@@ -2269,8 +2271,8 @@ memoryInboxCmd
 memoryInboxCmd
   .command('accept <id>')
   .description('Move a candidate into project memory as a note or directive, or into the wiki')
-  .addOption(new Option('--as <kind>', 'Where the candidate goes').choices(['note', 'directive', 'wiki']).default('note'))
-  .action(async (id: string, options: { as: InboxKind }) => {
+  .addOption(new Option('--as <kind>', 'Where the candidate goes (default: a wiki page with OMC_MEMORY=1, else a note)').choices(['note', 'directive', 'wiki']))
+  .action(async (id: string, options: { as?: InboxKind }) => {
     const exitCode = await memoryInboxAcceptCommand(id, { as: options.as, workingDirectory: process.cwd() });
     if (exitCode !== 0) process.exit(exitCode);
   });
@@ -2331,6 +2333,7 @@ registerMemoryPublishCommands(memoryCmd);
 registerMemoryBackupCommands(memoryCmd);
 registerMemoryChangesCommand(memoryCmd);
 registerMemoryRelocateCommand(memoryCmd);
+registerMemoryConsolidateCommand(memoryCmd);
 registerMemoryModeCommand(memoryCmd);
 registerMemoryEntryCommands(memoryCmd);
 registerMemoryProjectsCommands(memoryCmd);

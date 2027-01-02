@@ -1248,6 +1248,33 @@ export function clearDualDirWarnings(): void {
 }
 
 /**
+ * The git common directory of a checkout as an absolute path, or null when git cannot say. The first call asks for
+ * --path-format=absolute. Git before 2.31 does not know that flag: it echoes it and prints the path relative to the checkout.
+ * A reply that echoes the flag or has more than one line, and a failed call, are asked again without the flag and resolved
+ * against the checkout.
+ */
+function gitCommonDirOf(checkout: string): string | null {
+  const run = (args: string[]): string | null => {
+    try {
+      return execFileSync('git', args, {
+        cwd: checkout,
+        encoding: 'utf-8',
+        stdio: ['pipe', 'pipe', 'pipe'],
+        windowsHide: true,
+        timeout: 5000,
+      }).trim();
+    } catch {
+      return null;
+    }
+  };
+  const absolute = run(['rev-parse', '--path-format=absolute', '--git-common-dir']);
+  if (absolute && !absolute.includes('--path-format') && !absolute.includes('\n')) return absolute;
+  const plain = run(['rev-parse', '--git-common-dir']);
+  if (!plain || plain.includes('\n')) return null;
+  return resolve(checkout, plain);
+}
+
+/**
  * Get a stable project identifier for centralized state storage.
  *
  * Uses a hybrid strategy:
@@ -1327,30 +1354,32 @@ export function getProjectIdentifier(worktreeRoot?: string, env: NodeJS.ProcessE
   // same project identifier. Without this, sibling worktrees like
   // `repo.feature-x/` and `repo.feature-y/` would create separate state
   // directories despite sharing the same remote URL hash.
+  // Not a git repo or git failed: the common directory is null and the worktree root stands.
   let primaryRoot = root;
-  try {
-    const commonDir = execFileSync('git', ['rev-parse', '--path-format=absolute', '--git-common-dir'], {
-      cwd: root,
-      encoding: 'utf-8',
-      stdio: ['pipe', 'pipe', 'pipe'],
-      windowsHide: true,
-      timeout: 5000,
-    }).trim();
+  let commonDir: string | null = null;
+  const gitDir = gitCommonDirOf(root);
+  if (gitDir) {
+    try {
+      // The identifier hashes this path: realpath, with forward slashes as git prints them on Windows (same as provider-task-log.cjs).
+      commonDir = realpathSync(gitDir).replace(/\\/g, '/');
+    } catch {
+      commonDir = null;
+    }
+  }
+  if (commonDir) {
     // Only resolve when --git-common-dir points to a .git directory.
     // - Linked worktrees: returns <primary>/.git → dirname gives primary root ✓
     // - Submodules: returns <super>/.git/modules/<name> → skip (wrong parent)
     // - Bare repos: returns the repo root itself (no .git suffix) → skip
     //   (dirname would go up to the parent folder, colliding sibling repos)
     const isGitDir = basename(commonDir) === '.git';
-    const isSubmodule = commonDir.includes(`${sep}.git${sep}modules`);
+    const isSubmodule = commonDir.includes('/.git/modules/');
     if (isGitDir && !isSubmodule) {
       const resolved = dirname(commonDir);
       if (resolved && resolved !== root) {
         primaryRoot = resolved;
       }
     }
-  } catch {
-    // Not a git repo or command failed — fall back to worktree root
   }
 
   const source = remoteUrl || primaryRoot;

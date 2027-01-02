@@ -21,6 +21,7 @@ import { addBlacklistEntry } from '../../../lib/memory-guard/blacklist.js';
 import { clearWorktreeCache } from '../../../lib/worktree-paths.js';
 import { approveEntry, isApproved } from '../approvals.js';
 import { createEntry, type EntryRecord, type EntryRef, readEntry, replaceEntry } from '../entries.js';
+import { planPurge, PurgeNameError, purgeEntry } from '../purge.js';
 import { readOtherTeamEntries, readTeamEntries, shareEntry, teamCopiesOfEntry } from '../team.js';
 import { readTeamKeys, TEAM_KEYS_FILE, teamTagIn, teamTagOf } from '../team-link.js';
 
@@ -73,6 +74,19 @@ const ENV_KEYS = [
 
 // Links need a privilege on Windows, so the link cases run on the other systems only.
 const itWithLinks = process.platform === 'win32' ? it.skip : it;
+
+// Whether the file system ignores letter case, so that a name in another case names the same file. Linux does not; macOS and Windows
+// do, unless a volume keeps case. The probe decides, so the case test runs only where it can pass.
+const ignoresCase = ((): boolean => {
+  const dir = realpathSync.native(mkdtempSync(join(tmpdir(), 'team-case-')));
+  try {
+    writeFileSync(join(dir, 'Probe.md'), '');
+    return existsSync(join(dir, 'probe.md'));
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+})();
+const itIgnoresCase = ignoresCase ? it : it.skip;
 
 const saved: Record<string, string | undefined> = {};
 let base = '';
@@ -683,6 +697,33 @@ describe('team entries', () => {
     expect(readOtherTeamEntries(dir, []).map(entry => entry.id)).toEqual([copy.id, 'colleague.md'].sort());
   });
 
+  it('leaves out the copy of an entry that a merge chain took in, when only the archive names it', () => {
+    delete process.env.OMC_MEMORY;
+    process.env.OMC_WIKI_HISTORY = '1';
+    const dir = project('merge-chain-copies');
+    const first = createEntry(dir, { title: 'Port rule', body: BODY, decidedOn: '2027-01-10' });
+    const copy = shareEntry(dir, first.id);
+    const second = createEntry(dir, { title: 'Port rule two', body: 'Reservations keep port 9090.', decidedOn: '2027-01-10' });
+    runWikiLifecycle(dir, { action: 'merge', page: second.id, other: first.id, requestId: 'merge-chain-first', reason: 'duplicate' });
+    const third = createEntry(dir, { title: 'Port rule three', body: 'Reservations keep port 7070.', decidedOn: '2027-01-10' });
+    runWikiLifecycle(dir, { action: 'merge', page: third.id, other: second.id, requestId: 'merge-chain-second', reason: 'duplicate' });
+    shareEntry(dir, third.id);
+
+    // The search passes the live page and the merged_from names of the live pages: the third page names the second, and the copy of
+    // the first is named only by the archived second page.
+    expect(readFileSync(copy.path, 'utf-8')).toContain('lifecycle: superseded');
+    expect(readOtherTeamEntries(dir, [third.id, second.id]).map(entry => entry.id)).toEqual([]);
+  });
+
+  it('refuses a share under a name that differs from the file on disk only in letter case, and names the file on disk', () => {
+    const dir = project('share-other-case');
+    const ref = createEntry(dir, { title: 'JWT', body: BODY, decidedOn: '2027-01-10' });
+    renameSync(ref.path, join(ref.path, '..', 'JWT.md'));
+
+    expect(() => shareEntry(dir, 'jwt.md')).toThrow('the entry is named JWT.md on disk, so give that name');
+    expect(existsSync(sharedFolder(dir))).toBe(false);
+  });
+
   it('refuses a share while the key file is damaged, and leaves the copies and the keys as they are', () => {
     const dir = project('damaged-keys');
     const ref = seed(dir);
@@ -810,5 +851,77 @@ describe('team entries', () => {
     expect(() => shareEntry(dir, ref.id)).toThrow('is a link');
     expect(readFileSync(personal, 'utf-8')).toBe(personalBefore);
     expect(() => readTeamEntries(dir)).toThrow('is a link');
+  });
+
+  it('refuses to mark a copy whose header does not parse, names its path, and leaves its bytes as they are', () => {
+    process.env.OMC_WIKI_HISTORY = '1';
+    const dir = project('broken-header-copy');
+    const ref = seed(dir);
+    const copy = shareEntry(dir, ref.id);
+    // The opening line of the header is broken, so the page does not parse. The team tag below it still reads.
+    const broken = readFileSync(copy.path, 'utf-8').replace(/^---\n/, '--\n');
+    writeFileSync(copy.path, broken);
+    withdraw(dir, ref.id, 'withdraw-broken-header');
+
+    expect(() => shareEntry(dir, ref.id)).toThrow(`team entries refused: ${copy.path} is not marked withdrawn`);
+    expect(readFileSync(copy.path, 'utf-8')).toBe(broken);
+  });
+
+  it('keeps the bytes of a copy that holds a git conflict marker, and refuses to mark it', () => {
+    process.env.OMC_WIKI_HISTORY = '1';
+    const dir = project('conflict-copy');
+    const ref = seed(dir);
+    const copy = shareEntry(dir, ref.id);
+    const conflict = `<<<<<<< HEAD\n${BODY}\n=======\nReservations keep port 9090.\n>>>>>>> topic`;
+    const conflicted = readFileSync(copy.path, 'utf-8').replace(BODY, conflict);
+    writeFileSync(copy.path, conflicted);
+    withdraw(dir, ref.id, 'withdraw-conflicted-copy');
+
+    expect(() => shareEntry(dir, ref.id)).toThrow(`team entries refused: ${copy.path} is not marked withdrawn`);
+    expect(readFileSync(copy.path, 'utf-8')).toBe(conflicted);
+  });
+
+  it('marks the copy of an entry that an earlier merge archived, after a second merge, with the memory switch off', () => {
+    delete process.env.OMC_MEMORY;
+    process.env.OMC_WIKI_HISTORY = '1';
+    const dir = project('merged-twice');
+    const first = createEntry(dir, { title: 'Port rule', body: BODY, decidedOn: '2027-01-10' });
+    const copy = shareEntry(dir, first.id);
+    const second = createEntry(dir, { title: 'Port rule two', body: 'Reservations keep port 9090.', decidedOn: '2027-01-10' });
+    runWikiLifecycle(dir, { action: 'merge', page: second.id, other: first.id, requestId: 'merge-first-into-second', reason: 'duplicate' });
+    const third = createEntry(dir, { title: 'Port rule three', body: 'Reservations keep port 7070.', decidedOn: '2027-01-10' });
+    runWikiLifecycle(dir, { action: 'merge', page: third.id, other: second.id, requestId: 'merge-second-into-third', reason: 'duplicate' });
+
+    const marked = shareEntry(dir, third.id);
+
+    expect(marked.updated).toEqual([{ id: copy.id, path: copy.path }]);
+    expect(readFileSync(copy.path, 'utf-8')).toContain('lifecycle: superseded');
+  });
+
+  itIgnoresCase('removes the copy, the approval and the recall state of an entry that is named in another letter case', () => {
+    const dir = project('purge-letter-case');
+    const ref = createEntry(dir, { title: 'JWT', body: BODY, decidedOn: '2027-01-10' });
+    renameSync(ref.path, join(ref.path, '..', 'JWT.md'));
+    const copy = shareEntry(dir, 'JWT.md');
+    const sha256 = entryOf(dir, 'JWT.md').sha256;
+    approveEntry(dir, 'JWT.md', sha256);
+    const recall = join(dir, '.omc', 'state', 'memory-recall.json');
+    mkdirSync(join(dir, '.omc', 'state'), { recursive: true });
+    writeFileSync(recall, JSON.stringify({ injected: { 'wiki:JWT': { turn: 2, sha256: 'a'.repeat(64), preview: BODY } } }));
+
+    expect(() => planPurge(dir, 'jwt.md')).toThrow(PurgeNameError);
+    expect(() => planPurge(dir, 'jwt.md')).toThrow('named JWT.md on disk');
+    expect(existsSync(copy.path)).toBe(true);
+    expect(existsSync(join(getWikiDir(dir), 'JWT.md'))).toBe(true);
+    expect(isApproved(dir, 'JWT.md', sha256)).toBe(true);
+
+    const plan = planPurge(dir, 'JWT.md');
+    expect(plan.items.map(item => item.kind)).toEqual(expect.arrayContaining(['shared', 'page', 'recall', 'approval']));
+    expect(purgeEntry(plan).remaining).toEqual([]);
+
+    expect(existsSync(copy.path)).toBe(false);
+    expect(existsSync(join(getWikiDir(dir), 'JWT.md'))).toBe(false);
+    expect(isApproved(dir, 'JWT.md', sha256)).toBe(false);
+    expect(readFileSync(recall, 'utf-8')).not.toContain('wiki:JWT');
   });
 });

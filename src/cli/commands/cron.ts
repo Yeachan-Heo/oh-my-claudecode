@@ -43,6 +43,7 @@ import {
 } from './cron-wake.js';
 import {
   appendHistoryRow,
+  appendMissedRow,
   DETAIL_MAX_CHARS,
   type CronRunStatus,
   type JobTiming,
@@ -179,6 +180,11 @@ function cronDir(cwd: string): string {
 /** The run history of a job: its runs and the scheduled runs that did not happen. */
 function historyFile(cwd: string, name: string): string {
   return join(cronDir(cwd), `${name}.history.jsonl`);
+}
+
+/** The cost ledger of a job with a model: its calls, counted against --max-total-usd. */
+function ledgerFile(cwd: string, name: string): string {
+  return join(cronDir(cwd), `${name}.runs.jsonl`);
 }
 
 function jobTiming(job: CronJob, platform: NodeJS.Platform): JobTiming {
@@ -485,8 +491,15 @@ export function addCronJob(options: AddCronOptions, overrides: Partial<CronEnv> 
     addedAt: new Date().toISOString(),
   };
   if (wake.wake) job.wake = wake.wake;
+  // The ledger counts calls by the wake id, which is new with every registration: calls of an earlier job with this name are not counted.
+  const earlierLedger = wake.wake !== undefined && existsSync(ledgerFile(cwd, name));
   writeJobs(cwd, [...jobs, job]);
-  return { exitCode: 0, message: `job ${name} registered (${plan.platform === 'cron' ? plan.crontabLine : `scheduled task ${taskName(name, cwd)}`})` };
+  const registered = `job ${name} registered (${plan.platform === 'cron' ? plan.crontabLine : `scheduled task ${taskName(name, cwd)}`})`;
+  if (!earlierLedger) return { exitCode: 0, message: registered };
+  return {
+    exitCode: 0,
+    message: `${registered}\n${name}: --max-total-usd counts from this registration; model calls of an earlier job with this name are not counted`,
+  };
 }
 
 /**
@@ -546,7 +559,9 @@ export function cronJobReports(cwd: string, now: Date = new Date(), platform: No
   const root = resolve(cwd);
   return readJobs(root).map((job) => {
     try {
-      const rows = readHistoryRows(historyFile(root, job.name));
+      // Rows before addedAt belong to an earlier job of the same name, removed and added again: they stay in the file, not in the report.
+      const addedMs = job.addedAt === undefined ? Number.NEGATIVE_INFINITY : Date.parse(job.addedAt);
+      const rows = readHistoryRows(historyFile(root, job.name)).filter((row) => Date.parse(row.at) >= addedMs);
       return { ...job, lastRun: lastRunOf(rows, job.timeoutSec, now), missed: missedRuns(rows, jobTiming(job, platform), now) };
     } catch (error) {
       return { ...job, lastRun: null, missed: null, historyError: (error as Error).message };
@@ -628,7 +643,8 @@ export async function runCronJob(options: { cwd: string; name: string }): Promis
   const job = readJobs(cwd).find((entry) => entry.name === options.name);
   if (!job) return refuse(`no such cron job: ${options.name}`);
   // Past `until` a wake job runs nothing and records nothing. An unreadable `until` is refused by the run itself.
-  if (job.wake !== undefined && typeof job.wake.until === 'string' && Date.parse(job.wake.until) <= Date.now()) {
+  const until = job.wake?.until;
+  if (typeof until === 'string' && Date.parse(until) <= Date.now()) {
     return { exitCode: 0, message: '' };
   }
 
@@ -638,7 +654,7 @@ export async function runCronJob(options: { cwd: string; name: string }): Promis
   keepHistory(job.name, () => {
     const gap = unrecordedRuns(readHistoryRows(file), jobTiming(job, process.platform), now);
     if (gap) {
-      appendHistoryRow(file, { event: 'missed', at: now.toISOString(), count: gap.count, first: gap.first.toISOString(), last: gap.last.toISOString() });
+      appendMissedRow(file, { event: 'missed', at: now.toISOString(), count: gap.count, first: gap.first.toISOString(), last: gap.last.toISOString() });
     }
   });
   keepHistory(job.name, () => appendHistoryRow(file, { event: 'started', run, at: now.toISOString() }));
@@ -724,7 +740,7 @@ async function deliverOutcome(job: CronJob, cwd: string, text: string): Promise<
  * an alert, and the model is not woken for an alert.
  */
 async function runWakeJob(cwd: string, job: CronJob, wake: CronWake): Promise<RunOutcome> {
-  const ledger = join(cronDir(cwd), `${job.name}.runs.jsonl`);
+  const ledger = ledgerFile(cwd, job.name);
   const release = takeWakeLock(ledger);
   if (!release) return { exitCode: 0, message: '', status: 'skipped', detail: 'the previous run was still going' };
   try {
@@ -777,11 +793,13 @@ async function wakeModelOnce(
   }
 
   const reply = await callWake(wake, wakeInput(prompt, output.text, quiet), cwd);
+  // A call that never started spent nothing. A call that started without a reported cost keeps its cost unknown: it counts maxUsd.
+  const cost = !reply.ok && reply.notStarted === true ? 0 : reply.totalCostUsd;
   const done: WakeLedgerRow = {
     event: 'done',
     job: wake.id,
     run,
-    ...(reply.totalCostUsd === undefined ? {} : { total_cost_usd: reply.totalCostUsd }),
+    ...(cost === undefined ? {} : { total_cost_usd: cost }),
     at: new Date().toISOString(),
   };
   let ledgerError: string | undefined;

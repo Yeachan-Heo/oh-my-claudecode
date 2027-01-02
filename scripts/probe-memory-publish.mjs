@@ -5,7 +5,8 @@
  * directory). It writes nothing and never prints the token or a page body.
  *
  * A switch is on only at exactly `1` (the Obsidian switch is a non-empty vault path), as in the worker. Publishing needs the main switch
- * `OMC_MEMORY_PUBLISH=1`; without it the probe reports `fail publish`.
+ * `OMC_MEMORY_PUBLISH=1`; without it the probe reports `fail publish`. Under security.disableExternalLLM the gbrain check is skipped and its
+ * line says why, as the worker starts no gbrain command then.
  *
  * Usage, with the variables of docs/MEMORY-PUBLISH.md set:
  *   node scripts/probe-memory-publish.mjs
@@ -14,6 +15,7 @@ import { execFile } from 'node:child_process';
 import { existsSync, statSync } from 'node:fs';
 import { isAbsolute, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { externalLlmDisabled } from './lib/external-llm.mjs';
 import { hardenWindowsExeSearch } from './lib/windows-search.mjs';
 import { commandInvocation, findWindowsCommand } from './lib/windows-shim.mjs';
 
@@ -73,6 +75,9 @@ function gbrainLaunchOf(bin, args) {
 
 function probeGbrain(env, report) {
   if (!isOn(env.OMC_MEMORY_PUBLISH_GBRAIN)) return Promise.resolve(report('gbrain', true, 'switched off'));
+  if (externalLlmDisabled(process.cwd(), env)) {
+    return Promise.resolve(report('gbrain', true, 'skipped: security.disableExternalLLM is set, so no gbrain command is started'));
+  }
   const bin = env.OMC_GBRAIN_BIN ?? 'gbrain';
   return new Promise(resolvePromise => {
     let start;

@@ -641,6 +641,20 @@ describe('rankMemory reads a Japanese question that opens with hiragana and a Ko
   });
 });
 
+describe('rankMemory does not admit an entry by the polite phrase of a question', () => {
+  const rows: Array<[string, string, string, boolean]> = [
+    ['a Japanese phrase after a Latin word, with the memory switch', 'READMEを確認してください', 'デプロイ前にログを確認してください', true],
+    ['a Japanese phrase after a Latin word, without the memory switch', 'READMEを確認してください', 'デプロイ前にログを確認してください', false],
+    ['a Korean ending 세요, with the memory switch', '배포 알려주세요', '회의록 위치를 알려주세요', true],
+    ['a Korean ending 세요, without the memory switch', '배포 알려주세요', '회의록 위치를 알려주세요', false],
+    ['a Korean ending 니까, with the memory switch', '알려줍니까', '회의록 위치를 알려줍니까', true],
+    ['a Korean ending 니까, without the memory switch', '알려줍니까', '회의록 위치를 알려줍니까', false],
+  ];
+  it.each(rows)('%s', (_label, text, body, memory) => {
+    expect(rankMemory(query(text, { memory }), [entry({ id: 'e', title: 'Notes', body })])).toEqual([]);
+  });
+});
+
 describe('rankMemory admits an entry whose CJK title the query holds whole', () => {
   it.each([
     ['お金', 'お金'],
@@ -766,5 +780,60 @@ describe('rankMemory speed', () => {
     const started = Date.now();
     rankMemory(query(text), candidates);
     expect(Date.now() - started).toBeLessThan(4000);
+  });
+});
+
+describe('rankMemory weighs the words by the corpus of the query', () => {
+  // Three entries with "deploy" in the title; the question holds five words that no entry has.
+  const deploys = [
+    entry({ id: 'd1', title: 'Deploy runbook', body: 'Steps to ship the release.' }),
+    entry({ id: 'd2', title: 'Deploy runbook', body: 'Steps to ship the hotfix.' }),
+    entry({ id: 'd3', title: 'Deploy runbook', body: 'Steps to ship the patch.' }),
+  ];
+  const text = 'deploy zqxjvk plinthic fornax quillbrook wendrowic kazmierz';
+
+  it('admits a title word that weighs at least HEAD_WORD_MIN_WEIGHT of the whole index, not of the three entries given', () => {
+    // Of the three entries the word weighs 1.21; of thirty entries, with three that hold it, 1.68.
+    expect(rankMemory(query(text), deploys)).toEqual([]);
+    const corpus = { entries: 30, words: new Map([['deploy', 3]]) };
+    expect(rankMemory(query(text, { corpus }), deploys).map(hit => hit.candidate.id)).toEqual(['d1', 'd2', 'd3']);
+  });
+
+  it('ranks the same as without the corpus when the corpus counts the entries given', () => {
+    const corpus = { entries: 3, words: new Map([['deploy', 3]]) };
+    const without = rankMemory(query('deploy'), deploys);
+    expect(without).toHaveLength(3);
+    const withCorpus = rankMemory(query('deploy', { corpus }), deploys);
+    expect(withCorpus.map(hit => [hit.candidate.id, hit.score])).toEqual(without.map(hit => [hit.candidate.id, hit.score]));
+  });
+
+  it('does not admit an entry by a word that matches it only in another inflection', () => {
+    // The index holds "deploys" in no entry, but the three entries hold it through a trigram fragment. Weighed by the entries
+    // that hold it, it is under half of the question's weight (1.68 of 3.68), so it admits none of them alone.
+    const corpus = { entries: 30, words: new Map<string, number>() };
+    expect(rankMemory(query('deploys zqxjvk', { corpus }), deploys)).toEqual([]);
+  });
+
+  it('weighs a word that the index holds only in another inflection as the candidates that hold it', () => {
+    // "deploys" is held by the candidates through a trigram fragment. Its weight is the same as if the index counted the
+    // three entries for it, so the scores match that count exactly.
+    const text = 'runbook deploys zqxjvk';
+    const held = rankMemory(query(text, { corpus: { entries: 30, words: new Map([['runbook', 3]]) } }), deploys);
+    const counted = rankMemory(
+      query(text, { corpus: { entries: 30, words: new Map([['runbook', 3], ['deploys', 3]]) } }),
+      deploys,
+    );
+    expect(held.map(hit => hit.candidate.id)).toEqual(['d1', 'd2', 'd3']);
+    expect(held.map(hit => hit.score)).toEqual(counted.map(hit => hit.score));
+  });
+
+  it('weighs an exact word by its count in the whole index when that count is the larger', () => {
+    // Twelve of thirty entries hold "deploy" and "runbook". The three candidates hold both too, and the index count governs.
+    // Each word weighs w = 1 + ln(31 / 12) / ln(31), and the score is (2w * 8) / (8 * (2w + 2)) = w / (w + 1).
+    const corpus = { entries: 30, words: new Map([['deploy', 12], ['runbook', 12]]) };
+    const hits = rankMemory(query('deploy runbook zqxjvk', { corpus }), deploys);
+    const weight = 1 + Math.log(31 / 12) / Math.log(31);
+    expect(hits.map(hit => hit.candidate.id)).toEqual(['d1', 'd2', 'd3']);
+    for (const hit of hits) expect(hit.score).toBeCloseTo(weight / (weight + 1), 12);
   });
 });

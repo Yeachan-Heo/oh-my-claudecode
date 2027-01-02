@@ -347,11 +347,13 @@ export function checkPhrasingsCurrent(phrasings: Phrasings, questions: readonly 
 
 /**
  * Checks that the memory-compare sets hold the same scenarios. Each scenario, the number its questions share across the
- * languages, has one question in every set, with the same kind and split; each question id names its set's language. Without
- * this check a scenario could weigh more in one language than in another. The errors name the scenario number only.
+ * languages, has one question in every set, with the same kind, split and asOf, and with an answer in every language or in
+ * none. Its mustHide entry is the same entry number in every language. Answer texts and entry ids differ by language, so only
+ * their presence and number are compared. Each question id names its set's language. Without this check a scenario could weigh
+ * more in one language than in another. The errors name the scenario number only.
  */
 export function checkScenarios(sets: readonly CompareDataset[]): void {
-  const seen = new Map<string, { kind: CompareKind; split: Split; languages: Set<string> }>();
+  const seen = new Map<string, ScenarioFacts>();
   for (const { language, queries } of sets) {
     for (const query of queries) {
       const scenario = scenarioOf(query.id);
@@ -360,12 +362,22 @@ export function checkScenarios(sets: readonly CompareDataset[]): void {
       }
       const entry = seen.get(scenario);
       if (entry === undefined) {
-        seen.set(scenario, { kind: query.kind, split: query.split, languages: new Set([language]) });
+        seen.set(scenario, {
+          kind: query.kind,
+          split: query.split,
+          asOf: query.asOf,
+          answered: query.answer !== undefined,
+          mustHide: entryNumberOf(query.mustHide),
+          languages: new Set([language]),
+        });
         continue;
       }
       if (entry.kind !== query.kind || entry.split !== query.split) {
         fail(`scenario ${scenario}`, 'its languages disagree on kind or split');
       }
+      if (entry.asOf !== query.asOf) fail(`scenario ${scenario}`, 'its languages disagree on asOf');
+      if (entry.answered !== (query.answer !== undefined)) fail(`scenario ${scenario}`, 'its languages disagree on having an answer');
+      if (entry.mustHide !== entryNumberOf(query.mustHide)) fail(`scenario ${scenario}`, 'its languages disagree on the mustHide entry');
       if (entry.languages.has(language)) fail(`scenario ${scenario}`, `holds two questions in ${language}`);
       entry.languages.add(language);
     }
@@ -373,6 +385,21 @@ export function checkScenarios(sets: readonly CompareDataset[]): void {
   for (const [scenario, entry] of seen) {
     if (entry.languages.size !== sets.length) fail(`scenario ${scenario}`, 'is missing in a language');
   }
+}
+
+/** What the languages of one scenario must agree on, as the first language gave it. */
+interface ScenarioFacts {
+  kind: CompareKind;
+  split: Split;
+  asOf: string | undefined;
+  answered: boolean;
+  mustHide: string | undefined;
+  languages: Set<string>;
+}
+
+/** An entry id without its language: `en-e109` and `de-e109` name the same entry number in two languages. */
+function entryNumberOf(id: string | undefined): string | undefined {
+  return id?.replace(/^[^-]+-/, '');
 }
 
 /**
@@ -642,15 +669,24 @@ export interface NetGain {
 
 /** The conditions of one participant against one rival, counted on the eval split. */
 export interface RivalComparison {
-  /** MRR@8 paired by scenario (see scenarioMrrDiff) over the answerable eval questions of the memory-compare sets; null without questions. */
+  /**
+   * MRR@8 paired by scenario (see scenarioMrrDiff) over the answerable eval questions of the memory-compare sets; null without
+   * answerable questions (with an answer, no mustHide, not no-answer).
+   */
   mrr8: ScenarioDiff | null;
   /** Net gain on the sets of each language together: its public set and its eval-<lang> control set, when there is one. */
   netByLanguage: Record<string, NetGain>;
-  /** Net gain on the memory-compare sets together. */
+  /**
+   * Net gain on the memory-compare sets together, counted per question: each scenario has one question in each of the 9 languages,
+   * so it counts 9 times. The asOf questions are left out.
+   */
   combinedNet: NetGain;
   /** Net gain on the private set; null without a private set. */
   privateNet: NetGain | null;
-  /** MRR@8 paired by question over the answerable private questions, each a scenario of its own; null without a private set. */
+  /**
+   * MRR@8 paired by question over the answerable private questions, each a scenario of its own; null without a private set or
+   * without answerable private questions.
+   */
   privateMrr8: PairedDiff | null;
 }
 
@@ -661,7 +697,10 @@ export interface ParticipantReport {
   sets?: Record<string, Summary>;
   /** Eval split only; null without a private set. */
   privateSet?: Summary | null;
-  /** Eval split of the memory-compare sets together, without the asOf questions: the decision set, with each kind's hit rate. */
+  /**
+   * Eval split of the memory-compare sets together, without the asOf questions: the decision set, with each kind's hit rate. It
+   * counts questions, not scenarios: each scenario has one question in each of the 9 languages, so it counts 9 times.
+   */
   combinedEval?: Summary;
   /** The asOf questions of all public sets, eval split; reported apart from combinedEval. */
   changedAsOf?: Summary;

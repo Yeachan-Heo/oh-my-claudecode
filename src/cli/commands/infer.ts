@@ -12,7 +12,7 @@ import { accessSync, constants as fsConstants, copyFileSync, createReadStream, m
 import { tmpdir } from 'node:os';
 import { delimiter, dirname, join, resolve } from 'node:path';
 import { isExternalLLMDisabled } from '../../lib/security-config.js';
-import { getOmcRoot, validateWorkingDirectory } from '../../lib/worktree-paths.js';
+import { getGitTopLevel, getOmcRoot, validateWorkingDirectory } from '../../lib/worktree-paths.js';
 import { readSemanticConfig, type SemanticConfig } from '../../features/semantic-index/config.js';
 import { embedTexts } from '../../features/semantic-index/embedder.js';
 import { loadImageConfig } from '../../tools/image/config.js';
@@ -284,13 +284,18 @@ function isModelProvider(name: string): name is ModelProvider {
   return (MODEL_PROVIDERS as readonly string[]).includes(name);
 }
 
+/** The project whose `.claude/omc.jsonc` can set the switch: the top of the git checkout, or the directory itself outside git. */
+function policyProjectDir(): string {
+  return getGitTopLevel() ?? process.cwd();
+}
+
 function modelProviders(): Array<{ name: ModelProvider; binary: string; onPath: boolean; allowed: boolean }> {
   return MODEL_PROVIDERS.map((name) => ({
     name,
     binary: PROVIDER_BINARIES[name],
     onPath: onPath(PROVIDER_BINARIES[name]),
     // Only claude may run while the external LLM policy is on, as in omc ask.
-    allowed: name === 'claude' || !isExternalLLMDisabled(),
+    allowed: name === 'claude' || !isExternalLLMDisabled(policyProjectDir()),
   }));
 }
 
@@ -465,7 +470,7 @@ async function runModel(options: {
   output?: string;
 }): Promise<Done> {
   const target = modelTarget(options);
-  if (target.provider !== 'claude' && isExternalLLMDisabled()) {
+  if (target.provider !== 'claude' && isExternalLLMDisabled(policyProjectDir())) {
     throw new InferError(
       'external_llm_disabled',
       `External LLM provider "${target.provider}" is blocked by security policy (disableExternalLLM). ` +
@@ -563,6 +568,9 @@ async function generateMedia(kind: MediaKind, flags: MediaFlags): Promise<Done> 
   const prompt = await readPrompt(flags);
   const options = mediaOptions(flags);
   const timeoutMs = flags.timeoutMs === undefined ? MEDIA_WAIT_MS : positiveInt(flags.timeoutMs, '--timeout-ms');
+  if (isExternalLLMDisabled(policyProjectDir())) {
+    throw new InferError('external_llm_disabled', `${kind} generation is refused: disableExternalLLM is set in the security configuration.`);
+  }
   const omcRoot = getOmcRoot(validateWorkingDirectory());
   const started = startGeneration(omcRoot, kind, prompt, flags.provider, options);
   if ('error' in started) {
@@ -675,7 +683,7 @@ async function generateImage(flags: { prompt?: string; promptFile?: string; prom
   } catch (error) {
     throw new InferError('unavailable', messageOf(error));
   }
-  if (isExternalLLMDisabled()) {
+  if (isExternalLLMDisabled(policyProjectDir())) {
     throw new InferError('external_llm_disabled', 'image generation is refused: disableExternalLLM is set in the security configuration.');
   }
   const result = await generateImageTool.handler({
@@ -689,7 +697,7 @@ async function generateImage(flags: { prompt?: string; promptFile?: string; prom
 
 async function convertSpeech(flags: PromptOptions & { output: string; voiceId?: string; persona?: string }): Promise<Done> {
   const text = await readPrompt(flags);
-  if (isExternalLLMDisabled()) {
+  if (isExternalLLMDisabled(policyProjectDir())) {
     throw new InferError('external_llm_disabled', 'speech conversion is refused: disableExternalLLM is set in the security configuration.');
   }
   if (speechCandidates().length === 0) {
@@ -712,7 +720,7 @@ async function createEmbedding(flags: PromptOptions): Promise<Done> {
   } catch (error) {
     throw new InferError('unavailable', messageOf(error));
   }
-  if (isExternalLLMDisabled() && !isLoopbackJevEndpoint(config.baseUrl)) {
+  if (isExternalLLMDisabled(policyProjectDir()) && !isLoopbackJevEndpoint(config.baseUrl)) {
     throw new InferError('external_llm_disabled', 'embedding is refused: disableExternalLLM is set and the endpoint is not local');
   }
   const [vector] = await embedTexts(config, [text]);

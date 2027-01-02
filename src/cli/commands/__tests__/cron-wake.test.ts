@@ -346,6 +346,42 @@ describe('cron wake: registration', () => {
     expect(readJobs().find((job) => job.name === 'haiku')!.wake!.model).toBe('haiku');
   });
 
+  it.skipIf(process.platform === 'win32')('omc cron add --model through the CLI stores the model in jobs.json', async () => {
+    // The CLI installs the crontab entry with the host crontab. A fake one first on PATH takes its place for this test.
+    const bin = mkdtempSync(join(sandbox, 'crontab-bin-'));
+    const table = join(bin, 'table.txt');
+    writeFileSync(join(bin, 'crontab'), [
+      '#!/bin/bash',
+      'if [ "$1" = "-l" ]; then',
+      `  if [ -f '${table}' ]; then cat '${table}'; exit 0; fi`,
+      '  echo "no crontab for user" >&2',
+      '  exit 1',
+      'fi',
+      `if [ "$1" = "-" ]; then cat > '${table}'; exit 0; fi`,
+      'exit 1',
+      '',
+    ].join('\n'));
+    chmodSync(join(bin, 'crontab'), 0o755);
+    const savedPath = process.env.PATH;
+    process.env.PATH = [bin, savedPath ?? ''].join(delimiter);
+    try {
+      writeScript('.omc/cron-scripts/cli-haiku.sh', 'true\n');
+      writeScript('.omc/cron-scripts/cli-haiku.md', 'Summarise the output for the owner.\n');
+
+      const code = await runCli([
+        'add', '--name', 'cli-haiku', '--cron', '*/5 * * * *', '--script', '.omc/cron-scripts/cli-haiku.sh',
+        '--platform', 'telegram', '--prompt-file', '.omc/cron-scripts/cli-haiku.md', '--until', '2099-01-01T00:00:00Z',
+        '--max-usd', '0.6', '--max-total-usd', '1', '--model', 'haiku', '--cwd', cwd,
+      ]);
+
+      expect(code).toBe(0);
+      expect(readJobs().find((job) => job.name === 'cli-haiku')!.wake!.model).toBe('haiku');
+    } finally {
+      if (savedPath === undefined) delete process.env.PATH;
+      else process.env.PATH = savedPath;
+    }
+  });
+
   it('add stores the wake object: a random id, the claude binary found at add, and the normalized until', () => {
     const result = addWakeJob('digest', 'true\n', { until: '2099-01-01T00:00:00+01:00' });
 

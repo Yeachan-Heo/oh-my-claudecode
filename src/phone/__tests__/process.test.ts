@@ -1,6 +1,6 @@
 import { spawn, type ChildProcess, type SpawnOptions } from 'node:child_process';
 import { EventEmitter } from 'node:events';
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs';
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { setTimeout as sleep } from 'node:timers/promises';
@@ -10,17 +10,26 @@ import { isExternalLLMDisabled } from '../../lib/security-config.js';
 import type { RunCommand } from '../python-env.js';
 import {
   callActive,
+  callDriverContext,
+  clearVoiceLeftovers,
+  phoneUnitPath,
+  serviceStopNote,
+  spawnVoiceProcess,
   startVoice,
   stopVoice,
+  VOICE_LOG_MAX_BYTES,
   venvPythonOf,
+  voiceEnvironment,
+  voiceLogPlace,
   voiceReadyPath,
   voiceRunning,
   voiceVersionDir,
 } from '../process.js';
+import { getProcessStartIdentitySync } from '../../platform/index.js';
 import { phonePaths } from '../paths.js';
-import { runVoiceSupervisor, type SessionStatus, superviseVoice, type SupervisorOptions } from '../supervisor.js';
-import { writeSecrets } from '../secrets.js';
-import { writePhoneConfig } from '../config.js';
+import { RESTART_DELAY_MS, runVoiceSupervisor, type SessionStatus, superviseVoice, type SupervisorOptions } from '../supervisor.js';
+import { INCOMING_PIN_NAME, readSecrets, writeSecrets } from '../secrets.js';
+import { readPhoneConfig, writePhoneConfig } from '../config.js';
 import type { SessionDriver } from '../session-driver.js';
 import { callsConfigPath } from '../../voice/calls/config.js';
 
@@ -36,15 +45,33 @@ const LIVEKIT_KEY = 'lk-test-key-0001';
 const LIVEKIT_SECRET = 'lk-test-secret-0001';
 const OPENAI_KEY = 'sk-test-openai-0001';
 
-const ENV_KEYS = ['OMC_HOME', 'XDG_RUNTIME_DIR', 'CLAUDE_CONFIG_DIR'] as const;
+const ENV_KEYS = [
+  'OMC_HOME',
+  'XDG_RUNTIME_DIR',
+  'CLAUDE_CONFIG_DIR',
+  'HOME',
+  'USERPROFILE',
+  'PATH',
+  'FAKE_NODE',
+  'FAKE_SYSTEMCTL_LOG',
+  'FAKE_UNIT_PID',
+  'FAKE_SPAWN_LOG',
+  'FAKE_SUPERVISOR',
+  'OMC_TWILIO_AUTH_TOKEN',
+  'OMC_PHONE_INCOMING_PIN',
+] as const;
 const saved: Record<string, string | undefined> = {};
 let root: string;
 /** Every real child a test starts; killed after the test so nothing outlives it. */
 const started: ChildProcess[] = [];
 
-/** Makes the next spawn of the phone run `script` in node instead of the real command; the arguments are recorded by spawn. */
-function nextSpawnRuns(script: string): void {
+/**
+ * Makes the next spawn of the phone run `script` in node instead of the real command; the arguments are recorded by spawn.
+ * `beforeStart` runs when spawn is called, before the child starts.
+ */
+function nextSpawnRuns(script: string, beforeStart: () => void = () => {}): void {
   vi.mocked(spawn).mockImplementationOnce(((_command: string, _args: readonly string[], options: SpawnOptions) => {
+    beforeStart();
     const child = real.spawn(process.execPath, ['-e', script], options);
     started.push(child);
     return child;
@@ -99,6 +126,9 @@ beforeEach(() => {
   process.env.OMC_HOME = join(root, 'omc');
   process.env.XDG_RUNTIME_DIR = join(root, 'runtime');
   process.env.CLAUDE_CONFIG_DIR = join(root, 'claude');
+  // The phone unit lives under the home directory, so the tests never see the real one.
+  process.env.HOME = join(root, 'home');
+  process.env.USERPROFILE = join(root, 'home');
   vi.mocked(isExternalLLMDisabled).mockReturnValue(false);
 });
 
@@ -242,6 +272,34 @@ describe('startVoice', () => {
     await startVoice({ readySettleMs: 0 });
 
     expect(readFileSync(phonePaths().bridgeLauncher, 'utf8')).toContain(join(ownDir(), 'bridge.py'));
+  });
+
+  it('moves an oversized voice.log aside at start, replacing the earlier copy, and the new log keeps mode 0600', async () => {
+    installFixture();
+    const log = join(phonePaths().runDir, 'voice.log');
+    mkdirSync(phonePaths().runDir, { recursive: true, mode: 0o700 });
+    writeFileSync(`${log}.old`, 'an even older run\n');
+    writeFileSync(log, 'x'.repeat(VOICE_LOG_MAX_BYTES + 1));
+    nextSpawnRuns(registeringSleeper());
+
+    await startVoice({ readySettleMs: 0 });
+
+    expect(readFileSync(`${log}.old`, 'utf8')).toBe('x'.repeat(VOICE_LOG_MAX_BYTES + 1));
+    expect(statSync(log).size).toBeLessThan(VOICE_LOG_MAX_BYTES);
+    expect(statSync(log).mode & 0o777).toBe(0o600);
+  });
+
+  it('leaves a voice.log at the limit where it is', async () => {
+    installFixture();
+    const log = join(phonePaths().runDir, 'voice.log');
+    mkdirSync(phonePaths().runDir, { recursive: true, mode: 0o700 });
+    writeFileSync(log, 'x'.repeat(VOICE_LOG_MAX_BYTES));
+    nextSpawnRuns(registeringSleeper());
+
+    await startVoice({ readySettleMs: 0 });
+
+    expect(existsSync(`${log}.old`)).toBe(false);
+    expect(statSync(log).size).toBe(VOICE_LOG_MAX_BYTES);
   });
 
   it('refuses when external models are disabled, and spawns nothing', async () => {
@@ -450,6 +508,21 @@ describe('callActive', () => {
     writeFileSync(join(phonePaths().bridgeDir, 'call'), String(child.pid));
 
     expect(callActive()).toBe(true);
+  });
+
+  it('is true while the bridge incoming-call file names a live process', () => {
+    const child = sleeper();
+    mkdirSync(phonePaths().bridgeDir, { recursive: true, mode: 0o700 });
+    writeFileSync(join(phonePaths().bridgeDir, 'incoming-call'), String(child.pid));
+
+    expect(callActive()).toBe(true);
+  });
+
+  it('is false when the incoming-call file names a process that is gone', async () => {
+    mkdirSync(phonePaths().bridgeDir, { recursive: true, mode: 0o700 });
+    writeFileSync(join(phonePaths().bridgeDir, 'incoming-call'), String(await deadPid()));
+
+    expect(callActive()).toBe(false);
   });
 
   it('is false when the named process is gone or there is no call file', async () => {
@@ -713,6 +786,421 @@ describe('runVoiceSupervisor', () => {
 
     expect(existsSync(stopped)).toBe(true);
     expect(started.at(-1)?.exitCode).toBe(0);
+  });
+});
+
+/** A systemctl stand-in for the phone unit: `start` runs the supervisor stand-in once, `stop` ends it; every call is logged. */
+const FAKE_SYSTEMCTL = [
+  '#!/bin/sh',
+  'echo "$*" >> "$FAKE_SYSTEMCTL_LOG"',
+  'pid=$(cat "$FAKE_UNIT_PID" 2>/dev/null)',
+  'alive() { [ -n "$pid" ] && kill -0 "$pid" 2>/dev/null; }',
+  'case "$*" in',
+  '  "--user start omc-phone.service")',
+  '    if ! alive; then',
+  '      "$FAKE_NODE" -e "$FAKE_SUPERVISOR" >/dev/null 2>&1 </dev/null &',
+  '      echo $! > "$FAKE_UNIT_PID"',
+  '    fi ;;',
+  '  "--user stop omc-phone.service")',
+  '    if alive; then',
+  '      kill -TERM "$pid"',
+  '      i=0',
+  '      while kill -0 "$pid" 2>/dev/null && [ $i -lt 200 ]; do sleep 0.05; i=$((i + 1)); done',
+  '    fi',
+  '    rm -f "$FAKE_UNIT_PID" ;;',
+  'esac',
+  'exit 0',
+].join('\n');
+
+/** The unit omc writes: it carries the OMC marker, which is what makes startVoice and stopVoice use systemd. */
+const OMC_UNIT = `# Installed by omc service\n[Service]\nExecStart=${process.execPath} ${process.argv[1]} phone supervise\n`;
+
+/** A stand-in for the supervisor the unit runs: it records its pid as the real one does, counts its starts, and registers unless told not to. */
+function unitSupervisor(register: boolean): string {
+  return [
+    "const fs = require('node:fs');",
+    `fs.appendFileSync(${JSON.stringify(process.env.FAKE_SPAWN_LOG)}, 'start\\n');`,
+    `fs.writeFileSync(${JSON.stringify(phonePaths().pidFile)}, JSON.stringify({ pid: process.pid, start: null, dir: ${JSON.stringify(ownDir())} }));`,
+    ...(register ? [`fs.writeFileSync(${JSON.stringify(voiceReadyPath())}, '');`] : []),
+    "process.on('SIGTERM', () => setTimeout(() => process.exit(0), 50));",
+    'setInterval(() => {}, 1000);',
+  ].join(' ');
+}
+
+describe('startVoice and stopVoice with the phone unit', () => {
+  let systemctlLog: string;
+  let spawnLog: string;
+  let unitPidFile: string;
+
+  const lines = (file: string): string[] => (existsSync(file) ? readFileSync(file, 'utf8').trim().split('\n') : []);
+
+  beforeEach(() => {
+    installFixture();
+    const bin = join(root, 'bin');
+    mkdirSync(bin, { recursive: true });
+    const systemctl = join(bin, 'systemctl');
+    writeFileSync(systemctl, `${FAKE_SYSTEMCTL}\n`);
+    chmodSync(systemctl, 0o755);
+    systemctlLog = join(root, 'systemctl.log');
+    spawnLog = join(root, 'supervisor-starts.log');
+    unitPidFile = join(root, 'unit.pid');
+    process.env.PATH = `${bin}:${process.env.PATH ?? ''}`;
+    process.env.FAKE_NODE = process.execPath;
+    process.env.FAKE_SYSTEMCTL_LOG = systemctlLog;
+    process.env.FAKE_UNIT_PID = unitPidFile;
+    process.env.FAKE_SPAWN_LOG = spawnLog;
+    mkdirSync(dirname(phoneUnitPath()), { recursive: true });
+    writeFileSync(phoneUnitPath(), OMC_UNIT);
+  });
+
+  afterEach(() => {
+    if (!existsSync(unitPidFile)) return;
+    const pid = Number(readFileSync(unitPidFile, 'utf8'));
+    // Only a real pid is signalled: a 0 would signal the whole process group of the test run.
+    if (Number.isInteger(pid) && pid > 0) {
+      try {
+        process.kill(pid, 'SIGKILL');
+      } catch {
+        // already gone
+      }
+    }
+  });
+
+  it('starts the unit instead of a second process, and a start while it runs starts nothing', async () => {
+    process.env.FAKE_SUPERVISOR = unitSupervisor(true);
+
+    const first = await startVoice({ readySettleMs: 0, readyPollMs: 10 });
+    const second = await startVoice();
+
+    expect(first.alreadyRunning).toBe(false);
+    expect(second).toEqual({ pid: first.pid, alreadyRunning: true });
+    expect(lines(spawnLog)).toEqual(['start']);
+    expect(lines(systemctlLog).filter((line) => line === '--user start omc-phone.service')).toHaveLength(1);
+    expect(vi.mocked(spawn)).not.toHaveBeenCalled();
+  });
+
+  it('stops the unit through systemd, and the unit stays down for 5 s', async () => {
+    process.env.FAKE_SUPERVISOR = unitSupervisor(true);
+    await startVoice({ readySettleMs: 0, readyPollMs: 10 });
+
+    await stopVoice();
+
+    expect(voiceRunning()).toBe(false);
+    expect(lines(systemctlLog).at(-1)).toBe('--user stop omc-phone.service');
+    expect(existsSync(unitPidFile)).toBe(false);
+    await sleep(RESTART_DELAY_MS + 500);
+    expect(lines(spawnLog)).toEqual(['start']);
+    expect(existsSync(unitPidFile)).toBe(false);
+  }, 20_000);
+
+  it('stops the unit when the voice process never registers, and the start fails with the log', async () => {
+    process.env.FAKE_SUPERVISOR = unitSupervisor(false);
+
+    await expect(startVoice({ readyWaitMs: 100, readyPollMs: 10 })).rejects.toThrow('did not register with LiveKit');
+
+    expect(lines(systemctlLog).at(-1)).toBe('--user stop omc-phone.service');
+    expect(existsSync(phonePaths().pidFile)).toBe(false);
+  });
+
+  it('never starts or stops a unit that omc did not write', async () => {
+    writeFileSync(phoneUnitPath(), '[Service]\nExecStart=/usr/bin/other\n');
+    nextSpawnRuns(registeringSleeper());
+
+    await startVoice({ readySettleMs: 0 });
+
+    expect(lines(systemctlLog)).toEqual([]);
+    expect(vi.mocked(spawn)).toHaveBeenCalledTimes(1);
+  });
+
+  it.runIf(process.platform === 'linux')('accepts a unit that runs this CLI through a link, comparing real paths', async () => {
+    process.env.FAKE_SUPERVISOR = unitSupervisor(true);
+    const link = join(root, 'cli-link.js');
+    symlinkSync(process.argv[1], link);
+    writeFileSync(phoneUnitPath(), `# Installed by omc service\n[Service]\nExecStart=${process.execPath} ${link} phone supervise\n`);
+
+    const started = await startVoice({ readySettleMs: 0, readyPollMs: 10 });
+
+    expect(started.alreadyRunning).toBe(false);
+    expect(lines(systemctlLog)).toContain('--user start omc-phone.service');
+  });
+});
+
+/** The file of the voice child record, which a supervisor writes for the voice process it starts. */
+const voiceChildFile = (): string => join(phonePaths().runDir, 'voice-child.json');
+
+/** Resolves once the child has exited. */
+const exitedOf = (child: ChildProcess): Promise<void> => new Promise((resolve) => child.once('exit', () => resolve()));
+
+/** Records a voice child as a supervisor that died left it: its pid and the start identity it had. */
+function writeVoiceChild(pid: number, start: string | null): void {
+  mkdirSync(phonePaths().runDir, { recursive: true, mode: 0o700 });
+  writeFileSync(voiceChildFile(), JSON.stringify({ pid, start }));
+}
+
+/** A venv whose python is this node, so spawnVoiceProcess runs a real child; agent.py is not there, so it exits at once. */
+function linkedVenv(): string {
+  const dir = installFixture();
+  rmSync(venvPythonOf(dir));
+  symlinkSync(process.execPath, venvPythonOf(dir));
+  return dir;
+}
+
+describe('callDriverContext', () => {
+  it('gives the session driver a copy of the environment without the Twilio token and the incoming-call PIN', () => {
+    installPhoneConfig();
+    process.env.OMC_TWILIO_AUTH_TOKEN = 'twilio-test-token-0001';
+    process.env[INCOMING_PIN_NAME] = '482917';
+
+    const { env } = callDriverContext(readPhoneConfig());
+
+    expect(env).not.toHaveProperty('OMC_TWILIO_AUTH_TOKEN');
+    expect(env).not.toHaveProperty(INCOMING_PIN_NAME);
+    expect(env.HOME).toBe(process.env.HOME);
+    expect(process.env.OMC_TWILIO_AUTH_TOKEN).toBe('twilio-test-token-0001');
+    expect(process.env[INCOMING_PIN_NAME]).toBe('482917');
+  });
+});
+
+describe('voiceEnvironment', () => {
+  const shell = (): NodeJS.ProcessEnv => ({
+    PATH: '/usr/bin:/bin',
+    HOME: '/home/owner',
+    CLAUDE_CONFIG_DIR: '/home/owner/.claude-praca',
+    OMC_HOME: '/home/owner/.omc',
+    OMC_STATE_DIR: '',
+    XDG_CONFIG_HOME: '/home/owner/.config',
+    OMC_COORDINATOR_MCP_ROOTS: '/home/owner/projects',
+    UNRELATED_SETTING: 'not passed on',
+  });
+
+  it('gives the voice process OMC_PHONE=1 and the contract variables that are set, and nothing else of the shell', () => {
+    installPhoneConfig();
+
+    const env = voiceEnvironment(readPhoneConfig(), {}, phonePaths(), shell());
+
+    expect(env).toMatchObject({
+      OMC_PHONE: '1',
+      CLAUDE_CONFIG_DIR: '/home/owner/.claude-praca',
+      OMC_HOME: '/home/owner/.omc',
+      XDG_CONFIG_HOME: '/home/owner/.config',
+      OMC_COORDINATOR_MCP_ROOTS: '/home/owner/projects',
+    });
+    expect(env).not.toHaveProperty('OMC_STATE_DIR');
+    expect(env).not.toHaveProperty('UNRELATED_SETTING');
+  });
+
+  it('gives the incoming-call PIN only while incomingCall is on', () => {
+    installPhoneConfig();
+    const keys = { [INCOMING_PIN_NAME]: '482917', OPENAI_API_KEY: OPENAI_KEY };
+
+    const off = voiceEnvironment(readPhoneConfig(), keys, phonePaths(), shell());
+    expect(off).not.toHaveProperty(INCOMING_PIN_NAME);
+    expect(off.OPENAI_API_KEY).toBe(OPENAI_KEY);
+
+    const on = voiceEnvironment({ ...readPhoneConfig(), incomingCall: true }, keys, phonePaths(), shell());
+    expect(on[INCOMING_PIN_NAME]).toBe('482917');
+  });
+
+  it('gives the incoming-call PIN of the environment over the one in secrets.env, and the saved one without it', () => {
+    installPhoneConfig();
+    const keys = { [INCOMING_PIN_NAME]: '482917' };
+    const config = { ...readPhoneConfig(), incomingCall: true };
+
+    const fromEnvironment = voiceEnvironment(config, keys, phonePaths(), { ...shell(), [INCOMING_PIN_NAME]: '123456' });
+    expect(fromEnvironment[INCOMING_PIN_NAME]).toBe('123456');
+
+    const saved = voiceEnvironment(config, keys, phonePaths(), shell());
+    expect(saved[INCOMING_PIN_NAME]).toBe('482917');
+  });
+
+  it('stores the incoming-call PIN only as six to twelve digits, and names no value in its refusal', () => {
+    writeSecrets({ [INCOMING_PIN_NAME]: '123456' });
+    writeSecrets({ [INCOMING_PIN_NAME]: '123456789012' });
+    expect(readSecrets()[INCOMING_PIN_NAME]).toBe('123456789012');
+
+    for (const pin of ['12345', '1234567890123', '12345a']) {
+      let message = '';
+      try {
+        writeSecrets({ [INCOMING_PIN_NAME]: pin });
+      } catch (error) {
+        message = (error as Error).message;
+      }
+      expect(message).toBe(`secret ${INCOMING_PIN_NAME} must be 6 to 12 digits`);
+      expect(message).not.toContain(pin);
+    }
+  });
+});
+
+describe('spawnVoiceProcess', () => {
+  it.runIf(process.platform === 'linux')('under the phone unit the voice process writes to the journal, and its pid is recorded until it exits', async () => {
+    const dir = linkedVenv();
+    mkdirSync(dirname(phoneUnitPath()), { recursive: true });
+    writeFileSync(phoneUnitPath(), OMC_UNIT);
+
+    const child = spawnVoiceProcess(dir, { ...process.env });
+
+    const [, args, options] = vi.mocked(spawn).mock.calls.at(-1) as unknown as [string, string[], SpawnOptions];
+    expect(args).toEqual(['agent.py', 'start']);
+    expect(options).toMatchObject({ cwd: dir, stdio: ['ignore', 'inherit', 'inherit'] });
+    expect(JSON.parse(readFileSync(voiceChildFile(), 'utf8')).pid).toBe(child.pid);
+    await exitedOf(child);
+    expect(existsSync(voiceChildFile())).toBe(false);
+  });
+
+  it('outside the unit the voice process writes to run/voice.log, which an oversized log leaves aside at each start', async () => {
+    const dir = linkedVenv();
+    const log = join(phonePaths().runDir, 'voice.log');
+    mkdirSync(phonePaths().runDir, { recursive: true, mode: 0o700 });
+    writeFileSync(log, 'x'.repeat(VOICE_LOG_MAX_BYTES + 1));
+
+    const child = spawnVoiceProcess(dir, { ...process.env });
+
+    const [, , options] = vi.mocked(spawn).mock.calls.at(-1) as unknown as [string, string[], SpawnOptions];
+    expect(typeof (options.stdio as unknown[])[1]).toBe('number');
+    expect(readFileSync(`${log}.old`, 'utf8')).toBe('x'.repeat(VOICE_LOG_MAX_BYTES + 1));
+    await exitedOf(child);
+    expect(readFileSync(log, 'utf8')).toContain('agent.py');
+  });
+});
+
+describe.runIf(process.platform === 'linux')('voice leftovers of a dead supervisor', () => {
+  it('a start ends the voice process a dead supervisor left, and starts its own only after that one is gone', async () => {
+    installFixture();
+    const orphan = sleeper();
+    const orphanExit = exitedOf(orphan);
+    const start = getProcessStartIdentitySync(orphan.pid as number);
+    expect(start).not.toBeNull();
+    writeVoiceChild(orphan.pid as number, start);
+    // Node sets exitCode or signalCode once it has reaped the child, so both mean the orphan is gone.
+    let goneWhenSpawned = false;
+    nextSpawnRuns(registeringSleeper(), () => {
+      goneWhenSpawned = orphan.exitCode !== null || orphan.signalCode !== null;
+    });
+
+    await startVoice({ readySettleMs: 0 });
+
+    await orphanExit;
+    expect(orphan.signalCode).toBe('SIGTERM');
+    expect(goneWhenSpawned).toBe(true);
+    expect(vi.mocked(spawn)).toHaveBeenCalledTimes(1);
+  });
+
+  it('stop ends the voice process a dead supervisor left, and removes its record', async () => {
+    const orphan = sleeper();
+    const orphanExit = exitedOf(orphan);
+    writeVoiceChild(orphan.pid as number, getProcessStartIdentitySync(orphan.pid as number));
+
+    await stopVoice();
+
+    await orphanExit;
+    expect(existsSync(voiceChildFile())).toBe(false);
+    expect(existsSync(phonePaths().pidFile)).toBe(false);
+  });
+
+  it('never signals a pid whose start identity is another one now', async () => {
+    const other = sleeper();
+    writeVoiceChild(other.pid as number, '0');
+
+    await stopVoice();
+    await sleep(50);
+
+    expect(other.signalCode).toBeNull();
+    expect(other.exitCode).toBeNull();
+    expect(existsSync(voiceChildFile())).toBe(false);
+  });
+
+  it('stop names a live voice process whose identity cannot be read, with its pid and the record, and signals nothing', async () => {
+    const other = sleeper();
+    writeVoiceChild(other.pid as number, null);
+
+    const failure = await stopVoice().then(() => '', (error: Error) => error.message);
+    await sleep(50);
+
+    expect(failure).toContain('cannot be identified');
+    expect(failure).toContain(`pid ${other.pid}`);
+    expect(failure).toContain('removing run/voice-child.json is enough');
+    expect(other.signalCode).toBeNull();
+    expect(existsSync(voiceChildFile())).toBe(true);
+  });
+
+  it('a start while a supervisor runs signals none of its voice process', async () => {
+    installFixture();
+    const supervisor = sleeper();
+    writePidRecord(supervisor.pid as number, getProcessStartIdentitySync(supervisor.pid as number));
+    const voice = sleeper();
+    writeVoiceChild(voice.pid as number, getProcessStartIdentitySync(voice.pid as number));
+
+    expect(await startVoice()).toEqual({ pid: supervisor.pid, alreadyRunning: true });
+    await sleep(50);
+
+    expect(voice.signalCode).toBeNull();
+  });
+
+  it('clears the call files a finished call left, and keeps the turn numbers', async () => {
+    const inbox = phonePaths().bridgeDir;
+    mkdirSync(inbox, { recursive: true, mode: 0o700 });
+    writeFileSync(join(inbox, 'call'), String(await deadPid()));
+    writeFileSync(join(inbox, 'turn-2'), 'the owner spoke');
+
+    await clearVoiceLeftovers();
+
+    expect(existsSync(join(inbox, 'call'))).toBe(false);
+    expect(readFileSync(join(inbox, 'turn-2'), 'utf8')).toBe('');
+  });
+
+  it('clears the incoming-call mark a finished call left', async () => {
+    const inbox = phonePaths().bridgeDir;
+    mkdirSync(inbox, { recursive: true, mode: 0o700 });
+    writeFileSync(join(inbox, 'incoming-call'), String(await deadPid()));
+
+    await clearVoiceLeftovers();
+
+    expect(existsSync(join(inbox, 'incoming-call'))).toBe(false);
+  });
+
+  it('clears the incoming-call claim a dead process left', async () => {
+    const inbox = phonePaths().bridgeDir;
+    mkdirSync(inbox, { recursive: true, mode: 0o700 });
+    writeFileSync(join(inbox, 'incoming-claim'), String(await deadPid()));
+
+    await clearVoiceLeftovers();
+
+    expect(existsSync(join(inbox, 'incoming-claim'))).toBe(false);
+  });
+
+  it('keeps the incoming-call claim of a live process', async () => {
+    const inbox = phonePaths().bridgeDir;
+    mkdirSync(inbox, { recursive: true, mode: 0o700 });
+    writeFileSync(join(inbox, 'incoming-claim'), String(process.pid));
+
+    await clearVoiceLeftovers();
+
+    expect(readFileSync(join(inbox, 'incoming-claim'), 'utf8')).toBe(String(process.pid));
+  });
+
+  it('refuses a unit that runs another CLI, and spawns nothing', async () => {
+    installFixture();
+    const old = join(root, 'old', 'cli.js');
+    mkdirSync(dirname(phoneUnitPath()), { recursive: true });
+    writeFileSync(phoneUnitPath(), `# Installed by omc service\n[Service]\nExecStart=${process.execPath} ${old} phone supervise\n`);
+
+    await expect(startVoice()).rejects.toThrow('omc phone service install');
+    expect(vi.mocked(spawn)).not.toHaveBeenCalled();
+  });
+});
+
+describe('what the owner is told about the log and the stop', () => {
+  it.runIf(process.platform === 'linux')('names voice.log without the phone unit, and the journal with it, and the stop says the service returns', () => {
+    expect(voiceLogPlace()).toBe(join(phonePaths().runDir, 'voice.log'));
+    expect(serviceStopNote()).toBeNull();
+
+    mkdirSync(dirname(phoneUnitPath()), { recursive: true });
+    writeFileSync(phoneUnitPath(), OMC_UNIT);
+
+    expect(voiceLogPlace()).toBe('the journal (journalctl --user -u omc-phone.service)');
+    const note = serviceStopNote() ?? '';
+    expect(note).toContain('starts again at your next login');
+    expect(note).toContain('omc phone service uninstall');
   });
 });
 

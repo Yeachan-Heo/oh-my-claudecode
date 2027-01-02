@@ -3,13 +3,14 @@
 import type { Database } from 'better-sqlite3';
 
 /**
- * The engine of this process. `Database` is the constructor, or null when no engine has FTS5. The instances take the
+ * The engine of this process. `Database` is the constructor, or null when no engine has FTS5; its `readonly` option opens the file
+ * read-only, and `fileMustExist` is honored by better-sqlite3 only (node:sqlite callers check the file first). The instances take the
  * better-sqlite3 surface the stores use (prepare, exec, pragma, transaction, close); `transaction` is a callable with
  * `deferred`, `immediate` and `exclusive` variants, as in better-sqlite3. `reason` is the better-sqlite3 problem for the user
  * (null when better-sqlite3 works), and the reason the stores are off when `Database` is null.
  */
 export interface SqliteEngine {
-  Database: (new (path: string) => Database) | null;
+  Database: (new (path: string, options?: { readonly?: boolean; fileMustExist?: boolean }) => Database) | null;
   engine: 'better-sqlite3' | 'node:sqlite' | null;
   reason: string | null;
 }

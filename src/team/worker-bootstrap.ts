@@ -522,6 +522,16 @@ export function generateWorkerOverlay(params: WorkerBootstrapParams, memory: str
     : '- No tasks assigned yet. Check your inbox for assignments.';
   const cursorReviewer = agentType === 'cursor' && reviewerRole === true;
   const persistentCursor = agentType === 'cursor' && !cursorReviewer;
+  // `omc check` writes its pass records and logs under the global OMC state root and runs builds and tests that write ignored files
+  // into the tree it judges. A reviewer and a read role are told not to run it; a worker that may write runs it in its own worktree only.
+  const omcCheckCommand = formatOmcCliInvocation('check');
+  const omcCheckLines = process.env.OMC_RALPH_VERIFY_REUSE !== '1' ? [] : reviewerRole ? [
+    `   Do not run \`${omcCheckCommand}\`: a reviewer writes no files, and the check runs builds and tests that write files into the tree under review.`,
+  ] : readOnlyRole ? [
+    `   Do not run \`${omcCheckCommand}\`: a read-only role may not write files, and the check runs builds and tests that write files in the tree.`,
+  ] : [
+    `   Before you report success, run \`${omcCheckCommand}\` if you work in your own worktree. In a shared tree run only the tests of the files you changed, because the check would also judge the work of others.`,
+  ];
   // Under the PR flow the publication step takes number 4 and the transition moves to 5.
   const publishSteps = prFlowBaseBranch === undefined ? [] : [
     '4. **Publish** the branch as a pull request (team PR flow is on; a task that changed no files skips this step and completes without a PR line):',
@@ -547,6 +557,7 @@ export function generateWorkerOverlay(params: WorkerBootstrapParams, memory: str
       '2. **Send exactly one startup ACK** to the leader before review; do not repeat it for later tasks:',
       `   \`${sendAckCommand}\``,
       '3. **Do the read-only review** described in your task assignment below.',
+      ...omcCheckLines,
       '4. **Write the structured verdict** required by the trusted reviewer contract.',
       '5. **Keep the Cursor session alive** after writing the verdict; the leader consumes it and transitions the task.',
     ].join('\n')
@@ -564,10 +575,7 @@ export function generateWorkerOverlay(params: WorkerBootstrapParams, memory: str
       '2. **Send exactly one startup ACK** to the leader before work; do not repeat it for later tasks:',
       `   \`${sendAckCommand}\``,
       '3. **Do the work** described in your task assignment below.',
-      // The read-role guard (role-bash-guard readonly profile) refuses `omc check`, so a read role is not told to run it.
-      ...(process.env.OMC_RALPH_VERIFY_REUSE === '1' && !readOnlyRole
-        ? [`   Before you report success, run \`${formatOmcCliInvocation('check')}\` if you work in your own worktree. In a shared tree run only the tests of the files you changed, because the check would also judge the work of others.`]
-        : []),
+      ...omcCheckLines,
       ...publishSteps,
       persistentCursor
         ? `${transitionStep}. **Transition** the task status when that task is done:`

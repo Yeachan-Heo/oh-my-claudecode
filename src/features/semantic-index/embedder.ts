@@ -8,6 +8,7 @@ import type { SemanticConfig, SemanticProvider } from './config.js';
 import { isOffRecordEgress } from '../../../scripts/lib/off-record-gate.mjs';
 import { isLoopbackJevEndpoint } from '../../../scripts/lib/jev-endpoint.mjs';
 import { isExternalLLMDisabled } from '../../lib/security-config.js';
+import { getGitTopLevel } from '../../lib/worktree-paths.js';
 // A static import, so the bundles of scripts/build-*.mjs carry the module. A path resolved at run time would point
 // outside the package from bridge/.
 import { mask } from '../../../scripts/provider/lib/redact.cjs';
@@ -220,7 +221,8 @@ export async function embedTexts(config: SemanticConfig, inputs: string[], optio
   if (isOffRecordEgress({ sessionId: process.env.CLAUDE_CODE_SESSION_ID })) {
     throw new Error('this session is off-record: nothing is sent to the embedding provider');
   }
-  if (isExternalLLMDisabled() && !isLoopbackJevEndpoint(config.baseUrl)) {
+  // The project file that can set the switch is the one at the top of the git checkout, not only at the working directory.
+  if (isExternalLLMDisabled(getGitTopLevel() ?? process.cwd()) && !isLoopbackJevEndpoint(config.baseUrl)) {
     throw new Error('the embedding endpoint is not a loopback address: blocked by security policy (disableExternalLLM)');
   }
   const vectors: number[][] = [];

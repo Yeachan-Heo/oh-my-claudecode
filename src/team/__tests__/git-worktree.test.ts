@@ -1,5 +1,5 @@
 import { describe, it, expect, beforeAll, beforeEach, afterAll, afterEach } from 'vitest';
-import { mkdtempSync, rmSync, existsSync, writeFileSync, mkdirSync, readdirSync, readFileSync, symlinkSync, lstatSync, unlinkSync, utimesSync } from 'fs';
+import { mkdtempSync, rmSync, existsSync, writeFileSync, mkdirSync, readdirSync, readFileSync, realpathSync, readlinkSync, symlinkSync, lstatSync, unlinkSync, utimesSync } from 'fs';
 import { dirname, join, resolve } from 'path';
 import { tmpdir } from 'os';
 import { execFileSync } from 'child_process';
@@ -15,7 +15,11 @@ import {
   workerWorktreeChanged,
   workerWorktreeChangesOutside,
   composeRootAgents,
+  advanceWorkerWorktreeToBase,
+  ensureWorkerWorkspaceCopies,
+  getWorktreePath,
 } from '../git-worktree.js';
+import { generateWorkerOverlay } from '../worker-bootstrap.js';
 
 // The host git configuration must not change what these tests see, as in external-push-guard.test.ts.
 const NULL_CONFIG = process.platform === 'win32' ? 'NUL' : '/dev/null';
@@ -330,6 +334,177 @@ describe('git-worktree', () => {
       expect(readFileSync(agentsPath, 'utf-8')).toBe('original root instructions\n');
     });
 
+    it('keeps one worker block and the user text around it when the repository AGENTS.md holds a block from an earlier install', () => {
+      const oldBlock = '<!-- OMC:TEAM:WORKER:START -->\nold overlay\n<!-- OMC:TEAM:WORKER:END -->\n';
+      writeFileSync(join(repoDir, 'AGENTS.md'), `user head\n${oldBlock}user tail\n`);
+      execFileSync('git', ['add', 'AGENTS.md'], { cwd: repoDir, stdio: 'pipe' });
+      execFileSync('git', ['commit', '-m', 'Add root agents with a worker block'], { cwd: repoDir, stdio: 'pipe' });
+      const info = createWorkerWorktree(teamName, 'worker-agents-old-block', repoDir);
+      const agentsPath = join(info.path, 'AGENTS.md');
+
+      installWorktreeRootAgents(teamName, 'worker-agents-old-block', repoDir, info.path, 'managed overlay\n');
+      const installed = readFileSync(agentsPath, 'utf-8');
+      expect(installed).toBe(composeRootAgents('managed overlay\n', 'user head\nuser tail\n'));
+      expect(installed.split('<!-- OMC:TEAM:WORKER:START -->')).toHaveLength(2);
+      expect(installed).not.toContain('old overlay');
+
+      expect(restoreWorktreeRootAgents(teamName, 'worker-agents-old-block', repoDir, info.path)).toEqual({ restored: true });
+      expect(readFileSync(agentsPath, 'utf-8')).toBe(`user head\n${oldBlock}user tail\n`);
+    });
+
+    it('does not cut the user text after a worker block start marker that has no end marker', () => {
+      const broken = 'user head\n<!-- OMC:TEAM:WORKER:START -->\nhalf written\nuser tail\n';
+      writeFileSync(join(repoDir, 'AGENTS.md'), broken);
+      execFileSync('git', ['add', 'AGENTS.md'], { cwd: repoDir, stdio: 'pipe' });
+      execFileSync('git', ['commit', '-m', 'Add broken worker block'], { cwd: repoDir, stdio: 'pipe' });
+      const info = createWorkerWorktree(teamName, 'worker-agents-broken-block', repoDir);
+      const agentsPath = join(info.path, 'AGENTS.md');
+
+      installWorktreeRootAgents(teamName, 'worker-agents-broken-block', repoDir, info.path, 'managed overlay\n');
+      expect(readFileSync(agentsPath, 'utf-8')).toBe(composeRootAgents('managed overlay\n', broken));
+
+      expect(restoreWorktreeRootAgents(teamName, 'worker-agents-broken-block', repoDir, info.path)).toEqual({ restored: true });
+      expect(readFileSync(agentsPath, 'utf-8')).toBe(broken);
+    });
+
+    it('cuts only the complete worker blocks when a broken one comes before them', () => {
+      const broken = '<!-- OMC:TEAM:WORKER:START -->\nhalf written\n';
+      const complete = '<!-- OMC:TEAM:WORKER:START -->\nold overlay\n<!-- OMC:TEAM:WORKER:END -->\n';
+      const composed = composeRootAgents('managed overlay\n', `user head\n${broken}user mid\n${complete}user tail\n`);
+      expect(composed.endsWith(`user head\n${broken}user mid\nuser tail\n`)).toBe(true);
+      expect(composed).not.toContain('old overlay');
+    });
+
+    // The overlay a worker gets from the real generator, so the installed block is the one a worker reads.
+    function realWorkerOverlay(workerName: string, cwd: string): string {
+      return generateWorkerOverlay({
+        teamName,
+        workerName,
+        agentType: 'claude',
+        tasks: [{ id: '1', subject: 'Task', description: 'Do the task' }],
+        cwd,
+      });
+    }
+
+    function commitRootAgentsBytes(bytes: Buffer): void {
+      writeFileSync(join(repoDir, 'AGENTS.md'), bytes);
+      execFileSync('git', ['add', 'AGENTS.md'], { cwd: repoDir, stdio: 'pipe' });
+      execFileSync('git', ['commit', '-m', 'Add root agents'], { cwd: repoDir, stdio: 'pipe' });
+    }
+
+    it('restores the repository AGENTS.md byte for byte after a real worker overlay was installed over it', () => {
+      const original = Buffer.from('user rules\r\n\r\nno final newline');
+      commitRootAgentsBytes(original);
+      const workerName = 'worker-agents-real-block';
+      const info = createWorkerWorktree(teamName, workerName, repoDir);
+      const agentsPath = join(info.path, 'AGENTS.md');
+
+      installWorktreeRootAgents(teamName, workerName, repoDir, info.path, realWorkerOverlay(workerName, info.path));
+      const installed = readFileSync(agentsPath, 'utf-8');
+      expect(installed.startsWith('<!-- OMC:TEAM:WORKER:START -->')).toBe(true);
+      expect(installed.split('<!-- OMC:TEAM:WORKER:START -->')).toHaveLength(2);
+      expect(installed.endsWith(original.toString('utf-8'))).toBe(true);
+
+      expect(restoreWorktreeRootAgents(teamName, workerName, repoDir, info.path)).toEqual({ restored: true });
+      expect(readFileSync(agentsPath).equals(original)).toBe(true);
+    });
+
+    it('restores the same bytes from a backup saved without overlayContent', () => {
+      const original = Buffer.from('user rules\r\n\r\nno final newline');
+      commitRootAgentsBytes(original);
+      const workerName = 'worker-agents-no-overlay-field';
+      const info = createWorkerWorktree(teamName, workerName, repoDir);
+      const agentsPath = join(info.path, 'AGENTS.md');
+      installWorktreeRootAgents(teamName, workerName, repoDir, info.path, realWorkerOverlay(workerName, info.path));
+
+      const backupPath = join(repoDir, '.omc', 'state', 'team', teamName, 'workers', workerName, 'worktree-root-agents.json');
+      const backup = JSON.parse(readFileSync(backupPath, 'utf-8'));
+      delete backup.overlayContent;
+      writeFileSync(backupPath, JSON.stringify(backup));
+
+      expect(restoreWorktreeRootAgents(teamName, workerName, repoDir, info.path)).toEqual({ restored: true });
+      expect(readFileSync(agentsPath).equals(original)).toBe(true);
+    });
+
+    it('reinstalls a missing overlay from the saved content when the backup has no overlayContent', () => {
+      // The base has no AGENTS.md, so a missing overlay is an install that stopped before it was written.
+      execFileSync('git', ['rm', '-q', 'AGENTS.md'], { cwd: repoDir, stdio: 'pipe' });
+      execFileSync('git', ['commit', '-m', 'Remove root agents'], { cwd: repoDir, stdio: 'pipe' });
+      const base = execFileSync('git', ['rev-parse', 'HEAD'], { cwd: repoDir, encoding: 'utf-8' }).trim();
+      const workerName = 'worker-agents-stopped-install';
+      const info = createWorkerWorktree(teamName, workerName, repoDir);
+      const agentsPath = join(info.path, 'AGENTS.md');
+      installWorktreeRootAgents(teamName, workerName, repoDir, info.path, realWorkerOverlay(workerName, info.path));
+      const installed = readFileSync(agentsPath, 'utf-8');
+      rmSync(agentsPath);
+
+      const backupPath = join(repoDir, '.omc', 'state', 'team', teamName, 'workers', workerName, 'worktree-root-agents.json');
+      const backup = JSON.parse(readFileSync(backupPath, 'utf-8'));
+      delete backup.overlayContent;
+      writeFileSync(backupPath, JSON.stringify(backup));
+
+      expect(() => advanceWorkerWorktreeToBase(teamName, workerName, repoDir, base)).not.toThrow();
+      expect(readFileSync(agentsPath, 'utf-8')).toBe(installed);
+    });
+
+    it('keeps one worker block when the base changes AGENTS.md and the backup has no overlayContent', () => {
+      commitRootAgentsBytes(Buffer.from('user rules\n'));
+      const workerName = 'worker-agents-base-changes-old-backup';
+      const info = createWorkerWorktree(teamName, workerName, repoDir);
+      const agentsPath = join(info.path, 'AGENTS.md');
+      const overlay = realWorkerOverlay(workerName, info.path);
+      installWorktreeRootAgents(teamName, workerName, repoDir, info.path, overlay);
+
+      const backupPath = join(repoDir, '.omc', 'state', 'team', teamName, 'workers', workerName, 'worktree-root-agents.json');
+      const backup = JSON.parse(readFileSync(backupPath, 'utf-8'));
+      delete backup.overlayContent;
+      writeFileSync(backupPath, JSON.stringify(backup));
+
+      commitRootAgentsBytes(Buffer.from('changed rules\n'));
+      const base = execFileSync('git', ['rev-parse', 'HEAD'], { cwd: repoDir, encoding: 'utf-8' }).trim();
+      expect(() => advanceWorkerWorktreeToBase(teamName, workerName, repoDir, base)).not.toThrow();
+      expect(readFileSync(agentsPath, 'utf-8')).toBe(composeRootAgents(overlay, 'changed rules\n'));
+    });
+
+    it('reports agents_dirty, not a path traversal, when a first install finds AGENTS.md linked to a file outside the worktree', () => {
+      const workerName = 'worker-agents-outside-first';
+      const info = createWorkerWorktree(teamName, workerName, repoDir);
+      const agentsPath = join(info.path, 'AGENTS.md');
+      const outsideDir = realpathSync.native(mkdtempSync(join(tmpdir(), 'git-worktree-outside-')));
+      try {
+        const outsideFile = join(outsideDir, 'NOTES.md');
+        writeFileSync(outsideFile, 'OUTSIDE\n', 'utf-8');
+        rmSync(agentsPath);
+        symlinkSync(outsideFile, agentsPath);
+
+        expect(() => installWorktreeRootAgents(teamName, workerName, repoDir, info.path, 'managed overlay\n')).toThrow(/agents_dirty/);
+        expect(readlinkSync(agentsPath)).toBe(outsideFile);
+        expect(readFileSync(outsideFile, 'utf-8')).toBe('OUTSIDE\n');
+      } finally {
+        rmSync(outsideDir, { recursive: true, force: true });
+      }
+    });
+
+    it('reports agents_dirty, not a path traversal, when a reinstall finds AGENTS.md linked to a file outside the worktree', () => {
+      const workerName = 'worker-agents-outside-reinstall';
+      const info = createWorkerWorktree(teamName, workerName, repoDir);
+      const agentsPath = join(info.path, 'AGENTS.md');
+      installWorktreeRootAgents(teamName, workerName, repoDir, info.path, 'managed overlay\n');
+      const outsideDir = realpathSync.native(mkdtempSync(join(tmpdir(), 'git-worktree-outside-')));
+      try {
+        const outsideFile = join(outsideDir, 'NOTES.md');
+        writeFileSync(outsideFile, 'OUTSIDE\n', 'utf-8');
+        rmSync(agentsPath);
+        symlinkSync(outsideFile, agentsPath);
+
+        expect(() => installWorktreeRootAgents(teamName, workerName, repoDir, info.path, 'managed overlay 2\n')).toThrow(/agents_dirty/);
+        expect(readlinkSync(agentsPath)).toBe(outsideFile);
+        expect(readFileSync(outsideFile, 'utf-8')).toBe('OUTSIDE\n');
+      } finally {
+        rmSync(outsideDir, { recursive: true, force: true });
+      }
+    });
+
     it('keeps the whole worker block within the first 32 KiB of a 40 KiB original', () => {
       const original = 'rule\n'.repeat(8192);
       expect(Buffer.byteLength(original)).toBe(40 * 1024);
@@ -346,6 +521,58 @@ describe('git-worktree', () => {
       expect(endAt).toBeGreaterThanOrEqual(0);
       expect(endAt + endMarker.length).toBeLessThanOrEqual(32 * 1024);
       expect(installed.toString('utf-8').endsWith(original)).toBe(true);
+    });
+
+    // An earlier team's worktree folder goes away while its root AGENTS.md copy stays saved in the leader's state.
+    function leaveCopyOfEarlierWorktree(workerName: string, overlay: string): void {
+      const earlier = createWorkerWorktree(teamName, workerName, repoDir);
+      installWorktreeRootAgents(teamName, workerName, repoDir, earlier.path, overlay);
+      rmSync(earlier.path, { recursive: true, force: true });
+      execFileSync('git', ['worktree', 'prune'], { cwd: repoDir, stdio: 'pipe' });
+      execFileSync('git', ['branch', '-D', earlier.branch], { cwd: repoDir, stdio: 'pipe' });
+    }
+
+    function commitOriginalRootAgents(): void {
+      writeFileSync(join(repoDir, 'AGENTS.md'), 'original root instructions\n');
+      execFileSync('git', ['add', 'AGENTS.md'], { cwd: repoDir, stdio: 'pipe' });
+      execFileSync('git', ['commit', '-m', 'Add root agents'], { cwd: repoDir, stdio: 'pipe' });
+    }
+
+    it('installs the overlay in a fresh worktree past an earlier copy that has no unsaved work, and keeps that copy', () => {
+      commitOriginalRootAgents();
+      const workerName = 'worker-agents-earlier-copy';
+      leaveCopyOfEarlierWorktree(workerName, 'earlier overlay\n');
+      const fresh = createWorkerWorktree(teamName, workerName, repoDir);
+      const backupDir = join(repoDir, '.omc', 'state', 'team', teamName, 'workers', workerName);
+
+      expect(() => installWorktreeRootAgents(teamName, workerName, repoDir, fresh.path, 'managed overlay\n')).not.toThrow();
+
+      expect(readFileSync(join(fresh.path, 'AGENTS.md'), 'utf-8')).toBe(composeRootAgents('managed overlay\n', 'original root instructions\n'));
+      const keptCopies = readdirSync(backupDir).filter(name => name.startsWith('worktree-root-agents.json.orphan-'));
+      expect(keptCopies.map(name => JSON.parse(readFileSync(join(backupDir, name), 'utf-8')).installedContent)).toEqual([
+        composeRootAgents('earlier overlay\n', 'original root instructions\n'),
+      ]);
+
+      expect(restoreWorktreeRootAgents(teamName, workerName, repoDir, fresh.path)).toEqual({ restored: true });
+      expect(readFileSync(join(fresh.path, 'AGENTS.md'), 'utf-8')).toBe('original root instructions\n');
+    });
+
+    it('blocks the overlay in a fresh worktree whose root AGENTS.md holds unsaved edits, and keeps the earlier copy as it was', () => {
+      commitOriginalRootAgents();
+      const workerName = 'worker-agents-earlier-edits';
+      leaveCopyOfEarlierWorktree(workerName, 'earlier overlay\n');
+      const fresh = createWorkerWorktree(teamName, workerName, repoDir);
+      const agentsPath = join(fresh.path, 'AGENTS.md');
+      writeFileSync(agentsPath, 'unsaved user edits\n');
+      const backupDir = join(repoDir, '.omc', 'state', 'team', teamName, 'workers', workerName);
+      const backupPath = join(backupDir, 'worktree-root-agents.json');
+      const copyBefore = readFileSync(backupPath, 'utf-8');
+
+      expect(() => installWorktreeRootAgents(teamName, workerName, repoDir, fresh.path, 'managed overlay\n')).toThrow(/agents_dirty/);
+
+      expect(readFileSync(agentsPath, 'utf-8')).toBe('unsaved user edits\n');
+      expect(readFileSync(backupPath, 'utf-8')).toBe(copyBefore);
+      expect(readdirSync(backupDir).filter(name => name.startsWith('worktree-root-agents.json.orphan-'))).toEqual([]);
     });
   });
 
@@ -425,9 +652,25 @@ describe('git-worktree', () => {
       const result = cleanupTeamWorktrees(teamName, repoDir);
 
       expect(result.removed).toEqual([]);
-      expect(result.preserved[0]?.reason).toMatch(/worktree_unmerged/);
-      expect(result.preserved[0]?.reason).toContain('git merge omc-team/test-wt/worker1');
+      const reason = result.preserved[0]?.reason ?? '';
+      expect(reason).toMatch(/worktree_unmerged/);
+      // A detached worktree has no branch to merge: its HEAD commit is named instead, and no worker branch is.
+      expect(reason).toContain(mode === 'named' ? 'git merge omc-team/test-wt/worker1' : `git merge ${sha}`);
+      if (mode === 'detached') expect(reason).not.toContain('omc-team/test-wt/worker1');
       expect(execFileSync('git', ['rev-parse', 'HEAD'], { cwd: info!.path, encoding: 'utf-8' }).trim()).toBe(sha);
+    });
+
+    it.each(['named', 'detached'] as const)('names the merge command of a clean %s workspace copy the same way as a worktree', (mode) => {
+      ensureWorkerWorkspaceCopies(teamName, 'worker1', repoDir, [{ name: 'app', repoRoot: repoDir }], { mode });
+      const sha = commitInWorktree(join(getWorktreePath(repoDir, teamName, 'worker1'), 'app'));
+
+      const result = cleanupTeamWorktrees(teamName, repoDir);
+
+      expect(result.removed).toEqual([]);
+      const reason = result.preserved[0]?.reason ?? '';
+      expect(reason).toMatch(/worktree_unmerged/);
+      expect(reason).toContain(mode === 'named' ? 'git merge omc-team/test-wt/worker1' : `git merge ${sha}`);
+      if (mode === 'detached') expect(reason).not.toContain('omc-team/test-wt/worker1');
     });
 
     it('keeps the branch when the worker moved its worktree off the unmerged commit', () => {

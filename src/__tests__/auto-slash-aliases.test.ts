@@ -33,6 +33,7 @@ describe('auto slash aliases + skill guidance', () => {
     rmSync(tempConfigDir, { recursive: true, force: true });
     rmSync(tempProjectDir, { recursive: true, force: true });
     delete process.env.CLAUDE_CONFIG_DIR;
+    delete process.env.OMC_SECURITY;
     if (originalPluginRoot === undefined) {
       delete process.env.CLAUDE_PLUGIN_ROOT;
     } else {
@@ -324,7 +325,7 @@ Compatibility duplicate body`
     expect(result.replacementText).not.toContain('Compatibility duplicate body');
   });
 
-  it('hides project skills when security.disableProjectSkills is set and keeps user skills', async () => {
+  function seedHiddenSkillFixtures(): void {
     mkdirSync(join(tempProjectDir, '.claude', 'skills', 'project-hidden-skill'), { recursive: true });
     writeFileSync(
       join(tempProjectDir, '.claude', 'skills', 'project-hidden-skill', 'SKILL.md'),
@@ -355,6 +356,24 @@ description: User skill
 
 User visible body`
     );
+  }
+
+  async function expectHiddenProjectSkillsNotRun(): Promise<void> {
+    const { executeSlashCommand } = await loadExecutor();
+
+    for (const command of ['project-hidden-skill', 'project-hidden-compat']) {
+      const hidden = executeSlashCommand({ command, args: '', raw: `/${command}` });
+      expect(hidden.success).toBe(false);
+      expect(hidden.error).toContain('not found');
+    }
+
+    const visible = executeSlashCommand({ command: 'user-visible-skill', args: '', raw: '/user-visible-skill' });
+    expect(visible.success).toBe(true);
+    expect(visible.replacementText).toContain('User visible body');
+  }
+
+  it('hides project skills when security.disableProjectSkills is set and keeps user skills', async () => {
+    seedHiddenSkillFixtures();
     writeFileSync(
       join(tempProjectDir, '.claude', 'omc.jsonc'),
       JSON.stringify({ security: { disableProjectSkills: true } })
@@ -367,6 +386,14 @@ User visible body`
     expect(findCommand('user-visible-skill')).not.toBeNull();
     expect(listAvailableCommands().map((command) => command.name)).not.toContain('project-hidden-skill');
     expect(listAvailableCommands().map((command) => command.name)).toContain('user-visible-skill');
+    await expectHiddenProjectSkillsNotRun();
+  });
+
+  it('hides project skills under OMC_SECURITY=strict and keeps user skills', async () => {
+    process.env.OMC_SECURITY = 'strict';
+    seedHiddenSkillFixtures();
+
+    await expectHiddenProjectSkillsNotRun();
   });
 
   it('renders deterministic autoresearch bridge guidance for deep-interview autoresearch mode', async () => {

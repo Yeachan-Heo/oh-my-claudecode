@@ -115,13 +115,13 @@ function pathExists(path: string): boolean | undefined {
   }
 }
 
-/** Undefined when the worktree cannot be inspected. */
+/** Undefined when the worktree cannot be inspected. A worktree directory that no longer exists holds no rebase. */
 function worktreeRebaseActive(worktreePath: string): boolean | undefined {
   let entry;
   try {
     entry = statSync(worktreePath);
-  } catch {
-    return undefined;
+  } catch (error) {
+    return (error as NodeJS.ErrnoException).code === 'ENOENT' ? false : undefined;
   }
   if (!entry.isDirectory()) return undefined;
   const gitDir = resolveWorktreeGitDir(worktreePath);
@@ -216,7 +216,7 @@ export function mergeWorkerInboxPreservingNotices(
     }
     if (isOnceAfterResolvedInboxNotice(section)) {
       if (index <= firstResolvedIdx) return false;
-      return section.endsWith(CARRIED_AUDIT_MARK) ? sameDelivery : !legacyInbox || hasLegacyRebaseNotice;
+      return section.endsWith(CARRIED_AUDIT_MARK) ? sameDelivery : true;
     }
     return false;
   });
