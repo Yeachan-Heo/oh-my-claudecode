@@ -889,6 +889,45 @@ describe('mem-search: the events of the memory location under OMC_MEMORY=1', () 
     expect(found.content[0].text).toContain('SUMWORD of the linked worktree');
   });
 
+  it('leaves out the rows of an events database that is no longer the memory location', async () => {
+    const { main, worktree } = repositoryWithWorktree();
+    const checkout = realpathSync.native(worktree);
+    // Before OMC_MEMORY=1 the worktree kept its events in its own .omc, and the index holds their rows under that database.
+    vi.stubEnv('OMC_MEMORY', '0');
+    storeObservation(getOmcRoot(worktree), 'STALEWORD observed in the worktree');
+    const stale = openEvents(getOmcRoot(worktree), { create: true })!;
+    try {
+      insertSummary(stale, 'sess-same', Date.parse('2026-12-04T08:00:00.000Z'), { investigated: '', learned: '', completed: '', notes: 'STALESUM of the worktree' }, checkout);
+    } finally {
+      closeEvents(stale);
+    }
+    const store = openMemStore(worktree)!;
+    try {
+      indexMemSources(store, worktree);
+      expect(searchMem(store, worktree, { query: 'STALEWORD', kind: 'observation' })).toHaveLength(1);
+      expect(searchMem(store, worktree, { query: 'STALESUM', kind: 'summary' })).toHaveLength(1);
+
+      // Under OMC_MEMORY=1 the memory location is the .omc of the main worktree, another database with its own rows.
+      vi.stubEnv('OMC_MEMORY', '1');
+      const memoryRoot = (await memoryOmcRoot(main))!;
+      storeObservation(memoryRoot, 'CURRENTWORD observed in the memory location');
+      const current = openEvents(memoryRoot, { create: true })!;
+      try {
+        insertSummary(current, 'sess-same', Date.parse('2026-12-04T09:00:00.000Z'), { investigated: '', learned: '', completed: '', notes: 'CURRENTSUM of the memory location' }, checkout);
+      } finally {
+        closeEvents(current);
+      }
+      indexMemSources(store, worktree);
+
+      expect(searchMem(store, worktree, { query: 'STALEWORD', kind: 'observation' })).toEqual([]);
+      expect(searchMem(store, worktree, { query: 'STALESUM', kind: 'summary' })).toEqual([]);
+      expect(searchMem(store, worktree, { query: 'CURRENTWORD', kind: 'observation' })).toHaveLength(1);
+      expect(searchMem(store, worktree, { query: 'CURRENTSUM', kind: 'summary' })).toHaveLength(1);
+    } finally {
+      closeStore(store);
+    }
+  });
+
   it('reads no events from a directory whose memory location is refused', async () => {
     const home = realpathSync.native(mkdtempSync(join(tmpdir(), 'omc-mem-refused-')));
     createdDirs.push(home);

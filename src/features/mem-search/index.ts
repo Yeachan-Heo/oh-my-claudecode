@@ -42,7 +42,6 @@ import {
   sessionSummaryRows,
   type EventsDb,
 } from '../../../scripts/lib/observation-store.mjs';
-import { resolveMemoryLocation } from '../../lib/memory-location.js';
 import { getOmcRoot, getWorktreeRoot, resolveToWorktreeRoot } from '../../lib/worktree-paths.js';
 import { sessionIdentity, type SessionTarget } from '../session-artifacts.js';
 import {
@@ -51,9 +50,11 @@ import {
   buildCurrentProjectTargets,
   currentProjectRootsOf,
   eventsDbShared,
+  eventsOmcRootOf,
   extractTranscriptTexts,
   isWithinProject,
   offRecordChecker,
+  projectSummaryRowsOf,
 } from '../session-history-search/index.js';
 
 /** A row as it is read from its source. `pos` orders the rows of one reference (a transcript line, or a database row id). */
@@ -95,8 +96,6 @@ const TRANSCRIPT_TARGETS = new Set(['project-transcript', 'legacy-transcript']);
 const EVENT_KINDS = new Set(['observation', 'summary', 'extract']);
 // The most observation rows, and the most sessions of summaries, that one index pass reads from the events database.
 const OBSERVATION_LIMIT = 100000;
-// The most session records of summaries that a search keeps, as projectSummaryRowsOf (session-history-search) does.
-const SUMMARY_LIMIT = 1000;
 const ARCHIVE_SUFFIX = '.jsonl.gz';
 
 /**
@@ -169,16 +168,6 @@ export function openMemStore(projectRoot: string): FtsStore | null {
   const stateRoot = getOmcRoot(projectRoot);
   removeLegacyIndex(stateRoot);
   return openStore(INDEX_NAME, { stateRoot, retentionDays: null });
-}
-
-/**
- * The .omc whose events database the observations, summaries and extracts are read from: the memory location under OMC_MEMORY=1, where
- * the observer and the hooks write them, and the OMC state root otherwise. Null when the memory location is refused.
- */
-function eventsOmcRootOf(projectRoot: string): string | null {
-  if (!memorySwitch('memory', process.env)) return getOmcRoot(projectRoot);
-  const location = resolveMemoryLocation(projectRoot, process.env);
-  return location.ok ? location.omcRoot : null;
 }
 
 // The state of a reference: the size and modification time of the file, and whether OMC_PRIVATE_TAGS=1 was set when its rows were
@@ -427,13 +416,15 @@ function transcriptGone(ref: string, known: Map<string, boolean>): boolean {
  * from another machine. Outside git and outside a workspace there is no own directory: every such folder shares the events
  * database under `$OMC_STATE_DIR/non-git` or `~/.omc`, so there a row belongs to the project only when the index holds a
  * transcript row of its session for this project. The events root (eventsOmcRootOf) is resolved once per filter: it can run git, and a
- * refused memory location has none, so no event row belongs to the project then.
+ * refused memory location has none, so no event row belongs to the project then. An event row also belongs to the project's events
+ * database only: a row indexed from another database (say, the .omc of a linked worktree before OMC_MEMORY=1) is left out.
  */
 function projectRowFilter(store: FtsStore, projectRoot: string): (row: Row) => boolean {
   const kind = kindOf(projectRoot);
   const leftOut = offRecordChecker();
   const memoryOn = memorySwitch('memory', process.env);
   const events = eventsOmcRootOf(projectRoot);
+  const eventsFile = events === null ? null : eventsDbPath(events);
   let shared: boolean | undefined;
   let scoped: Set<string> | undefined;
   let extractsOn: boolean | undefined;
@@ -448,41 +439,22 @@ function projectRowFilter(store: FtsStore, projectRoot: string): (row: Row) => b
       if (liveIds === undefined) liveIds = liveTranscriptIds(buildCurrentProjectTargets(projectRoot));
       return !liveIds.has(basename(row.ref, ARCHIVE_SUFFIX));
     }
-    if (!EVENT_KINDS.has(row.kind) || events === null) return false;
+    if (!EVENT_KINDS.has(row.kind) || events === null || row.ref !== eventsFile) return false;
     if (row.kind === 'extract' && !memoryOn) return false;
     if (memoryOn && row.kind !== 'observation') {
-      // Under OMC_MEMORY=1 a summary or an extract belongs to the project by the checkout of its session record (summarySessionsOf),
+      // Under OMC_MEMORY=1 a summary or an extract belongs to the project by the checkout of its session record (projectSummaryRowsOf),
       // so it needs no transcript; an extract also needs the autonomous memory to be on for the project.
       if (extractsOn === undefined && row.kind === 'extract') extractsOn = autoMemoryEnabled(process.env, projectRoot);
       if (row.kind === 'extract' && !extractsOn) return false;
-      if (scoped === undefined) scoped = summarySessionsOf(events, projectRoot, leftOut);
+      if (scoped === undefined) {
+        const records = projectSummaryRowsOf(projectRoot, currentProjectRootsOf(projectRoot, projectRoot), leftOut).rows;
+        scoped = new Set(records.map((record) => record.session));
+      }
       return row.session !== null && scoped.has(row.session);
     }
-    if (shared === undefined) shared = eventsDbShared(projectRoot);
+    if (shared === undefined) shared = eventsDbShared(events);
     return !shared || (row.session !== null && hasSource(store, { session: row.session, kind }));
   };
-}
-
-/**
- * The sessions whose summary records belong to the project, read from the events database under `eventsRoot` (OMC_MEMORY=1). The rule is
- * the one of projectSummaryRowsOf, which reads the state root instead: a record belongs when its checkout lies in the project's roots, or it
- * has no checkout and the database is not shared (eventsDbShared). The off-record rule and the limit are the same.
- */
-function summarySessionsOf(eventsRoot: string, projectRoot: string, isOff: (session: string) => boolean): Set<string> {
-  const file = eventsDbPath(eventsRoot);
-  if (!existsSync(file)) return new Set();
-  const db = openEventsFile(file, { create: false });
-  if (!db) return new Set();
-  try {
-    const roots = currentProjectRootsOf(projectRoot, projectRoot);
-    const owned = !eventsDbShared(projectRoot);
-    const records = sessionSummaryRows(db, { limit: Infinity, isOff })
-      .filter((record) => (record.checkout === '' ? owned : isWithinProject(record.checkout, roots)))
-      .slice(0, SUMMARY_LIMIT);
-    return new Set(records.map((record) => record.session));
-  } finally {
-    closeEvents(db);
-  }
 }
 
 /**

@@ -17,6 +17,7 @@ import {
   validateWorkingDirectory,
 } from '../../lib/worktree-paths.js';
 import { trustedDirectory } from '../../lib/trusted-directory.js';
+import { resolveMemoryLocation } from '../../lib/memory-location.js';
 import { isProjectStateRoot, isUnsharedStateDirectory, listJsonFiles, listSessionArtifacts, sessionIdentity, type SessionTarget } from '../session-artifacts.js';
 import { uniqueSortedTargets, type SessionFile } from '../session-targets.js';
 import { getClaudeConfigDir } from '../../utils/config-dir.js';
@@ -655,12 +656,22 @@ function realRoot(path: string): string {
 }
 
 /**
- * Whether the events database of a project is shared with other folders: outside git and outside a workspace every such folder uses
+ * The .omc whose events database holds the observer's events of a project: the memory location under OMC_MEMORY=1, where the observer
+ * and the hooks write them, and the OMC state root otherwise. Null when the memory location is refused: no events are read then.
+ */
+export function eventsOmcRootOf(projectRoot: string): string | null {
+  if (!memorySwitch('memory', process.env)) return getOmcRoot(projectRoot);
+  const location = resolveMemoryLocation(projectRoot, process.env);
+  return location.ok ? location.omcRoot : null;
+}
+
+/**
+ * Whether the events database under `eventsRoot` is shared with other folders: outside git and outside a workspace every such folder uses
  * `$OMC_STATE_DIR/non-git` or `~/.omc`. A session record with no checkout belongs to the project only when the database is not shared.
  */
-export function eventsDbShared(projectRoot: string): boolean {
+export function eventsDbShared(eventsRoot: string): boolean {
   const custom = process.env.OMC_STATE_DIR;
-  return realRoot(getOmcRoot(projectRoot)) === realRoot(custom ? join(custom, 'non-git') : join(resolve(homedir()), OmcPaths.ROOT));
+  return realRoot(eventsRoot) === realRoot(custom ? join(custom, 'non-git') : join(resolve(homedir()), OmcPaths.ROOT));
 }
 
 /** One text of a session record that a search reads: an observer batch, or the extract of the session. */
@@ -672,8 +683,9 @@ interface SummaryPiece {
 }
 
 /**
- * The session records of the project's events database in scope, newest first, and the file they come from. A record is in scope when
- * its checkout lies in `projectRoots`; a record with no checkout is in scope only when the database is not shared (eventsDbShared). The
+ * The session records of the project's events database in scope, newest first, and the file they come from. The database is the one of
+ * eventsOmcRootOf, so under OMC_MEMORY=1 it is the memory location; a refused location reads nothing. A record is in scope when its
+ * checkout lies in `projectRoots`; a record with no checkout is in scope only when the database is not shared (eventsDbShared). The
  * sessions that `isOff` names and the records out of scope are left out before `SUMMARY_LIMIT`, which counts the kept records only.
  * Transcripts play no part: a summary stays in scope when its transcript is gone.
  */
@@ -682,12 +694,14 @@ export function projectSummaryRowsOf(
   projectRoots: string[],
   isOff: (session: string) => boolean,
 ): { file: string; rows: SessionSummaryRow[] } {
-  const file = eventsDbPath(getOmcRoot(projectRoot));
+  const eventsRoot = eventsOmcRootOf(projectRoot);
+  if (eventsRoot === null) return { file: '', rows: [] };
+  const file = eventsDbPath(eventsRoot);
   if (!existsSync(file)) return { file, rows: [] };
   const db = openEventsFile(file, { create: false });
   if (!db) return { file, rows: [] };
   try {
-    const owned = !eventsDbShared(projectRoot);
+    const owned = !eventsDbShared(eventsRoot);
     const rows = sessionSummaryRows(db, { limit: Infinity, isOff })
       .filter((record) => (record.checkout === '' ? owned : isWithinProject(record.checkout, projectRoots)))
       .slice(0, SUMMARY_LIMIT);

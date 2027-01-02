@@ -23,6 +23,7 @@ import { closeEvents, insertSummary, openEvents, upsertExtract } from '../../scr
 import { nativeMemoryDir } from '../../scripts/lib/native-memory-dir.mjs';
 import { OUTPUT_INDEX_NAME } from '../../scripts/lib/tool-output-compress.mjs';
 import { resolveOmcStateRoot } from '../../scripts/lib/state-root.mjs';
+import { memoryOmcRoot } from '../../scripts/lib/memory-root.mjs';
 import { writeEntry } from '../lib/shared-memory.js';
 import { indexMemSources, openMemStore, searchMem } from '../features/mem-search/index.js';
 import { AUTO_EXTRACT_LABEL, encodeProjectPath, searchSessionHistory } from '../features/session-history-search/index.js';
@@ -60,7 +61,7 @@ vi.mock('../features/memory/source-presence.js', async (importOriginal) => {
 });
 
 const REPLY_MAX_BYTES = 3000;
-const SWITCHES = ['OMC_RECALL_SEARCH', 'OMC_DISABLE_TOOLS', 'OMC_MEMORY', 'OMC_MEMORY_INDEX', 'OMC_TEST_SQLITE_NO_FTS5', 'OMC_OFF_RECORD', 'OMC_JEV_LOG_DIR', 'OMC_AUTO_MEMORY', 'CLAUDE_CONFIG_DIR'] as const;
+const SWITCHES = ['OMC_RECALL_SEARCH', 'OMC_DISABLE_TOOLS', 'OMC_MEMORY', 'OMC_MEMORY_INDEX', 'OMC_TEST_SQLITE_NO_FTS5', 'OMC_OFF_RECORD', 'OMC_JEV_LOG_DIR', 'OMC_AUTO_MEMORY', 'OMC_STATE_DIR', 'CLAUDE_CONFIG_DIR'] as const;
 const FAKE_TOKEN = 'ghp_abcdefghijklmnopqrstuvwxyz0123456789';
 const ON = { OMC_RECALL_SEARCH: '1' };
 const QUERY = 'blue green deploy';
@@ -516,6 +517,64 @@ describe('recall_search: summaries and archived sessions under OMC_MEMORY=1', ()
     process.env.OMC_MEMORY = '1';
 
     expect(await sessionsOfEntries()).toEqual({ recall: ['session-own'], history: ['session-own'], mem: ['session-own'] });
+  });
+
+  it('reads a summary from a linked worktree from the memory location of its repository, where the observer writes it', async () => {
+    execFileSync('git', ['-C', root, 'commit', '--allow-empty', '-q', '-m', 'init'], {
+      env: { ...process.env, GIT_AUTHOR_NAME: 'omc', GIT_AUTHOR_EMAIL: 'omc@example.invalid', GIT_COMMITTER_NAME: 'omc', GIT_COMMITTER_EMAIL: 'omc@example.invalid' },
+    });
+    const worktree = join(tempRoot, 'linked');
+    execFileSync('git', ['-C', root, 'worktree', 'add', '-q', worktree, '-b', 'linked-summary'], {
+      env: { ...process.env, GIT_AUTHOR_NAME: 'omc', GIT_AUTHOR_EMAIL: 'omc@example.invalid', GIT_COMMITTER_NAME: 'omc', GIT_COMMITTER_EMAIL: 'omc@example.invalid' },
+    });
+    process.env.OMC_MEMORY = '1';
+    const memoryRoot = await memoryOmcRoot(root);
+    if (!memoryRoot) throw new Error('the memory location of the repository is refused');
+    const db = openEvents(memoryRoot, { create: true });
+    try {
+      insertSummary(db!, 'session-linked', Date.parse('2026-12-10T11:00:00.000Z'), {
+        investigated: '',
+        learned: '',
+        completed: '',
+        notes: 'We picked the blue green deploy for the API.',
+      }, realpathSync.native(worktree));
+    } finally {
+      closeEvents(db);
+    }
+
+    const history = await searchSessionHistory({ query: QUERY, workingDirectory: worktree, skipOffRecord: true });
+    expect(history.results.map((hit) => hit.sessionId)).toEqual(['session-linked']);
+  });
+
+  it('reads no summary of a directory whose memory location is refused', async () => {
+    const home = realpathSync.native(mkdtempSync(join(tempRoot, 'home-')));
+    const savedEnv = { HOME: process.env.HOME, USERPROFILE: process.env.USERPROFILE };
+    process.env.HOME = home;
+    process.env.USERPROFILE = home;
+    process.env.OMC_MEMORY = '1';
+    try {
+      // The summary sits in the state root that the directory had before OMC_MEMORY=1; a refused memory location reads no events.
+      const db = openEvents(getOmcRoot(home), { create: true });
+      try {
+        insertSummary(db!, 'session-home', Date.parse('2026-12-10T11:00:00.000Z'), {
+          investigated: '',
+          learned: '',
+          completed: '',
+          notes: 'We picked the blue green deploy for the API.',
+        }, home);
+      } finally {
+        closeEvents(db);
+      }
+      expect(await memoryOmcRoot(home)).toBeNull();
+
+      const history = await searchSessionHistory({ query: QUERY, workingDirectory: home, skipOffRecord: true });
+      expect(history.results).toEqual([]);
+    } finally {
+      for (const [name, value] of Object.entries(savedEnv)) {
+        if (value === undefined) delete process.env[name];
+        else process.env[name] = value;
+      }
+    }
   });
 });
 
