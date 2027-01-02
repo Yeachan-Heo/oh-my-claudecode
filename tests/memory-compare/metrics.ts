@@ -3,6 +3,8 @@
  *
  * A hit is a returned text that contains the answer of the question. A question has one ranking: the fused list of its
  * phrasings, at most TOP_K items, best first. Each returned text is mapped to the entry it came from by identifyEntry.
+ * The questions of the nine memory-compare languages that share a number are one scenario (see scenarioOf), and the
+ * decision measure counts each scenario once.
  */
 
 export const TOP_K = 8;
@@ -44,6 +46,8 @@ export interface IdentifiableEntry {
 
 export interface Judgement {
   kind: CompareKind;
+  /** The scenario of the question (see scenarioOf). */
+  scenario: string;
   split: Split;
   answer: string | undefined;
   /** Entry ids of a correct answer; empty for no-answer and mustHide questions. */
@@ -103,6 +107,14 @@ function normalized(text: string): string {
 /** True when the returned text contains the answer, compared after Unicode NFC normalization and case-sensitively. */
 export function containsAnswer(text: string, answer: string): boolean {
   return normalized(text).includes(normalized(answer));
+}
+
+/**
+ * The scenario of a question: the number its id shares across the language versions, so `pl-q001` and `en-q001` are `q001`.
+ * An id of another form is a scenario of its own.
+ */
+export function scenarioOf(id: string): string {
+  return /^[a-z]{2}-(q\d+)$/.exec(id)?.[1] ?? id;
 }
 
 /**
@@ -267,8 +279,9 @@ export function mulberry32(seed: number): () => number {
 }
 
 /**
- * Paired bootstrap over questions: resamples the per-question differences a - b with replacement and reports the mean
- * difference and the 2.5th and 97.5th percentiles of the resampled means. Same seed, same result. Null without questions.
+ * Paired bootstrap over units: resamples the per-unit differences a - b with replacement and reports the mean difference
+ * and the 2.5th and 97.5th percentiles of the resampled means. A unit is a question, or a scenario (see scenarioMrrDiff).
+ * Same seed, same result. Null without units.
  */
 export function pairedBootstrap(
   a: readonly number[],
@@ -294,6 +307,49 @@ export function pairedBootstrap(
     lower95: means[Math.floor(0.025 * resamples)] ?? meanDiff,
     upper95: means[Math.ceil(0.975 * resamples) - 1] ?? meanDiff,
   };
+}
+
+export interface ScenarioDiff extends PairedDiff {
+  /** Scenarios the difference counts: one each, however many language versions a scenario has. */
+  scenarios: number;
+}
+
+/** The mean of the values of each scenario, in the order in which each scenario first appears. */
+function meanByScenario(scenarios: readonly string[], values: readonly number[]): number[] {
+  const sums = new Map<string, { sum: number; count: number }>();
+  scenarios.forEach((scenario, index) => {
+    const entry = sums.get(scenario) ?? { sum: 0, count: 0 };
+    entry.sum += values[index] ?? 0;
+    entry.count += 1;
+    sums.set(scenario, entry);
+  });
+  return [...sums.values()].map(({ sum, count }) => sum / count);
+}
+
+/**
+ * Paired bootstrap of the reciprocal ranks over scenarios. A scenario is one unit: the mean of its answerable questions, so a
+ * scenario in two languages weighs as much as one in nine. `a` and `b` are judged on the same questions in the same order, and
+ * only the answerable ones count. Null without answerable questions.
+ */
+export function scenarioMrrDiff(
+  a: readonly Judgement[],
+  b: readonly Judgement[],
+  seed: number = BOOTSTRAP_SEED,
+  resamples: number = BOOTSTRAP_RESAMPLES,
+): ScenarioDiff | null {
+  const answerableA = a.filter(isAnswerable);
+  const answerableB = b.filter(isAnswerable);
+  const scenarios = answerableA.map(judgement => judgement.scenario);
+  const sameQuestions =
+    answerableB.length === scenarios.length && answerableB.every((judgement, index) => judgement.scenario === scenarios[index]);
+  if (!sameQuestions) throw new Error('the participants were judged on other questions');
+  const diff = pairedBootstrap(
+    meanByScenario(scenarios, reciprocalRanks(answerableA)),
+    meanByScenario(scenarios, reciprocalRanks(answerableB)),
+    seed,
+    resamples,
+  );
+  return diff === null ? null : { ...diff, scenarios: new Set(scenarios).size };
 }
 
 /** Questions that a gains on and b loses, minus questions that b gains on and a loses. */
