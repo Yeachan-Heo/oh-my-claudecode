@@ -983,11 +983,10 @@ async function loadProjectMemoryModules() {
 
     return {
       loadProjectMemory: projectMemoryStorage.loadProjectMemory,
-      // Opt-in (OMC_PROJECT_MEMORY_FRAME=1 or true): framed summary. Falls back to the bare summary when the
-      // built formatter does not export the framed variant (dist is rebuilt by release, not by feature commits).
-      formatContextSummary: (projectMemoryFrameEnabled()
-        ? projectMemoryFormatter.formatContextSummaryWithFrame
-        : undefined) ?? projectMemoryFormatter.formatContextSummary,
+      formatContextSummary: projectMemoryFormatter.formatContextSummary,
+      // Opt-in (OMC_PROJECT_MEMORY_FRAME=1 or true): the framed summary, used unless the rules message carries the frame (see
+      // resolveProjectMemorySummary). Null when the built formatter does not export it (dist is rebuilt by release, not by feature commits).
+      formatContextSummaryFramed: projectMemoryFrameEnabled() ? (projectMemoryFormatter.formatContextSummaryWithFrame ?? null) : null,
       findProjectRoot: rulesFinder.findProjectRoot,
       getTopHotPaths: hotPathTracker?.getTopHotPaths,
       isTunerOn: tunerState?.isTunerOn,
@@ -1139,6 +1138,7 @@ function hasProjectMemoryContent(memory) {
 async function resolveProjectMemorySummary(projectRoot, projectMemoryModules, directory, memoryPending) {
   const {
     formatContextSummary,
+    formatContextSummaryFramed,
     isTunerOn,
     loadProjectMemory,
   } = projectMemoryModules;
@@ -1153,7 +1153,8 @@ async function resolveProjectMemorySummary(projectRoot, projectMemoryModules, di
   // Under OMC_MEMORY=1 the rules (directives and manual notes) leave the summary when the memory module answered (memoryStartContext):
   // the module then shows the approved and not-reviewed ones itself, and an answer with no rules leaves none to show. Without an answer
   // the summary keeps them, and the start notice says their approval was not checked.
-  const answered = (await memoryPending)?.answered === true;
+  const memoryStart = await memoryPending;
+  const answered = memoryStart?.answered === true;
   const memory = loaded && answered ? { ...loaded, userDirectives: [], customNotes: [] } : loaded;
 
   if (!hasProjectMemoryContent(memory)) {
@@ -1166,9 +1167,12 @@ async function resolveProjectMemorySummary(projectRoot, projectMemoryModules, di
   const tunerArgs = isTunerOn?.(directory) === true ? [{ tunerOn: true }] : [];
   // With the cleaning switch on the formatter writes hot paths and commands exactly (escaped, not cleaned) and fits the summary
   // by whole lines; a built formatter without the third parameter ignores it and the summary is cleaned as a block below.
+  // With the frame on, the summary is framed unless the rules message before it carries the frame. That frame covers the rules and the
+  // summary after them: the budget keeps the summary only when the rules message before it is kept whole (selectSessionStartSections).
+  const summaryOf = formatContextSummaryFramed && memoryStart?.rulesFramed !== true ? formatContextSummaryFramed : formatContextSummary;
   const summary = contextText
-    ? await formatContextSummary(memory, tunerArgs[0], contextText)
-    : await formatContextSummary(memory, ...tunerArgs);
+    ? await summaryOf(memory, tunerArgs[0], contextText)
+    : await summaryOf(memory, ...tunerArgs);
   return summary?.trim() || '';
 }
 
@@ -2762,6 +2766,7 @@ async function workspaceTreeBlock(directory, projectRoot, projectMemoryModules) 
 // The waiting line counts the items still waiting for approval; it is appended after the envelope and never lists their titles. `rules` is null
 // unless the module gave rules. `answered` is true for any answer of the module, with or without rules, and the summary then leaves the rules out.
 // `working` is the session's working notes on a compaction start (their own block, after the Priority Context), or null.
+// `rulesFramed` is true when the rules message starts with the project memory frame, which then covers the summary below it too.
 // When the child gives no answer (no bundle, a failure, or the time limit) `notice` stands in for the blocks, `answered` is false and the
 // summary keeps the rules. Without the switch nothing is read. `shown` and `input` are what commitMemoryStart records.
 // The most time the memory child may take. A module that never answers holds the memory context back up to this long, or to the time
@@ -2772,7 +2777,7 @@ function memoryStartUnavailableNotice(summaryKeepsRules) {
   const rules = summaryKeepsRules ? 'Any rules under PROJECT MEMORY were not checked for approval.' : 'Project rules are not shown at this start.';
   return `[Memory: the memory context is left out at this start (time limit, unavailable bundle, or the project memory file cannot be read); use recall_search. ${rules}]`;
 }
-const NO_MEMORY_START = Object.freeze({ rules: null, pages: null, pagesLines: [], pagesOmitted: 0, waiting: null, working: null, notice: null, shown: [], input: null, answered: false });
+const NO_MEMORY_START = Object.freeze({ rules: null, pages: null, pagesLines: [], pagesOmitted: 0, waiting: null, working: null, notice: null, shown: [], input: null, answered: false, rulesFramed: false });
 async function memoryStartContext({ directory, sessionId, source, summaryKeepsRules }) {
   if (!memorySwitch('memory', process.env)) return NO_MEMORY_START;
   const input = { cwd: directory, sessionId, source };
@@ -2805,7 +2810,7 @@ async function memoryStartContext({ directory, sessionId, source, summaryKeepsRu
       : null;
     if (working !== null && envelopeText) indivisibleMessages.add(working);
     const shown = Array.isArray(answer.shown) ? answer.shown : [];
-    return { rules, pages, pagesLines, pagesOmitted, waiting, working, notice: null, shown, input, answered: true };
+    return { rules, pages, pagesLines, pagesOmitted, waiting, working, notice: null, shown, input, answered: true, rulesFramed: Boolean(rulesFrame) };
   } catch {
     // The memory context is advisory: a failure leaves the notice in place of the blocks, and the summary keeps the rules.
     return unavailable;

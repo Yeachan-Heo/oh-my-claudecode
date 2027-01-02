@@ -14,6 +14,7 @@ import { buildOptInTools } from '../../src/tools/opt-in-tools.js';
 import { extractFrame } from '../../src/tools/media-frames.js';
 import { mediaFrameTool } from '../../src/tools/media-tools.js';
 import { loadMediaUnderstanding } from '../../src/hooks/rules-injector/index.js';
+import { setOffRecord } from '../../scripts/lib/off-record-gate.mjs';
 
 const REPO = resolve(dirname(fileURLToPath(import.meta.url)), '..', '..');
 const HOOK = join(REPO, 'scripts', 'skill-injector.mjs');
@@ -478,6 +479,26 @@ describe('media understanding hook: the switch', () => {
     const result = runHook(`przeczytaj ${paths.audio}`, { OMC_MEDIA_UNDERSTANDING: '' });
     expect(result.stdout.trim()).toBe('{"continue":true,"suppressOutput":true}');
     expect(calls('whisper')).toBe(0);
+  });
+});
+
+describe('media understanding hook: off-record session', () => {
+  const cacheDir = (): string => join(paths.project, '.omc', 'state', 'media-cache');
+  const offRecordEnv = (): Record<string, string> => ({ OMC_OFF_RECORD: '1', OMC_JEV_LOG_DIR: join(paths.dir, 'jev-logs') });
+
+  it('reads the transcript of an off-record session but writes no cache entry', () => {
+    fakeRecognizer('whisper', 'ala ma kota');
+    const env = offRecordEnv();
+    expect(setOffRecord({ sessionId: 'media-test', offRecord: true }, env)).toBe(true);
+    const context = contextOf(runHook(`przeczytaj ${paths.audio}`, env).stdout);
+    expect(context).toContain('ala ma kota');
+    expect(existsSync(cacheDir()), 'an off-record session must not write the media cache').toBe(false);
+  });
+
+  it('control: a session on the record caches its transcript', () => {
+    fakeRecognizer('whisper', 'ala ma kota');
+    runHook(`przeczytaj ${paths.audio}`, offRecordEnv());
+    expect(readdirSync(cacheDir())).toHaveLength(1);
   });
 });
 
