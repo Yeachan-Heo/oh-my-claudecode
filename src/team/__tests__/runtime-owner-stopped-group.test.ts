@@ -19,6 +19,7 @@ vi.mock('node:fs', async (importOriginal) => {
 });
 
 import { isServiceOwnerGroupConfirmedStopped, terminateServiceOwnerProcessGroup } from '../runtime-owner-process-tree.js';
+import { unfinishedHooksOf } from '../runtime-owner-unfinished-hooks.js';
 import { RESIDENT_RUNTIME_INSTANCE_ENV_KEY, readLinuxProcStat } from '../scale-up-descendants.js';
 import { currentProcessStartIdentity, currentStrictProcessStartIdentity } from '../team-owner-epoch.js';
 
@@ -45,9 +46,11 @@ describe.runIf(process.platform === 'linux')('what a process in the group of the
 
   /**
    * An owner with a process in its group, a Git hook or its own, that starts a detached one without the marker when told to.
-   * A 'detached hook' has left the session of the owner, and ends itself after that start.
+   * A 'detached hook' has left the session of the owner, and ends itself after that start. So does a 'terminal hook', which has a terminal by
+   * now and no longer has the marker: only the record of an earlier shutdown names it.
    */
-  async function startOwner(parent: 'hook' | 'detached hook' | 'own process') {
+  async function startOwner(parent: 'hook' | 'detached hook' | 'terminal hook' | 'own process') {
+    const isOutside = parent === 'detached hook' || parent === 'terminal hook';
     const root = realpathSync(mkdtempSync(join(tmpdir(), 'omc-stopped-group-')));
     const files = realpathSync(mkdtempSync(join(tmpdir(), 'omc-stopped-group-files-')));
     folders.push(root, files);
@@ -61,7 +64,7 @@ describe.runIf(process.platform === 'linux')('what a process in the group of the
         const helper = require('node:child_process').spawn(process.execPath, ['-e', 'setInterval(() => {}, 1000)'], { detached: true, stdio: 'ignore', env: { PATH: process.env.PATH } });
         fs.writeFileSync(${JSON.stringify(child + '.new')}, String(helper.pid));
         fs.renameSync(${JSON.stringify(child + '.new')}, ${JSON.stringify(child)});
-        ${parent === 'detached hook' ? 'process.exit(0)' : 'setInterval(() => {}, 1000)'};
+        ${isOutside ? 'process.exit(0)' : 'setInterval(() => {}, 1000)'};
       }, 1);
     `);
     const env = { ...process.env, [RESIDENT_RUNTIME_INSTANCE_ENV_KEY]: INSTANCE };
@@ -70,12 +73,15 @@ describe.runIf(process.platform === 'linux')('what a process in the group of the
     git('commit', '--allow-empty', '-m', 'base');
     mkdirSync(join(root, '.git', 'hooks'), { recursive: true });
     writeFileSync(join(root, '.git', 'hooks', 'post-checkout'), `#!/bin/sh\nexec ${parent === 'detached hook' ? 'setsid ' : ''}'${process.execPath}' '${script}'\n`, { mode: 0o755 });
-    const command = parent === 'own process' ? [process.execPath, [script]] : ['git', ['checkout', '-b', 'next']];
+    const command = { 'own process': [process.execPath, [script]], 'terminal hook': ['sleep', ['60']] }[parent as string] ?? ['git', ['checkout', '-b', 'next']];
     const owner = spawn(process.execPath, ['-e', `
       require('node:child_process').spawn(...${JSON.stringify(command)}, { stdio: 'ignore' });
       setInterval(() => {}, 1000);
     `], { cwd: root, env, detached: true, stdio: 'ignore' });
     started.push(owner.pid!);
+    if (parent === 'terminal hook') {
+      spawn('script', ['-qec', `exec '${process.execPath}' '${script}'`, '/dev/null'], { cwd: files, env: { PATH: process.env.PATH }, detached: true, stdio: 'ignore' });
+    }
     await vi.waitFor(() => expect(existsSync(ready)).toBe(true), { timeout: 10_000 });
     const parentPid = Number(readFileSync(ready, 'utf8'));
     started.push(parentPid);
@@ -87,7 +93,7 @@ describe.runIf(process.platform === 'linux')('what a process in the group of the
       if (pid === -owner.pid! && signal !== 0 && !told) {
         told = true;
         writeFileSync(go, '');
-        const hasActed = () => existsSync(child) && (parent !== 'detached hook' || /^[ZX]$/.test(stateOf(parentPid)));
+        const hasActed = () => existsSync(child) && (!isOutside || /^[ZX]$/.test(stateOf(parentPid)));
         // A stopped one does nothing any more.
         for (let n = 0; n < 2_000 && !hasActed() && stateOf(parentPid) !== 'T'; n += 1) pause(5);
         if (existsSync(child)) started.push(childPid = Number(readFileSync(child, 'utf8')));
@@ -95,6 +101,12 @@ describe.runIf(process.platform === 'linux')('what a process in the group of the
       return kill(pid, signal);
     });
     const identity = [owner.pid!, currentProcessStartIdentity(owner.pid!)!, currentStrictProcessStartIdentity(owner.pid!)!] as const;
+    if (parent === 'terminal hook') {
+      const { session, startTicks } = readLinuxProcStat(parentPid)!;
+      unfinishedHooksOf(identity[0], identity[1], [root], INSTANCE).add([
+        { pid: parentPid, session, startTicks, hookMarker: `${RESIDENT_RUNTIME_INSTANCE_ENV_KEY}=${INSTANCE}`, startedByGit: true },
+      ]);
+    }
     return { root, identity, childPid: () => childPid };
   }
 
@@ -112,6 +124,13 @@ describe.runIf(process.platform === 'linux')('what a process in the group of the
     expect(childPid() === 0 ? 'none' : stateOf(childPid())).toMatch(/^(none|Z|X)$/);
     expect(stateOf(started[1]!)).toMatch(/^[ZX]$/);
     expect(isServiceOwnerGroupConfirmedStopped(...identity, [root], INSTANCE)).toBe(true);
+  }, 40_000);
+
+  it('ends nothing while a hook of an earlier shutdown has a terminal', async () => {
+    const { root, identity, childPid } = await startOwner('terminal hook');
+    await expect(terminateServiceOwnerProcessGroup(...identity, 10_000, [root], INSTANCE)).resolves.toBe('unknown');
+    expect(childPid()).toBe(0);
+    expect([identity[0], started[1]!].map(stateOf).join('')).toMatch(/^[RSD]{2}$/);
   }, 40_000);
 
   it('leaves one alone that the owner started without Git', async () => {

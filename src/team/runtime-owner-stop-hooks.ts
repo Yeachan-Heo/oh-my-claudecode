@@ -3,6 +3,7 @@
 import { darwinGitOrBelow, darwinHookDescendants, darwinStartOf, killOwnerDarwinFencedHooks, readDarwinProcessListing, runningDarwinHooks } from './runtime-owner-darwin-fenced-hooks.js';
 import { hookDescendants, isGitOrBelow, killOwnerFencedHooks, runningHooks, type OwnerGroupMember } from './runtime-owner-fenced-hooks.js';
 import { readLinuxProcStat, RESIDENT_RUNTIME_INSTANCE_ENV_KEY } from './scale-up-descendants.js';
+import { observeProcessIdentity } from './team-owner-epoch.js';
 
 /** A process that waits for a device stops only later. It is ended without that then. */
 const STOP_WAIT_MS = 1_000;
@@ -38,6 +39,7 @@ function haveStopped(hooks: readonly OwnerGroupMember[]): boolean {
 /**
  * Stops the hooks among `known` that a shutdown may end, and the children they turn out to have, which `remember` adds to `known`. The ones
  * that were stopped are added to `stopped`, also if this fails. False when a hook cannot be judged or stopped, or a child cannot be recorded.
+ * One in a terminal is not stopped, so it could start a child and end itself unseen: false too.
  */
 export async function stopHooks(
   known: ReadonlyMap<number, OwnerGroupMember>, remember: (members: readonly OwnerGroupMember[]) => boolean, stopped: Map<number, OwnerGroupMember>,
@@ -46,7 +48,7 @@ export async function stopHooks(
     for (;;) {
       const hooks = Array.from(known.values());
       const running = process.platform === 'darwin' ? runningDarwinHooks(hooks) : runningHooks(hooks);
-      if (running === 'unknown') return false;
+      if (running === 'unknown' || running.held.length > 0) return false;
       const fresh = running.toEnd.filter(({ pid }) => !stopped.has(pid));
       if (fresh.length === 0) return true;
       for (const hook of fresh) {
@@ -59,6 +61,19 @@ export async function stopHooks(
     }
   } catch {
     return false;
+  }
+}
+
+/** Whether another process has the PID of the owner by now, so that the group with that number is not the owner's. Undefined when nobody can tell. */
+export function isOwnerPidReused(pid: number, serviceOwnerStartedAt: string | undefined): boolean | undefined {
+  const observed = observeProcessIdentity({ pid, process_started_at: serviceOwnerStartedAt ?? '' });
+  if (observed !== 'dead') return observed === 'matching' ? false : undefined;
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch (error) {
+    // Nothing has the PID. Its group can still run.
+    return (error as NodeJS.ErrnoException).code === 'ESRCH' ? false : undefined;
   }
 }
 

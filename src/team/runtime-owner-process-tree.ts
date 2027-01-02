@@ -35,7 +35,7 @@ import {
   windowsOwnerStartTicks,
   windowsOwnerTreeTerminationScript,
 } from './runtime-owner-process-tree-windows.js';
-import { hooksOutsideGroup, resumeHooks, resumeOwnerGroup, stopHooks, stopOwnerGroup } from './runtime-owner-stop-hooks.js';
+import { hooksOutsideGroup, isOwnerPidReused, resumeHooks, resumeOwnerGroup, stopHooks, stopOwnerGroup } from './runtime-owner-stop-hooks.js';
 import { type KnownHooks, unfinishedHooksOf, unfinishedProcessesOf } from './runtime-owner-unfinished-hooks.js';
 
 export { ownerTeamTreePaths, windowsOwnerTreeTerminationScript };
@@ -678,8 +678,9 @@ export async function terminateServiceOwnerProcessGroup(
   try {
     // First the hooks outside the group: one that sees the group stop could start a child and end itself before the next look.
     if (!await stopHooks(ownHooks, remember, stopped)) return 'unknown';
-    if (marker !== undefined) {
-      if (initial.leaderAlive && process.platform === 'linux' && currentProcessStartIdentity(pid) !== processStartedAt) return 'identity-mismatch';
+    let pidReused = initial.pidReused || isOwnerPidReused(pid, serviceOwnerStartedAt);
+    if (pidReused === undefined) return 'unknown';
+    if (marker !== undefined && !pidReused) {
       groupStopped = true;
       const started = await stopOwnerGroup(pid, marker, () => {
         const group = inspectOwnerGroup(pid);
@@ -689,7 +690,11 @@ export async function terminateServiceOwnerProcessGroup(
     }
     // Then those found with the group stopped, before the owner ends.
     if (!await stopHooks(ownHooks, remember, stopped)) return 'unknown';
-    if (initial.pidReused) {
+    // The owner can have ended during each of these waits.
+    pidReused ||= isOwnerPidReused(pid, serviceOwnerStartedAt);
+    if (pidReused === undefined) return 'unknown';
+    if (pidReused) {
+      groupStopped = false;
       // A reused PID now names an unrelated process: never signal it, its group, or its session.
       // Only marked hooks verified by a scan and re-checked below by start time may be signalled.
     } else if (initial.leaderAlive && process.platform === 'linux') {

@@ -1,6 +1,8 @@
 // The macOS code that finds what a hook started, run on Linux with its `ps` and a stand-in for the native addon.
 import { execFileSync, spawn } from 'node:child_process';
+import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
 import { darwinHookDescendants, endVerifiedDarwinHooks } from '../runtime-owner-darwin-fenced-hooks.js';
@@ -14,7 +16,7 @@ function startOf(ticks: number): { seconds: number; microseconds: number } {
 }
 const identityOf = (ticks: number): string => `darwin:${startOf(ticks).seconds}:${startOf(ticks).microseconds}`;
 
-const native = vi.hoisted(() => ({ hiddenStarts: new Map<number, number>(), environment: [] as string[] }));
+const native = vi.hoisted(() => ({ hiddenStarts: new Map<number, number>(), reused: new Set<number>(), environment: [] as string[] }));
 vi.mock('../../graph/runtime/native-contained-fs.js', async (importOriginal) => ({
   ...await importOriginal<typeof import('../../graph/runtime/native-contained-fs.js')>(),
   getNativeContainedFs: () => ({
@@ -22,7 +24,7 @@ vi.mock('../../graph/runtime/native-contained-fs.js', async (importOriginal) => 
       const hidden = native.hiddenStarts.get(pid) ?? 0;
       if (hidden > 0) native.hiddenStarts.set(pid, hidden - 1);
       const stat = hidden > 0 ? null : readLinuxProcStat(pid);
-      return stat && startOf(stat.startTicks);
+      return stat && startOf(stat.startTicks + (native.reused.has(pid) ? 1 : 0));
     },
     processSession: (pid: number) => readLinuxProcStat(pid)?.session ?? null,
     processEnvironment: () => native.environment,
@@ -108,7 +110,44 @@ describe.skipIf(process.platform !== 'linux')('what a hook of a macOS owner star
 
 describe.skipIf(process.platform !== 'linux')('a macOS owner whose hook only left its group', () => {
   const platform = Object.getOwnPropertyDescriptor(process, 'platform')!;
-  afterEach(() => Object.defineProperty(process, 'platform', platform));
+  afterEach(() => {
+    vi.restoreAllMocks();
+    native.reused.clear();
+    Object.defineProperty(process, 'platform', platform);
+  });
+
+  it.each(['hook', 'group'] as const)('signals no group of another process that got the PID of the owner once the %s was stopped', async (stopped) => {
+    const root = mkdtempSync(join(tmpdir(), 'omc-darwin-reused-'));
+    // With job control, the shell gives the process in the background a group of its own.
+    const owner = spawn('bash', ['-c', 'set -m; sleep 60 & exec sleep 60'], { cwd: tmpdir(), env: { PATH: process.env.PATH }, detached: true, stdio: 'ignore' }).pid!;
+    let hook = 0;
+    const kill = process.kill.bind(process);
+    try {
+      await expect.poll(() => {
+        hook = execFileSync('ps', ['-A', '-o', 'pid=,ppid='], { encoding: 'utf8' }).split('\n').map((row) => row.trim().split(/\s+/).map(Number))
+          .find(([pid, ppid]) => ppid === owner && readLinuxProcStat(pid!)?.pgid === pid)?.[0] ?? 0;
+        return hook;
+      }, { timeout: 10_000 }).toBeGreaterThan(0);
+      const identity = identityOf(readLinuxProcStat(owner)!.startTicks);
+      const late: unknown[] = [];
+      vi.spyOn(process, 'kill').mockImplementation((pid, signal) => {
+        if (pid === -owner && signal !== 0 && native.reused.has(owner)) late.push(signal);
+        const sent = kill(pid, signal);
+        if (pid === (stopped === 'hook' ? hook : -owner) && signal === 'SIGSTOP') native.reused.add(owner);
+        return sent;
+      });
+      Object.defineProperty(process, 'platform', { ...platform, value: 'darwin' });
+      await expect(terminateServiceOwnerProcessGroup(owner, identity, identity, 10_000, [root], 'reused')).resolves.toBe('terminated');
+      expect(native.reused.has(owner)).toBe(true);
+      // Its own stop of the group can show up again while it waits for it.
+      expect(late.filter((signal) => signal !== 'SIGSTOP' || stopped === 'hook')).toEqual([]);
+      expect(readLinuxProcStat(hook)?.state ?? 'X').toMatch(/^[ZX]$/);
+      expect(readLinuxProcStat(owner)?.state ?? 'X').not.toMatch(/^[ZX]$/);
+    } finally {
+      for (const pid of [owner, hook]) if (pid > 0 && readLinuxProcStat(pid)) kill(pid, 'SIGKILL');
+      rmSync(root, { recursive: true, force: true });
+    }
+  }, 30_000);
 
   it('leaves no child that the hook starts when it sees the owner end', async () => {
     await expect(endOwnerOfGroupLeaver((owner) => {
