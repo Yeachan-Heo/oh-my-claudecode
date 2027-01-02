@@ -1506,6 +1506,27 @@ describe("split message parts a failed series returns", () => {
     expect(result.retry?.unsent?.join("\n")).toContain("xoxb-****");
     expect(JSON.stringify(result.retry)).not.toContain("1".repeat(40));
   });
+
+  it("keeps the unsent parts when a refused part carries no retry hint, and does not send the sent part again", async () => {
+    const fetchMock = vi
+      .fn()
+      .mockResolvedValueOnce(reply(200, { ok: true, ts: "1" }))
+      .mockResolvedValueOnce(reply(200, { ok: false, error: "channel_not_found" }));
+    vi.stubGlobal("fetch", fetchMock);
+
+    const result = (await sendSlackBot(
+      { enabled: true, botToken: "xoxb-test", channelId: "C1", textChunkLimit: 2000 },
+      { ...basePayload, message },
+    )) as { retry?: { delivered: string; uncertain?: string; unsent?: string[] } };
+
+    expect(fetchMock).toHaveBeenCalledTimes(2);
+    expect(result.retry?.delivered).toBe("no");
+    expect(result.retry?.uncertain).toBeUndefined();
+    expect(result.retry?.unsent).toHaveLength(2);
+    expect(result.retry?.unsent?.[0]).toContain("bbbb");
+    expect(result.retry?.unsent?.[0]).not.toContain("aaaa");
+    expect(result.retry?.unsent?.[1]).toContain("xoxb-****");
+  });
 });
 
 const fetchSenders: Array<[NotificationPlatform, () => Promise<unknown>]> = [

@@ -771,7 +771,12 @@ async function sendChunks(
       ...(ambiguous && chunks.length > 1 ? { uncertain: chunks[index] } : {}),
       ...(unsent.length > 0 ? { unsent } : {}),
     };
-    const retry: RetryHint | undefined = sent ? sent.retry && { ...sent.retry, ...fields } : { delivered: "unknown", ...fields };
+    // A part refused without a retry hint is refused for good. A single message then keeps no retry; a split series
+    // keeps the refused part and the parts after it as unsent, so the ones the chat did not take can still go out.
+    let retry: RetryHint | undefined;
+    if (sent?.retry) retry = { ...sent.retry, ...fields };
+    else if (sent === undefined) retry = { delivered: "unknown", ...fields };
+    else if (chunks.length > 1) retry = { delivered: "no", ...fields };
     return withRetry(
       {
         platform,
