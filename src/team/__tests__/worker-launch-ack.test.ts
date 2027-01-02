@@ -3794,6 +3794,50 @@ describe('worker launch acknowledgement', () => {
     }
   });
 
+  it('hands the listed variables of the launching process to the provider, carrying names only', async () => {
+    const name = 'OMC_TEST_LISTED_VALUE';
+    const value = 'listed-value-4c1e';
+    vi.stubEnv('OMC_TEAM_WORKER_ENV_PASSTHROUGH', name);
+    vi.stubEnv(name, value);
+    const launchAttempt = await attempt();
+    const marker = join(cwd, 'listed-env.json');
+    const providerScript = `require('node:fs').writeFileSync(${JSON.stringify(marker)},JSON.stringify({value:process.env.${name}}));setTimeout(()=>process.exit(0),200)`;
+    const materialized = await materializeWorkerLaunchTransport({
+      attempt: launchAttempt,
+      providerArgv: [process.execPath, '-e', providerScript],
+      cwd,
+      windowsDelivery: false,
+    });
+    const descriptor = await readFile(materialized.bootstrapDescriptorPath, 'utf8');
+    expect(descriptor).toContain(name);
+    expect(descriptor).not.toContain(value);
+    const spec = await readAndConsumeWorkerLaunchDescriptor(materialized.bootstrapDescriptorPath) as WorkerLaunchBootstrapSpec;
+
+    const invocation = buildWindowsSupervisorInvocation(spec, { SystemRoot: 'C:\\Windows', [name]: value });
+    if (!invocation.stdinPayload) throw new Error('worker_launch_test_supervisor_payload_missing');
+    const payload = JSON.parse(invocation.stdinPayload) as { canonical_json: string; authority_digest: string; provider_env: Record<string, string> };
+    expect(payload.provider_env[name]).toBe(value);
+    expect(payload.canonical_json).not.toContain(value);
+    expect(createHash('sha256').update(payload.canonical_json, 'utf8').digest('hex')).toBe(payload.authority_digest);
+    expect(invocation.args.join(' ')).not.toContain(value);
+
+    // The pane has the value but not the list: the bootstrap reads the list from the spec.
+    vi.stubEnv('OMC_TEAM_WORKER_ENV_PASSTHROUGH', undefined);
+    const bootstrap = runWorkerLaunchBootstrap(spec);
+    await expect(awaitWorkerLaunchAcknowledgement(launchAttempt, { timeoutMs: LAUNCH_WAIT_TIMEOUT_MS, pollIntervalMs: 5 }))
+      .resolves.toEqual({ ok: true });
+    await expect(bootstrap).resolves.toEqual({ outcome: 'ran', exitCode: 0, signal: null });
+    await expect(readFile(marker, 'utf8').then(JSON.parse)).resolves.toEqual({ value });
+    expect(spec.env_passthrough).toEqual([name]);
+    await expect(runWorkerLaunchBootstrap({ ...spec, env_passthrough: ['OTHER_NAME'] })).resolves.toEqual({ outcome: 'invalid_spec' });
+  });
+
+  it('leaves the spec without a passthrough field when nothing is listed', async () => {
+    vi.stubEnv('OMC_TEAM_WORKER_ENV_PASSTHROUGH', undefined);
+    const spec = buildWorkerLaunchBootstrapSpec(await attempt(), ['codex'], cwd);
+    expect(spec).not.toHaveProperty('env_passthrough');
+  });
+
   it('rejects provider environment tampering through the authority digest', async () => {
     const launchAttempt = await attempt();
     const spec = buildWorkerLaunchBootstrapSpec(launchAttempt, ['codex'], cwd, {

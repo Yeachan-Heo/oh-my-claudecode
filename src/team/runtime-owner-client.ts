@@ -23,6 +23,7 @@ import {
   checkOwnerFence,
   currentProcessStartIdentity,
   isProcessIdentityDead,
+  isValidProcessStartIdentity,
   readLatestOwnerEpoch,
 } from './team-owner-epoch.js';
 import { isValidTeamInstanceId, type RecoverDeadWorkerV2Failure, type RecoverDeadWorkerV2Result, type TeamInstanceId } from './types.js';
@@ -59,6 +60,8 @@ export interface RecoverDeadWorkerOwnerInput {
   timeoutMs?: number;
   /** Re-open the worker's provider conversation when it was recorded; absent means a fresh start. */
   resumeConversation?: boolean;
+  /** Record the names of the worker's missing launch variables this process holds, so a recovery owner with that environment can serve it. */
+  callerEnvironment?: true;
   bootstrap?: RecoveryOwnerBootstrap;
 }
 
@@ -154,6 +157,19 @@ export function withRecoveryAdmissionLock<T>(cwd: string, payloadHash: string, f
   return withProcessIdentityFileLock(absPath(cwd, TeamPaths.recoveryAdmissionLock(payloadHash)), fn);
 }
 
+/** Names only; the values never leave the calling process. Never part of payload_hash. */
+export interface RecoveryCallerEnvironment {
+  pid: number;
+  process_started_at: string;
+  names: string[];
+}
+
+/** The process that raised a recovery owner. That owner serves the raiser's own intent and does not yield to it. */
+export interface RecoveryRaiserIdentity {
+  pid: number;
+  processStartedAt: string;
+}
+
 export interface RecoveryIntentRecord {
   schema_version: 1;
   kind: 'recover-worker';
@@ -168,6 +184,8 @@ export interface RecoveryIntentRecord {
   payload_hash: string;
   /** Present only for requests that resume the conversation; never part of payload_hash. */
   resume_conversation?: true;
+  /** Present only when the admitting caller asked for its environment and holds a missing name; never part of payload_hash. */
+  caller_env?: RecoveryCallerEnvironment;
   created_at: string;
 }
 interface RecoveryOwnerBootstrapCandidate {
@@ -346,6 +364,15 @@ export const recoveryOwnerBootstrapTestHooks = {
 
 let recoveryOwnerSpawn: typeof spawn = spawn;
 
+function isValidRecoveryCallerEnvironment(value: unknown): value is RecoveryCallerEnvironment {
+  const caller = value as Partial<RecoveryCallerEnvironment> | null;
+  return typeof caller === 'object' && caller !== null
+    && typeof caller.pid === 'number' && Number.isSafeInteger(caller.pid) && caller.pid >= 1
+    && isValidProcessStartIdentity(caller.process_started_at)
+    && Array.isArray(caller.names) && caller.names.length > 0
+    && caller.names.every(name => typeof name === 'string' && /^[A-Za-z_][A-Za-z0-9_]*$/.test(name));
+}
+
 export function parseRecoveryIntent(raw: string): RecoveryIntentRecord {
   let value: unknown;
   try {
@@ -363,6 +390,7 @@ export function parseRecoveryIntent(raw: string): RecoveryIntentRecord {
     || typeof intent.worker_name !== 'string' || intent.worker_name.length === 0
     || !isValidTeamInstanceId(intent.instance_id)
     || (intent.resume_conversation !== undefined && intent.resume_conversation !== true)
+    || (intent.caller_env !== undefined && !isValidRecoveryCallerEnvironment(intent.caller_env))
     || intent.payload_hash !== canonicalRecoveryPayloadHash({ operation: intent.operation,
       workspaceHash: intent.workspace_hash, teamName: intent.team_name, workerName: intent.worker_name,
       instanceId: intent.instance_id })
@@ -426,6 +454,20 @@ export function findPendingRecovery(
 }
 
 /**
+ * The names of the worker's missing launch variables that this process holds non-empty. Values are read here and never recorded.
+ * Nothing is recorded when the caller holds none.
+ */
+async function callerEnvironmentOf(input: RecoverDeadWorkerOwnerInput): Promise<RecoveryCallerEnvironment | undefined> {
+  if (input.callerEnvironment !== true) return undefined;
+  const processStartedAt = currentProcessStartIdentity();
+  if (!processStartedAt) return undefined;
+  const current = await readRevisionedTeamConfig(input.teamName, input.cwd).catch(() => null);
+  const worker = current?.config.workers?.find(candidate => candidate.name === input.workerName);
+  const names = (worker?.launch_env_missing_names ?? []).filter(name => Boolean(process.env[name]));
+  return names.length > 0 ? { pid: process.pid, process_started_at: processStartedAt, names } : undefined;
+}
+
+/**
  * Publishes the intent by hard link, so an existing intent is never replaced. Callers hold the team lifecycle lock,
  * and a request that finds an intent of another conversation mode fails validation instead of overwriting it.
  */
@@ -440,11 +482,13 @@ async function publishIntent(input: RecoverDeadWorkerOwnerInput, recoveryId: str
   const workspaceHashValue = workspaceHash(input.cwd);
   const intentPayload: RecoveryRequestPayload = { operation: 'recover-worker', workspaceHash: workspaceHashValue,
     teamName: input.teamName, workerName: input.workerName, instanceId: normalizeRecoveryInstanceId(input.instanceId) };
+  const callerEnvironment = await callerEnvironmentOf(input);
   const intent: RecoveryIntentRecord = { schema_version: 1, kind: 'recover-worker', request_id: input.requestId,
     recovery_id: recoveryId, operation: intentPayload.operation, workspace_hash: intentPayload.workspaceHash,
     payload_hash: canonicalRecoveryPayloadHash(intentPayload), team_name: input.teamName, worker_name: input.workerName,
     instance_id: intentPayload.instanceId,
     ...(input.resumeConversation === true ? { resume_conversation: true as const } : {}),
+    ...(callerEnvironment ? { caller_env: callerEnvironment } : {}),
     created_at: new Date().toISOString() };
   await mkdir(dirname(path), { recursive: true, mode: 0o700 });
   const candidate = `${path}.candidate.${process.pid}.${randomUUID()}`;
@@ -516,6 +560,9 @@ function persistTerminalResult(input: RecoverDeadWorkerOwnerInput, recoveryId: s
 
 type OwnerAvailability = 'missing' | 'dead' | 'live' | 'unknown';
 
+const OWNER_RAISE_RETRY_INTERVAL_MS = 5_000;
+const OWNER_RAISE_RETRY_LIMIT = 3;
+
 function ownerAvailability(cwd: string, teamName: string): OwnerAvailability {
   let owner;
   try { owner = readLatestOwnerEpoch(cwd, teamName); } catch { return 'unknown'; }
@@ -527,6 +574,14 @@ function ownerAvailability(cwd: string, teamName: string): OwnerAvailability {
   } catch {
     return 'unknown';
   }
+}
+
+/** Epoch that a client may replace: 0 when no owner exists, the latest epoch when it is positively dead, otherwise null. */
+function replaceableOwnerEpoch(cwd: string, teamName: string): number | null {
+  const availability = ownerAvailability(cwd, teamName);
+  if (availability === 'missing') return 0;
+  if (availability !== 'dead') return null;
+  try { return readLatestOwnerEpoch(cwd, teamName)?.epoch ?? null; } catch { return null; }
 }
 
 export function resolveRuntimeCliPath(): string {
@@ -588,6 +643,9 @@ async function bootstrapPersistentOwner(input: RecoverDeadWorkerOwnerInput, prio
       const expectedEpoch = predecessorEpoch + 1;
       if (hasLiveOrUnknownBootstrapCandidate(input, reservation.recovery_id, expectedEpoch, predecessor)) return null;
       const bootstrapNonce = randomUUID();
+      // The successor learns who raised it, so it serves that caller's intent instead of yielding to it.
+      const raiserStartedAt = currentProcessStartIdentity();
+      if (!raiserStartedAt) return null;
       let child: ChildProcess;
       try {
         child = recoveryOwnerSpawn(process.execPath, [resolveRuntimeCliPath()], {
@@ -604,6 +662,8 @@ async function bootstrapPersistentOwner(input: RecoverDeadWorkerOwnerInput, prio
             OMC_RECOVERY_OWNER_PREDECESSOR_PID: String(predecessor?.pid ?? 0),
             OMC_RECOVERY_OWNER_PREDECESSOR_STARTED_AT: predecessor?.process_started_at ?? '',
             OMC_RECOVERY_OWNER_RECOVERY_ID: reservation.recovery_id,
+            OMC_RECOVERY_OWNER_RAISER_PID: String(process.pid),
+            OMC_RECOVERY_OWNER_RAISER_STARTED_AT: raiserStartedAt,
           },
         });
       } catch {
@@ -672,18 +732,20 @@ async function bootstrapPersistentOwner(input: RecoverDeadWorkerOwnerInput, prio
 export function createRecoveryOwnerClient(
   dispatch: RecoveryOwnerDispatch,
   timing: { minTimeoutMs?: number; maxTimeoutMs?: number; pollIntervalMs?: number; persistentOwnerBootstrap?: boolean;
+    ownerRaiseRetryIntervalMs?: number;
     bootstrapOwner?: (input: RecoverDeadWorkerOwnerInput, priorEpoch: number | null) => Promise<boolean> } = {},
 ): RecoveryOwnerClient {
   /**
-   * Makes a live owner serve an intent of this team. A missing or dead owner is bootstrapped for that intent's
-   * own request; a live or unknown owner is left alone.
+   * Bootstraps a missing or dead owner of this team for that intent's own request; a live or unknown owner is left alone.
+   * Returns the epoch this call published, or null when no owner was raised.
    */
-  const raiseOwner = async (ownerInput: RecoverDeadWorkerOwnerInput): Promise<void> => {
-    if (await teamRecoveryState(ownerInput.cwd, ownerInput.teamName) !== 'v2') return;
+  const raiseOwner = async (ownerInput: RecoverDeadWorkerOwnerInput): Promise<number | null> => {
+    if (await teamRecoveryState(ownerInput.cwd, ownerInput.teamName) !== 'v2') return null;
     const availability = ownerAvailability(ownerInput.cwd, ownerInput.teamName);
-    if (availability === 'unknown' || availability === 'live') return;
+    if (availability === 'unknown' || availability === 'live') return null;
     let priorEpoch: number | null = null;
     try { priorEpoch = readLatestOwnerEpoch(ownerInput.cwd, ownerInput.teamName)?.epoch ?? null; } catch { priorEpoch = null; }
+    const expectedEpoch = (priorEpoch ?? 0) + 1;
     const bootstrapOwner = timing.bootstrapOwner ?? bootstrapPersistentOwner;
     // Custom test/integration hooks do not perform the child election
     // handshake; still preflight their intended instance before any
@@ -692,16 +754,16 @@ export function createRecoveryOwnerClient(
     if (bootstrapOwner !== bootstrapPersistentOwner) {
       try {
         const binding = recoveryInstanceBinding(ownerInput);
-        await withTeamInstanceLifecycleLock(binding.cwd, binding.team_name, async () => {
+        return await withTeamInstanceLifecycleLock(binding.cwd, binding.team_name, async () => {
           await assertRecoveryInstanceUnderLock(ownerInput);
-          await bootstrapOwner(ownerInput, priorEpoch);
+          return await bootstrapOwner(ownerInput, priorEpoch) ? expectedEpoch : null;
         });
       } catch {
         // The request stays pending; no owner was raised for it.
+        return null;
       }
-    } else {
-      await bootstrapOwner(ownerInput, priorEpoch);
     }
+    return await bootstrapOwner(ownerInput, priorEpoch) ? expectedEpoch : null;
   };
   return {
     async recoverDeadWorker(input: RecoverDeadWorkerOwnerInput): Promise<RecoverDeadWorkerV2Result> {
@@ -831,8 +893,14 @@ export function createRecoveryOwnerClient(
       // Bootstrap publication/rebind is intentionally transient. A child may have
       // published the immutable successor epoch but lost its config CAS; the same
       // canonical request must remain replayable rather than being terminalized.
+      // raisedEpoch is the owner this client raised; once it is dead this client never raises again for it.
+      let raisedEpoch: number | null = null;
+      let lastRaiseAt = Date.now();
+      let retryEpoch: number | null = null;
+      let retries = 0;
       if (timing.persistentOwnerBootstrap) {
-        await raiseOwner(canonicalInput);
+        raisedEpoch = await raiseOwner(canonicalInput);
+        lastRaiseAt = Date.now();
       } else if (admission.kind === 'created') {
         void (async () => {
           if (!await assertRecoveryInstance(canonicalInput)) return;
@@ -848,6 +916,23 @@ export function createRecoveryOwnerClient(
         if (finalState.kind === 'invalid') throw new Error('invalid_persisted_state');
         if (isMatchingRecoveryFinal(outcome, { requestId: outcomeRequestId, recoveryId: canonical.recovery_id,
           teamName: normalized.teamName, workerName: normalized.workerName })) return outcome.result;
+        // A missing or dead owner is raised again at a fixed interval, at most OWNER_RAISE_RETRY_LIMIT times per epoch;
+        // an owner this client raised itself is never replaced once it is dead.
+        if (timing.persistentOwnerBootstrap
+          && Date.now() - lastRaiseAt >= (timing.ownerRaiseRetryIntervalMs ?? OWNER_RAISE_RETRY_INTERVAL_MS)) {
+          lastRaiseAt = Date.now();
+          const epoch = replaceableOwnerEpoch(normalized.cwd, normalized.teamName);
+          if (epoch !== null && epoch !== raisedEpoch) {
+            if (epoch !== retryEpoch) {
+              retryEpoch = epoch;
+              retries = 0;
+            }
+            if (retries < OWNER_RAISE_RETRY_LIMIT) {
+              retries += 1;
+              raisedEpoch = await raiseOwner(canonicalInput) ?? raisedEpoch;
+            }
+          }
+        }
         await new Promise(resolve => setTimeout(resolve, timing.pollIntervalMs ?? 250));
       }
       return timeoutResult(normalized, canonical.recovery_id);

@@ -5,8 +5,8 @@
  * of the source's HEAD and the main HEAD for any other worktree. It is read from plumbing output as bytes, so no textconv,
  * prefix setting or text encoding alters it, and it is applied with `git apply --3way`. Every refusal runs before the main
  * tree is written: a merge, rebase or cherry-pick in progress, unmerged entries, unsaved or untracked files that overlap the
- * change, a symbolic link above a changed path, ignored files the source tracks, a path that is not valid UTF-8, and a binary
- * conflict. The merged result is left unstaged.
+ * change, a changed path that names a tracked file under another letter case, a symbolic link above a changed path,
+ * ignored files the source tracks, a path that is not valid UTF-8, and a binary conflict. The merged result is left unstaged.
  */
 
 import { execFileSync } from 'child_process';
@@ -218,9 +218,26 @@ function diffFromBase(checkout: string, base: string): Diff {
   // `add` skips ignored paths, so a path the checkout tracks that the base lacks and its .gitignore covers is refused by
   // name here, before the temporary index is built. It covers a file committed with `add -f` and a file only staged.
   const inBase = new Set(gitText(checkout, ['ls-tree', '-r', '-z', '--name-only', base]).split('\0'));
-  const tracked = gitText(checkout, ['ls-files', '-z'])
-    .split('\0')
-    .filter((path) => path && !inBase.has(path) && !isNeverMerged(path));
+  const indexNames = new Set(gitText(checkout, ['ls-files', '-z']).split('\0'));
+  const tracked = [...indexNames].filter((path) => path && !inBase.has(path) && !isNeverMerged(path));
+  // On a case-insensitive file system a case-only rename changes no content, so the temporary index sees no change.
+  // A base path the index no longer names is matched by lower-case name; a match that is the same file is refused here.
+  const gone = new Map(
+    [...inBase]
+      .filter((path) => path && !indexNames.has(path))
+      .map((path): [string, string] => [path.toLowerCase(), path]),
+  );
+  const recased = tracked.flatMap((path) => {
+    const old = gone.get(path.toLowerCase());
+    return old !== undefined && sameFile(join(checkout, old), join(checkout, path)) ? [`${old} -> ${path}`] : [];
+  });
+  if (recased.length > 0) {
+    throw new SandboxError(
+      'merge_unsupported_change',
+      `${checkout} renames by letter case only: ${recased.join(', ')}; nothing was written. ` +
+        'Undo the rename in the source, merge, then run git mv in the main tree.',
+    );
+  }
   const ignored = ignoredPaths(checkout, tracked);
   if (ignored.length > 0) {
     throw new SandboxError(
@@ -457,6 +474,17 @@ function linkAbove(main: string, file: string, tracked: ReadonlySet<string>): st
     return tracked.has(dir) ? undefined : dir;
   }
   return undefined;
+}
+
+/** Whether `a` and `b` are one file on disk, by device and inode. A file system without inodes never matches. */
+function sameFile(a: string, b: string): boolean {
+  try {
+    const first = lstatSync(a);
+    const second = lstatSync(b);
+    return first.ino !== 0 && first.dev === second.dev && first.ino === second.ino;
+  } catch {
+    return false;
+  }
 }
 
 function writeUndoRecord(main: string, plan: MergePlan): void {

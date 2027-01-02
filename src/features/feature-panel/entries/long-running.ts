@@ -1220,6 +1220,14 @@ const internal: GroupFile['internal'] = [
     reason: 'Set by the team runtime for the recovery owner it starts; read from its environment, never set by the user.',
   },
   {
+    name: 'OMC_RECOVERY_OWNER_RAISER_PID',
+    reason: 'Set by the team runtime for the recovery owner it starts; read from its environment, never set by the user.',
+  },
+  {
+    name: 'OMC_RECOVERY_OWNER_RAISER_STARTED_AT',
+    reason: 'Set by the team runtime for the recovery owner it starts; read from its environment, never set by the user.',
+  },
+  {
     name: 'OMC_RECOVERY_OWNER_RECOVERY_ID',
     reason: 'Set by the team runtime for the recovery owner it starts; read from its environment, never set by the user.',
   },

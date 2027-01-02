@@ -99,6 +99,35 @@ const mocks = vi.hoisted(() => {
   };
 });
 
+// Holds the leader inbox write of a running transition, so a test can keep that transition in flight.
+const leaderInboxHold = vi.hoisted(() => ({ gate: undefined as Promise<void> | undefined }));
+vi.mock('../leader-inbox.js', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('../leader-inbox.js')>();
+  return {
+    ...actual,
+    appendToLeaderInbox: async (...args: Parameters<typeof actual.appendToLeaderInbox>) => {
+      await leaderInboxHold.gate;
+      return actual.appendToLeaderInbox(...args);
+    },
+  };
+});
+
+// Holds the event write of a succeeded fan-out rebase, so a test can look at the worktree while that write is still pending.
+const eventHold = vi.hoisted(() => ({ onRebaseSucceeded: undefined as (() => Promise<void>) | undefined }));
+vi.mock('node:fs/promises', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('node:fs/promises')>();
+  return {
+    ...actual,
+    appendFile: async (...args: Parameters<typeof actual.appendFile>) => {
+      const [path, data] = args;
+      if (eventHold.onRebaseSucceeded && String(path).endsWith('orchestrator-events.jsonl') && String(data).includes('"rebase_succeeded"')) {
+        await eventHold.onRebaseSucceeded();
+      }
+      return actual.appendFile(...args);
+    },
+  };
+});
+
 vi.mock('node:child_process', async (importOriginal) => {
   const actual = await importOriginal<typeof import('node:child_process')>();
   return {
@@ -130,6 +159,8 @@ vi.mock('child_process', async (importOriginal) => {
 
 import {
   startMergeOrchestrator,
+  quiesceMergeOrchestrators,
+  resumeMergeOrchestrators,
   recoverFromRestart,
   type OrchestratorConfig,
 } from '../merge-orchestrator.js';
@@ -1424,6 +1455,280 @@ describe('worker registration', () => {
 // ---------------------------------------------------------------------------
 // FIX 5: drain race — fan-out is suppressed once `stopped` is set
 // ---------------------------------------------------------------------------
+
+describe('quiesce', () => {
+  const branchA = `omc-team/demo-team/${sanitizeName('alice')}`;
+  const branchB = `omc-team/demo-team/${sanitizeName('bob')}`;
+
+  /** Alice's new commit conflicts with the leader, so her transition ends in the leader inbox write. Bob has a new commit that merges cleanly. */
+  function aliceConflictsBobMerges(): void {
+    let aCount = 0;
+    let bCount = 0;
+    on(
+      (args) => args[0] === 'rev-parse' && args[1] === `refs/heads/${branchA}`,
+      () => {
+        aCount += 1;
+        return aCount === 1 ? `${leaderHeadSha}\n` : 'a-1\n';
+      },
+    );
+    on(
+      (args) => args[0] === 'rev-parse' && args[1] === `refs/heads/${branchB}`,
+      () => {
+        bCount += 1;
+        return bCount === 1 ? `${leaderHeadSha}\n` : 'b-1\n';
+      },
+    );
+    on(
+      (args) => args[0] === 'merge-tree' && args.at(-1) === 'a-1',
+      () => ({ throwStatus: 1, stdout: 'CONFLICT (content): Merge conflict in foo.ts\nfoo\n' }),
+    );
+    on(
+      (args) => args[0] === 'merge-tree',
+      () => '',
+    );
+  }
+
+  function mergesOf(branch: string): GitCall[] {
+    return mocks.calls.filter((c) => c.cmd === 'git' && c.args[0] === 'merge' && c.args[1] === '--no-ff' && c.args.some((a) => a.includes(branch)));
+  }
+
+  function eventTypes(repoRoot: string): string[] {
+    const eventLog = omcPath(repoRoot, 'state', 'team', sanitizeName('demo-team'), 'orchestrator-events.jsonl');
+    if (!existsSync(eventLog)) return [];
+    return readFileSync(eventLog, 'utf-8').trim().split('\n').map((l) => (JSON.parse(l) as { type: string }).type);
+  }
+
+  it('waits for the running transition to end and starts no other one', async () => {
+    const repoRoot = makeRepoRoot();
+    try {
+      const cfg = { ...defaultConfig(repoRoot), pollIntervalMs: 10000 };
+      defaultHappyPath(repoRoot, cfg.leaderBranch);
+      aliceConflictsBobMerges();
+      const handle = await startMergeOrchestrator(cfg);
+      await handle.registerWorker('alice');
+      await handle.registerWorker('bob');
+
+      // Alice's poll cycle is in flight; it reaches the leader inbox write and stays there.
+      let release: () => void = () => undefined;
+      leaderInboxHold.gate = new Promise<void>((resolve) => {
+        release = () => resolve();
+      });
+      const poll = handle.pollOnce();
+      await vi.waitFor(() => {
+        expect(mocks.calls.some((c) => c.args[0] === 'merge-tree' && c.args.at(-1) === 'a-1')).toBe(true);
+      }, { timeout: 5000, interval: 20 });
+
+      let quiesced: boolean | undefined;
+      const quiescing = quiesceMergeOrchestrators(5000).then((ok) => {
+        quiesced = ok;
+        return ok;
+      });
+      await new Promise((resolve) => setImmediate(resolve));
+      expect(quiesced).toBeUndefined();
+
+      release();
+      leaderInboxHold.gate = undefined;
+      await expect(quiescing).resolves.toBe(true);
+      await poll;
+
+      // The leader inbox write finished and the conflict was logged: the transition ended whole.
+      expect(eventTypes(repoRoot)).toContain('merge_conflict');
+      // Bob's transition in the same poll cycle was not started.
+      expect(mergesOf('bob')).toHaveLength(0);
+      await handle.drainAndStop();
+    } finally {
+      leaderInboxHold.gate = undefined;
+      rmSync(repoRoot, { recursive: true, force: true });
+    }
+  });
+
+  it('returns false at its bound while a transition is still running', async () => {
+    const repoRoot = makeRepoRoot();
+    try {
+      const cfg = { ...defaultConfig(repoRoot), pollIntervalMs: 10000 };
+      defaultHappyPath(repoRoot, cfg.leaderBranch);
+      aliceConflictsBobMerges();
+      const handle = await startMergeOrchestrator(cfg);
+      await handle.registerWorker('alice');
+      await handle.registerWorker('bob');
+      let release: () => void = () => undefined;
+      leaderInboxHold.gate = new Promise<void>((resolve) => {
+        release = () => resolve();
+      });
+      const poll = handle.pollOnce();
+      await vi.waitFor(() => {
+        expect(mocks.calls.some((c) => c.args[0] === 'merge-tree' && c.args.at(-1) === 'a-1')).toBe(true);
+      }, { timeout: 5000, interval: 20 });
+
+      // The gate stays closed, so the running transition cannot end: only the bound can return.
+      await expect(quiesceMergeOrchestrators(50)).resolves.toBe(false);
+      expect(eventTypes(repoRoot)).not.toContain('merge_conflict');
+
+      release();
+      leaderInboxHold.gate = undefined;
+      await poll;
+      await handle.drainAndStop();
+    } finally {
+      leaderInboxHold.gate = undefined;
+      rmSync(repoRoot, { recursive: true, force: true });
+    }
+  });
+
+  it('merges again in the same process once it is resumed', async () => {
+    const repoRoot = makeRepoRoot();
+    try {
+      const cfg = { ...defaultConfig(repoRoot), pollIntervalMs: 10000 };
+      defaultHappyPath(repoRoot, cfg.leaderBranch);
+      let bobCommitted = false;
+      on(
+        (args) => args[0] === 'rev-parse' && args[1] === `refs/heads/${branchA}`,
+        () => `${leaderHeadSha}\n`,
+      );
+      on(
+        (args) => args[0] === 'rev-parse' && args[1] === `refs/heads/${branchB}`,
+        () => (bobCommitted ? 'b-1\n' : `${leaderHeadSha}\n`),
+      );
+      on((args) => args[0] === 'merge-tree', () => '');
+      const handle = await startMergeOrchestrator(cfg);
+      await handle.registerWorker('alice');
+      await handle.registerWorker('bob');
+
+      expect(await quiesceMergeOrchestrators(5000)).toBe(true);
+      resumeMergeOrchestrators();
+      bobCommitted = true;
+      await handle.pollOnce();
+
+      expect(mergesOf('bob')).toHaveLength(1);
+      await handle.drainAndStop();
+    } finally {
+      rmSync(repoRoot, { recursive: true, force: true });
+    }
+  });
+
+  it('releases the harness merge attributes it holds when it quiesces', async () => {
+    const repoRoot = makeRepoRoot();
+    try {
+      const cfg = { ...defaultConfig(repoRoot), pollIntervalMs: 10000 };
+      defaultHappyPath(repoRoot, cfg.leaderBranch);
+      let oursDriver: string | undefined;
+      on(
+        (args) => args[0] === 'config' && args[1] === '--local' && args[2] === 'merge.ours.driver' && args.length === 4,
+        (args) => {
+          oursDriver = args[3];
+          return '';
+        },
+      );
+      on(
+        (args) => args[0] === 'config' && args[1] === '--local' && args[2] === '--get',
+        () => (oursDriver === undefined ? { throw: true, message: 'git config exited 1' } : `${oursDriver}\n`),
+      );
+      on(
+        (args) => args[0] === 'config' && args[1] === '--local' && args[2] === '--unset',
+        () => {
+          oursDriver = undefined;
+          return '';
+        },
+      );
+      const handle = await startMergeOrchestrator(cfg);
+      mocks.calls.length = 0;
+
+      expect(await quiesceMergeOrchestrators(5000)).toBe(true);
+
+      expect(mocks.calls.some((call) =>
+        call.args[0] === 'config' && call.args[1] === '--local' && call.args[2] === '--unset' && call.args[3] === 'merge.ours.driver',
+      )).toBe(true);
+      await handle.drainAndStop();
+    } finally {
+      rmSync(repoRoot, { recursive: true, force: true });
+    }
+  });
+
+  it('reports no branch as unmerged when a drain meets a quiesce', async () => {
+    const repoRoot = makeRepoRoot();
+    try {
+      const cfg = { ...defaultConfig(repoRoot), pollIntervalMs: 10000 };
+      defaultHappyPath(repoRoot, cfg.leaderBranch);
+      aliceConflictsBobMerges();
+      const handle = await startMergeOrchestrator(cfg);
+      await handle.registerWorker('alice');
+      await handle.registerWorker('bob');
+      let release: () => void = () => undefined;
+      leaderInboxHold.gate = new Promise<void>((resolve) => {
+        release = () => resolve();
+      });
+      const poll = handle.pollOnce();
+      await vi.waitFor(() => {
+        expect(mocks.calls.some((c) => c.args[0] === 'merge-tree' && c.args.at(-1) === 'a-1')).toBe(true);
+      }, { timeout: 5000, interval: 20 });
+
+      // Both calls start while alice's transition still holds the merge lock: the drain then meets the quiesce.
+      const quiescing = quiesceMergeOrchestrators(5000);
+      const drained = handle.drainAndStop();
+      release();
+      leaderInboxHold.gate = undefined;
+      await poll;
+
+      expect(await drained).toEqual({ unmerged: [] });
+      expect(await quiescing).toBe(true);
+    } finally {
+      leaderInboxHold.gate = undefined;
+      rmSync(repoRoot, { recursive: true, force: true });
+    }
+  });
+
+  it('removes the sentinel of a succeeded fan-out rebase before its event write, so a passed quiesce bound leaves none', async () => {
+    const repoRoot = makeRepoRoot();
+    try {
+      const cfg = { ...defaultConfig(repoRoot), pollIntervalMs: 10000 };
+      defaultHappyPath(repoRoot, cfg.leaderBranch);
+      const bobWtPath = omcPath(repoRoot, 'team', sanitizeName(cfg.teamName), 'worktrees', sanitizeName('bob'));
+      const sentinel = join(bobWtPath, '.hook-paused');
+      let aliceCount = 0;
+      on(
+        (args) => args[0] === 'rev-parse' && args[1] === `refs/heads/${branchA}`,
+        () => {
+          aliceCount += 1;
+          return aliceCount === 1 ? `${leaderHeadSha}\n` : 'a-1\n';
+        },
+      );
+      on(
+        (args) => args[0] === 'rev-parse' && args[1] === `refs/heads/${branchB}`,
+        () => `${leaderHeadSha}\n`,
+      );
+      on((args) => args[0] === 'merge-tree', () => '');
+      on((args, cwd) => args[0] === 'rebase' && cwd === bobWtPath, () => '');
+
+      // The rebase of bob has succeeded and its event write is held: the sentinel is looked at during that write.
+      let sentinelAtSuccess: boolean | undefined;
+      let releaseSuccess: () => void = () => undefined;
+      eventHold.onRebaseSucceeded = () => new Promise<void>((resolve) => {
+        sentinelAtSuccess = existsSync(sentinel);
+        releaseSuccess = resolve;
+      });
+      const handle = await startMergeOrchestrator(cfg);
+      await handle.registerWorker('alice');
+      await handle.registerWorker('bob');
+      const poll = handle.pollOnce();
+      await vi.waitFor(() => {
+        expect(sentinelAtSuccess).toBeDefined();
+      }, { timeout: 5000, interval: 20 });
+
+      // The bound passes while the event write is still pending.
+      expect(await quiesceMergeOrchestrators(50)).toBe(false);
+      releaseSuccess();
+      eventHold.onRebaseSucceeded = undefined;
+      await poll;
+
+      expect(sentinelAtSuccess).toBe(false);
+      expect(existsSync(sentinel)).toBe(false);
+      expect(await quiesceMergeOrchestrators(5000)).toBe(true);
+      await handle.drainAndStop();
+    } finally {
+      eventHold.onRebaseSucceeded = undefined;
+      rmSync(repoRoot, { recursive: true, force: true });
+    }
+  });
+});
 
 describe('drainAndStop suppresses fan-out rebase', () => {
   it('removes harness merge attributes only after the last merge of the drain', async () => {

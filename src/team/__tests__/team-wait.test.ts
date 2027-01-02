@@ -127,6 +127,18 @@ function config(names: string[], extra: Partial<TeamConfig> = {}): TeamConfig {
   } as unknown as TeamConfig;
 }
 
+type ConfigWorker = TeamConfig['workers'][number];
+
+const REMOTE = { host: 'build', workspace: '/srv/app', worker_id: 'remote-worker' };
+
+/** The team's own tmux server: its socket has a space, so the close command must quote it. */
+const IDENTITY = { socket_path: '/tmp/omc wait/o-demo.sock', server_pid: 4242, process_started_at: iso(T0) };
+
+/** A worker row of the config; a remote row names its host, and its pane_id is the panel on the leader's multiplexer. */
+function configWorker(name: string, extra: Record<string, unknown> = {}): ConfigWorker {
+  return { name, ...extra } as unknown as ConfigWorker;
+}
+
 interface RunInput {
   snapshot: (at: number) => TeamSnapshotV2 | Error;
   workers?: string[];
@@ -947,7 +959,7 @@ describe('team wait: leader questions', () => {
 });
 
 describe('team wait: remote links', () => {
-  const link = (state: 'connected' | 'reconnecting', since: number): NonNullable<SnapshotWorker['remoteLink']> => ({
+  const link = (state: 'connected' | 'reconnecting' | 'ended', since: number): NonNullable<SnapshotWorker['remoteLink']> => ({
     host: 'build',
     state,
     since: iso(since),
@@ -955,6 +967,7 @@ describe('team wait: remote links', () => {
     fetched_head: null,
     last_error: null,
   });
+  const HELD = "The leader's copy of the worker does not have omc-remote/w1 checked out";
 
   it('keeps a reconnecting worker quiet for nine minutes and reports worker_remote_disconnected at ten', async () => {
     const snap = snapshotOf([worker('worker-1', { remoteLink: link('reconnecting', T0) })], [task('1', 'in_progress', 'worker-1')]);
@@ -988,6 +1001,221 @@ describe('team wait: remote links', () => {
       waited_ms: 40 * MINUTE,
       workers: [{ worker: 'worker-1', kind: 'remote_disconnected', new: false }],
     });
+  });
+
+  it('does not count an ended worker with an open task as free, and reports worker_remote_disconnected at ten minutes with the steps to recover the worker', async () => {
+    const snap = snapshotOf(
+      [worker('worker-1', { remoteLink: link('ended', T0), paneState: 'idle' }), worker('worker-2', { paneState: 'idle' })],
+      [task('1', 'in_progress', 'worker-1')],
+    );
+
+    // The idle pane of the ended worker must not count as free, so no team_idle ends the wait before the ten minutes.
+    const quiet = await runWait(cwd, { snapshot: () => snap, timeoutMinutes: 9 });
+    expect(quiet).toMatchObject({ ok: true, reason: 'timeout', workers: [] });
+
+    const reported = await runWait(cwd, { snapshot: () => snap });
+    expect(reported).toMatchObject({
+      ok: true,
+      reason: 'worker_remote_disconnected',
+      waited_ms: 10 * MINUTE,
+      workers: [{ worker: 'worker-1', kind: 'remote_disconnected', task_ids: ['1'], new: true }],
+    });
+    expect(reported).toMatchObject({ next: expect.stringContaining("The remote link of worker-1 ended") });
+    expect(reported).toMatchObject({ next: expect.stringContaining('Close the panel of worker-1 in your terminal multiplexer.') });
+    expect(reported).toMatchObject({
+      next: expect.stringContaining(`recover-worker --input '{"team_name":"${TEAM}","worker":"worker-1","request_id":"`),
+    });
+    expect(reported).toMatchObject({ next: expect.stringContaining('Do not merge its work by hand') });
+    expect(reported.ok && reported.next).not.toContain('Remove the cause');
+  });
+
+  it('tells the leader to remove the cause of a held branch before it recovers a worker whose ended link has been held for ten minutes', async () => {
+    const snap = snapshotOf(
+      [worker('worker-1', { remoteLink: { ...link('ended', T0 - 10 * MINUTE), held: HELD }, paneState: 'idle' })],
+      [task('1', 'in_progress', 'worker-1')],
+    );
+    const rows = [configWorker('worker-1', { pane_id: '%3', remote: REMOTE })];
+
+    const reported = await runWait(cwd, {
+      snapshot: () => snap,
+      workers: ['worker-1'],
+      config: () => config(['worker-1'], { workers: rows, tmux_server_identity: IDENTITY }),
+    });
+
+    if (!reported.ok) throw new Error('expected a reason');
+    expect(reported).toMatchObject({
+      reason: 'worker_remote_disconnected',
+      waited_ms: 0,
+      workers: [{ worker: 'worker-1', kind: 'remote_disconnected', new: true, reason: expect.stringContaining(HELD) }],
+    });
+    const cause = reported.next.indexOf("Remove the cause given in the worker's reason in this result first");
+    const recover = reported.next.indexOf('recover-worker --input');
+    expect(cause).toBeGreaterThanOrEqual(0);
+    expect(cause).toBeLessThan(recover);
+    expect(reported.next).toContain('Close the panel of worker-1 by running this command:');
+  });
+
+  it('tells the leader that the sync of an ended link has stopped when its branch is held, before ten minutes have passed', async () => {
+    const snap = snapshotOf(
+      [worker('worker-1', { remoteLink: { ...link('ended', T0 - 5 * MINUTE), held: HELD }, paneState: 'idle' })],
+      [task('1', 'in_progress', 'worker-1')],
+    );
+    const rows = [configWorker('worker-1', { pane_id: '%3', remote: REMOTE })];
+
+    const result = await runWait(cwd, {
+      snapshot: () => snap,
+      workers: ['worker-1'],
+      config: () => config(['worker-1'], { workers: rows, tmux_server_identity: IDENTITY }),
+    });
+
+    if (!result.ok) throw new Error('expected a reason');
+    expect(result).toMatchObject({
+      reason: 'worker_remote_work_held',
+      waited_ms: 0,
+      workers: [{ worker: 'worker-1', kind: 'remote_work_held', reason: HELD }],
+    });
+    expect(result.next).toContain('The remote link of worker-1 has ended, so its sync is over and it will not fetch the commits by itself.');
+    expect(result.next).toContain("Remove the cause given in the worker's reason in this result first");
+    expect(result.next).toContain('Close the panel of worker-1 by running this command:');
+    expect(result.next).toContain('Do not type /exit or Ctrl+C into its screen');
+    expect(result.next).toContain(`recover-worker --input '{"team_name":"${TEAM}","worker":"worker-1","request_id":"`);
+  });
+
+  it('keeps one remote_disconnected key while the held branch of an ended link changes its text, so the change does not alarm again', async () => {
+    seedWaitState({ reported: { 'remote_disconnected:worker-1': iso(T0 + 10 * MINUTE) } });
+    const withHeld = (held: string): TeamSnapshotV2 => snapshotOf(
+      [worker('worker-1', { remoteLink: { ...link('ended', T0), held }, paneState: 'idle' })],
+      [task('1', 'in_progress', 'worker-1')],
+    );
+
+    const result = await runWait(cwd, {
+      snapshot: (at) => withHeld(at < T0 + 12 * MINUTE ? 'first error' : 'second error'),
+      workers: ['worker-1'],
+      start: T0 + 10 * MINUTE,
+      timeoutMinutes: 5,
+    });
+
+    expect(result).toMatchObject({
+      ok: true,
+      reason: 'timeout',
+      waited_ms: 5 * MINUTE,
+      workers: [{ worker: 'worker-1', kind: 'remote_disconnected', new: false, reason: expect.stringContaining('second error') }],
+    });
+    expect(Object.keys(readWaitStateFile().reported)).toEqual(['remote_disconnected:worker-1']);
+  });
+
+  it('tells the leader to close the remote panel with a command on the tmux socket of the team, and puts the recover command on a line of its own', async () => {
+    const snap = snapshotOf(
+      [worker('worker-1', { remoteLink: link('ended', T0), paneState: 'idle' }), worker('worker-2', { paneState: 'idle' })],
+      [task('1', 'in_progress', 'worker-1')],
+    );
+    const rows = [configWorker('worker-1', { pane_id: '%3', remote: REMOTE }), configWorker('worker-2')];
+
+    const reported = await runWait(cwd, {
+      snapshot: () => snap,
+      config: () => config(['worker-1', 'worker-2'], { workers: rows, tmux_server_identity: IDENTITY }),
+    });
+
+    if (!reported.ok) throw new Error('expected a reason');
+    expect(reported.reason).toBe('worker_remote_disconnected');
+    expect(reported.next).toContain('Close the panel of worker-1 by running this command:');
+    expect(reported.next).toContain("tmux -S '/tmp/omc wait/o-demo.sock' kill-pane -t %3");
+    expect(reported.next).toContain('This closes only the view: the agent keeps running on the host.');
+    expect(reported.next).toContain('Do not type /exit or Ctrl+C into its screen');
+    expect(reported.next).not.toContain("Close the agent's screen");
+    // The recover command ends its line with the closing quote, so copying the line gives valid JSON.
+    const command = reported.next.split('\n').find((line) => line.includes("recover-worker --input '")) ?? '';
+    expect(command.endsWith("'")).toBe(true);
+    const json = command.slice(command.indexOf("--input '") + "--input '".length, -1);
+    expect(JSON.parse(json)).toEqual({ team_name: TEAM, worker: 'worker-1', request_id: expect.any(String) });
+  });
+
+  it('tells the leader to close a remote panel without a command when its pane is not a tmux pane', async () => {
+    const snap = snapshotOf(
+      [worker('worker-1', { remoteLink: link('ended', T0), paneState: 'idle' }), worker('worker-2', { paneState: 'idle' })],
+      [task('1', 'in_progress', 'worker-1')],
+    );
+    const rows = [configWorker('worker-1', { pane_id: 'w1:p1', remote: REMOTE }), configWorker('worker-2')];
+
+    const reported = await runWait(cwd, {
+      snapshot: () => snap,
+      config: () => config(['worker-1', 'worker-2'], { workers: rows, tmux_server_identity: IDENTITY }),
+    });
+
+    if (!reported.ok) throw new Error('expected a reason');
+    expect(reported.next).toContain('Close the panel of worker-1 in your terminal multiplexer.');
+    expect(reported.next).not.toContain('kill-pane');
+    expect(reported.next).toContain('Do not type /exit or Ctrl+C into its screen');
+  });
+
+  it('tells the leader to close a remote panel without a command when the team has no tmux socket', async () => {
+    const snap = snapshotOf(
+      [worker('worker-1', { remoteLink: link('ended', T0), paneState: 'idle' }), worker('worker-2', { paneState: 'idle' })],
+      [task('1', 'in_progress', 'worker-1')],
+    );
+    const rows = [configWorker('worker-1', { pane_id: '%3', remote: REMOTE }), configWorker('worker-2')];
+
+    const reported = await runWait(cwd, { snapshot: () => snap, config: () => config(['worker-1', 'worker-2'], { workers: rows }) });
+
+    if (!reported.ok) throw new Error('expected a reason');
+    expect(reported.reason).toBe('worker_remote_disconnected');
+    expect(reported.next).toContain('Close the panel of worker-1 in your terminal multiplexer.');
+    expect(reported.next).not.toContain('kill-pane');
+  });
+
+  it('tells the leader to close a remote panel without a command when the panel is dead in this round', async () => {
+    const snap = snapshotOf(
+      [worker('worker-1', { remoteLink: link('ended', T0), paneState: 'idle', liveness: 'dead' }), worker('worker-2', { paneState: 'idle' })],
+      [task('1', 'in_progress', 'worker-1')],
+    );
+    const rows = [configWorker('worker-1', { pane_id: '%3', remote: REMOTE }), configWorker('worker-2')];
+
+    const reported = await runWait(cwd, {
+      snapshot: () => snap,
+      config: () => config(['worker-1', 'worker-2'], { workers: rows, tmux_server_identity: IDENTITY }),
+    });
+
+    if (!reported.ok) throw new Error('expected a reason');
+    expect(reported.reason).toBe('worker_remote_disconnected');
+    expect(reported.next).toContain('Close the panel of worker-1 in your terminal multiplexer.');
+    expect(reported.next).not.toContain('kill-pane');
+  });
+
+  it('gives a dead remote worker only the recover command, not the tasks to finish by hand', async () => {
+    const snap = snapshotOf([dead('worker-1'), worker('worker-2')], [task('1', 'in_progress', 'worker-1')]);
+    const rows = [configWorker('worker-1', { pane_id: '%3', remote: REMOTE }), configWorker('worker-2')];
+
+    const result = await runWait(cwd, { snapshot: () => snap, config: () => config(['worker-1', 'worker-2'], { workers: rows }) });
+
+    if (!result.ok) throw new Error('expected a reason');
+    expect(result).toMatchObject({ reason: 'worker_dead', workers: [{ worker: 'worker-1' }] });
+    expect(result.next).toContain('recover-worker');
+    expect(result.next).not.toContain('finish its tasks yourself');
+  });
+
+  it('names the local and the remote dead workers apart when both are dead in one round', async () => {
+    const snap = snapshotOf(
+      [dead('worker-1'), dead('worker-2')],
+      [task('1', 'in_progress', 'worker-1'), task('2', 'in_progress', 'worker-2')],
+    );
+    const rows = [configWorker('worker-1'), configWorker('worker-2', { pane_id: '%3', remote: REMOTE })];
+
+    const result = await runWait(cwd, { snapshot: () => snap, config: () => config(['worker-1', 'worker-2'], { workers: rows }) });
+
+    if (!result.ok) throw new Error('expected a reason');
+    expect(result).toMatchObject({ reason: 'worker_dead' });
+    expect(result.next).toContain('You may finish the tasks of worker-1 yourself');
+    expect(result.next).toContain('do not finish the tasks of worker-2 by hand');
+  });
+
+  it('keeps the advice to finish the tasks of a dead local worker', async () => {
+    const snap = snapshotOf([dead('worker-1'), worker('worker-2')], [task('1', 'in_progress', 'worker-1')]);
+
+    const result = await runWait(cwd, { snapshot: () => snap, workers: ['worker-1', 'worker-2'] });
+
+    if (!result.ok) throw new Error('expected a reason');
+    expect(result).toMatchObject({ reason: 'worker_dead', workers: [{ worker: 'worker-1' }] });
+    expect(result.next).toContain('or finish its tasks yourself');
   });
 
   const heldError = 'The leader\'s copy of the worker does not have omc-remote/w1 checked out';

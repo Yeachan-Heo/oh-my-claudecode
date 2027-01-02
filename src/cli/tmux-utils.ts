@@ -377,16 +377,21 @@ export function buildTmuxShellCommandWithEnv(
  *
  * `unsetNames` are removed from the inherited environment before the shell starts,
  * so values the RC files set under the same names survive. Windows callers pass none.
+ * `env` supplies SHELL, HOME and COMSPEC; it defaults to this process's environment.
  */
-export function wrapWithLoginShell(command: string, unsetNames: string[] = []): string {
+export function wrapWithLoginShell(
+  command: string,
+  unsetNames: string[] = [],
+  env: NodeJS.ProcessEnv = process.env,
+): string {
   if (isNativeWindowsShell()) {
-    const comspec = process.env.COMSPEC || 'cmd.exe';
+    const comspec = env.COMSPEC || 'cmd.exe';
     return `${quoteForCmd(comspec)} /d /s /c ${quoteForCmd(command)}`;
   }
 
-  const shell = process.env.SHELL || '/bin/sh';
+  const shell = env.SHELL || '/bin/sh';
   const shellName = basename(shell).replace(/\.(exe|cmd|bat)$/i, '');
-  const rcFile = process.env.HOME ? `${process.env.HOME}/.${shellName}rc` : '';
+  const rcFile = env.HOME ? `${env.HOME}/.${shellName}rc` : '';
   const sourcePrefix = rcFile
     ? `[ -f ${quoteShellArg(rcFile)} ] && . ${quoteShellArg(rcFile)}; `
     : '';

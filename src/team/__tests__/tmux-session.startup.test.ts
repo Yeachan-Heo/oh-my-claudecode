@@ -693,6 +693,7 @@ describe('worker pane startup safety', () => {
       tmuxServerIdentity: strictTmuxIdentity(),
       instanceId: attempt.instance_id,
       envVars: { OMC_TEAM_WORKER: 'startup-team/worker-1' },
+      envPassthrough: ['OMC_TEST_PASSTHROUGH_NAME'],
       launchBinary: '/usr/bin/codex',
       launchArgs: ['--full-auto'],
       cwd,
@@ -713,6 +714,8 @@ describe('worker pane startup safety', () => {
     expect(descriptor.attempt_id).toBe(attempt.attempt_id);
     expect(descriptor.instance_id).toBe(attempt.instance_id);
     expect(descriptor.provider_argv).toEqual(['/usr/bin/codex', '--full-auto']);
+    // The passthrough names reach the descriptor from spawnWorkerInPane; the list carries names only.
+    expect(descriptor.env_passthrough).toEqual(['OMC_TEST_PASSTHROUGH_NAME']);
     expect(tmuxState.args.some(args =>
       args[0] === '-S' && args[2] === 'if-shell' && args[4]?.includes("'send-keys'"))).toBe(true);
     expect(Buffer.byteLength(cmd, 'utf8')).toBeLessThan(2_048);

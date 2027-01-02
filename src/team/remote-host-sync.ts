@@ -160,8 +160,10 @@ class HostSync {
   private lastError: string | undefined;
   private lastStateKey: string | undefined;
   private lastStateAt = 0;
+  /** The run and launch attempt of the last state line sent, as runKey names them. */
+  private sentRun: string | undefined;
   private wasAlive = false;
-  /** The state read last. A tick reads it once; a verdict gate or a commit reads it again, and the state line sends this value. */
+  /** The state read last. A tick reads it once; a verdict gate, a file gate or a commit reads it again, and the state line sends this value. */
   private latest!: RemoteWorkerState;
 
   constructor(options: HostSyncOptions, deps: HostSyncDeps) {
@@ -282,6 +284,8 @@ class HostSync {
     if (!this.current()) return;
     this.delivered = readDelivered(this.workerId);
     const before = this.refresh();
+    // A new connection, run or launch attempt is named to the leader before its API requests and files, so the leader knows the run of a file before it receives the file.
+    if (this.sentRun !== runKey(before.run, before.launch_attempt_id)) this.emitState();
     // The agent has just ended: every file is read again, so the host does not report the worker drained over a change it skipped.
     if (this.wasAlive && !before.alive) this.memo.clear();
     this.wasAlive = before.alive;
@@ -295,6 +299,31 @@ class HostSync {
   private refresh(): RemoteWorkerState {
     this.latest = workerState(this.workerId, this.grant);
     return this.latest;
+  }
+
+  /**
+   * Called before a file is sent. The run record of a launch attempt is written before the status files of its run, so when run.json names
+   * another run or attempt than the leader has, the state is read and sent before the file. Otherwise only run.json is read, so git is not read
+   * for each file. Returns false when run.json cannot be read now: the file then waits for the next tick and is not sent with a stale state.
+   */
+  private stateBeforeFile(): boolean {
+    let onDisk: string | undefined;
+    try {
+      onDisk = this.runOnDisk();
+    } catch {
+      return false;
+    }
+    if (onDisk !== undefined && onDisk !== this.sentRun) {
+      this.refresh();
+      this.emitState();
+    }
+    return true;
+  }
+
+  /** The run and launch attempt that run.json names, or undefined when the file is missing. A file that cannot be read throws. */
+  private runOnDisk(): string | undefined {
+    const run = readJsonObjectOrNull(join(this.home, 'run.json'), 'worker_state_invalid');
+    return run === null ? undefined : runKey(run.run, run.launch_attempt_id);
   }
 
   /** Sends the state when it changed, and at least every stateMs. The clock is the host's. */
@@ -317,6 +346,7 @@ class HostSync {
     if (key === this.lastStateKey && now - this.lastStateAt < this.stateMs) return;
     this.lastStateKey = key;
     this.lastStateAt = now;
+    this.sentRun = runKey(body.run, body.launch_attempt_id);
     this.write({ event: 'state', ...body, now: new Date(now).toISOString() });
   }
 
@@ -414,6 +444,7 @@ class HostSync {
     const version = fileVersion(path);
     if (version === null) return false;
     if (this.isKnown(rel, version, forced)) return true;
+    if (!this.stateBeforeFile()) return false;
     this.pending.set(rel, { sha256: version });
     this.write({ event: 'out', path: rel, size: stat.size, sha256: version });
     return true;
@@ -426,8 +457,11 @@ class HostSync {
     if (this.isKnown(rel, version, forced)) return true;
     const verdict = isVerdictPath(this.worker, rel);
     if (verdict) {
+      // verdictGate reads the state after the bytes above, and sends it before the verdict.
       const gate = await this.verdictGate(rel, version);
       if (gate !== 'send') return gate === 'settled';
+    } else if (!this.stateBeforeFile()) {
+      return false;
     }
     // The gate has just read the head that the leader gets in the state line before the verdict: a refusal is answered against it.
     this.pending.set(rel, verdict ? { sha256: version, head: this.latest.head ?? '' } : { sha256: version });
@@ -643,6 +677,11 @@ function collectFiles(dir: string, rel: string, out: string[]): void {
     if (entry.isDirectory()) collectFiles(join(dir, entry.name), `${rel}/${entry.name}`, out);
     else out.push(`${rel}/${entry.name}`);
   }
+}
+
+/** The run and launch attempt of a state, in the form the host compares them. */
+function runKey(run: unknown, launchAttemptId: unknown): string {
+  return `${String(run ?? 0)}:${String(launchAttemptId ?? '')}`;
 }
 
 function statKey(stat: Stats): string {

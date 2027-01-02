@@ -1,4 +1,4 @@
-import { chmodSync, existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
@@ -122,6 +122,38 @@ describe.skipIf(isWindows)('codex app-server client', () => {
     ]);
     const pid = pidOf();
     await vi.waitFor(() => expect(() => process.kill(pid, 0)).toThrow(), { timeout: 5000 });
+  });
+
+  it('starts a .cmd shim through ComSpec with its path, when the path holds a non-ASCII letter', async () => {
+    const shimDir = join(dir, 'Ścieżka');
+    mkdirSync(shimDir);
+    const shim = join(shimDir, 'codex.cmd');
+    writeFileSync(shim, '@echo off\r\ncodex.exe %*\r\n', 'utf8');
+    const argsFile = join(dir, 'comspec-args.json');
+    // Stands in for cmd.exe: it records the arguments the shim line is started with, then exits.
+    const comspec = join(dir, 'comspec');
+    writeFileSync(
+      comspec,
+      `#!${process.execPath}\nrequire('node:fs').writeFileSync(${JSON.stringify(argsFile)}, JSON.stringify(process.argv.slice(2)));\n`,
+      'utf8',
+    );
+    chmodSync(comspec, 0o755);
+    const platform = Object.getOwnPropertyDescriptor(process, 'platform');
+    const comspecBefore = process.env.ComSpec;
+    Object.defineProperty(process, 'platform', { value: 'win32' });
+    process.env.ComSpec = comspec;
+    try {
+      await expect(withCodexAppServer({ binary: shim, env: stubEnv('answer'), timeoutMs: 5000 }, listAll)).rejects.toThrow();
+    } finally {
+      if (platform) Object.defineProperty(process, 'platform', platform);
+      if (comspecBefore === undefined) delete process.env.ComSpec;
+      else process.env.ComSpec = comspecBefore;
+    }
+
+    const args = JSON.parse(readFileSync(argsFile, 'utf8')) as string[];
+    expect(args.slice(0, 3)).toEqual(['/d', '/s', '/c']);
+    expect(args[3]).toContain(shim);
+    expect(args[3]).toContain('app-server');
   });
 
   it('adds no exit hook when the app-server never started', async () => {

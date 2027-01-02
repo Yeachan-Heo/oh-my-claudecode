@@ -266,6 +266,7 @@ function isRecoveryAttempt(value: unknown): boolean {
     && isNonEmptyString(value.worker_name) && isSafeCounter(value.owner_epoch) && value.owner_epoch > 0
     && isNonEmptyString(value.owner_nonce) && ['reserved', 'requeued', 'ready', 'active', 'services_pending', 'adopted', 'failed'].includes(value.phase as string)
     && (value.original_pane_id === undefined || typeof value.original_pane_id === 'string')
+    && (value.last_failure === undefined || typeof value.last_failure === 'string')
     && isSafeCounter(value.state_revision) && isTimestamp(value.created_at) && isTimestamp(value.updated_at);
 }
 

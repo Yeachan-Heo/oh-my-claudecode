@@ -1,4 +1,4 @@
-import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { delimiter, join } from 'node:path';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
@@ -85,7 +85,7 @@ describe.skipIf(isWindows)('codex model discovery', () => {
   beforeEach(() => {
     // A Windows lookup that succeeds is cached; clear it so each test resolves codex on its own PATH.
     clearResolvedPathCache();
-    dir = mkdtempSync(join(tmpdir(), 'omc-codex-discovery-'));
+    dir = realpathSync.native(mkdtempSync(join(tmpdir(), 'omc-codex-discovery-')));
     bin = join(dir, 'bin');
     empty = join(dir, 'empty');
     log = join(dir, 'stub.log');
@@ -228,7 +228,7 @@ describe.skipIf(isWindows)('codex model discovery', () => {
     expect(codexModelListed(missing, 'gpt-5.3-codex')).toBeNull();
   });
 
-  it('starts a .cmd shim through COMSPEC on Windows, and stops its whole tree with taskkill', async () => {
+  it('starts a .cmd shim through ComSpec on Windows, and stops its whole tree with taskkill', async () => {
     const cmdArgs = join(dir, 'cmd-args.txt');
     const taskkillArgs = join(dir, 'taskkill-args.txt');
     const taskkillBin = join(dir, 'taskkill-bin');
@@ -239,7 +239,7 @@ describe.skipIf(isWindows)('codex model discovery', () => {
     // Stands in for taskkill: records its arguments, then kills the pid it is given.
     writeFileSync(join(taskkillBin, 'taskkill'), `#!/bin/sh\nprintf '%s\\n' "$@" >> "${taskkillArgs}"\nkill -KILL "$2"\n`, { mode: 0o755 });
     process.env.PATH = `${taskkillBin}${delimiter}${process.env.PATH ?? ''}`;
-    process.env.COMSPEC = fakeCmd;
+    process.env.ComSpec = fakeCmd;
     process.env.STUB_MODE = 'list';
 
     const platform = Object.getOwnPropertyDescriptor(process, 'platform')!;
@@ -252,7 +252,7 @@ describe.skipIf(isWindows)('codex model discovery', () => {
     }
 
     expect(result).toEqual({ models: [{ id: 'gpt-5.5' }, { id: 'gpt-5.3-codex' }], entitlement: 'unverified' });
-    expect(readFileSync(cmdArgs, 'utf8').split('\n')).toEqual(['/d', '/s', '/c', '""C:\\omc\\codex.cmd" app-server"', '']);
+    expect(readFileSync(cmdArgs, 'utf8').split('\n')).toEqual(['/d', '/s', '/c', '""C:\\omc\\codex.cmd" "app-server""', '']);
     // The fake taskkill writes its arguments after stop() has resolved, so wait for them.
     await vi.waitFor(() => expect(readFileSync(taskkillArgs, 'utf8')).toMatch(/\/T\n\/F\n/));
   });
@@ -267,7 +267,7 @@ describe.skipIf(isWindows)('codex model discovery', () => {
     // Stands in for cmd.exe: records its arguments, then runs the stub the way the shim would.
     writeFileSync(fakeCmd, `#!/bin/sh\nprintf '%s\\n' "$@" > "${cmdArgs}"\nexec "${join(bin, 'codex')}"\n`, { mode: 0o755 });
     process.env.PATH = `${whereBin}${delimiter}${process.env.PATH ?? ''}`;
-    process.env.COMSPEC = fakeCmd;
+    process.env.ComSpec = fakeCmd;
     process.env.STUB_MODE = 'list';
 
     const platform = Object.getOwnPropertyDescriptor(process, 'platform')!;
@@ -280,7 +280,7 @@ describe.skipIf(isWindows)('codex model discovery', () => {
     }
 
     expect(result).toEqual({ models: [{ id: 'gpt-5.5' }, { id: 'gpt-5.3-codex' }], entitlement: 'unverified' });
-    expect(readFileSync(cmdArgs, 'utf8').split('\n')).toEqual(['/d', '/s', '/c', '""C:\\omc\\bin\\codex.cmd" app-server"', '']);
+    expect(readFileSync(cmdArgs, 'utf8').split('\n')).toEqual(['/d', '/s', '/c', '""C:\\omc\\bin\\codex.cmd" "app-server""', '']);
   });
 
   it('reports not_installed with the offline hint on Windows when where finds no codex', async () => {

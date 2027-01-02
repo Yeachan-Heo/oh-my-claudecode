@@ -4,11 +4,14 @@
  * The list is read now and stored for the current directory, the same record that the SessionStart notice reads there
  * (OMC_MCP_HEALTH=1). Exit code 1 when a server listed in `mcp.required` is not connected, when the config cannot be read,
  * or when the list cannot be read at all; other failed servers are shown as warnings and keep the exit code at 0.
+ * With OMC_MCP_LIST_RECORD=1 the number of open sessions with an old server list and the number of open sessions that cannot
+ * be compared with their start are printed after the table; they do not change the exit code.
  */
 
 import { join, resolve } from 'path';
 import { getClaudeConfigDir } from '../../utils/config-dir.js';
 import { readRequiredServers, refreshMcpHealth } from '../../../scripts/lib/mcp-health.mjs';
+import { findStaleSessions } from './mcp-stale.js';
 
 interface DoctorRow {
   name: string;
@@ -30,8 +33,26 @@ function rowsOf(servers: Array<{ name: string; status: string }>, required: stri
   ];
 }
 
+/** Prints the number of open sessions with an old server list. A failure is printed and does not change the exit code. */
+async function printOpenSessionCount(): Promise<void> {
+  try {
+    const result = await findStaleSessions(process.env);
+    if (result.host === 'recording-off') return;
+    if (result.host !== 'ok') {
+      console.error(`[OMC] open sessions were not checked: Claude Code did not list them (${result.host}).`);
+      return;
+    }
+    const stale = result.sessions.filter((session) => session.state === 'stale').length;
+    const unknown = result.sessions.filter((session) => session.state === 'unknown').length;
+    console.log(`Open sessions with an old MCP server list: ${stale} (omc mcp stale lists them).`);
+    console.log(`Open sessions that cannot be compared with their start: ${unknown}.`);
+  } catch (error) {
+    console.error(`[OMC] open sessions were not checked: ${(error as Error).message}`);
+  }
+}
+
 /** Runs the check for cwd and prints the table. Returns the exit code: 0, or 1 for a required server that is not connected or no list. */
-export function doctorMcpCommand(cwd: string = process.cwd()): number {
+export async function doctorMcpCommand(cwd: string = process.cwd()): Promise<number> {
   let required: string[];
   try {
     required = readRequiredServers(join(getClaudeConfigDir(), '.omc-config.json'));
@@ -52,16 +73,16 @@ export function doctorMcpCommand(cwd: string = process.cwd()): number {
 
   const rows = rowsOf(health.servers, required);
   console.log(`MCP servers in ${resolve(cwd)} (checked ${health.checkedAt}):`);
+  let exitCode = 0;
   if (rows.length === 0) {
     console.log('  no MCP servers listed');
-    return 0;
   }
-  let exitCode = 0;
   for (const row of rows) {
     const connected = row.status === 'connected';
     if (row.required && !connected) exitCode = 1;
     const mark = connected ? 'ok  ' : 'warn';
     console.log(`  ${mark} ${row.status.padEnd(16)} ${printable(row.name)}${row.required ? '  (required)' : ''}`);
   }
+  await printOpenSessionCount();
   return exitCode;
 }

@@ -198,8 +198,9 @@ describe("subagent-lock test contract", () => {
     expect(extractJob(ci, "build")).toMatch(/^    needs: lint-and-typecheck$/m);
     const required = extractJob(ci, "test");
     expect(required).toMatch(/^    name: Test$/m);
-    expect(required).toMatch(/^    needs: \[test-shard, sqlite-fallback\]$/m);
+    expect(required).toMatch(/^    needs: \[test-shard, sqlite-fallback, team-restart-tmux\]$/m);
     expect(required).toContain('"${{ needs.sqlite-fallback.result }}" = "success"');
+    expect(required).toContain('"${{ needs.team-restart-tmux.result }}" = "success"');
     expect(required).toMatch(/^    if: always\(\)/m);
     expect(required).toContain('"${{ needs.test-shard.result }}" = "success"');
   });

@@ -12,6 +12,7 @@ import {
 import { existsSync } from 'fs';
 import path from 'path';
 import { spawnSync, type SpawnSyncOptionsWithStringEncoding } from 'child_process';
+import { commandInvocation, findWindowsCommand, type CommandInvocation } from '../../scripts/lib/windows-shim.mjs';
 
 export interface CliInfo {
   available: boolean;
@@ -52,10 +53,6 @@ const RESOLVE_TIMEOUT_MS = 5000;
 const VERSION_TIMEOUT_MS = 3000;
 const DEFAULT_PATHEXT = '.COM;.EXE;.BAT;.CMD';
 const SAFE_BINARY_NAME = /^[A-Za-z0-9._-]+$/;
-// Unicode letters, combining marks, digits, space, and these characters: . _ ( ) ' @ + , = $ ~ -
-// Every caller places this path inside double quotes in a cmd.exe command tail, where these characters are literal.
-// Percent, exclamation, double quote, line breaks, and & | < > ^ stay rejected.
-const SAFE_BATCH_PATH = /^[A-Za-z]:\\(?:[\p{L}\p{M}\p{N} ._()'@+,=$~-]+\\)*[\p{L}\p{M}\p{N} ._()'@+,=$~-]+\.(?:cmd|bat)$/iu;
 const SAFE_BATCH_ARGUMENT = /^[A-Za-z0-9._-]+$/;
 const VALID_BATCH_EXTENSIONS = new Set(['.cmd', '.bat']);
 const ADMITTED_BATCH_START_ERRORS = new Set(['ENOENT', 'UNKNOWN', 'EINVAL']);
@@ -117,6 +114,10 @@ function resolveCliPath(binary: string, model: PlatformModel): string | undefine
   if (result.error || result.signal || result.status !== 0) return undefined;
 
   const stdout = asText(result.stdout);
+  // where.exe writes in the console code page, not UTF-8: a path with a letter outside ASCII reads back with U+FFFD.
+  // The PATH search finds the file then; when it finds nothing either, the result is the same as for a missing tool.
+  if (model.isWindows && stdout.includes('\uFFFD')) return findWindowsCommand(binary) ?? undefined;
+
   const candidates: string[] = [];
   for (const line of stdout.split(/\r\n|\n|\r/)) {
     const candidate = line.trim();
@@ -148,10 +149,6 @@ function directVersionOptions(): SpawnSyncOptionsWithStringEncoding {
     shell: false,
     windowsHide: true,
   };
-}
-
-export function isLiteralSafeBatchPath(resolvedPath: string): boolean {
-  return SAFE_BATCH_PATH.test(resolvedPath);
 }
 
 function isBatchPath(resolvedPath: string, model: PlatformModel): boolean {
@@ -188,38 +185,37 @@ function canUseBatchFallback(
 }
 
 /**
- * Runs a batch file through the validated COMSPEC. The arguments must be literal words, so the raw command tail
- * needs no quoting beyond the path. Returns undefined when COMSPEC or the arguments are unusable.
+ * The invocation that starts a batch file with literal arguments, as commandInvocation picks it for the validated COMSPEC.
+ * Undefined when an argument is not a literal word, or when commandInvocation refuses the path: a percent sign, bang, double
+ * quote, line break, or NUL. Any other character, such as & | < > ^ ( ) or a non-ASCII letter, stays inside the quotes.
  */
-function runBatchCommand(resolvedPath: string, args: readonly string[], timeoutMs: number): SpawnResult | undefined {
-  const comspec = validatedComspec();
-  if (!comspec) return undefined;
+function batchInvocation(
+  resolvedPath: string,
+  args: readonly string[],
+  comspec: string,
+): CommandInvocation | undefined {
   if (!args.every((arg) => SAFE_BATCH_ARGUMENT.test(arg))) return undefined;
-
-  // cmd.exe parses the raw command tail itself. The closed path grammar and literal words make
-  // this fixed payload safe to pass verbatim and avoids Node re-quoting it.
-
   try {
-    return spawnSync(
-      comspec,
-      ['/d', '/v:off', '/s', '/c', `""${resolvedPath}" ${args.join(' ')}"`],
-      {
-        timeout: timeoutMs,
-        encoding: 'utf8',
-        stdio: ['ignore', 'pipe', 'pipe'],
-        shell: false,
-        windowsHide: true,
-        windowsVerbatimArguments: true,
-        env: process.env,
-      },
-    ) as SpawnResult;
+    return commandInvocation(resolvedPath, [...args], { platform: 'win32', comspec });
   } catch {
     return undefined;
   }
 }
 
-function runBatchVersion(resolvedPath: string): SpawnResult | undefined {
-  return runBatchCommand(resolvedPath, ['--version'], VERSION_TIMEOUT_MS);
+function runBatchInvocation(invocation: CommandInvocation, timeoutMs: number): SpawnResult | undefined {
+  try {
+    return spawnSync(invocation.file, invocation.args, {
+      timeout: timeoutMs,
+      encoding: 'utf8',
+      stdio: ['ignore', 'pipe', 'pipe'],
+      shell: false,
+      windowsHide: true,
+      windowsVerbatimArguments: invocation.windowsVerbatimArguments,
+      env: process.env,
+    }) as SpawnResult;
+  } catch {
+    return undefined;
+  }
 }
 
 function failedVersionResult(resolvedPath: string, error = VERSION_ERROR): ProbeExecutionResult {
@@ -277,11 +273,13 @@ function executeResolvedCliProbe(
   }
 
   if (canUseBatchFallback(resolvedPath, directResult, model)) {
-    if (!isLiteralSafeBatchPath(resolvedPath)) {
-      return failedVersionResult(resolvedPath, UNSAFE_BATCH_ERROR);
-    }
+    const comspec = validatedComspec();
+    if (!comspec) return failedVersionResult(resolvedPath);
 
-    const batchResult = runBatchVersion(resolvedPath);
+    const invocation = batchInvocation(resolvedPath, ['--version'], comspec);
+    if (!invocation) return failedVersionResult(resolvedPath, UNSAFE_BATCH_ERROR);
+
+    const batchResult = runBatchInvocation(invocation, VERSION_TIMEOUT_MS);
     if (!batchResult || batchResult.status !== 0 || batchResult.signal) {
       return failedVersionResult(resolvedPath);
     }
@@ -311,9 +309,10 @@ export function probeCli(binary: string, platform: NodeJS.Platform = process.pla
 }
 
 /**
- * Runs a resolved CLI with fixed literal arguments, shell-free. A .cmd or .bat that Node refuses to start directly
- * is run through the validated COMSPEC, as the version probe does. When that fallback is not admitted, the direct
- * result is returned, so the caller sees the start error.
+ * Runs a resolved CLI with fixed literal arguments, shell-free. A .cmd or .bat that Node refuses to start directly is
+ * started by commandInvocation, as the version probe does: an npm .cmd shim through node or the .exe it names, any other
+ * batch file through the validated COMSPEC. When that fallback is not admitted, the direct result is returned, so the
+ * caller sees the start error.
  */
 export function runResolvedCli(resolvedPath: string, args: readonly string[], timeoutMs: number): SpawnResult {
   const model = platformModel(process.platform);
@@ -330,8 +329,11 @@ export function runResolvedCli(resolvedPath: string, args: readonly string[], ti
     return { status: null, signal: null, error: error as NodeJS.ErrnoException };
   }
 
-  if (!canUseBatchFallback(resolvedPath, direct, model) || !isLiteralSafeBatchPath(resolvedPath)) return direct;
-  return runBatchCommand(resolvedPath, args, timeoutMs) ?? direct;
+  if (!canUseBatchFallback(resolvedPath, direct, model)) return direct;
+  const comspec = validatedComspec();
+  const invocation = comspec ? batchInvocation(resolvedPath, args, comspec) : undefined;
+  if (!invocation) return direct;
+  return runBatchInvocation(invocation, timeoutMs) ?? direct;
 }
 
 /** Resolve the executable for a fresh team launch, before optional diagnostics. */

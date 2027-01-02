@@ -1,3 +1,4 @@
+import { spawn, type ChildProcess } from 'node:child_process';
 import { EventEmitter } from 'node:events';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { existsSync, mkdirSync, mkdtempSync as createTempDir, readFileSync, realpathSync, rmSync, unlinkSync, writeFileSync } from 'node:fs';
@@ -6,7 +7,7 @@ import { join } from 'node:path';
 import { createHash } from 'node:crypto';
 
 import { canonicalRecoveryPayloadHash, readRecoveryOutcome, readRecoveryRequestReservation, reserveRecoveryRequest, writeRecoveryFinal } from '../recovery-request-store.js';
-import { createRecoveryOwnerClient, isExpectedRecoveryOwnerSuccessor, recoveryOwnerBootstrapTestHooks, requestRuntimeOwnerRecovery, setRuntimeOwnerDispatch, withRecoveryAdmissionLock, type RecoverDeadWorkerOwnerInput } from '../runtime-owner-client.js';
+import { createRecoveryOwnerClient, isExpectedRecoveryOwnerSuccessor, parseRecoveryIntent, recoveryOwnerBootstrapTestHooks, requestRuntimeOwnerRecovery, setRuntimeOwnerDispatch, withRecoveryAdmissionLock, type RecoverDeadWorkerOwnerInput } from '../runtime-owner-client.js';
 import type { RecoverDeadWorkerV2Result } from '../types.js';
 import { absPath, TeamPaths } from '../state-paths.js';
 
@@ -65,10 +66,31 @@ function hostValidDeadProcessStartIdentity(pid: number): string {
   return dead;
 }
 
+type LiveOwnerProcess = { pid: number; child: ChildProcess; exited: Promise<void> };
+
+/** Restores a liveness probe and stops a live owner process when a test ends, including after a timeout. */
+let liveOwnerCleanup: (() => void) | undefined;
+
+async function startLiveOwnerProcess(): Promise<LiveOwnerProcess> {
+  const child = spawn(process.execPath, ['-e', 'setInterval(() => {}, 60_000)'], { stdio: 'ignore', windowsHide: true });
+  const exited = new Promise<void>(resolve => {
+    child.once('exit', () => resolve());
+    child.once('error', () => resolve());
+  });
+  await new Promise<void>((resolve, reject) => {
+    child.once('spawn', () => resolve());
+    child.once('error', reject);
+  });
+  if (child.pid === undefined) throw new Error('live owner process has no pid');
+  return { pid: child.pid, child, exited };
+}
+
 afterEach(() => {
   vi.useRealTimers();
   setRuntimeOwnerDispatch(undefined);
   recoveryOwnerBootstrapTestHooks.spawn(undefined);
+  liveOwnerCleanup?.();
+  liveOwnerCleanup = undefined;
   if (previousHome === undefined) delete process.env.HOME;
   else process.env.HOME = previousHome;
   if (previousUserProfile === undefined) delete process.env.USERPROFILE;
@@ -755,6 +777,195 @@ describe('runtime owner bootstrap spawn lifecycle regressions', () => {
         .resolves.toMatchObject({ outcome: 'failed', error: 'recovery_request_timeout' });
       expect(readFileSync(indexLock, 'utf8')).toBe('held by another git process\n');
     } finally { rmSync(cwd, { recursive: true, force: true }); }
+  });
+});
+
+describe('recovery owner client waiting for a dead owner', () => {
+  it('raises a successor again from the waiting loop when the first raise of a dead owner published nothing', async () => {
+    const cwd = mkdtempSync(join(tmpdir(), 'runtime-owner-wait-successor-'));
+    try {
+      seedV2Team(cwd);
+      publishOwnerEpoch(cwd, 'recovery-team', 1, {
+        pid: process.pid, processStartedAt: hostValidDeadProcessStartIdentity(process.pid), nonce: 'dead-owner',
+      });
+      // The first raise publishes no successor, so the client must raise again while its request waits.
+      let raises = 0;
+      const bootstrapOwner = vi.fn(async (input: RecoverDeadWorkerOwnerInput, priorEpoch: number | null) => {
+        expect(priorEpoch).toBe(1);
+        raises += 1;
+        if (raises === 1) return false;
+        const owner = publishOwnerEpoch(cwd, 'recovery-team', 2, { nonce: 'successor-owner' });
+        writeFileSync(absPath(cwd, TeamPaths.config('recovery-team')), JSON.stringify(
+          validV2Config('recovery-team', { state_revision: 2, runtime_owner_epoch: owner })));
+        publishSuccess(input.cwd, input.requestId);
+        return true;
+      });
+      const client = createRecoveryOwnerClient(vi.fn(), { persistentOwnerBootstrap: true, bootstrapOwner,
+        minTimeoutMs: 20000, maxTimeoutMs: 20000, pollIntervalMs: 5, ownerRaiseRetryIntervalMs: 10 });
+
+      await expect(client.recoverDeadWorker({ teamName: 'recovery-team', cwd, workerName: 'worker-1',
+        requestId: 'wait-successor-request', instanceId: INSTANCE_ID, timeoutMs: 20000, callerEnvironment: true })).resolves.toMatchObject({ outcome: 'recovered' });
+      expect(bootstrapOwner).toHaveBeenCalledTimes(2);
+    } finally {
+      rmSync(cwd, { recursive: true, force: true });
+    }
+  });
+
+  it('raises a successor once when a live owner this client did not raise dies while the request waits', async () => {
+    const cwd = mkdtempSync(join(tmpdir(), 'runtime-owner-live-successor-'));
+    const originalKill = process.kill;
+    let livePid = 0;
+    let liveProbes = 0;
+    let onLiveProbe!: () => void;
+    const liveProbed = new Promise<void>(resolve => { onLiveProbe = resolve; });
+    // The liveness probe is synchronous, so its verdict is fixed once it has returned. The first raise probes the owner twice;
+    // the third probe comes from the retry loop, which runs while the owner is still live and nothing has been published.
+    const killSpy = vi.spyOn(process, 'kill').mockImplementation((pid: number, signal?: string | number) => {
+      if (pid === livePid && ++liveProbes === 3) onLiveProbe();
+      return originalKill.call(process, pid, signal);
+    });
+    liveOwnerCleanup = () => { killSpy.mockRestore(); };
+    try {
+      seedV2Team(cwd);
+      const { pid, child, exited } = await startLiveOwnerProcess();
+      liveOwnerCleanup = () => {
+        killSpy.mockRestore();
+        if (child.exitCode === null && child.signalCode === null) child.kill();
+      };
+      const processStartedAt = currentProcessStartIdentity(pid);
+      if (!isValidProcessStartIdentity(processStartedAt)) throw new Error('fixture process identity unavailable');
+      livePid = pid;
+      publishOwnerEpoch(cwd, 'recovery-team', 1, { pid, processStartedAt, nonce: 'live-owner' });
+
+      const bootstrapOwner = vi.fn(async (input: RecoverDeadWorkerOwnerInput, priorEpoch: number | null) => {
+        const owner = publishOwnerEpoch(cwd, 'recovery-team', (priorEpoch ?? 0) + 1, { nonce: 'successor-owner' });
+        writeFileSync(absPath(cwd, TeamPaths.config('recovery-team')), JSON.stringify(
+          validV2Config('recovery-team', { state_revision: 2, runtime_owner_epoch: owner })));
+        publishSuccess(input.cwd, input.requestId);
+        return true;
+      });
+      const client = createRecoveryOwnerClient(vi.fn(), { persistentOwnerBootstrap: true, bootstrapOwner,
+        minTimeoutMs: 20000, maxTimeoutMs: 20000, pollIntervalMs: 5, ownerRaiseRetryIntervalMs: 10 });
+
+      const pending = client.recoverDeadWorker({ teamName: 'recovery-team', cwd, workerName: 'worker-1',
+        requestId: 'live-owner-request', instanceId: INSTANCE_ID, timeoutMs: 20000, callerEnvironment: true });
+      // The retry loop has seen the owner live; until that owner dies, no successor may be raised. A raise would resolve
+      // `pending` before the probe, so the race fails instead of waiting.
+      await Promise.race([liveProbed, pending]);
+      expect(bootstrapOwner).not.toHaveBeenCalled();
+      child.kill();
+      await exited;
+
+      await expect(pending).resolves.toMatchObject({ outcome: 'recovered' });
+      expect(bootstrapOwner).toHaveBeenCalledTimes(1);
+      expect(bootstrapOwner).toHaveBeenCalledWith(expect.objectContaining({ requestId: 'live-owner-request' }), 1);
+    } finally {
+      rmSync(cwd, { recursive: true, force: true });
+    }
+  });
+
+  it('never replaces an owner this client raised itself once that owner dies', async () => {
+    const cwd = mkdtempSync(join(tmpdir(), 'runtime-owner-self-raised-dead-'));
+    try {
+      seedV2Team(cwd);
+      const deadStartedAt = hostValidDeadProcessStartIdentity(process.pid);
+      // The raised owner is dead from the moment it is published: the client must not raise again for it.
+      const bootstrapOwner = vi.fn(async () => {
+        publishOwnerEpoch(cwd, 'recovery-team', 1, { pid: process.pid, processStartedAt: deadStartedAt, nonce: 'self-raised-dead' });
+        return true;
+      });
+      const client = createRecoveryOwnerClient(vi.fn(), { persistentOwnerBootstrap: true, bootstrapOwner,
+        minTimeoutMs: 300, maxTimeoutMs: 300, pollIntervalMs: 5, ownerRaiseRetryIntervalMs: 10 });
+
+      await expect(client.recoverDeadWorker({ teamName: 'recovery-team', cwd, workerName: 'worker-1',
+        requestId: 'self-raised-request', instanceId: INSTANCE_ID, timeoutMs: 300, callerEnvironment: true })).resolves.toMatchObject({ error: 'recovery_request_timeout' });
+      expect(bootstrapOwner).toHaveBeenCalledTimes(1);
+    } finally {
+      rmSync(cwd, { recursive: true, force: true });
+    }
+  });
+
+  it.each<[string, true | undefined]>([
+    ['with a caller environment', true],
+    ['without a caller environment', undefined],
+  ])('raises a missing owner at most three times in one epoch, %s', async (_label, callerEnvironment) => {
+    const cwd = mkdtempSync(join(tmpdir(), 'runtime-owner-retry-limit-'));
+    try {
+      seedV2Team(cwd);
+      // Retries come every 10 ms, so a missing limit would raise again inside the quiet window below. The wait ends only
+      // with a final result published after that window, so the wait never depends on a wall-clock deadline.
+      let raises = 0;
+      let fourthRaise!: () => void;
+      const fourth = new Promise<void>(resolve => { fourthRaise = resolve; });
+      const bootstrapOwner = vi.fn(async () => {
+        raises += 1;
+        if (raises === 4) fourthRaise();
+        return false;
+      });
+      const client = createRecoveryOwnerClient(vi.fn(), { persistentOwnerBootstrap: true, bootstrapOwner,
+        minTimeoutMs: 60_000, maxTimeoutMs: 60_000, pollIntervalMs: 5, ownerRaiseRetryIntervalMs: 10 });
+
+      const pending = client.recoverDeadWorker({ teamName: 'recovery-team', cwd, workerName: 'worker-1',
+        requestId: 'retry-limit-request', instanceId: INSTANCE_ID, timeoutMs: 60_000,
+        ...(callerEnvironment ? { callerEnvironment } : {}) });
+      await fourth;
+      await new Promise(resolve => setTimeout(resolve, 200));
+      const raisesInWindow = raises;
+      publishSuccess(cwd, 'retry-limit-request');
+      await expect(pending).resolves.toMatchObject({ outcome: 'recovered' });
+      expect(raisesInWindow).toBe(4);
+    } finally {
+      rmSync(cwd, { recursive: true, force: true });
+    }
+  });
+});
+
+describe('recovery owner client records a caller environment by name only', () => {
+  it('records the names of missing launch variables the caller holds, never their values, and leaves payload_hash unchanged', async () => {
+    const cwd = mkdtempSync(join(tmpdir(), 'runtime-owner-caller-env-'));
+    const heldName = 'OMC_TEST_CALLER_HELD_NAME';
+    const absentName = 'OMC_TEST_CALLER_ABSENT_NAME';
+    const heldValue = 'caller-held-value-0001';
+    const previousHeld = process.env[heldName];
+    process.env[heldName] = heldValue;
+    delete process.env[absentName];
+    try {
+      seedV2Team(cwd);
+      const missingNames = [heldName, absentName];
+      writeFileSync(absPath(cwd, TeamPaths.config('recovery-team')), JSON.stringify(validV2Config('recovery-team', {
+        worker_count: 2,
+        workers: [
+          { name: 'worker-1', index: 1, role: 'executor', assigned_tasks: [], launch_env_missing_names: missingNames },
+          { name: 'worker-2', index: 2, role: 'executor', assigned_tasks: [], launch_env_missing_names: missingNames },
+        ],
+      })));
+      const dispatch = vi.fn(() => new Promise<RecoverDeadWorkerV2Result>(() => undefined));
+      const client = createRecoveryOwnerClient(dispatch, { minTimeoutMs: 100, maxTimeoutMs: 100, pollIntervalMs: 10 });
+      const expectedPayloadHash = canonicalRecoveryPayloadHash({ operation: 'recover-worker',
+        workspaceHash: createHash('sha256').update(cwd).digest('hex'), teamName: 'recovery-team', workerName: 'worker-1',
+        instanceId: INSTANCE_ID });
+
+      await client.recoverDeadWorker({ teamName: 'recovery-team', cwd, workerName: 'worker-1', requestId: 'caller-env-request',
+        instanceId: INSTANCE_ID, timeoutMs: 100, callerEnvironment: true });
+      const recoveryId = readRecoveryRequestReservation(cwd, 'caller-env-request')!.recovery_id;
+      const raw = readFileSync(absPath(cwd, TeamPaths.recoveryIntent('recovery-team', recoveryId)), 'utf8');
+      const intent = parseRecoveryIntent(raw);
+      expect(intent.caller_env).toEqual({ pid: process.pid, process_started_at: currentProcessStartIdentity(), names: [heldName] });
+      expect(raw).not.toContain(heldValue);
+      expect(intent.payload_hash).toBe(expectedPayloadHash);
+
+      // A second worker gives a different payload, so this request is a separate intent that carries no caller environment.
+      await client.recoverDeadWorker({ teamName: 'recovery-team', cwd, workerName: 'worker-2', requestId: 'plain-env-request',
+        instanceId: INSTANCE_ID, timeoutMs: 100 });
+      const plainRecoveryId = readRecoveryRequestReservation(cwd, 'plain-env-request')!.recovery_id;
+      const plain = JSON.parse(readFileSync(absPath(cwd, TeamPaths.recoveryIntent('recovery-team', plainRecoveryId)), 'utf8')) as Record<string, unknown>;
+      expect(plain).toMatchObject({ worker_name: 'worker-2' });
+      expect(plain).not.toHaveProperty('caller_env');
+    } finally {
+      if (previousHeld === undefined) delete process.env[heldName];
+      else process.env[heldName] = previousHeld;
+      rmSync(cwd, { recursive: true, force: true });
+    }
   });
 });
 

@@ -1,8 +1,9 @@
 import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest';
 import { execFileSync } from 'child_process';
+import { createHash } from 'crypto';
 import { chmod, mkdir, mkdtemp, readFile, rm, writeFile } from 'fs/promises';
-import { realpathSync, writeFileSync } from 'fs';
-import { delimiter, join } from 'path';
+import { readdirSync, readFileSync, realpathSync, writeFileSync } from 'fs';
+import { delimiter, dirname, join } from 'path';
 import { tmpdir } from 'os';
 import { TeamPaths, absPath } from '../state-paths.js';
 import { removeWithPushGuards } from './push-guard-cleanup.js';
@@ -26,6 +27,17 @@ const mocks = vi.hoisted(() => ({
   tmuxExecAsync: vi.fn(),
   queueInboxInstruction: vi.fn(),
   workerPaneBelongsToProviderTarget: vi.fn(async () => true),
+  getWorkerLiveness: vi.fn(async () => 'dead' as const),
+  verifyTeamTargetOwnership: vi.fn(async (target: { provider: 'tmux' | 'cmux'; providerTarget: string; paneId: string }) => ({
+    kind: 'owned' as const,
+    provider: target.provider,
+    providerTarget: target.providerTarget,
+    recipient: 'worker' as const,
+    recipientRole: 'worker' as const,
+    paneId: target.paneId,
+  })),
+  capturePaneProcessTree: vi.fn(async () => null),
+  killOwnedWorkerPane: vi.fn(async () => null),
 }));
 
 const launchMocks = vi.hoisted(() => ({
@@ -65,6 +77,10 @@ vi.mock('../tmux-session.js', async importOriginal => ({
   paneLooksReady: vi.fn(() => true),
   applyMainVerticalLayout: mocks.applyMainVerticalLayout,
   workerPaneBelongsToProviderTarget: mocks.workerPaneBelongsToProviderTarget,
+  getWorkerLiveness: mocks.getWorkerLiveness,
+  verifyTeamTargetOwnership: mocks.verifyTeamTargetOwnership,
+  capturePaneProcessTree: mocks.capturePaneProcessTree,
+  killOwnedWorkerPane: mocks.killOwnedWorkerPane,
 }));
 
 vi.mock('../model-contract.js', async (importOriginal) => ({
@@ -99,6 +115,17 @@ const TASKS = [{ subject: 'Task', description: 'Do it' }];
 const SCALE_ENV = { OMC_TEAM_SCALING_ENABLED: '1', OMC_TEAM_SKIP_READY_WAIT: '1' } as NodeJS.ProcessEnv;
 
 // Each test starts without the variables of LAUNCH_ENV_NAMES (model-contract.ts), so only what it sets reaches the worker.
+
+// The files under a directory whose text contains `text`; recovery state is plain JSON, so a value written anywhere shows up here.
+function filesContaining(dir: string, text: string): string[] {
+  const hits: string[] = [];
+  for (const entry of readdirSync(dir, { withFileTypes: true })) {
+    const path = join(dir, entry.name);
+    if (entry.isDirectory()) hits.push(...filesContaining(path, text));
+    else if (entry.isFile() && readFileSync(path, 'utf8').includes(text)) hits.push(path);
+  }
+  return hits;
+}
 
 function readJson(text: string): { workers: Array<Record<string, unknown>> } {
   return JSON.parse(text) as { workers: Array<Record<string, unknown>> };
@@ -246,6 +273,130 @@ describe('launch environment recorded on a worker, across recovery, start and sc
     if (!config) throw new Error(`no pane spawn for ${workerName}`);
     return config.envVars;
   }
+
+  // A dead Claude worker of a team on disk, whose record keeps `launchEnv` and names `launchEnvMissingNames` as not kept.
+  async function seedDeadWorker(
+    teamName: string,
+    launchEnv: Record<string, string>,
+    launchEnvMissingNames: string[] = [],
+  ): Promise<() => Promise<unknown>> {
+    const { reserveTeamInstance, createTeamInstanceBinding, withTeamInstanceLifecycleLock, activateTeamInstanceUnderLock } = await import('../team-instance.js');
+    const { prepareWorkerLaunchAttempt, buildWorkerLaunchBootstrapSpec, runWorkerLaunchBootstrap, awaitWorkerLaunchAcknowledgement, awaitWorkerLaunchProviderStarted } = await import('../worker-launch-ack.js');
+    const { reserveRecoveryRequest } = await import('../recovery-request-store.js');
+    const { executeRecoverDeadWorkerV2Owner } = await import('../runtime-v2.js');
+    const { currentStrictProcessStartIdentity } = await import('../team-owner-epoch.js');
+    await reserveTeamInstance({ teamName, cwd, instanceId: INSTANCE_ID });
+    const attempt = await prepareWorkerLaunchAttempt({ cwd, teamName, workerName: 'worker-1', paneId: '%1',
+      instanceId: INSTANCE_ID as never, provider: 'claude', runtimeCliPath: '/runtime-cli.cjs', context: { kind: 'initial' } });
+    const stopPath = join(cwd, 'prior-provider-stop');
+    const bootstrap = runWorkerLaunchBootstrap(buildWorkerLaunchBootstrapSpec(attempt, [process.execPath, '-e',
+      `const fs=require('node:fs');const end=Date.now()+5000;setInterval(()=>{if(fs.existsSync(${JSON.stringify(stopPath)})||Date.now()>end)process.exit(0)},10)`], cwd));
+    await expect(awaitWorkerLaunchAcknowledgement(attempt, { timeoutMs: 15_000, pollIntervalMs: 5 })).resolves.toEqual({ ok: true });
+    await expect(awaitWorkerLaunchProviderStarted(attempt, { timeoutMs: 5_000, pollIntervalMs: 5 })).resolves.toBe(true);
+    writeFileSync(stopPath, 'stop');
+    await expect(bootstrap).resolves.toMatchObject({ outcome: 'ran' });
+    const identity = { socket_path: join(cwd, 'tmux.sock'), server_pid: process.pid, process_started_at: currentStrictProcessStartIdentity()! };
+    const config = {
+      name: teamName, instance_id: INSTANCE_ID, worker_count: 1, next_task_id: 1, agent_type: 'claude',
+      created_at: new Date().toISOString(), tmux_session: `${teamName}:0`, tmux_server_identity: identity,
+      lifecycle_state: 'active', state_revision: 1, leader_pane_id: '%0',
+      workers: [{ name: 'worker-1', index: 1, role: 'executor', assigned_tasks: [], worker_cli: 'claude', pane_id: '%1',
+        launch_attempt_id: attempt.attempt_id, replacement_generation: 1, working_dir: cwd,
+        launch_descriptor: { schema_version: 1, provider: 'claude', model: null, binary: '/usr/bin/claude', args: [] },
+        launch_env: launchEnv,
+        ...(launchEnvMissingNames.length > 0 ? { launch_env_missing_names: launchEnvMissingNames } : {}) }],
+    };
+    const configPath = absPath(cwd, TeamPaths.config(teamName));
+    await mkdir(dirname(configPath), { recursive: true });
+    await writeFile(configPath, JSON.stringify(config));
+    await writeFile(absPath(cwd, TeamPaths.manifest(teamName)), JSON.stringify({
+      ...config, schema_version: 2, task: '',
+      leader: { session_id: `${teamName}:0`, worker_id: 'leader-fixed', role: 'leader' },
+      policy: { display_mode: 'split_pane', worker_launch_mode: 'interactive', dispatch_mode: 'hook_preferred_with_fallback', dispatch_ack_timeout_ms: 15_000 },
+      governance: { delegation_only: false, plan_approval_required: false, nested_teams_allowed: false, one_team_per_leader_session: true, cleanup_requires_all_workers_inactive: true },
+      permissions_snapshot: { approval_mode: 'default', sandbox_mode: 'workspace-write', network_access: false },
+    }));
+    const binding = createTeamInstanceBinding({ teamName, cwd, instanceId: INSTANCE_ID });
+    await withTeamInstanceLifecycleLock(binding.cwd, binding.team_name, async () => {
+      await activateTeamInstanceUnderLock(binding);
+    });
+    reserveRecoveryRequest(cwd, 'request-1', { operation: 'recover-worker',
+      workspaceHash: createHash('sha256').update(cwd).digest('hex'), teamName, workerName: 'worker-1', instanceId: INSTANCE_ID }, 'recovery-1');
+    return () => executeRecoverDeadWorkerV2Owner({ teamName, cwd, workerName: 'worker-1', requestId: 'request-1', instanceId: INSTANCE_ID });
+  }
+
+  // Native Windows refuses recovery activation and has no pane shell environment.
+  it.skipIf(process.platform === 'win32')('gives the recovery pane the value of a name only the worker record lists', async () => {
+    const name = 'OMC_TEST_LISTED_VALUE';
+    const value = 'listed-value-7a2b';
+    vi.stubEnv('OMC_TEAM_WORKER_ENV_PASSTHROUGH', undefined);
+    vi.stubEnv(name, value);
+    const teamName = `${TEAM}-listed`;
+    const recover = await seedDeadWorker(teamName, { OMC_TEAM_WORKER_ENV_PASSTHROUGH: name });
+    mocks.spawnOwnedWorkerInPane.mockRejectedValueOnce(new Error('stop after the split'));
+
+    await expect(recover()).resolves.toMatchObject({ outcome: 'failed' });
+
+    const paneEnv = mocks.splitTeamWorkerPaneWithEvidence.mock.calls[0]?.[7] as NodeJS.ProcessEnv;
+    expect(paneEnv[name]).toBe(value);
+    expect(paneEnv.OMC_TEAM_WORKER_ENV_PASSTHROUGH).toBe(name);
+    const paneConfig = mocks.spawnOwnedWorkerInPane.mock.calls[0]?.[2] as { envPassthrough?: string[] };
+    expect(paneConfig.envPassthrough).toEqual([name]);
+    expect(JSON.stringify(paneConfig)).not.toContain(value);
+    expect(readFileSync(absPath(cwd, TeamPaths.config(teamName)), 'utf8')).not.toContain(value);
+  });
+
+  // The variable is held by this process but neither the gate nor the passthrough list carries it to the new pane, so recovery does not pass it on.
+  it.skipIf(process.platform === 'win32')('names in a failed recovery the variable the new pane lacks, and keeps its value out of the recovery files', async () => {
+    const name = 'OMC_TEST_HELD_VALUE';
+    const value = 'held-value-3c9e';
+    vi.stubEnv('OMC_TEAM_WORKER_ENV_PASSTHROUGH', undefined);
+    vi.stubEnv(name, value);
+    const teamName = `${TEAM}-missing`;
+    const recover = await seedDeadWorker(teamName, {}, [name]);
+    mocks.spawnOwnedWorkerInPane.mockRejectedValueOnce(new Error('stop after the split'));
+
+    await expect(recover()).resolves.toMatchObject({ outcome: 'failed', missing_env_names: [name] });
+
+    expect(filesContaining(cwd, value)).toEqual([]);
+  });
+
+  it.skipIf(process.platform === 'win32')('writes a listed value of the given environment to the pane env file, not to its command', async () => {
+    const { workerPaneShellCommand } = await import('../tmux-session.js');
+    const shell = workerPaneShellCommand({ ...process.env, OMC_TEAM_WORKER_ENV_PASSTHROUGH: 'OMC_TEST_LISTED_VALUE', OMC_TEST_LISTED_VALUE: 'listed-value-9d3f' });
+    try {
+      expect(shell.args.join(' ')).not.toContain('listed-value-9d3f');
+      expect(readFileSync(shell.envFile!, 'utf8')).toContain('listed-value-9d3f');
+    } finally {
+      if (shell.envFile) await rm(dirname(shell.envFile), { recursive: true, force: true });
+    }
+  });
+
+  // A name the passthrough list cannot carry stops the launch; the error names it and the list variable, and never prints a value.
+  it('names the invalid passthrough entry and its list variable in the launch error, and prints no value', async () => {
+    const { buildWorkerLaunchBootstrapSpec, prepareWorkerLaunchAttempt } = await import('../worker-launch-ack.js');
+    const attempt = await prepareWorkerLaunchAttempt({ cwd, teamName: TEAM, workerName: 'worker-1', paneId: '%1',
+      instanceId: INSTANCE_ID as never, provider: 'claude', runtimeCliPath: '/runtime-cli.cjs', context: { kind: 'initial' } });
+    const launchError = (): string => {
+      try {
+        buildWorkerLaunchBootstrapSpec(attempt, ['/usr/bin/claude'], cwd);
+      } catch (error) {
+        return (error as Error).message;
+      }
+      return '';
+    };
+    vi.stubEnv('OMC_TEST_LISTED_VALUE', 'listed-value-4e1a');
+
+    vi.stubEnv('OMC_TEAM_WORKER_ENV_PASSTHROUGH', 'OMC_TEST_LISTED_VALUE,MY-VAR');
+    const bareName = launchError();
+    expect(bareName).toBe('worker_launch_env_passthrough_key_invalid: MY-VAR in OMC_TEAM_WORKER_ENV_PASSTHROUGH');
+    expect(bareName).not.toContain('listed-value-4e1a');
+
+    vi.stubEnv('OMC_TEAM_WORKER_ENV_PASSTHROUGH', 'OMC_TEST_LISTED_VALUE,OTHER_NAME=entry-secret-5b7c');
+    const assignment = launchError();
+    expect(assignment).toBe('worker_launch_env_passthrough_key_invalid: an entry that is not a variable name in OMC_TEAM_WORKER_ENV_PASSTHROUGH');
+    expect(assignment).not.toContain('entry-secret-5b7c');
+  });
 
   // A recovered Claude worker recorded on Bedrock gets that route back when this process does not set it.
   it('restores a recorded CLAUDE_CODE_USE_BEDROCK when the recovering process lacks it', async () => {

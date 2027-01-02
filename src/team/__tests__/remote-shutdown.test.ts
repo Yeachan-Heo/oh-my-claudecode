@@ -5,7 +5,7 @@
  */
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { execFileSync } from 'child_process';
-import { existsSync, mkdirSync, mkdtempSync, realpathSync, rmSync, writeFileSync } from 'fs';
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'fs';
 import { tmpdir } from 'os';
 import { join } from 'path';
 import { createWorkerWorktree } from '../git-worktree.js';
@@ -282,6 +282,32 @@ describe('shutdownTeamV2 with a remote worker', () => {
 
     expect(result).toMatchObject({ outcome: 'failed', reason: 'worker_remote_cleanup_failed' });
     expect(existsSync(root)).toBe(true);
+    expect(vi.mocked(disposeTeamInstanceUnderLock)).not.toHaveBeenCalled();
+  });
+
+  it('keeps the team state when the runtime takes over an interrupted shutdown and the host does not answer', async () => {
+    const root = writeTeamConfig(stoppedRemoteWorker(join(cwd, 'wt'), `omc-team/${TEAM}/${WORKER}`));
+    const configPath = join(root, 'config.json');
+    writeFileSync(configPath, JSON.stringify({
+      ...JSON.parse(readFileSync(configPath, 'utf-8')),
+      lifecycle_state: 'shutting_down',
+      state_revision: 5,
+      shutdown_attempt: {
+        nonce: 'interrupted', instance_id: TEAM_INSTANCE_ID, pid: 999999,
+        process_started_at: process.platform === 'darwin' ? 'darwin:1700000000:123456' : 'linux:424242',
+        state_revision: 5, created_at: new Date().toISOString(),
+      },
+    }));
+    hostAnswers.reachable = false;
+
+    const result = await shutdownTeamV2(TEAM, cwd, {
+      timeoutMs: 0, force: true, instanceId: TEAM_INSTANCE_ID, onlyIfShuttingDown: true, closedBy: 'runtime-exit',
+    });
+
+    expect(result).toMatchObject({ outcome: 'failed', reason: 'worker_remote_cleanup_failed' });
+    expect(JSON.parse(readFileSync(configPath, 'utf-8')).lifecycle_state).toBe('active');
+    expect(existsSync(remoteSpecPath(cwd, TEAM, WORKER))).toBe(true);
+    expect(existsSync(join(root, 'workers', WORKER, 'remote-link.json'))).toBe(true);
     expect(vi.mocked(disposeTeamInstanceUnderLock)).not.toHaveBeenCalled();
   });
 

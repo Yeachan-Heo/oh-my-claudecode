@@ -1,9 +1,9 @@
 import { createHmac, generateKeyPairSync, sign } from 'node:crypto';
-import { mkdtempSync, rmSync } from 'node:fs';
+import { mkdtempSync, realpathSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import { CallManager, CallStore, MockProvider } from '../core.js';
+import { CallManager, CallStore, MockProvider, type CallProvider } from '../core.js';
 import { PlivoProvider, handlePlivoWebhook, plivoSignature, verifyPlivoSignature } from '../plivo.js';
 import { handleTelnyxWebhook, verifyTelnyxSignature } from '../telnyx.js';
 
@@ -357,11 +357,234 @@ describe('Plivo answer webhook', () => {
       }) as typeof fetch,
     });
     const placed = await provider.initiate({ callId: 'call-1', to: '+48500000000' });
-    expect(placed.providerCallId).toBe('req-1');
+    expect(placed.providerCallId).toBe('request:req-1');
     expect(requests[0]).toEqual({ url: 'https://api.test/v1/Account/MA1/Call/', method: 'POST' });
     const webhook = 'https://voice.example.com/voice/plivo?callId=call-1';
     expect(bodies[0]).toMatchObject({ answer_url: webhook, answer_method: 'POST', hangup_url: webhook, hangup_method: 'POST' });
     await provider.hangup({ callId: 'call-1', providerCallId: 'u1' });
     expect(requests[1]).toEqual({ url: 'https://api.test/v1/Account/MA1/Call/u1/', method: 'DELETE' });
+    // A call still ringing is cancelled by its request; the prefix stays out of the address.
+    await provider.hangup({ callId: 'call-1', providerCallId: 'request:req-1' });
+    expect(requests[2]).toEqual({ url: 'https://api.test/v1/Account/MA1/Request/req-1/', method: 'DELETE' });
+    // A request names no call yet, so a line cannot be spoken on it and no REST call is made.
+    await expect(provider.say({ callId: 'call-1', providerCallId: 'request:req-1' }, 'Witam')).rejects.toThrow('not answered yet');
+    expect(requests).toHaveLength(3);
+  });
+});
+
+describe('Plivo call ids across a restart', () => {
+  let root: string;
+
+  beforeEach(() => {
+    root = realpathSync.native(mkdtempSync(join(tmpdir(), 'omc-plivo-ids-')));
+  });
+
+  afterEach(() => {
+    rmSync(root, { recursive: true, force: true });
+  });
+
+  it('cancels the request of a call placed by an earlier process, read from the store', async () => {
+    const requests: Array<{ url: string; method: string | undefined }> = [];
+    const fetchFn = (async (url: string | URL | Request, init?: RequestInit) => {
+      requests.push({ url: String(url), method: init?.method });
+      return new Response(JSON.stringify({ request_uuid: 'req-1' }), { status: 202 });
+    }) as typeof fetch;
+    const settings = {
+      authId: 'MA1',
+      authToken: 'plivo-token',
+      from: '+48500000001',
+      publicBaseUrl: 'https://voice.example.com',
+      language: 'pl-PL',
+      apiBase: 'https://api.test',
+      fetchFn,
+    };
+    const placing = new CallManager({
+      provider: new PlivoProvider(settings),
+      store: new CallStore(join(root, 'calls.jsonl')),
+      defaultPolicy: 'none',
+      staleCallReaperSeconds: 600,
+      consult: async () => '',
+      now: () => NOW,
+      newId: () => 'call-1',
+    });
+    await placing.initiate({ to: '+48500000000', task: 'umów wizytę' });
+    expect(placing.get('call-1').providerCallId).toBe('request:req-1');
+
+    // A later process reads the same store and ends the call that is still ringing.
+    const later = new CallManager({
+      provider: new PlivoProvider(settings),
+      store: new CallStore(join(root, 'calls.jsonl')),
+      defaultPolicy: 'none',
+      staleCallReaperSeconds: 600,
+      consult: async () => '',
+      now: () => NOW,
+      newId: () => 'call-2',
+    });
+    await later.end('call-1');
+    expect(requests).toEqual([
+      { url: 'https://api.test/v1/Account/MA1/Call/', method: 'POST' },
+      { url: 'https://api.test/v1/Account/MA1/Request/req-1/', method: 'DELETE' },
+    ]);
+    expect(later.get('call-1')).toMatchObject({ state: 'completed', hungUp: true });
+  });
+});
+
+describe('Ending a call whose id changes during the hangup', () => {
+  let root: string;
+
+  beforeEach(() => {
+    root = realpathSync.native(mkdtempSync(join(tmpdir(), 'omc-call-end-')));
+  });
+
+  afterEach(() => {
+    rmSync(root, { recursive: true, force: true });
+  });
+
+  it('hangs up the request and the call UUID that the answer webhook binds while the request is cancelled', async () => {
+    const requests: Array<{ url: string; method: string | undefined }> = [];
+    const target = '/voice/plivo?callId=call-1';
+    const fetchFn = (async (url: string | URL | Request, init?: RequestInit) => {
+      requests.push({ url: String(url), method: init?.method });
+      if (init?.method === 'POST') return new Response(JSON.stringify({ request_uuid: 'req-1' }), { status: 202 });
+      if (String(url).includes('/Request/')) {
+        // The call is answered while its request is cancelled: the answer webhook binds the call UUID u1.
+        const params = { CallUUID: 'u1' };
+        const signature = plivoSignature('plivo-token', `https://voice.example.com${target}`, 'n1', params);
+        const answered = await handlePlivoWebhook(
+          { manager, authToken: 'plivo-token', publicBaseUrl: 'https://voice.example.com', language: 'pl-PL' },
+          { target, headers: { 'x-plivo-signature-v3-nonce': 'n1', 'x-plivo-signature-v3': signature } },
+          params,
+        );
+        expect(answered.status).toBe(200);
+      }
+      return new Response(null, { status: 204 });
+    }) as typeof fetch;
+    const manager: CallManager = new CallManager({
+      provider: new PlivoProvider({
+        authId: 'MA1',
+        authToken: 'plivo-token',
+        from: '+48500000001',
+        publicBaseUrl: 'https://voice.example.com',
+        language: 'pl-PL',
+        apiBase: 'https://api.test',
+        fetchFn,
+      }),
+      store: new CallStore(join(root, 'calls.jsonl')),
+      defaultPolicy: 'none',
+      staleCallReaperSeconds: 600,
+      consult: async () => '',
+      now: () => NOW,
+      newId: () => 'call-1',
+    });
+    await manager.initiate({ to: '+48500000000', task: 'book an appointment' });
+
+    await manager.end('call-1');
+    expect(requests.map((request) => [request.method, request.url])).toEqual([
+      ['POST', 'https://api.test/v1/Account/MA1/Call/'],
+      ['DELETE', 'https://api.test/v1/Account/MA1/Request/req-1/'],
+      ['DELETE', 'https://api.test/v1/Account/MA1/Call/u1/'],
+    ]);
+    expect(manager.get('call-1')).toMatchObject({ state: 'completed', hungUp: true, providerCallId: 'u1' });
+  });
+
+  it('hangs up the call UUID that the webhook binds when the request cancel fails with 404', async () => {
+    const requests: Array<{ url: string; method: string | undefined }> = [];
+    const target = '/voice/plivo?callId=call-1';
+    const fetchFn = (async (url: string | URL | Request, init?: RequestInit) => {
+      requests.push({ url: String(url), method: init?.method });
+      if (init?.method === 'POST') return new Response(JSON.stringify({ request_uuid: 'req-1' }), { status: 202 });
+      if (String(url).includes('/Request/')) {
+        // The request is already gone: the answer webhook binds the call UUID u1, then the cancel is refused.
+        const params = { CallUUID: 'u1' };
+        const signature = plivoSignature('plivo-token', `https://voice.example.com${target}`, 'n1', params);
+        const answered = await handlePlivoWebhook(
+          { manager, authToken: 'plivo-token', publicBaseUrl: 'https://voice.example.com', language: 'pl-PL' },
+          { target, headers: { 'x-plivo-signature-v3-nonce': 'n1', 'x-plivo-signature-v3': signature } },
+          params,
+        );
+        expect(answered.status).toBe(200);
+        return new Response(null, { status: 404 });
+      }
+      return new Response(null, { status: 204 });
+    }) as typeof fetch;
+    const manager: CallManager = new CallManager({
+      provider: new PlivoProvider({
+        authId: 'MA1',
+        authToken: 'plivo-token',
+        from: '+48500000001',
+        publicBaseUrl: 'https://voice.example.com',
+        language: 'pl-PL',
+        apiBase: 'https://api.test',
+        fetchFn,
+      }),
+      store: new CallStore(join(root, 'calls.jsonl')),
+      defaultPolicy: 'none',
+      staleCallReaperSeconds: 600,
+      consult: async () => '',
+      now: () => NOW,
+      newId: () => 'call-1',
+    });
+    await manager.initiate({ to: '+48500000000', task: 'book an appointment' });
+
+    await manager.end('call-1');
+    expect(requests.map((request) => [request.method, request.url])).toEqual([
+      ['POST', 'https://api.test/v1/Account/MA1/Call/'],
+      ['DELETE', 'https://api.test/v1/Account/MA1/Request/req-1/'],
+      ['DELETE', 'https://api.test/v1/Account/MA1/Call/u1/'],
+    ]);
+    expect(manager.get('call-1')).toMatchObject({ state: 'completed', hungUp: true, providerCallId: 'u1' });
+  });
+
+  it('rethrows a failed hangup when the webhook binds no new id', async () => {
+    const provider: CallProvider = {
+      name: 'twilio',
+      initiate: async () => ({ providerCallId: 'CA1' }),
+      hangup: async () => {
+        throw new Error('twilio request failed with HTTP 404');
+      },
+      say: async () => {},
+    };
+    const manager = new CallManager({
+      provider,
+      store: new CallStore(join(root, 'calls.jsonl')),
+      defaultPolicy: 'none',
+      staleCallReaperSeconds: 600,
+      consult: async () => '',
+      now: () => NOW,
+      newId: () => 'call-1',
+    });
+    await manager.initiate({ to: '+48500000000', task: 'book an appointment' });
+
+    await expect(manager.end('call-1')).rejects.toThrow('HTTP 404');
+    expect(manager.get('call-1')).toMatchObject({ providerCallId: 'CA1' });
+    expect(manager.get('call-1').hungUp).toBeFalsy();
+  });
+
+  it('hangs up a call once when the webhook binds the id the call already has', async () => {
+    const hangups: string[] = [];
+    const provider: CallProvider = {
+      name: 'twilio',
+      initiate: async () => ({ providerCallId: 'CA1' }),
+      hangup: async (target) => {
+        hangups.push(target.providerCallId);
+        // The webhook reports the same call SID while the hangup runs.
+        manager.setState('call-1', 'answered', { providerCallId: 'CA1' });
+      },
+      say: async () => {},
+    };
+    const manager = new CallManager({
+      provider,
+      store: new CallStore(join(root, 'calls.jsonl')),
+      defaultPolicy: 'none',
+      staleCallReaperSeconds: 600,
+      consult: async () => '',
+      now: () => NOW,
+      newId: () => 'call-1',
+    });
+    await manager.initiate({ to: '+48500000000', task: 'book an appointment' });
+
+    await manager.end('call-1');
+    expect(hangups).toEqual(['CA1']);
+    expect(manager.get('call-1')).toMatchObject({ state: 'completed', hungUp: true, providerCallId: 'CA1' });
   });
 });

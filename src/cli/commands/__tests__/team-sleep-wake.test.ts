@@ -4,6 +4,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { assertTeamSpawnAllowed, teamCommand } from '../team.js';
+import { containerNameFor } from '../../../team/container-launch.js';
 import { teamStateRoot } from '../../../team/state-paths.js';
 import type { WakeReport } from '../../../team/team-wake.js';
 
@@ -168,6 +169,26 @@ function wakingConfig(): Record<string, unknown> {
       requested_at: '2026-12-31T08:00:00.000Z',
       updated_at: '2026-12-31T08:00:00.000Z',
     },
+  });
+}
+
+/** A team whose helpers run in containers. Each helper's run passes the names listed for it with `-e`, and no others. */
+function containerTeam(passedByHelper: Record<string, string[]>): Record<string, unknown> {
+  return config({
+    leader_cwd: tmp,
+    workers: Object.entries(passedByHelper).map(([name, passed], position) => ({
+      name,
+      index: position + 1,
+      role: 'executor',
+      assigned_tasks: [],
+      launch_descriptor: {
+        schema_version: 1,
+        provider: 'claude',
+        model: null,
+        binary: 'docker',
+        args: ['run', '--rm', '--name', containerNameFor('api', name, tmp), ...passed.flatMap((variable) => ['-e', variable]), 'img:1', 'claude'],
+      },
+    })),
   });
 }
 
@@ -432,6 +453,23 @@ describe('omc team wake', () => {
     expect(process.exitCode).toBe(4);
   });
 
+  it('shows the original cause of a helper beside its reason, and does not repeat a cause that equals the reason', async () => {
+    mocks.readTeamConfig.mockResolvedValue(wakingConfig());
+    mocks.readWakeReport.mockImplementation(finishedNow([
+      worker('worker-1', 'not_returned', {
+        reason: 'worker_process_not_proven_dead',
+        cause: 'recovery_request_timeout: worker_startup_evidence_missing_pane_busy',
+      }),
+      worker('worker-2', 'not_returned', { reason: 'recovery_request_timeout', cause: 'recovery_request_timeout' }),
+    ]));
+
+    await teamCommand(['wake', 'api']);
+
+    expect(logs.some((line) => line.startsWith('worker-1') && line.includes('NOT BACK') && line.endsWith('  worker_process_not_proven_dead (recovery_request_timeout: worker_startup_evidence_missing_pane_busy)'))).toBe(true);
+    expect(logs.some((line) => line.startsWith('worker-2') && line.endsWith('  recovery_request_timeout'))).toBe(true);
+    expect(logs.some((line) => line.includes('recovery_request_timeout (recovery_request_timeout)'))).toBe(false);
+  });
+
   it('prints the same report as one JSON object with --json', async () => {
     mocks.readTeamConfig.mockResolvedValue(wakingConfig());
     mocks.readWakeReport.mockImplementation(finishedNow([worker('worker-1', 'resumed'), worker('worker-2', 'resumed')]));
@@ -509,6 +547,170 @@ describe('omc team wake', () => {
     expect(mocks.spawn).not.toHaveBeenCalled();
     expect(logs[0]).toBe('Team "api": 1 of 1 workers are back.');
     expect(process.exitCode).toBe(0);
+  });
+
+  it('--report names the launch variables a helper lacks, without values, and keeps the retry line last', async () => {
+    const platform = Object.getOwnPropertyDescriptor(process, 'platform')!;
+    Object.defineProperty(process, 'platform', { value: 'linux' });
+    try {
+      mocks.readWakeReport.mockReturnValue(wakeReport([
+        worker('worker-1', 'not_returned', { missing_env: ['AWS_PROFILE'], missing_env_checked: true }),
+        worker('worker-2', 'resumed', { missing_env: ['API_TOKEN', 'OTHER_TOKEN'], missing_env_checked: true }),
+      ]));
+
+      await teamCommand(['wake', 'api', '--report']);
+
+      expect(logs).toContain('worker-1 needs AWS_PROFILE.');
+      expect(logs).toContain('worker-2 started without API_TOKEN, OTHER_TOKEN.');
+      expect(logs).toContain('Run omc team sleep api (this stops every helper), then omc team wake api from a terminal that has AWS_PROFILE, API_TOKEN, OTHER_TOKEN and every other variable your helpers use.');
+      expect(logs.at(-1)).toBe('Retry the missing workers with: omc team wake api');
+      expect(process.exitCode).toBe(4);
+    } finally {
+      Object.defineProperty(process, 'platform', platform);
+    }
+  });
+
+  it('--report gives one advice line for helpers that lack different variables, naming all of them', async () => {
+    const platform = Object.getOwnPropertyDescriptor(process, 'platform')!;
+    Object.defineProperty(process, 'platform', { value: 'linux' });
+    try {
+      mocks.readWakeReport.mockReturnValue(wakeReport([
+        worker('worker-1', 'not_returned', { missing_env: ['AWS_PROFILE'], missing_env_checked: true }),
+        worker('worker-2', 'not_returned', { missing_env: ['API_TOKEN'], missing_env_checked: true }),
+      ]));
+
+      await teamCommand(['wake', 'api', '--report']);
+
+      expect(logs.filter((line) => line.includes('from a terminal that has'))).toEqual([
+        'Run omc team wake api from a terminal that has AWS_PROFILE, API_TOKEN.',
+      ]);
+    } finally {
+      Object.defineProperty(process, 'platform', platform);
+    }
+  });
+
+  it('--report says a helper that came back without a reported list may be without the variables this process lacks, with no sleep advice', async () => {
+    mocks.readWakeReport.mockReturnValue(wakeReport([worker('worker-1', 'resumed', { missing_env: ['AWS_PROFILE'] })]));
+
+    await teamCommand(['wake', 'api', '--report']);
+
+    expect(logs).toContain('worker-1 may be without AWS_PROFILE.');
+    expect(logs.some((line) => line.includes('terminal') || line.includes('sleep'))).toBe(false);
+    expect(process.exitCode).toBe(0);
+  });
+
+  it('--report keeps the may-be-without line for a helper that came back without a list, though this terminal has the variable', async () => {
+    const platform = Object.getOwnPropertyDescriptor(process, 'platform')!;
+    Object.defineProperty(process, 'platform', { value: 'linux' });
+    process.env.WAKE_TEST_HELD_VAR = 'held-here';
+    try {
+      mocks.readWakeReport.mockReturnValue(wakeReport([worker('worker-1', 'resumed', { missing_env: ['WAKE_TEST_HELD_VAR'] })]));
+
+      await teamCommand(['wake', 'api', '--report']);
+
+      expect(logs).toContain('worker-1 may be without WAKE_TEST_HELD_VAR.');
+      expect(logs.some((line) => line.includes('terminal') || line.includes('sleep'))).toBe(false);
+      expect(process.exitCode).toBe(0);
+    } finally {
+      delete process.env.WAKE_TEST_HELD_VAR;
+      Object.defineProperty(process, 'platform', platform);
+    }
+  });
+
+  it('--report gives a container helper no terminal advice for a name its run does not pass, but says to add it to OMC_TEAM_CONTAINER_ENV', async () => {
+    const platform = Object.getOwnPropertyDescriptor(process, 'platform')!;
+    Object.defineProperty(process, 'platform', { value: 'linux' });
+    try {
+      mocks.readTeamConfig.mockResolvedValue(containerTeam({ 'worker-1': [] }));
+      mocks.readWakeReport.mockReturnValue(wakeReport([
+        worker('worker-1', 'not_returned', { missing_env: ['API_TOKEN'], missing_env_checked: true }),
+      ]));
+
+      await teamCommand(['wake', 'api', '--report']);
+
+      expect(logs.some((line) => line.startsWith('Run omc team wake api from a terminal'))).toBe(false);
+      expect(logs).toContain('Run omc team shutdown api (this stops every helper), then start the team again with API_TOKEN added to OMC_TEAM_CONTAINER_ENV, from a terminal that has API_TOKEN.');
+    } finally {
+      Object.defineProperty(process, 'platform', platform);
+    }
+  });
+
+  it('--report names in the terminal advice only the variables a container run passes with -e, and gives the rest to OMC_TEAM_CONTAINER_ENV', async () => {
+    const platform = Object.getOwnPropertyDescriptor(process, 'platform')!;
+    Object.defineProperty(process, 'platform', { value: 'linux' });
+    try {
+      mocks.readTeamConfig.mockResolvedValue(containerTeam({ 'worker-1': ['AWS_PROFILE'] }));
+      mocks.readWakeReport.mockReturnValue(wakeReport([
+        worker('worker-1', 'not_returned', { missing_env: ['AWS_PROFILE', 'API_TOKEN'], missing_env_checked: true }),
+      ]));
+
+      await teamCommand(['wake', 'api', '--report']);
+
+      expect(logs.filter((line) => line.startsWith('Run omc team wake api from a terminal that has'))).toEqual([
+        'Run omc team wake api from a terminal that has AWS_PROFILE.',
+      ]);
+      expect(logs).toContain('Run omc team shutdown api (this stops every helper), then start the team again with API_TOKEN added to OMC_TEAM_CONTAINER_ENV, from a terminal that has API_TOKEN.');
+    } finally {
+      Object.defineProperty(process, 'platform', platform);
+    }
+  });
+
+  it('--report says a container helper that came back without a list may be without its variable, and gives that name no advice', async () => {
+    const platform = Object.getOwnPropertyDescriptor(process, 'platform')!;
+    Object.defineProperty(process, 'platform', { value: 'linux' });
+    try {
+      mocks.readTeamConfig.mockResolvedValue(containerTeam({ 'worker-1': [], 'worker-2': [] }));
+      mocks.readWakeReport.mockReturnValue(wakeReport([
+        worker('worker-1', 'not_returned', { missing_env: ['OTHER_TOKEN'], missing_env_checked: true }),
+        worker('worker-2', 'resumed', { missing_env: ['API_TOKEN'] }),
+      ]));
+
+      await teamCommand(['wake', 'api', '--report']);
+
+      expect(logs.filter((line) => line.includes('API_TOKEN'))).toEqual(['worker-2 may be without API_TOKEN.']);
+      expect(logs).toContain('Run omc team shutdown api (this stops every helper), then start the team again with OTHER_TOKEN added to OMC_TEAM_CONTAINER_ENV, from a terminal that has OTHER_TOKEN.');
+      expect(logs.some((line) => line.startsWith('Run omc team wake api from a terminal'))).toBe(false);
+    } finally {
+      Object.defineProperty(process, 'platform', platform);
+    }
+  });
+
+  it('--report prints no line for a helper whose reported list is empty', async () => {
+    mocks.readWakeReport.mockReturnValue(wakeReport([worker('worker-1', 'resumed', { missing_env: [], missing_env_checked: true })]));
+
+    await teamCommand(['wake', 'api', '--report']);
+
+    expect(logs.some((line) => line.includes('may be without') || line.includes('started without') || line.includes('needs '))).toBe(false);
+    expect(process.exitCode).toBe(0);
+  });
+
+  it.each(['cmux:ws-1', 'herdr:w1'])('--report names a missing launch variable without advice on the %s provider, which a terminal would not fix', async (session) => {
+    mocks.readTeamConfig.mockResolvedValue(config({ tmux_session: session }));
+    mocks.readWakeReport.mockReturnValue(wakeReport([
+      worker('worker-1', 'not_returned', { missing_env: ['AWS_PROFILE'], missing_env_checked: true }),
+      worker('worker-2', 'resumed', { missing_env: ['API_TOKEN'], missing_env_checked: true }),
+    ]));
+
+    await teamCommand(['wake', 'api', '--report']);
+
+    expect(logs).toContain('worker-1 needs AWS_PROFILE.');
+    expect(logs).toContain('worker-2 started without API_TOKEN.');
+    expect(logs.some((line) => line.includes('terminal'))).toBe(false);
+  });
+
+  it('--report gives no advice to wake from another terminal on native Windows', async () => {
+    const platform = Object.getOwnPropertyDescriptor(process, 'platform')!;
+    Object.defineProperty(process, 'platform', { value: 'win32' });
+    try {
+      mocks.readWakeReport.mockReturnValue(wakeReport([worker('worker-1', 'not_returned', { missing_env: ['AWS_PROFILE'], missing_env_checked: true })]));
+
+      await teamCommand(['wake', 'api', '--report']);
+
+      expect(logs).toContain('worker-1 needs AWS_PROFILE.');
+      expect(logs.some((line) => line.includes('terminal'))).toBe(false);
+    } finally {
+      Object.defineProperty(process, 'platform', platform);
+    }
   });
 
   it('--report with no report says no wake has run, exit 2', async () => {

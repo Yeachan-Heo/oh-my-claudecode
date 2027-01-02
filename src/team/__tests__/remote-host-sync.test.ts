@@ -3,7 +3,7 @@
  * with no identity of its own. The host looks at its files every TICK_MS; the waits poll the output until it shows the expected line,
  * so no test depends on how fast the machine is.
  */
-import { afterEach, beforeEach, describe, expect, it } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { execFileSync, spawnSync } from 'child_process';
 import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, symlinkSync, utimesSync, writeFileSync } from 'fs';
 import { tmpdir } from 'os';
@@ -16,6 +16,20 @@ import { runHostSync, type HostSyncDeps, type HostSyncEnd } from '../remote-host
 import { sha256Of } from '../remote-files.js';
 import { encodeLine, encodeParts, type WireLine } from '../remote-sync-wire.js';
 import { currentStrictProcessStartIdentity } from '../team-owner-epoch.js';
+
+const runState = vi.hoisted(() => ({ reads: 0 }));
+
+// Counts the reads of the git state: each read runs git in the worktree.
+vi.mock('../remote-host-run.js', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('../remote-host-run.js')>();
+  return {
+    ...actual,
+    workerState: (...args: Parameters<typeof actual.workerState>) => {
+      runState.reads += 1;
+      return actual.workerState(...args);
+    },
+  };
+});
 
 const GRANT = 'grant-a';
 const TEAM = 'team-a';
@@ -180,15 +194,15 @@ function sendReply(connection: Connection, id: string, answer: unknown): void {
  * Writes the run record of the worker: alive when the pid of this test process is the agent, dead when its identity is another one.
  * The record carries `started` only when the agent has received its command.
  */
-function writeAgentRun(dir: string, alive: boolean, started = false): void {
+function writeAgentRun(dir: string, alive: boolean, started = false, run = 1, launchAttemptId = 'attempt-1'): void {
   const own = currentStrictProcessStartIdentity(process.pid);
   if (own === null) throw new Error('this process has no start identity');
   const identity = alive ? own : own.replace(/\d$/, (digit) => (digit === '1' ? '2' : '1'));
   writeFileSync(join(dir, 'run.json'), JSON.stringify({
     pid: process.pid,
     start_identity: identity,
-    run: 1,
-    launch_attempt_id: 'attempt-1',
+    run,
+    launch_attempt_id: launchAttemptId,
     started_at: new Date().toISOString(),
     ...(started ? { started: true } : {}),
   }));
@@ -311,6 +325,17 @@ describe('connections', () => {
     writeAgentRun(dir, true, true);
     await waitUntil(() => linesOf(conn, 'state').some((line) => line.started === true));
     expect(linesOf(conn, 'state').pop()).toMatchObject({ alive: true, started: true });
+    conn.close();
+  });
+
+  it('sends one state line while the state does not change', async () => {
+    const { id, dir } = prepare();
+    writeAgentRun(dir, true);
+
+    const conn = connect(id);
+    await waitUntil(() => linesOf(conn, 'state').length > 0);
+    await pause(10);
+    expect(linesOf(conn, 'state')).toHaveLength(1);
     conn.close();
   });
 
@@ -508,6 +533,140 @@ describe('worker files', () => {
     await waitUntil(() => readDelivered(id)[reportPath] !== undefined && readDelivered(id)[statusPath] !== undefined);
     expect(readDelivered(id)[reportPath]).toEqual({ sha256: sha256Of('report') });
     conn.close();
+  });
+
+  it('sends the state of a new launch attempt before the files of its run', async () => {
+    const { id, dir, stateRoot } = prepare();
+    writeAgentRun(dir, true, false, 2, 'attempt-2');
+    const statusPath = `workers/${WORKER}/status.json`;
+    writeWorkerFile(stateRoot, 'status.json', '{"state":"starting","launch_attempt_id":"attempt-2"}\n');
+
+    const conn = connect(id);
+    await waitUntil(() => fileLinesAt(conn, statusPath).length > 0
+      && linesOf(conn, 'state').some((line) => line.launch_attempt_id === 'attempt-2'));
+    const lines = conn.lines();
+    const state = lines.findIndex((line) => line.event === 'state' && line.launch_attempt_id === 'attempt-2');
+    const sent = lines.findIndex((line) => line.event === 'file' && line.path === statusPath);
+    expect(state).toBeGreaterThanOrEqual(0);
+    expect(sent).toBeGreaterThan(state);
+    conn.close();
+  });
+
+  it('names a new launch attempt before its file when run.json changes after the tick has read it', async () => {
+    const { id, dir, stateRoot } = prepare();
+    writeAgentRun(dir, true, false, 1, 'attempt-1');
+    writeFileSync(join(dir, 'outbox', `000000000001-${MESSAGE_ID}.json`), JSON.stringify({
+      seq: 1,
+      id: MESSAGE_ID,
+      op: 'read-config',
+      input: { team_name: TEAM },
+      digest: 'digest-1',
+    }));
+    const statusPath = `workers/${WORKER}/status.json`;
+    const input = new PassThrough();
+    const lines: Line[] = [];
+    let swapped = false;
+    const output = {
+      write(chunk: string): boolean {
+        for (const text of chunk.split('\n').filter((line) => line !== '')) lines.push(JSON.parse(text) as Line);
+        if (!swapped && lines.some((line) => line.event === 'api')) {
+          // The agent starts its second attempt after this tick has read run.json, before its files are scanned.
+          swapped = true;
+          writeAgentRun(dir, true, false, 2, 'attempt-2');
+          writeWorkerFile(stateRoot, 'status.json', '{"state":"starting","launch_attempt_id":"attempt-2"}\n');
+        }
+        return true;
+      },
+    };
+    const done = runHostSync({ grant: GRANT, worker_id: id, input, output, tickMs: TICK_MS, stateMs: STATE_MS });
+    try {
+      await waitUntil(() => lines.some((line) => line.event === 'file' && line.path === statusPath));
+      const state = lines.findIndex((line) => line.event === 'state' && line.launch_attempt_id === 'attempt-2');
+      const sent = lines.findIndex((line) => line.event === 'file' && line.path === statusPath);
+      expect(state).toBeGreaterThanOrEqual(0);
+      expect(sent).toBeGreaterThan(state);
+    } finally {
+      input.end();
+      await done;
+    }
+  });
+
+  it('defers a file while run.json cannot be read, and sends it after the state of the launch attempt it names', async () => {
+    const { id, dir, stateRoot } = prepare();
+    writeAgentRun(dir, true, false, 1, 'attempt-1');
+    writeFileSync(join(dir, 'outbox', `000000000001-${MESSAGE_ID}.json`), JSON.stringify({
+      seq: 1,
+      id: MESSAGE_ID,
+      op: 'read-config',
+      input: { team_name: TEAM },
+      digest: 'digest-1',
+    }));
+    const statusPath = `workers/${WORKER}/status.json`;
+    const reportPath = `workers/${WORKER}/files/out/report.txt`;
+    writeWorkerFile(stateRoot, 'files/out/report.txt', 'report');
+    const runPath = join(dir, 'run.json');
+    const input = new PassThrough();
+    const lines: Line[] = [];
+    let broke = false;
+    const output = {
+      write(chunk: string): boolean {
+        for (const text of chunk.split('\n').filter((line) => line !== '')) lines.push(JSON.parse(text) as Line);
+        if (!broke && lines.some((line) => line.event === 'api')) {
+          // In this tick run.json cannot be read (a read error, not a missing file), and the second attempt has written its status file.
+          broke = true;
+          rmSync(runPath);
+          mkdirSync(runPath);
+          writeWorkerFile(stateRoot, 'status.json', '{"state":"starting","launch_attempt_id":"attempt-2"}\n');
+          // run.json is readable again once this tick ends, before any timer starts the next tick.
+          queueMicrotask(() => {
+            rmSync(runPath, { recursive: true });
+            writeAgentRun(dir, true, false, 2, 'attempt-2');
+          });
+        }
+        return true;
+      },
+    };
+    const done = runHostSync({ grant: GRANT, worker_id: id, input, output, tickMs: TICK_MS, stateMs: STATE_MS });
+    try {
+      await waitUntil(() => lines.some((line) => line.event === 'state' && line.launch_attempt_id === 'attempt-2'));
+      await waitUntil(() => lines.some((line) => line.event === 'file' && line.path === statusPath));
+      await waitUntil(() => lines.some((line) => line.event === 'out' && line.path === reportPath));
+      const state = lines.findIndex((line) => line.event === 'state' && line.launch_attempt_id === 'attempt-2');
+      const sent = lines.findIndex((line) => line.event === 'file' && line.path === statusPath);
+      const out = lines.findIndex((line) => line.event === 'out' && line.path === reportPath);
+      expect(sent).toBeGreaterThan(state);
+      expect(out).toBeGreaterThan(state);
+    } finally {
+      input.end();
+      await done;
+    }
+  });
+
+  it('reads the git state once for the files of one tick, and not once per file', async () => {
+    const { id, dir, stateRoot } = prepare();
+    writeAgentRun(dir, true);
+    const names = ['status.json', 'heartbeat.json', 'shutdown-ack.json', 'files/out/a.txt', 'files/out/b.txt'];
+    for (const name of names) writeWorkerFile(stateRoot, name, name);
+    const input = new PassThrough();
+    const reads: number[] = [];
+    const output = {
+      write(chunk: string): boolean {
+        for (const text of chunk.split('\n').filter((line) => line !== '')) {
+          const line = JSON.parse(text) as Line;
+          if (line.event === 'file' || line.event === 'out') reads.push(runState.reads);
+        }
+        return true;
+      },
+    };
+    const done = runHostSync({ grant: GRANT, worker_id: id, input, output, tickMs: TICK_MS, stateMs: STATE_MS });
+    try {
+      await waitUntil(() => reads.length === names.length);
+      // The files go out in one tick, so no git state is read between the first and the last of them.
+      expect(reads[names.length - 1] - reads[0]).toBe(0);
+    } finally {
+      input.end();
+      await done;
+    }
   });
 
   it('waits for the worker lock before it records a stored file, and sends the next line only after the record', async () => {
@@ -768,6 +927,26 @@ function paneText(id: string): string {
 }
 
 describe('agent end', () => {
+  it('sends the last files of an agent that ends before the state that says it ended', async () => {
+    const { id, dir, stateRoot } = prepare();
+    writeAgentRun(dir, true);
+    const conn = connect(id);
+    await waitUntil(() => linesOf(conn, 'state').some((line) => line.alive === true));
+
+    const path = `workers/${WORKER}/heartbeat.json`;
+    writeWorkerFile(stateRoot, 'heartbeat.json', '{"beat":2}\n');
+    writeAgentRun(dir, false);
+    await waitUntil(() => fileLinesAt(conn, path).length === 1);
+    await waitUntil(() => linesOf(conn, 'state').some((line) => line.alive === false));
+
+    const lines = conn.lines();
+    const sent = lines.findIndex((line) => line.event === 'file' && line.path === path);
+    const ended = lines.findIndex((line) => line.event === 'state' && line.alive === false);
+    expect(sent).toBeGreaterThanOrEqual(0);
+    expect(sent).toBeLessThan(ended);
+    conn.close();
+  });
+
   it('checks the files again after the agent ends, before it reports the worker drained', async () => {
     const stamp = 1_700_000_000;
     const { id, dir, stateRoot } = prepare();

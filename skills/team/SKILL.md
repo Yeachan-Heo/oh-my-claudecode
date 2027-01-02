@@ -100,6 +100,7 @@ Each pipeline stage uses **specialized agents** -- not just executors. The lead 
   - Entry: execution pass finishes.
   - Agents: `verifier` + task-appropriate reviewers (see routing table).
   - Runs the full build and test suite once for the team, since workers carry `verification: parent` (see Agent Preamble).
+  - With `OMC_RALPH_VERIFY_REUSE=1`, the reuse rule is in `reference.md`, section `Team verify`.
   - Exit (pass): verification gates pass with no required follow-up.
   - Exit (fail): fix tasks are generated and control moves to `team-fix`.
 - **team-fix**

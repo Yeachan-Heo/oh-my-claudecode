@@ -32,6 +32,7 @@ import {
 import { buildContainerRunArgv } from '../container-launch.js';
 import { cliHomeEnv } from '../stage-router.js';
 import { BUILTIN_EXTERNAL_MODEL_DEFAULTS } from '../../config/models.js';
+import { findWindowsCommand } from '../../../scripts/lib/windows-shim.mjs';
 import type { CliAgentType, WorkerLaunchConfig } from '../model-contract.js';
 import type { BuiltinAgentType } from '../providers.js';
 import type { WorkerLaunchDescriptor } from '../types.js';
@@ -49,6 +50,14 @@ vi.mock('fs', async (importOriginal) => {
   return {
     ...actual,
     realpathSync: vi.fn(actual.realpathSync),
+  };
+});
+
+vi.mock('../../../scripts/lib/windows-shim.mjs', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('../../../scripts/lib/windows-shim.mjs')>();
+  return {
+    ...actual,
+    findWindowsCommand: vi.fn(actual.findWindowsCommand),
   };
 });
 
@@ -762,6 +771,19 @@ describe('model-contract', () => {
       expect(getWorkerEnv('my-team', 'worker-1', 'claude', {})).not.toHaveProperty('OMC_WORKER_LEAN_START');
     });
 
+    it('passes the Claude Code tool memory limit and its cgroup exclusion to a Claude worker only', () => {
+      const lead = {
+        CLAUDE_CODE_TOOL_MEMORY_LIMIT: '4G',
+        CLAUDE_CODE_TOOL_MEMORY_CGROUP_EXCLUDE: 'pytest',
+      };
+      const claude = getWorkerEnv('my-team', 'worker-1', 'claude', lead);
+      expect(claude.CLAUDE_CODE_TOOL_MEMORY_LIMIT).toBe('4G');
+      expect(claude.CLAUDE_CODE_TOOL_MEMORY_CGROUP_EXCLUDE).toBe('pytest');
+      const codex = getWorkerEnv('my-team', 'worker-1', 'codex', lead);
+      expect(codex).not.toHaveProperty('CLAUDE_CODE_TOOL_MEMORY_LIMIT');
+      expect(codex).not.toHaveProperty('CLAUDE_CODE_TOOL_MEMORY_CGROUP_EXCLUDE');
+    });
+
     it('gives a Claude worker the lead alert settings in OMC_WORKER_ALERT_LEAD, and no token', () => {
       const lead = {
         OMC_TELEGRAM: '1',
@@ -1060,6 +1082,73 @@ describe('model-contract', () => {
       restorePlatform();
       clearResolvedPathCache();
       mockSpawnSync.mockRestore();
+    });
+  });
+
+  describe('Windows PATH search when where.exe output is not readable', () => {
+    const mockSpawnSync = vi.mocked(spawnSync);
+    const mockFindWindowsCommand = vi.mocked(findWindowsCommand);
+
+    beforeEach(() => {
+      mockSpawnSync.mockReset();
+      mockFindWindowsCommand.mockReset();
+      clearResolvedPathCache();
+    });
+
+    afterEach(() => {
+      clearResolvedPathCache();
+    });
+
+    it('resolveCliBinaryPath takes the PATH match when where.exe output has U+FFFD', () => {
+      const restorePlatform = setProcessPlatform('win32');
+      mockFindWindowsCommand.mockReturnValueOnce('C:\\Narzędzia (test)\\codex.cmd');
+      mockSpawnSync.mockReturnValueOnce({ status: 0, stdout: 'C:\\Narz\uFFFDdzia (test)\\codex.cmd\r\n', stderr: '', pid: 0, output: [], signal: null } as any);
+
+      try {
+        expect(resolveCliBinaryPath('codex', { warnNonStandard: false })).toBe('C:\\Narzędzia (test)\\codex.cmd');
+        expect(mockFindWindowsCommand).toHaveBeenCalledWith('codex');
+      } finally {
+        restorePlatform();
+      }
+    });
+
+    it('resolveCliBinaryPath throws the missing-CLI error when the PATH search finds nothing either', () => {
+      const restorePlatform = setProcessPlatform('win32');
+      mockFindWindowsCommand.mockReturnValueOnce(null);
+      mockSpawnSync.mockReturnValueOnce({ status: 0, stdout: 'C:\\Narz\uFFFDdzia\\codex.cmd\r\n', stderr: '', pid: 0, output: [], signal: null } as any);
+
+      try {
+        expect(() => resolveCliBinaryPath('codex')).toThrow("CLI binary 'codex' not found in PATH");
+      } finally {
+        restorePlatform();
+      }
+    });
+
+    it('resolveCliBinaryPath does not search PATH when where.exe output is readable', () => {
+      const restorePlatform = setProcessPlatform('win32');
+      mockSpawnSync.mockReturnValueOnce({ status: 0, stdout: 'C:\\Tools\\codex.cmd\r\n', stderr: '', pid: 0, output: [], signal: null } as any);
+
+      try {
+        expect(resolveCliBinaryPath('codex', { warnNonStandard: false })).toBe('C:\\Tools\\codex.cmd');
+        expect(mockFindWindowsCommand).not.toHaveBeenCalled();
+      } finally {
+        restorePlatform();
+      }
+    });
+
+    it('isCliAvailable runs the PATH match when where.exe output has U+FFFD', () => {
+      const restorePlatform = setProcessPlatform('win32');
+      mockFindWindowsCommand.mockReturnValueOnce('C:\\Narzędzia (test)\\codex.exe');
+      mockSpawnSync
+        .mockReturnValueOnce({ status: 0, stdout: 'C:\\Narz\uFFFDdzia (test)\\codex.exe\r\n', stderr: '', pid: 0, output: [], signal: null } as any)
+        .mockReturnValueOnce({ status: 0, stdout: '', stderr: '', pid: 0, output: [], signal: null } as any);
+
+      try {
+        expect(isCliAvailable('codex')).toBe(true);
+        expect(mockSpawnSync).toHaveBeenNthCalledWith(2, 'C:\\Narzędzia (test)\\codex.exe', ['--version'], { timeout: 5000, shell: true });
+      } finally {
+        restorePlatform();
+      }
     });
   });
 

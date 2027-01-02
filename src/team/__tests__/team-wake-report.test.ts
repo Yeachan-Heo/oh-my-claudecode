@@ -17,6 +17,7 @@ const STALE_STARTED = '2026-12-30T08:00:00.000Z';
 let cwd: string;
 let previousHome: string | undefined;
 let previousUserProfile: string | undefined;
+let previousApiToken: string | undefined;
 
 const configPath = (): string => absPath(cwd, TeamPaths.config(teamName));
 
@@ -108,6 +109,8 @@ beforeEach(() => {
   cwd = realpathSync.native(mkdtempSync(join(tmpdir(), 'team-wake-report-')));
   previousHome = process.env.HOME;
   previousUserProfile = process.env.USERPROFILE;
+  previousApiToken = process.env.API_TOKEN;
+  delete process.env.API_TOKEN;
   process.env.HOME = cwd;
   process.env.USERPROFILE = cwd;
 });
@@ -117,6 +120,8 @@ afterEach(() => {
   else process.env.HOME = previousHome;
   if (previousUserProfile === undefined) delete process.env.USERPROFILE;
   else process.env.USERPROFILE = previousUserProfile;
+  if (previousApiToken === undefined) delete process.env.API_TOKEN;
+  else process.env.API_TOKEN = previousApiToken;
   rmSync(cwd, { recursive: true, force: true });
 });
 
@@ -157,6 +162,24 @@ describe('beginWakeReport', () => {
         missing_env: [],
       },
     ]);
+  });
+
+  it('does not list a launch variable that this process has set', async () => {
+    writeTeam();
+    process.env.API_TOKEN = 'set-in-test';
+
+    await beginWakeReport(teamName, cwd, 'restart');
+
+    expect(readReport().workers.map((row) => row.missing_env)).toEqual([[], []]);
+  });
+
+  it('lists a launch variable that this process has set to an empty value', async () => {
+    writeTeam();
+    process.env.API_TOKEN = '';
+
+    await beginWakeReport(teamName, cwd, 'restart');
+
+    expect(readReport().workers[0]?.missing_env).toEqual(['API_TOKEN']);
   });
 
   it('writes a fresh report when the team has none yet', async () => {

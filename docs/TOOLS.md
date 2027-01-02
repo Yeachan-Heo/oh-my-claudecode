@@ -1706,7 +1706,7 @@ Limits:
 - No resource subscriptions, and the server cannot send requests to a session.
 - All sessions share one working directory.
 - Reconnect in `/mcp` restarts only the bridge, not the shared process. Use `omc mcp shared restart <name>` to restart the process. Calls in progress then fail with error `-32001`.
-- Open sessions keep the MCP server list they started with. With `OMC_MCP_LIST_RECORD=1`, `share` and `unshare` name the open sessions that keep an old list; without it they say the lists cannot be compared.
+- Open sessions keep the MCP server list they started with. With `OMC_MCP_LIST_RECORD=1`, a successful `omc mcp add`, `share` and `unshare` print, after their own output, the open sessions whose list differs from the one they started with, in the lines of `omc mcp stale`; on Linux and macOS the report also gives the `--restart` hint. Sessions that cannot be compared are counted in the same report, and only when it names a stale session. Without `OMC_MCP_LIST_RECORD=1` they print no session report. If Claude Code does not list its sessions, the report says so on stderr; the exit code does not change.
 - Windows: every command refuses with `Shared MCP servers are not available on Windows.`, because shared servers need Unix sockets.
 
 ## Repository Map
@@ -2351,7 +2351,7 @@ If the leader has not contacted the host for 24 hours, the host stops the agent,
 - `undelivered`: the worker is not drained, so a file or message is not yet confirmed.
 - `files_not_sent`: a verdict or a file under `files/out` was refused, by the leader or by the host.
 
-A kept copy is reported with `Unsaved work was kept on build: <path> (<reason>: <description>)`, the reason being one of the four above, for example `(dirty: the copy has uncommitted changes)`. `--force` does not change this. If the host does not answer, shutdown fails with `worker_remote_cleanup_failed:<worker>: <message>` and keeps the team state, so running shutdown again after the host is back retries the cleanup. With `--force` the shutdown goes on and prints `Remote worker <id> on <host> may still run. On that host run: omc remote revoke <grant>`. When the leader's session ended, the team state is kept even with `--force`. A local copy with unmerged commits still gives `worktrees_preserved`, as before.
+A kept copy is reported with `Unsaved work was kept on build: <path> (<reason>: <description>)`, the reason being one of the four above, for example `(dirty: the copy has uncommitted changes)`. `--force` does not change this. If the host does not answer, shutdown fails with `worker_remote_cleanup_failed:<worker>: <message>` and keeps the team state, so running shutdown again after the host is back retries the cleanup. With `--force` the shutdown goes on and prints `Remote worker <id> on <host> may still run. On that host run: omc remote revoke <grant>`. When the leader's session ended, or the team runtime or its recovery owner closes the team by itself, the team state is kept even with `--force`. A local copy with unmerged commits still gives `worktrees_preserved`, as before.
 
 What stays on the host after shutdown:
 

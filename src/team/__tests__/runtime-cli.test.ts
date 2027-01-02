@@ -1,8 +1,9 @@
 import { afterEach, beforeEach, describe, it, expect, vi } from 'vitest';
-import { existsSync, mkdtempSync as rawMkdtempSync, readdirSync, readFileSync, rmSync, utimesSync, writeFileSync, mkdirSync } from 'fs';
+import { existsSync, mkdtempSync as rawMkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, utimesSync, writeFileSync, mkdirSync } from 'fs';
 import { tmpdir } from 'os';
 import { join } from 'path';
 import { createHash } from 'node:crypto';
+import { spawn, type ChildProcess } from 'node:child_process';
 import {
   buildCliOutput,
   buildTerminalCliResult,
@@ -23,10 +24,13 @@ import {
   createRuntimeStartupShutdownBarrier,
   runWorkerLaunchFromEnvironment,
   selectRuntimeCliMode,
+  settleRecoveryOwnerBeforeExit,
 } from '../runtime-cli.js';
 import { aliasActiveRecoveryRequest, canonicalRecoveryPayloadHash, readRecoveryOutcome, reserveRecoveryRequest, writeRecoveryFinal } from '../recovery-request-store.js';
 import { absPath, TeamPaths } from '../state-paths.js';
 import { reserveTeamInstance } from '../team-instance.js';
+import { currentProcessStartIdentity } from '../team-owner-epoch.js';
+import type { RecoveryCallerEnvironment, RecoveryIntentRecord, RecoveryRaiserIdentity } from '../runtime-owner-client.js';
 
 let fixtureRoot: string | undefined;
 let previousHome: string | undefined;
@@ -639,7 +643,7 @@ describe('runtime-cli recovery intent cleanup', () => {
     });
   }
 
-  async function seedIntent(cwd: string, requestId: string, recoveryId: string): Promise<string> {
+  async function seedIntent(cwd: string, requestId: string, recoveryId: string, resumeConversation = false): Promise<string> {
     const stateRoot = join(cwd, '.omc', 'state', 'team', 'intent-team');
     if (!existsSync(stateRoot)) {
       await reserveTeamInstance({ teamName: 'intent-team', cwd, instanceId: INSTANCE_ID });
@@ -667,6 +671,7 @@ describe('runtime-cli recovery intent cleanup', () => {
       recovery_id: recoveryId, operation: payload.operation, workspace_hash: workspaceHash,
       payload_hash: canonicalRecoveryPayloadHash(payload), team_name: 'intent-team', worker_name: 'worker-1',
       instance_id: INSTANCE_ID,
+      ...(resumeConversation ? { resume_conversation: true } : {}),
       created_at: new Date().toISOString() }));
     return path;
   }
@@ -892,6 +897,37 @@ describe('runtime-cli recovery intent cleanup', () => {
     },
   );
 
+
+  it('resumes the conversation only when the verified intent records it', async () => {
+    const cwd = mkdtempSync(join(tmpdir(), 'runtime-cli-resume-from-intent-'));
+    try {
+      const requestId = 'request-resume-intent';
+      await seedIntent(cwd, requestId, 'recovery-resume-intent', true);
+      const execute = vi.fn();
+      await handleRecoverDeadWorkerV2Owner({
+        teamName: 'intent-team', cwd, workerName: 'worker-1', requestId, instanceId: INSTANCE_ID,
+      }, execute);
+      expect(execute).toHaveBeenCalledWith(expect.objectContaining({ requestId, resumeConversation: true }));
+    } finally {
+      rmSync(cwd, { recursive: true, force: true });
+    }
+  });
+
+  it('starts fresh when the verified intent lacks the resume mark, whatever the caller passes', async () => {
+    const cwd = mkdtempSync(join(tmpdir(), 'runtime-cli-fresh-from-intent-'));
+    try {
+      const requestId = 'request-fresh-intent';
+      await seedIntent(cwd, requestId, 'recovery-fresh-intent');
+      const execute = vi.fn();
+      await handleRecoverDeadWorkerV2Owner({
+        teamName: 'intent-team', cwd, workerName: 'worker-1', requestId, instanceId: INSTANCE_ID, resumeConversation: true,
+      }, execute);
+      expect(execute).toHaveBeenCalledTimes(1);
+      expect(execute.mock.calls[0][0]).not.toHaveProperty('resumeConversation');
+    } finally {
+      rmSync(cwd, { recursive: true, force: true });
+    }
+  });
 
   it('retains an intent and skips execution for a tuple-matching but incomplete final', async () => {
     const cwd = mkdtempSync(join(tmpdir(), 'runtime-cli-incomplete-final-'));
@@ -1553,11 +1589,518 @@ describe('detached persistent recovery owner', () => {
         sleep: async () => undefined,
       });
       expect(shutdown).toHaveBeenCalledTimes(1);
-      expect(shutdown).toHaveBeenCalledWith(teamName, cwd, { force: true, instanceId: INSTANCE_ID, closedBy: 'runtime-exit' });
+      expect(shutdown).toHaveBeenCalledWith(teamName, cwd, { force: true, instanceId: INSTANCE_ID, onlyIfShuttingDown: true, closedBy: 'runtime-exit' });
       expect(monitor).toHaveBeenCalledWith(teamName, cwd, INSTANCE_ID);
       expect(JSON.parse(readFileSync(configPath, 'utf8')).lifecycle_state).toBe('stopped');
     } finally {
       rmSync(cwd, { recursive: true, force: true });
+    }
+  });
+});
+
+describe('detached recovery owner yields to a caller that holds a missing launch variable', () => {
+  const TEAM = 'yield-team';
+  const HELD_NAME = 'OMC_TEST_CALLER_HELD_NAME';
+
+  interface CallerScenario {
+    caller?: RecoveryCallerEnvironment;
+    raiser?: RecoveryRaiserIdentity;
+    createdAt?: string;
+    config?: Record<string, unknown>;
+    final?: boolean;
+    requestId?: string;
+    workerName?: string;
+  }
+
+  const OTHER_NAME = 'OMC_TEST_CALLER_OTHER_NAME';
+  const NAMES = [HELD_NAME, OTHER_NAME];
+  let previousNames: Record<string, string | undefined> = {};
+
+  beforeEach(() => {
+    previousNames = Object.fromEntries(NAMES.map(name => [name, process.env[name]]));
+    for (const name of NAMES) delete process.env[name];
+  });
+
+  afterEach(() => {
+    for (const name of NAMES) {
+      if (previousNames[name] === undefined) delete process.env[name];
+      else process.env[name] = previousNames[name];
+    }
+  });
+
+  function liveCaller(): RecoveryCallerEnvironment {
+    return { pid: process.pid, process_started_at: currentProcessStartIdentity() ?? '', names: [HELD_NAME] };
+  }
+
+  /** A live child process, so a caller can be a process other than this test process (the raiser). The caller stops it. */
+  function spawnLiveCaller(names: string[]): { child: ChildProcess; caller: RecoveryCallerEnvironment } {
+    const child = spawn(process.execPath, ['-e', 'setInterval(() => undefined, 1000)'], { stdio: 'ignore' });
+    const processStartedAt = child.pid === undefined ? null : currentProcessStartIdentity(child.pid);
+    if (child.pid === undefined || !processStartedAt) {
+      child.kill();
+      throw new Error('caller process identity unavailable');
+    }
+    return { child, caller: { pid: child.pid, process_started_at: processStartedAt, names } };
+  }
+
+  /** Owner config with one worker, worker-2, that is missing the given launch variables. */
+  async function seedOwnedTeamWithWorker(cwd: string, missingNames: string[]): Promise<void> {
+    await seedOwnedTeam(cwd, { worker_count: 1, workers: [{ name: 'worker-2', index: 2, role: 'executor', assigned_tasks: [],
+      launch_env_missing_names: missingNames }] });
+  }
+
+  async function seedOwnedTeam(cwd: string, overrides: Record<string, unknown> = {}): Promise<void> {
+    await reserveTeamInstance({ teamName: TEAM, cwd, instanceId: INSTANCE_ID });
+    const configPath = absPath(cwd, TeamPaths.config(TEAM));
+    mkdirSync(join(configPath, '..'), { recursive: true });
+    writeFileSync(configPath, JSON.stringify({
+      name: TEAM, instance_id: INSTANCE_ID, task: 'yield test', agent_type: 'claude', worker_launch_mode: 'interactive',
+      worker_count: 0, max_workers: 20, workers: [], created_at: new Date().toISOString(), tmux_session: `${TEAM}:0`,
+      next_task_id: 1, lifecycle_state: 'active', state_revision: 1,
+      runtime_owner_epoch: { epoch: 1, nonce: 'owner', pid: process.pid, process_started_at: currentProcessStartIdentity(),
+        created_at: new Date().toISOString() },
+      ...overrides,
+    }));
+  }
+
+  /** Publishes a recovery intent for another request, the way admission does. Returns the intent path. */
+  async function seedCallerIntent(cwd: string, recoveryId: string, scenario: CallerScenario): Promise<string> {
+    const requestId = scenario.requestId ?? `caller-${recoveryId}`;
+    const workerName = scenario.workerName ?? 'worker-2';
+    const workspaceHash = createHash('sha256').update(cwd).digest('hex');
+    const payload = { operation: 'recover-worker' as const, workspaceHash, teamName: TEAM, workerName,
+      instanceId: INSTANCE_ID };
+    reserveRecoveryRequest(cwd, requestId, payload, recoveryId);
+    const path = absPath(cwd, TeamPaths.recoveryIntent(TEAM, recoveryId));
+    mkdirSync(join(path, '..'), { recursive: true });
+    writeFileSync(path, JSON.stringify({ schema_version: 1, kind: 'recover-worker', request_id: requestId,
+      recovery_id: recoveryId, operation: payload.operation, workspace_hash: workspaceHash,
+      payload_hash: canonicalRecoveryPayloadHash(payload), team_name: TEAM, worker_name: workerName,
+      instance_id: INSTANCE_ID, ...(scenario.caller ? { caller_env: scenario.caller } : {}),
+      created_at: scenario.createdAt ?? new Date().toISOString() }));
+    if (scenario.final) {
+      writeRecoveryFinal(cwd, {
+        schema_version: 1, kind: 'final', request_id: requestId, recovery_id: recoveryId, team_name: TEAM,
+        worker_name: workerName, outcome: 'failed',
+        result: { outcome: 'failed', committed: false, error: 'worker_not_found', requestId, recoveryId, teamName: TEAM,
+          workerName, updatedAt: new Date().toISOString() },
+        error: { code: 'worker_not_found', commit_uncertain: false }, continuation: 'none', adoption: 'not_started',
+        services: 'terminal_degraded', manifest: 'repair_required', completed_at: new Date().toISOString(),
+        expires_at: '2099-01-01T00:00:00.000Z',
+      });
+    }
+    return path;
+  }
+
+  async function runOwnerOnce(cwd: string, raiser: RecoveryRaiserIdentity | null = null, settleBeforeYield = vi.fn(async () => true)) {
+    const execute = vi.fn();
+    const processIntents = vi.fn();
+    const reconcileServices = vi.fn(async () => 'synced' as const);
+    const result = await runPersistentRecoveryOwnerLoop({
+      teamName: TEAM, cwd, workerName: 'worker-1', requestId: 'owner-request', instanceId: INSTANCE_ID,
+    }, {
+      expectedEpoch: 1, raiser, execute, processIntents, reconcileServices, monitor: async () => null,
+      verifyFence: () => true, shouldContinue: iteration => iteration < 1, sleep: async () => undefined, settleBeforeYield,
+    });
+    return { result, execute, processIntents, reconcileServices, settleBeforeYield };
+  }
+
+  it('hands ownership to a live caller that holds a missing name and leaves its intent pending, without serving it', async () => {
+    const cwd = realpathSync.native(mkdtempSync(join(tmpdir(), 'runtime-cli-yield-')));
+    try {
+      await seedOwnedTeam(cwd);
+      const intentPath = await seedCallerIntent(cwd, 'caller-recovery', { caller: liveCaller() });
+      const { result, execute, processIntents, reconcileServices } = await runOwnerOnce(cwd);
+      expect(result).toBe('yielded');
+      expect(execute.mock.calls.map(([input]) => input.requestId)).toEqual(['owner-request']);
+      expect(processIntents).not.toHaveBeenCalled();
+      expect(reconcileServices).not.toHaveBeenCalled();
+      expect(existsSync(intentPath)).toBe(true);
+    } finally {
+      rmSync(cwd, { recursive: true, force: true });
+    }
+  });
+
+  it.each<[string, CallerScenario]>([
+    ['the caller is this owner\'s raiser', { caller: liveCaller(), raiser: { pid: process.pid, processStartedAt: currentProcessStartIdentity() ?? '' } }],
+    ['the caller is dead', { caller: { pid: 2147483646, process_started_at: currentProcessStartIdentity() ?? '', names: [HELD_NAME] } }],
+    ['the intent is older than 120 seconds', { caller: liveCaller(), createdAt: new Date(Date.now() - 121_000).toISOString() }],
+    ['a recovery is active', { caller: liveCaller(), config: { active_recovery: { request_id: 'owner-request', recovery_id: 'owner-recovery',
+      worker_name: 'worker-1', owner_epoch: 1, owner_nonce: 'owner', phase: 'reserved', state_revision: 1,
+      created_at: new Date().toISOString(), updated_at: new Date().toISOString() } } }],
+    ['the intent has a final result', { caller: liveCaller(), final: true }],
+    ['the intent carries no caller environment', {}],
+  ])('keeps ownership when %s', async (_label, scenario) => {
+    const cwd = realpathSync.native(mkdtempSync(join(tmpdir(), 'runtime-cli-keep-')));
+    try {
+      await seedOwnedTeam(cwd, scenario.config ?? {});
+      await seedCallerIntent(cwd, 'caller-recovery', scenario);
+      const { result, processIntents } = await runOwnerOnce(cwd, scenario.raiser ?? null);
+      expect(result).toBeUndefined();
+      expect(processIntents).toHaveBeenCalledTimes(1);
+    } finally {
+      rmSync(cwd, { recursive: true, force: true });
+    }
+  });
+
+  it('keeps ownership when the caller lacks a name the worker needs and offers nothing this owner lacks', async () => {
+    const cwd = realpathSync.native(mkdtempSync(join(tmpdir(), 'runtime-cli-keep-two-names-')));
+    process.env[HELD_NAME] = 'owner-held-value';
+    process.env[OTHER_NAME] = 'owner-other-value';
+    try {
+      await seedOwnedTeamWithWorker(cwd, [HELD_NAME, OTHER_NAME]);
+      await seedCallerIntent(cwd, 'caller-recovery', { caller: { ...liveCaller(), names: [HELD_NAME] } });
+      const { result, processIntents } = await runOwnerOnce(cwd);
+      expect(result).toBeUndefined();
+      expect(processIntents).toHaveBeenCalledTimes(1);
+    } finally {
+      rmSync(cwd, { recursive: true, force: true });
+    }
+  });
+
+  it('yields when the caller offers a name this owner lacks, even though it still lacks another needed name', async () => {
+    const cwd = realpathSync.native(mkdtempSync(join(tmpdir(), 'runtime-cli-yield-two-names-')));
+    process.env[HELD_NAME] = 'owner-held-value';
+    try {
+      await seedOwnedTeamWithWorker(cwd, [HELD_NAME, OTHER_NAME]);
+      const intentPath = await seedCallerIntent(cwd, 'caller-recovery', { caller: { ...liveCaller(), names: [OTHER_NAME] } });
+      const { result, processIntents } = await runOwnerOnce(cwd);
+      expect(result).toBe('yielded');
+      expect(processIntents).not.toHaveBeenCalled();
+      expect(existsSync(intentPath)).toBe(true);
+    } finally {
+      rmSync(cwd, { recursive: true, force: true });
+    }
+  });
+
+  it('keeps ownership until its own request has a final result while its raiser lives, even with a caller waiting', async () => {
+    const cwd = realpathSync.native(mkdtempSync(join(tmpdir(), 'runtime-cli-own-hold-')));
+    const { child, caller } = spawnLiveCaller([HELD_NAME]);
+    try {
+      await seedOwnedTeamWithWorker(cwd, [HELD_NAME]);
+      await seedCallerIntent(cwd, 'own-recovery', { requestId: 'owner-request', workerName: 'worker-1' });
+      await seedCallerIntent(cwd, 'caller-recovery', { caller });
+      const raiser = { pid: process.pid, processStartedAt: currentProcessStartIdentity() ?? '' };
+      const { result, execute, processIntents } = await runOwnerOnce(cwd, raiser);
+      expect(result).toBeUndefined();
+      expect(execute.mock.calls.map(([input]) => input.requestId)).toEqual(['owner-request']);
+      expect(processIntents).toHaveBeenCalledTimes(1);
+    } finally {
+      child.kill();
+      rmSync(cwd, { recursive: true, force: true });
+    }
+  });
+
+  it('does not run the intent of a caller that takes ownership while this owner still holds its own request', async () => {
+    const cwd = realpathSync.native(mkdtempSync(join(tmpdir(), 'runtime-cli-own-hold-foreign-')));
+    const { child, caller } = spawnLiveCaller([OTHER_NAME]);
+    try {
+      await seedOwnedTeamWithWorker(cwd, [HELD_NAME]);
+      await seedCallerIntent(cwd, 'own-recovery', { requestId: 'owner-request', workerName: 'worker-1' });
+      // The caller's intent sorts first by file name, so it would run first if the owner did not skip it.
+      const callerIntentPath = await seedCallerIntent(cwd, 'caller-recovery', { caller, requestId: 'caller-request' });
+      const raiser = { pid: process.pid, processStartedAt: currentProcessStartIdentity() ?? '' };
+      const execute = vi.fn();
+      const result = await runPersistentRecoveryOwnerLoop({
+        teamName: TEAM, cwd, workerName: 'worker-1', requestId: 'owner-request', instanceId: INSTANCE_ID,
+      }, {
+        expectedEpoch: 1, raiser, execute, reconcileServices: vi.fn(async () => 'synced' as const), monitor: async () => null,
+        verifyFence: () => true, shouldContinue: iteration => iteration < 1, sleep: async () => undefined,
+      });
+      expect(result).toBeUndefined();
+      // The bootstrap run, then the own request's run inside processIntents: the owner serves its request while it holds it.
+      expect(execute.mock.calls.map(([input]) => input.requestId)).toEqual(['owner-request', 'owner-request']);
+      expect(existsSync(callerIntentPath)).toBe(true);
+    } finally {
+      child.kill();
+      rmSync(cwd, { recursive: true, force: true });
+    }
+  });
+
+  it.each<[string, Partial<CallerScenario>, 'live' | 'dead']>([
+    ['its own request has a final result', { final: true }, 'live'],
+    ['its raiser is dead', {}, 'dead'],
+    ['its own intent is older than 120 seconds', { createdAt: new Date(Date.now() - 121_000).toISOString() }, 'live'],
+  ])('yields to a waiting caller once its own request is settled when %s', async (_label, ownScenario, raiserState) => {
+    const cwd = realpathSync.native(mkdtempSync(join(tmpdir(), 'runtime-cli-own-release-')));
+    const { child, caller } = spawnLiveCaller([HELD_NAME]);
+    try {
+      await seedOwnedTeamWithWorker(cwd, [HELD_NAME]);
+      await seedCallerIntent(cwd, 'own-recovery', { ...ownScenario, requestId: 'owner-request', workerName: 'worker-1' });
+      await seedCallerIntent(cwd, 'caller-recovery', { caller });
+      const processStartedAt = currentProcessStartIdentity() ?? '';
+      const raiser = raiserState === 'live'
+        ? { pid: process.pid, processStartedAt }
+        : { pid: 2147483646, processStartedAt };
+      const { result, processIntents } = await runOwnerOnce(cwd, raiser);
+      expect(result).toBe('yielded');
+      expect(processIntents).not.toHaveBeenCalled();
+    } finally {
+      child.kill();
+      rmSync(cwd, { recursive: true, force: true });
+    }
+  });
+  it('settles the owner before it hands over to a caller that stays alive', async () => {
+    const cwd = realpathSync.native(mkdtempSync(join(tmpdir(), 'runtime-cli-yield-settle-')));
+    try {
+      await seedOwnedTeam(cwd);
+      const intentPath = await seedCallerIntent(cwd, 'caller-recovery', { caller: liveCaller() });
+      const { result, execute, processIntents, settleBeforeYield } = await runOwnerOnce(cwd, null);
+      expect(settleBeforeYield).toHaveBeenCalledWith(TEAM);
+      expect(result).toBe('yielded');
+      expect(execute.mock.calls.map(([input]) => input.requestId)).toEqual(['owner-request']);
+      expect(processIntents).not.toHaveBeenCalled();
+      expect(existsSync(intentPath)).toBe(true);
+    } finally {
+      rmSync(cwd, { recursive: true, force: true });
+    }
+  });
+
+  it('exits without serving the caller when the exit cleanup does not finish', async () => {
+    const cwd = realpathSync.native(mkdtempSync(join(tmpdir(), 'runtime-cli-yield-unsettled-')));
+    try {
+      await seedOwnedTeam(cwd);
+      const intentPath = await seedCallerIntent(cwd, 'caller-recovery', { caller: liveCaller() });
+      const { result, execute, processIntents, settleBeforeYield } = await runOwnerOnce(cwd, null, vi.fn(async () => false));
+      expect(settleBeforeYield).toHaveBeenCalledTimes(1);
+      expect(result).toBe('yielded');
+      expect(execute.mock.calls.map(([input]) => input.requestId)).toEqual(['owner-request']);
+      expect(processIntents).not.toHaveBeenCalled();
+      expect(existsSync(intentPath)).toBe(true);
+    } finally {
+      rmSync(cwd, { recursive: true, force: true });
+    }
+  });
+
+  it('serves the intent of a caller that dies during the exit cleanup, instead of handing over', async () => {
+    const cwd = realpathSync.native(mkdtempSync(join(tmpdir(), 'runtime-cli-yield-caller-dies-')));
+    const { child, caller } = spawnLiveCaller([HELD_NAME]);
+    try {
+      await seedOwnedTeam(cwd);
+      const intentPath = await seedCallerIntent(cwd, 'caller-recovery', { caller, requestId: 'caller-request' });
+      const intent = JSON.parse(readFileSync(intentPath, 'utf-8')) as RecoveryIntentRecord;
+      const settleBeforeYield = vi.fn(async () => {
+        child.kill();
+        await new Promise<void>((resolve) => { child.once('exit', () => resolve()); });
+        return true;
+      });
+      const execute = vi.fn();
+      const processIntents = vi.fn(async (_teamName: string, _cwd: string, _instanceId: string,
+        skip: (record: RecoveryIntentRecord) => boolean) => {
+        if (!skip(intent)) execute({ requestId: intent.request_id });
+      });
+      const result = await runPersistentRecoveryOwnerLoop({
+        teamName: TEAM, cwd, workerName: 'worker-1', requestId: 'owner-request', instanceId: INSTANCE_ID,
+      }, {
+        expectedEpoch: 1, execute, processIntents, reconcileServices: vi.fn(async () => 'synced' as const),
+        monitor: async () => null, verifyFence: () => true, shouldContinue: iteration => iteration < 1,
+        sleep: async () => undefined, settleBeforeYield,
+      });
+      expect(settleBeforeYield).toHaveBeenCalledTimes(1);
+      expect(result).toBeUndefined();
+      expect(execute.mock.calls.map(([input]) => input.requestId)).toEqual(['owner-request', 'caller-request']);
+    } finally {
+      child.kill();
+      rmSync(cwd, { recursive: true, force: true });
+    }
+  });
+
+  /** Loads runtime-cli with the merge resume and the commit cadence resume recorded into calls. */
+  async function loadRuntimeCliRecordingResumes(calls: string[]) {
+    vi.resetModules();
+    vi.doMock('../runtime-v2.js', async (importOriginal) => ({
+      ...(await importOriginal<typeof import('../runtime-v2.js')>()),
+      resumeTeamCadenceAfterHandOff: (teamName: string) => { calls.push(`resume-cadence:${teamName}`); },
+    }));
+    vi.doMock('../merge-orchestrator.js', async (importOriginal) => ({
+      ...(await importOriginal<typeof import('../merge-orchestrator.js')>()),
+      resumeMergeOrchestrators: () => { calls.push('resume-merges'); },
+    }));
+    return import('../runtime-cli.js');
+  }
+
+  function unloadRuntimeCliResumeSpies(): void {
+    vi.doUnmock('../runtime-v2.js');
+    vi.doUnmock('../merge-orchestrator.js');
+    vi.resetModules();
+  }
+
+  it('lifts the commit cadence hand-off after the merges resume, before the owner serves the next pass, when the caller dies during the exit cleanup', async () => {
+    const cwd = realpathSync.native(mkdtempSync(join(tmpdir(), 'runtime-cli-yield-cadence-resume-')));
+    const { child, caller } = spawnLiveCaller([HELD_NAME]);
+    const calls: string[] = [];
+    try {
+      await seedOwnedTeam(cwd);
+      const intentPath = await seedCallerIntent(cwd, 'caller-recovery', { caller, requestId: 'caller-request' });
+      const settleBeforeYield = vi.fn(async () => {
+        calls.push('settle');
+        child.kill();
+        await new Promise<void>((resolve) => { child.once('exit', () => resolve()); });
+        return true;
+      });
+      const { runPersistentRecoveryOwnerLoop: runLoop } = await loadRuntimeCliRecordingResumes(calls);
+      const execute = vi.fn();
+      const processIntents = vi.fn(async () => undefined);
+      const reconcileServices = vi.fn(async () => {
+        calls.push('reconcile');
+        return 'synced' as const;
+      });
+      const result = await runLoop({
+        teamName: TEAM, cwd, workerName: 'worker-1', requestId: 'owner-request', instanceId: INSTANCE_ID,
+      }, {
+        expectedEpoch: 1, execute, processIntents, reconcileServices, monitor: async () => null,
+        verifyFence: () => true, shouldContinue: iteration => iteration < 1, sleep: async () => undefined, settleBeforeYield,
+      });
+      expect(result).toBeUndefined();
+      // The cadence is lifted right after the merges, and the next synchronization pass runs only after both were lifted.
+      expect(calls).toEqual(['settle', 'resume-merges', `resume-cadence:${TEAM}`, 'reconcile']);
+      expect(execute.mock.calls.map(([input]) => input.requestId)).toEqual(['owner-request']);
+      expect(processIntents).toHaveBeenCalledTimes(1);
+      expect(existsSync(intentPath)).toBe(true);
+    } finally {
+      child.kill();
+      unloadRuntimeCliResumeSpies();
+      rmSync(cwd, { recursive: true, force: true });
+    }
+  });
+
+  it('keeps the commit cadence hand-off when the owner hands over to a caller that stays alive', async () => {
+    const cwd = realpathSync.native(mkdtempSync(join(tmpdir(), 'runtime-cli-yield-cadence-kept-')));
+    const calls: string[] = [];
+    try {
+      await seedOwnedTeam(cwd);
+      const intentPath = await seedCallerIntent(cwd, 'caller-recovery', { caller: liveCaller() });
+      const settleBeforeYield = vi.fn(async () => {
+        calls.push('settle');
+        return true;
+      });
+      const { runPersistentRecoveryOwnerLoop: runLoop } = await loadRuntimeCliRecordingResumes(calls);
+      const reconcileServices = vi.fn(async () => {
+        calls.push('reconcile');
+        return 'synced' as const;
+      });
+      const result = await runLoop({
+        teamName: TEAM, cwd, workerName: 'worker-1', requestId: 'owner-request', instanceId: INSTANCE_ID,
+      }, {
+        expectedEpoch: 1, reconcileServices, monitor: async () => null,
+        verifyFence: () => true, shouldContinue: iteration => iteration < 1, sleep: async () => undefined, settleBeforeYield,
+      });
+      // The exit path only returns 'yielded'; the process then exits, which drops the in-memory hand-off mark with it.
+      expect(result).toBe('yielded');
+      expect(calls).toEqual(['settle']);
+      expect(existsSync(intentPath)).toBe(true);
+    } finally {
+      unloadRuntimeCliResumeSpies();
+      rmSync(cwd, { recursive: true, force: true });
+    }
+  });
+});
+
+describe('recovery owner exit cleanup', () => {
+  function stubStderr() {
+    return vi.spyOn(process.stderr, 'write').mockImplementation(() => true);
+  }
+  let stderr: ReturnType<typeof stubStderr>;
+  beforeEach(() => {
+    vi.useFakeTimers({ toFake: ['Date', 'setTimeout', 'clearTimeout'] });
+    stderr = stubStderr();
+  });
+  afterEach(() => {
+    stderr.mockRestore();
+    vi.useRealTimers();
+  });
+
+  it('stops the commit cadence before it waits for the merges, and reports nothing when both finish', async () => {
+    const calls: string[] = [];
+    await settleRecoveryOwnerBeforeExit('exit-team', 1000, {
+      stopCadence: async (teamName) => { calls.push(`cadence:${teamName}`); },
+      quiesce: async (timeoutMs) => { calls.push(`quiesce:${timeoutMs}`); return true; },
+    });
+    expect(calls).toEqual(['cadence:exit-team', 'quiesce:1000']);
+    expect(stderr).not.toHaveBeenCalled();
+  });
+
+  it('still waits for the merges when the cadence cannot be stopped', async () => {
+    const quiesce = vi.fn(async (_timeoutMs: number) => true);
+    await settleRecoveryOwnerBeforeExit('exit-team', 1000, {
+      stopCadence: async () => { throw new Error('hook file is locked'); },
+      quiesce,
+    });
+    expect(quiesce).toHaveBeenCalledTimes(1);
+    expect(stderr).toHaveBeenCalledWith(expect.stringContaining('commit cadence was not stopped: hook file is locked'));
+  });
+
+  it('gives the merge wait only the time the cadence stop left of the shared bound', async () => {
+    const quiesce = vi.fn(async (_timeoutMs: number) => true);
+    const settled = settleRecoveryOwnerBeforeExit('exit-team', 1000, {
+      stopCadence: () => new Promise<void>((resolve) => { setTimeout(resolve, 400); }),
+      quiesce,
+    });
+    await vi.advanceTimersByTimeAsync(400);
+    await settled;
+    expect(quiesce).toHaveBeenCalledWith(600);
+  });
+
+  it('exits at the shared bound when the cadence stop hangs, without waiting for the merges', async () => {
+    const quiesce = vi.fn(async (_timeoutMs: number) => true);
+    let done = false;
+    const settled = settleRecoveryOwnerBeforeExit('exit-team', 1000, {
+      stopCadence: () => new Promise<void>(() => undefined),
+      quiesce,
+    }).then(() => { done = true; });
+    await vi.advanceTimersByTimeAsync(999);
+    expect(done).toBe(false);
+    await vi.advanceTimersByTimeAsync(1);
+    await settled;
+    expect(quiesce).not.toHaveBeenCalled();
+    expect(stderr).toHaveBeenCalledWith(expect.stringContaining('exits before its cleanup finished'));
+  });
+
+  it('exits at the shared bound when a merge never ends', async () => {
+    const settled = settleRecoveryOwnerBeforeExit('exit-team', 1000, {
+      stopCadence: async () => undefined,
+      quiesce: () => new Promise<boolean>(() => undefined),
+    });
+    await vi.advanceTimersByTimeAsync(1000);
+    await settled;
+    expect(stderr).toHaveBeenCalledWith(expect.stringContaining('exits before its cleanup finished'));
+  });
+
+  it('reports a merge still running when the wait ends unfinished, and does not throw when the wait fails', async () => {
+    expect(await settleRecoveryOwnerBeforeExit('exit-team', 1000, {
+      stopCadence: async () => undefined,
+      quiesce: async () => false,
+    })).toBe(false);
+    expect(stderr).toHaveBeenCalledWith(expect.stringContaining('recovery owner exits while a merge is still running'));
+
+    stderr.mockClear();
+    await expect(settleRecoveryOwnerBeforeExit('exit-team', 1000, {
+      stopCadence: async () => undefined,
+      quiesce: async () => { throw new Error('merge lock lost'); },
+    })).resolves.toBe(false);
+    expect(stderr).toHaveBeenCalledWith(expect.stringContaining('merge quiesce failed: merge lock lost'));
+  });
+  it('uses the commit cadence stop and the merge quiesce by default, and reports a settled exit', async () => {
+    const calls: string[] = [];
+    vi.resetModules();
+    vi.doMock('../runtime-v2.js', async (importOriginal) => ({
+      ...(await importOriginal<typeof import('../runtime-v2.js')>()),
+      stopTeamCadenceForHandOff: async (teamName: string) => { calls.push(`cadence:${teamName}`); },
+    }));
+    vi.doMock('../merge-orchestrator.js', async (importOriginal) => ({
+      ...(await importOriginal<typeof import('../merge-orchestrator.js')>()),
+      quiesceMergeOrchestrators: async (timeoutMs: number) => { calls.push(`quiesce:${timeoutMs}`); return true; },
+    }));
+    try {
+      const { settleRecoveryOwnerBeforeExit: settleWithDefaults } = await import('../runtime-cli.js');
+      await expect(settleWithDefaults('exit-team', 1000)).resolves.toBe(true);
+      expect(calls[0]).toBe('cadence:exit-team');
+      expect(calls[1]).toMatch(/^quiesce:\d+$/);
+      expect(calls).toHaveLength(2);
+    } finally {
+      vi.doUnmock('../runtime-v2.js');
+      vi.doUnmock('../merge-orchestrator.js');
+      vi.resetModules();
     }
   });
 });

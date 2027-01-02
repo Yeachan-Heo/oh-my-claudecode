@@ -207,6 +207,11 @@ export type TeamApiEnvelope =
   | { ok: true; operation: TeamApiOperation; data: Record<string, unknown> }
   | { ok: false; operation: TeamApiOperation | 'unknown'; error: { code: string; message: string } };
 
+/** Event types OMC writes itself, when a team sleeps, wakes or changes its leader; append-event refuses them from any caller. */
+const OMC_ONLY_EVENT_TYPES: readonly TeamEventType[] = ['team_sleep', 'team_wake', 'team_takeover'];
+/** Event types append-event accepts: every team event type except the ones OMC writes itself. */
+const APPENDABLE_EVENT_TYPES: readonly TeamEventType[] = TEAM_EVENT_TYPES.filter((type) => !OMC_ONLY_EVENT_TYPES.includes(type));
+
 function isFiniteInteger(value: unknown): value is number {
   return typeof value === 'number' && Number.isInteger(value) && Number.isFinite(value);
 }
@@ -1521,7 +1526,17 @@ export async function executeTeamApiOperation(
           return { ok: false, operation, error: { code: 'invalid_input', message: 'team_name, type, worker are required' } };
         }
         if (!TEAM_EVENT_TYPES.includes(eventType as TeamEventType)) {
-          return { ok: false, operation, error: { code: 'invalid_input', message: `type must be one of: ${TEAM_EVENT_TYPES.join(', ')}` } };
+          return { ok: false, operation, error: { code: 'invalid_input', message: `type must be one of: ${APPENDABLE_EVENT_TYPES.join(', ')}` } };
+        }
+        if (OMC_ONLY_EVENT_TYPES.includes(eventType as TeamEventType)) {
+          return {
+            ok: false,
+            operation,
+            error: {
+              code: 'event_type_reserved',
+              message: `${eventType} is written only by OMC itself, when a team sleeps, wakes or changes its leader; append-event cannot record it`,
+            },
+          };
         }
         const event = await teamAppendEvent(teamName, {
           type: eventType as TeamEventType,

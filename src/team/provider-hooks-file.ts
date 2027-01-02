@@ -113,6 +113,19 @@ export function installHookScript(): string {
   return target;
 }
 
+/**
+ * Refresh the installed hook script when a copy exists, so a start runs the script of this release. Never creates the copy
+ * and never changes a hooks file. A failure is a warning on stderr, and the start goes on.
+ */
+export function refreshInstalledHookScript(): void {
+  if (!existsSync(getGlobalOmcStatePath('provider-hooks', HOOK_SCRIPT_NAME))) return;
+  try {
+    installHookScript();
+  } catch (error) {
+    console.error(`warning: the provider hook script was not refreshed: ${error instanceof Error ? error.message : String(error)}`);
+  }
+}
+
 function isPlainObject(value: unknown): value is Record<string, unknown> {
   return typeof value === 'object' && value !== null && !Array.isArray(value);
 }

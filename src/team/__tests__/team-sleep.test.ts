@@ -4,6 +4,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 
 import { readTeamConfig } from '../monitor.js';
+import { readTeamEvents } from '../events.js';
 import { hostBootNow } from '../host-boot.js';
 import { classifyAllDeadRecoveryEvidence } from '../runtime-cli.js';
 import { sleepStopsWorkers } from '../runtime-v2.js';
@@ -881,6 +882,44 @@ describe('sleepTeam', () => {
     expect(config.next_task_id).toBe(42);
     expect(config.sleep?.phase).toBe('asleep');
     expect(config.workers.every((w) => w.parked !== undefined && w.pane_id === undefined)).toBe(true);
+  });
+
+  describe('the team_sleep event', () => {
+    const sleepEvents = async () => (await readTeamEvents(teamName, cwd)).filter((event) => event.type === 'team_sleep');
+
+    it('records one event for an asleep team', async () => {
+      writeConfig(baseConfig());
+
+      await expect(sleep()).resolves.toMatchObject({ outcome: 'asleep' });
+
+      expect(await sleepEvents()).toEqual([expect.objectContaining({ type: 'team_sleep', worker: 'leader-fixed', reason: 'asleep:user' })]);
+    });
+
+    it('records one event for a partial sleep', async () => {
+      writeConfig(baseConfig());
+      state.liveness.set('%2', 'unknown');
+
+      await expect(sleep()).resolves.toMatchObject({ outcome: 'partial' });
+
+      expect(await sleepEvents()).toEqual([expect.objectContaining({ type: 'team_sleep', worker: 'leader-fixed', reason: 'partial:user' })]);
+    });
+
+    it('records nothing for a refused sleep', async () => {
+      writeConfig(baseConfig());
+
+      await expect(sleep({ instanceId: OTHER_INSTANCE })).resolves.toMatchObject({ outcome: 'refused' });
+
+      expect(await sleepEvents()).toEqual([]);
+    });
+
+    it('keeps the asleep result when the event cannot be written', async () => {
+      writeConfig(baseConfig());
+      // A directory where the event log is a file: the append fails after the final write.
+      mkdirSync(absPath(cwd, TeamPaths.events(teamName)), { recursive: true });
+
+      await expect(sleep()).resolves.toMatchObject({ outcome: 'asleep' });
+      expect(readConfigFile().sleep?.phase).toBe('asleep');
+    });
   });
 
   describe('classifyAllDeadRecoveryEvidence after a sleep', () => {

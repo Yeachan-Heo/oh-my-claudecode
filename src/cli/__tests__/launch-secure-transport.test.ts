@@ -60,4 +60,20 @@ describe('secure credential transport failure cleanup', () => {
       else process.env.ANTHROPIC_API_KEY = savedApiKey;
     }
   });
+
+  it('does not transport a launcher credential that the given environment lacks', () => {
+    const savedApiKey = process.env.ANTHROPIC_API_KEY;
+    process.env.ANTHROPIC_API_KEY = 'launcher-secret-value';
+    writeFileSyncMock.mockClear();
+
+    try {
+      const transport = buildSensitiveEnvFilePrefix(['ANTHROPIC_API_KEY'], {});
+      expect(transport.prefix).toBe('');
+      expect(transport.paths).toEqual([]);
+      expect(writeFileSyncMock).not.toHaveBeenCalled();
+    } finally {
+      if (savedApiKey === undefined) delete process.env.ANTHROPIC_API_KEY;
+      else process.env.ANTHROPIC_API_KEY = savedApiKey;
+    }
+  });
 });
