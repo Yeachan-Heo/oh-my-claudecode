@@ -206,7 +206,8 @@ export function keepsEditedLinesOf(repoRoot: string, commit: string, heldTip: st
   const edited = new Set<string>();
   for (const [path, places] of followLines(repoRoot, commit, starts, heldTip).get(heldTip) ?? []) {
     const entry = entryAt(repoRoot, heldTip, path);
-    if (!entry || entry.mode === GITLINK_MODE) continue;
+    // The target of a symlink is no line: keepsOpaqueFileOf() compares the whole entry.
+    if (!entry || entry.mode === GITLINK_MODE || entry.mode === SYMLINK_MODE) continue;
     const content = git(repoRoot, 'cat-file', 'blob', entry.sha).toString('utf-8').split('\n');
     for (const [place, first] of places) {
       const line = content[place - 1]?.trim();
