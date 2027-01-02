@@ -35,7 +35,7 @@ import {
   windowsOwnerStartTicks,
   windowsOwnerTreeTerminationScript,
 } from './runtime-owner-process-tree-windows.js';
-import { hooksOutsideGroup, resumeHooks, stopHooks } from './runtime-owner-stop-hooks.js';
+import { hooksOutsideGroup, resumeHooks, resumeOwnerGroup, stopHooks, stopOwnerGroup } from './runtime-owner-stop-hooks.js';
 import { type KnownHooks, unfinishedHooksOf, unfinishedProcessesOf } from './runtime-owner-unfinished-hooks.js';
 
 export { ownerTeamTreePaths, windowsOwnerTreeTerminationScript };
@@ -652,12 +652,14 @@ export async function terminateServiceOwnerProcessGroup(
     }
   };
   if (!remember(initial.members)) return 'unknown';
+  let marker: string | undefined;
   // Without a live process in the owner's group or session, ending the other hooks removes no trace of an unresolved one.
   if (!initial.pidReused && (initial.leaderAlive || initial.members.some(member => member.hookMarker === undefined))) {
     const linuxHooks = process.platform === 'linux'
       ? linuxFencedHookContextFor(processStartedAt, serviceOwnerStartedAt, teamPaths, instanceId) : undefined;
     const darwinHooks = process.platform === 'darwin'
       ? darwinFencedHookContextFor(processStartedAt, serviceOwnerStartedAt, teamPaths, instanceId) : undefined;
+    marker = (linuxHooks ?? darwinHooks)?.marker;
     for (;;) {
       const found = linuxHooks ? resolveOwnerHooks(pid, linuxHooks) : darwinHooks ? resolveDarwinOwnerHooks(pid, darwinHooks) : [];
       // A scan for hooks on Linux has the session too. The members of a living owner are not known without one.
@@ -672,7 +674,17 @@ export async function terminateServiceOwnerProcessGroup(
     }
   }
   const stopped: KnownHooks = new Map();
+  let groupStopped = false;
   try {
+    if (marker !== undefined) {
+      if (initial.leaderAlive && process.platform === 'linux' && currentProcessStartIdentity(pid) !== processStartedAt) return 'identity-mismatch';
+      groupStopped = true;
+      const started = await stopOwnerGroup(pid, marker, () => {
+        const group = inspectOwnerGroup(pid);
+        return group.status === 'unknown' ? undefined : group.status === 'alive' ? group.members : [];
+      });
+      if (started === 'unknown' || !remember(started)) return 'unknown';
+    }
     // A hook that sees the owner end could start a child and end itself before the next look.
     if (!await stopHooks(ownHooks, remember, stopped)) return 'unknown';
     if (initial.pidReused) {
@@ -685,12 +697,16 @@ export async function terminateServiceOwnerProcessGroup(
         deadlineAt: new Date(deadline).toISOString(), force: true,
       });
       if (terminated === 'identity-mismatch' || terminated === 'unknown' || terminated === 'deadline-exceeded') return terminated;
-      if (terminated === 'terminated') result = 'terminated';
+      if (terminated === 'terminated') {
+        groupStopped = false;
+        result = 'terminated';
+      }
     } else {
       // The leader is gone, a zombie, or a live Darwin session leader; the group was
       // already proven ours by inspectServiceOwnerGroup.
       try {
         process.kill(-pid, 'SIGKILL');
+        groupStopped = false;
         result = 'terminated';
       } catch (error) {
         if ((error as NodeJS.ErrnoException).code !== 'ESRCH') return 'unknown';
@@ -758,6 +774,7 @@ export async function terminateServiceOwnerProcessGroup(
     }
   } finally {
     resumeHooks(stopped);
+    if (groupStopped) resumeOwnerGroup(pid);
   }
 }
 

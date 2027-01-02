@@ -175,6 +175,20 @@ function hasMarkedGitAbove(pid: number, marker: string): boolean {
   }
 }
 
+/** Whether this process in the group of the owner is Git, or runs for Git: what it started can be a hook. */
+export function isGitOrBelow(pid: number, marker: string): boolean {
+  const environment = readLinuxHookEnvironment(pid);
+  if (environment.kind === 'gone') return false;
+  const entries = environment.kind === 'ok' ? environment.value.split('\0') : [];
+  if (entries.includes(marker) && entries.some((entry) => entry.startsWith('GIT_PREFIX='))) return true;
+  try {
+    if (isGit(readFileSync(linuxProcPath(pid, 'cmdline'), 'utf8').split('\0')[0] ?? '')) return true;
+  } catch (error) {
+    return procErrorRead(error).kind !== 'gone';
+  }
+  return hasMarkedGitAbove(pid, marker);
+}
+
 /** A process without the marker or GIT_PREFIX: one that Git still waits for can be a hook that cleared its environment. Agents never are. */
 function unmarkedState(pid: number, marker: string): 'skip' | 'exited' | 'blocking' {
   if (!hasMarkedGitAbove(pid, marker)) return 'skip';

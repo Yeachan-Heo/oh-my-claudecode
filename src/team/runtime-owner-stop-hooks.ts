@@ -1,7 +1,7 @@
 // Stops hooks before a shutdown ends them. A hook could start a child between the last look at it and its end, and with the hook gone nothing
 // would show whose that child is. A stopped one starts nothing, so a look at it then finds all of its children.
-import { darwinHookDescendants, darwinStartOf, killOwnerDarwinFencedHooks, readDarwinProcessListing, runningDarwinHooks } from './runtime-owner-darwin-fenced-hooks.js';
-import { hookDescendants, killOwnerFencedHooks, runningHooks, type OwnerGroupMember } from './runtime-owner-fenced-hooks.js';
+import { darwinGitOrBelow, darwinHookDescendants, darwinStartOf, killOwnerDarwinFencedHooks, readDarwinProcessListing, runningDarwinHooks } from './runtime-owner-darwin-fenced-hooks.js';
+import { hookDescendants, isGitOrBelow, killOwnerFencedHooks, runningHooks, type OwnerGroupMember } from './runtime-owner-fenced-hooks.js';
 import { readLinuxProcStat, RESIDENT_RUNTIME_INSTANCE_ENV_KEY } from './scale-up-descendants.js';
 
 /** A process that waits for a device stops only later. It is ended without that then. */
@@ -59,6 +59,49 @@ export async function stopHooks(
     }
   } catch {
     return false;
+  }
+}
+
+/**
+ * Stops the owner's process group before it is ended, and returns what its Git processes and hooks started outside it. Such a process can have
+ * left the session and have no marker, so nothing shows whose it is once the group has ended. Stopped, the group starts nothing after this look.
+ * `readGroup` lists the living processes of the group and its session, undefined when it cannot.
+ */
+export async function stopOwnerGroup(
+  groupId: number, marker: string, readGroup: () => readonly OwnerGroupMember[] | undefined,
+): Promise<OwnerGroupMember[] | 'unknown'> {
+  try {
+    const until = Date.now() + STOP_WAIT_MS;
+    let group: OwnerGroupMember[];
+    for (;;) {
+      process.kill(-groupId, 'SIGSTOP');
+      const members = readGroup();
+      if (!members) return 'unknown';
+      group = members.filter(({ leftGroup }) => !leftGroup);
+      if (haveStopped(group) || Date.now() >= until) break;
+      await new Promise(resolve => setTimeout(resolve, 2));
+    }
+    const inGroup = new Set(group.map(({ pid }) => pid));
+    const pids = Array.from(inGroup).filter((pid) => pid !== groupId);
+    const forGit = new Set(process.platform === 'darwin' ? darwinGitOrBelow(pids, marker) : pids.filter((pid) => isGitOrBelow(pid, marker)));
+    const parents = group.filter(({ pid }) => forGit.has(pid)).flatMap((member) => {
+      const parent = { ...member, hookMarker: marker, startedByGit: true };
+      if (process.platform !== 'darwin') return [parent];
+      const startIdentity = darwinStartOf(member.pid);
+      return startIdentity === null ? [] : [{ ...parent, startIdentity }];
+    });
+    return (process.platform === 'darwin' ? darwinHookDescendants(parents) : hookDescendants(parents)).filter(({ pid }) => !inGroup.has(pid));
+  } catch (error) {
+    return (error as NodeJS.ErrnoException).code === 'ESRCH' ? [] : 'unknown';
+  }
+}
+
+/** Lets a group go on that a shutdown stopped and then did not end. */
+export function resumeOwnerGroup(groupId: number): void {
+  try {
+    process.kill(-groupId, 'SIGCONT');
+  } catch {
+    // It has ended.
   }
 }
 

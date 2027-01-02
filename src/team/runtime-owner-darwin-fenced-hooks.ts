@@ -491,6 +491,19 @@ export function darwinStartOf(pid: number): string | null {
   return null;
 }
 
+/** As isGitOrBelow() on Linux, for these processes at once. Throws when the processes cannot be read. */
+export function darwinGitOrBelow(pids: readonly number[], marker: string): number[] {
+  const [native, listing] = [darwinProcessReader(), readDarwinProcessListing()];
+  if (!native || !listing) throw new Error('The processes cannot be read');
+  return pids.filter((pid) => {
+    const entry = listing.entries.get(pid);
+    if (!entry || /^[ZX]/.test(entry.stat)) return false;
+    const environment = native.processEnvironment(pid);
+    return (Array.isArray(environment) && isMarkedHook(environment, marker)) || isGit(readDarwinCommand(pid)?.[0] ?? '')
+      || hasMarkedGitAbove(entry, listing.entries, marker, native);
+  });
+}
+
 /** So many lists of processes are read while a hook ends right after each of them. */
 const HOOK_LOOKS = 5;
 

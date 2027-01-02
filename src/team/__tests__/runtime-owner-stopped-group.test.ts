@@ -1,0 +1,120 @@
+/** A process that a hook in the owner's group starts right before the first signal to that group, when the last look for hooks is over. */
+import { execFileSync, spawn } from 'node:child_process';
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { afterEach, describe, expect, it, vi } from 'vitest';
+
+const fault = vi.hoisted(() => ({ listFails: false }));
+
+vi.mock('node:fs', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('node:fs')>();
+  return {
+    ...actual,
+    readdirSync: ((...args: Parameters<typeof actual.readdirSync>) => {
+      if (fault.listFails && String(args[0]) === '/proc') throw Object.assign(new Error('EIO: simulated'), { code: 'EIO' });
+      return actual.readdirSync(...args);
+    }) as typeof actual.readdirSync,
+  };
+});
+
+import { isServiceOwnerGroupConfirmedStopped, terminateServiceOwnerProcessGroup } from '../runtime-owner-process-tree.js';
+import { RESIDENT_RUNTIME_INSTANCE_ENV_KEY, readLinuxProcStat } from '../scale-up-descendants.js';
+import { currentProcessStartIdentity, currentStrictProcessStartIdentity } from '../team-owner-epoch.js';
+
+const INSTANCE = 'stopped-group-instance';
+const pause = (ms: number): void => void Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ms);
+const stateOf = (pid: number): string => readLinuxProcStat(pid)?.state ?? 'X';
+
+describe.runIf(process.platform === 'linux')('what a process in the group of the owner starts right before the group is signalled', () => {
+  const started: number[] = [];
+  const folders: string[] = [];
+
+  afterEach(() => {
+    vi.restoreAllMocks();
+    fault.listFails = false;
+    for (const pid of started.splice(0)) {
+      try {
+        process.kill(pid, 'SIGKILL');
+      } catch {
+        // It has ended.
+      }
+    }
+    for (const folder of folders.splice(0)) rmSync(folder, { recursive: true, force: true });
+  });
+
+  /** An owner with a process in its group, a Git hook or its own, that starts a detached one without the marker when told to. */
+  async function startOwner(parent: 'hook' | 'own process') {
+    const root = realpathSync(mkdtempSync(join(tmpdir(), 'omc-stopped-group-')));
+    const files = realpathSync(mkdtempSync(join(tmpdir(), 'omc-stopped-group-files-')));
+    folders.push(root, files);
+    const [script, ready, go, child] = [join(files, 'parent.cjs'), join(files, 'ready'), join(files, 'go'), join(files, 'child')];
+    writeFileSync(script, `
+      const fs = require('node:fs');
+      fs.writeFileSync(${JSON.stringify(ready)}, String(process.pid));
+      const timer = setInterval(() => {
+        if (!fs.existsSync(${JSON.stringify(go)})) return;
+        clearInterval(timer);
+        const helper = require('node:child_process').spawn(process.execPath, ['-e', 'setInterval(() => {}, 1000)'], { detached: true, stdio: 'ignore', env: { PATH: process.env.PATH } });
+        fs.writeFileSync(${JSON.stringify(child + '.new')}, String(helper.pid));
+        fs.renameSync(${JSON.stringify(child + '.new')}, ${JSON.stringify(child)});
+        setInterval(() => {}, 1000);
+      }, 1);
+    `);
+    const env = { ...process.env, [RESIDENT_RUNTIME_INSTANCE_ENV_KEY]: INSTANCE };
+    const git = (...args: string[]) => execFileSync('git', ['-c', 'user.name=t', '-c', 'user.email=t@t', ...args], { cwd: root, stdio: 'ignore' });
+    git('init');
+    git('commit', '--allow-empty', '-m', 'base');
+    mkdirSync(join(root, '.git', 'hooks'), { recursive: true });
+    writeFileSync(join(root, '.git', 'hooks', 'post-checkout'), `#!/bin/sh\nexec '${process.execPath}' '${script}'\n`, { mode: 0o755 });
+    const command = parent === 'hook' ? ['git', ['checkout', '-b', 'next']] : [process.execPath, [script]];
+    const owner = spawn(process.execPath, ['-e', `
+      require('node:child_process').spawn(...${JSON.stringify(command)}, { stdio: 'ignore' });
+      setInterval(() => {}, 1000);
+    `], { cwd: root, env, detached: true, stdio: 'ignore' });
+    started.push(owner.pid!);
+    await vi.waitFor(() => expect(existsSync(ready)).toBe(true), { timeout: 10_000 });
+    started.push(Number(readFileSync(ready, 'utf8')));
+
+    const kill = process.kill.bind(process);
+    let childPid = 0;
+    vi.spyOn(process, 'kill').mockImplementation((pid, signal) => {
+      if (pid === -owner.pid! && signal !== 0 && childPid === 0) {
+        writeFileSync(go, '');
+        for (let n = 0; n < 2_000 && !existsSync(child); n += 1) pause(5);
+        childPid = Number(readFileSync(child, 'utf8'));
+        started.push(childPid);
+      }
+      return kill(pid, signal);
+    });
+    const identity = [owner.pid!, currentProcessStartIdentity(owner.pid!)!, currentStrictProcessStartIdentity(owner.pid!)!] as const;
+    return { root, identity, childPid: () => childPid };
+  }
+
+  it('ends one that a Git hook started, also when it left the session and has no marker', async () => {
+    const { root, identity, childPid } = await startOwner('hook');
+    await expect(terminateServiceOwnerProcessGroup(...identity, 10_000, [root], INSTANCE)).resolves.toBe('terminated');
+    expect(childPid()).toBeGreaterThan(0);
+    expect(stateOf(childPid())).toMatch(/^[ZX]$/);
+    expect(isServiceOwnerGroupConfirmedStopped(...identity, [root], INSTANCE)).toBe(true);
+  }, 40_000);
+
+  it('leaves one alone that the owner started without Git', async () => {
+    const { root, identity, childPid } = await startOwner('own process');
+    await expect(terminateServiceOwnerProcessGroup(...identity, 10_000, [root], INSTANCE)).resolves.toBe('terminated');
+    expect(stateOf(childPid())).not.toMatch(/^[ZXT]$/);
+  }, 40_000);
+
+  it('lets the owner go on when nobody can see what its hooks started', async () => {
+    const { root, identity, childPid } = await startOwner('hook');
+    const kill = vi.mocked(process.kill).getMockImplementation()!;
+    vi.mocked(process.kill).mockImplementation((pid, signal) => {
+      const sent = kill(pid, signal);
+      if (pid === -identity[0] && signal === 'SIGSTOP') fault.listFails = true;
+      return sent;
+    });
+    await expect(terminateServiceOwnerProcessGroup(...identity, 1_000, [root], INSTANCE)).resolves.toBe('unknown');
+    fault.listFails = false;
+    await vi.waitFor(() => expect([identity[0], started[1]!, childPid()].map(stateOf).join('')).toMatch(/^[RSD]{3}$/), { timeout: 5_000 });
+  }, 40_000);
+});
