@@ -7,9 +7,9 @@
  */
 import { mkdirSync, readFileSync } from 'node:fs';
 import { dirname } from 'node:path';
-import { z } from 'zod';
 import { atomicWriteJsonSync } from '../../lib/atomic-write.js';
 import { lockPathFor, withFileLockSync } from '../../lib/file-lock.js';
+import { arrayOf, isNonEmptyString, isRecord } from '../../lib/stored-shape.js';
 import { getGlobalOmcStatePath } from '../../utils/paths.js';
 import { CALIBRATION_PAIRS, type CalibrationResult } from './calibration.js';
 
@@ -38,19 +38,24 @@ export class CalibrationStoreError extends Error {
   }
 }
 
-const modelSchema = z.object({
-  model: z.string().min(1),
-  dimension: z.number().int().positive(),
-  threshold: z.number(),
-  similarMin: z.number(),
-  dissimilarMax: z.number(),
-  pairsVersion: z.string().min(1),
-  calibratedAt: z.string().min(1),
-});
+// Hooks load this module from an install without node_modules, so it checks by hand instead of with zod.
+function modelOf(value: unknown): ModelThreshold | null {
+  if (!isRecord(value)) return null;
+  const { model, dimension, threshold, similarMin, dissimilarMax, pairsVersion, calibratedAt } = value;
+  if (!isNonEmptyString(model) || typeof dimension !== 'number' || !Number.isInteger(dimension) || dimension < 1) return null;
+  if (typeof threshold !== 'number' || typeof similarMin !== 'number' || typeof dissimilarMax !== 'number') return null;
+  if (!isNonEmptyString(pairsVersion) || !isNonEmptyString(calibratedAt)) return null;
+  return { model, dimension, threshold, similarMin, dissimilarMax, pairsVersion, calibratedAt };
+}
 
-const storeSchema = z
-  .object({ schemaVersion: z.literal(1), models: z.array(modelSchema) })
-  .refine((store) => new Set(store.models.map((entry) => entry.model)).size === store.models.length, 'models must be unique');
+// Hooks load this module from an install without node_modules, so it checks by hand instead of with zod.
+function storeOf(value: unknown): ThresholdStore | null {
+  if (!isRecord(value) || value.schemaVersion !== 1) return null;
+  const models = arrayOf(value.models, modelOf);
+  // One record per model name.
+  if (models === null || new Set(models.map((entry) => entry.model)).size !== models.length) return null;
+  return { schemaVersion: 1, models };
+}
 
 const STORE_FILE = 'semantic-thresholds.json';
 const STORE_LOCK_TIMEOUT_MS = 5000;
@@ -75,9 +80,9 @@ function readStore(): ThresholdStore {
   } catch {
     throw damaged;
   }
-  const parsed = storeSchema.safeParse(json);
-  if (!parsed.success) throw damaged;
-  return parsed.data;
+  const store = storeOf(json);
+  if (store === null) throw damaged;
+  return store;
 }
 
 // Runs mutate on the store under the file lock and writes the store back. A throw from mutate writes nothing.

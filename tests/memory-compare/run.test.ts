@@ -1,6 +1,7 @@
 import { mkdirSync, mkdtempSync, realpathSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
-import { join } from 'node:path';
+import { dirname, join } from 'node:path';
+import { fileURLToPath } from 'node:url';
 import { afterEach, describe, expect, it } from 'vitest';
 import { overlayHits, structuredHits } from './adapter-reverie.js';
 import { type CompareKind, type Judgement, type ResultItem, type Split, summarize } from './metrics.js';
@@ -10,6 +11,7 @@ import {
   benchmarkLibrary,
   benchmarkQueries,
   checkPhrasingsCurrent,
+  checkScenarios,
   judge,
   measure,
   type CompareDataset,
@@ -49,10 +51,11 @@ function messageOf(action: () => unknown): string {
 }
 
 /** A judged question whose ranking holds the given texts, best first. */
-function judgement(split: Split, answer: string, texts: readonly string[], asOf?: string): Judgement {
+function judgement(split: Split, answer: string, texts: readonly string[], asOf?: string, scenario = 'q001'): Judgement {
   const kind: CompareKind = 'other-words';
   return {
     kind,
+    scenario,
     split,
     answer,
     expected: ['entry-a'],
@@ -540,13 +543,23 @@ describe('participantReports', () => {
       name: 'reverie-default',
       omc: false,
       status: 'ran',
-      sets: new Map([['pl', [judgement('eval', 'SECRET-ANSWER', HIT), judgement('eval', 'SECRET-ANSWER', MISS)]]]),
+      sets: new Map([
+        [
+          'pl',
+          [judgement('eval', 'SECRET-ANSWER', HIT, undefined, 'q001'), judgement('eval', 'SECRET-ANSWER', MISS, undefined, 'q002')],
+        ],
+      ]),
     },
     {
       name: 'reverie-no-forget',
       omc: false,
       status: 'ran',
-      sets: new Map([['pl', [judgement('eval', 'SECRET-ANSWER', MISS), judgement('eval', 'SECRET-ANSWER', MISS)]]]),
+      sets: new Map([
+        [
+          'pl',
+          [judgement('eval', 'SECRET-ANSWER', MISS, undefined, 'q001'), judgement('eval', 'SECRET-ANSWER', MISS, undefined, 'q002')],
+        ],
+      ]),
     },
     {
       name: 'omc-w',
@@ -556,9 +569,9 @@ describe('participantReports', () => {
         [
           'pl',
           [
-            judgement('eval', 'SECRET-ANSWER', HIT),
-            judgement('eval', 'SECRET-ANSWER', HIT),
-            judgement('tune', 'SECRET-ANSWER', MISS),
+            judgement('eval', 'SECRET-ANSWER', HIT, undefined, 'q001'),
+            judgement('eval', 'SECRET-ANSWER', HIT, undefined, 'q002'),
+            judgement('tune', 'SECRET-ANSWER', MISS, undefined, 'q003'),
           ],
         ],
       ]),
@@ -587,7 +600,9 @@ describe('participantReports', () => {
     const against = reports['omc-w']?.rivals?.['reverie-default'];
     expect(against?.netByLanguage).toEqual({ pl: { hit3: 1, hit8: 1 } });
     expect(against?.combinedNet).toEqual({ hit3: 1, hit8: 1 });
+    // Two scenarios: q001 gives the rival a gap of 0, q002 a gap of 1. Each counts once.
     expect(against?.mrr8?.meanDiff).toBe(0.5);
+    expect(against?.mrr8?.scenarios).toBe(2);
   });
 
   it('reports no private numbers without a private set', () => {
@@ -628,7 +643,12 @@ describe('participantReports net gain by language', () => {
   it('counts the public set and the eval set of a language together', () => {
     // hit@3: one gain (the eval-pl question); hit@8: two gains, the rank-5 question among them.
     expect(reports['omc-w']?.rivals?.['reverie-default']?.netByLanguage).toEqual({ pl: { hit3: 1, hit8: 2 } });
-    expect(reports['omc-w']?.rivals?.['reverie-default']?.combinedNet).toEqual({ hit3: 1, hit8: 2 });
+  });
+
+  it('leaves the eval set out of the combined figures, which are the memory-compare sets only', () => {
+    // Only the pl question counts: no gain at hit@3, and the rank-5 question is the one gain at hit@8.
+    expect(reports['omc-w']?.rivals?.['reverie-default']?.combinedNet).toEqual({ hit3: 0, hit8: 1 });
+    expect(reports['omc-w']?.combinedEval?.queries).toBe(1);
   });
 });
 
@@ -716,6 +736,147 @@ describe('participantReports gated false answers', () => {
   it('gives no gated count, and says so, when a returned text carries no gate flag', () => {
     expect(reports['reverie-no-forget']?.sets?.pl?.falseAnswersGated).toBeNull();
     expect(reports['reverie-no-forget']?.falseAnswersNote).toContain('Not decided');
+  });
+});
+
+describe('checkScenarios', () => {
+  const FIXTURE_DIR = join(dirname(fileURLToPath(import.meta.url)), '..', 'fixtures', 'memory-compare');
+
+  /** A memory-compare set of the given questions, each as [id, kind, split]. */
+  const setOf = (language: string, questions: [string, CompareKind, Split][]): CompareDataset => ({
+    language,
+    entries: [],
+    queries: questions.map(([id, kind, split]) => ({ id, project: 'p', lang: language, text: 't', kind, expected: [], split })),
+  });
+  const agreeing = [
+    setOf('pl', [
+      ['pl-q001', 'other-words', 'eval'],
+      ['pl-q002', 'no-answer', 'tune'],
+    ]),
+    setOf('en', [
+      ['en-q001', 'other-words', 'eval'],
+      ['en-q002', 'no-answer', 'tune'],
+    ]),
+  ];
+
+  it('accepts sets that hold the same scenarios', () => {
+    expect(() => checkScenarios(agreeing)).not.toThrow();
+  });
+
+  it('accepts the nine public sets as they are in the fixtures', () => {
+    const sets = ['pl', 'en', 'de', 'es', 'tr', 'ar', 'ja', 'zh', 'ko'].map(lang =>
+      readDatasetFile(join(FIXTURE_DIR, `${lang}.json`), `public set ${lang}`),
+    );
+    expect(() => checkScenarios(sets)).not.toThrow();
+  });
+
+  it('refuses a kind that differs between the languages of one scenario, and names the scenario only', () => {
+    const sets = [agreeing[0], setOf('en', [['en-q001', 'other-project', 'eval'], ['en-q002', 'no-answer', 'tune']])];
+    expect(messageOf(() => checkScenarios(sets))).toBe('scenario q001: its languages disagree on kind or split');
+  });
+
+  it('refuses a split that differs between the languages of one scenario', () => {
+    const sets = [agreeing[0], setOf('en', [['en-q001', 'other-words', 'eval'], ['en-q002', 'no-answer', 'eval']])];
+    expect(messageOf(() => checkScenarios(sets))).toBe('scenario q002: its languages disagree on kind or split');
+  });
+
+  it('refuses a scenario that a language lacks', () => {
+    const sets = [agreeing[0], setOf('en', [['en-q001', 'other-words', 'eval']])];
+    expect(messageOf(() => checkScenarios(sets))).toBe('scenario q002: is missing in a language');
+  });
+
+  it('refuses a question id that does not name the language of its set', () => {
+    const sets = [agreeing[0], setOf('en', [['pl-q001', 'other-words', 'eval'], ['en-q002', 'no-answer', 'tune']])];
+    expect(messageOf(() => checkScenarios(sets))).toBe('public set en: a question id must be <language>-q<number>');
+  });
+
+  it('refuses two questions of one scenario in one language, which would count it twice', () => {
+    const sets = [
+      setOf('pl', [
+        ['pl-q001', 'other-words', 'eval'],
+        ['pl-q001', 'other-words', 'eval'],
+      ]),
+      setOf('en', [['en-q001', 'other-words', 'eval']]),
+    ];
+    expect(messageOf(() => checkScenarios(sets))).toBe('scenario q001: holds two questions in pl');
+  });
+});
+
+describe('participantReports keeps the eval sets out of the decision measure', () => {
+  const outcomes: ParticipantOutcome[] = [
+    {
+      name: 'omc-w',
+      omc: true,
+      status: 'ran',
+      sets: new Map([
+        ['pl', [judgement('eval', 'SECRET-ANSWER', HIT, undefined, 'q001')]],
+        ['eval-pl', [judgement('eval', 'SECRET-ANSWER', MISS, undefined, 'q001')]],
+      ]),
+    },
+    {
+      name: 'reverie-default',
+      omc: false,
+      status: 'ran',
+      sets: new Map([
+        ['pl', [judgement('eval', 'SECRET-ANSWER', MISS, undefined, 'q001')]],
+        ['eval-pl', [judgement('eval', 'SECRET-ANSWER', HIT, undefined, 'q001')]],
+      ]),
+    },
+  ];
+  const reports = participantReports(outcomes, ['pl', 'eval-pl']);
+  const against = reports['omc-w']?.rivals?.['reverie-default'];
+
+  it('scores the decision on the memory-compare set alone', () => {
+    // Counted with the eval set, the two versions of the scenario would cancel to a gap of zero.
+    expect(against?.mrr8?.meanDiff).toBe(1);
+    expect(against?.mrr8?.scenarios).toBe(1);
+    expect(against?.combinedNet).toEqual({ hit3: 1, hit8: 1 });
+  });
+
+  it('keeps the eval set as a control in the language', () => {
+    expect(against?.netByLanguage).toEqual({ pl: { hit3: 0, hit8: 0 } });
+  });
+});
+
+describe('participantReports gives the private set its own MRR@8', () => {
+  const outcomes: ParticipantOutcome[] = [
+    {
+      name: 'omc-w',
+      omc: true,
+      status: 'ran',
+      sets: new Map([
+        ['pl', [judgement('eval', 'SECRET-ANSWER', HIT, undefined, 'q001')]],
+        [
+          'private',
+          [judgement('eval', 'SECRET-ANSWER', HIT, undefined, 'p1'), judgement('eval', 'SECRET-ANSWER', HIT, undefined, 'p2')],
+        ],
+      ]),
+    },
+    {
+      name: 'reverie-default',
+      omc: false,
+      status: 'ran',
+      sets: new Map([
+        ['pl', [judgement('eval', 'SECRET-ANSWER', MISS, undefined, 'q001')]],
+        [
+          'private',
+          [judgement('eval', 'SECRET-ANSWER', MISS, undefined, 'p1'), judgement('eval', 'SECRET-ANSWER', HIT, undefined, 'p2')],
+        ],
+      ]),
+    },
+  ];
+  const reports = participantReports(outcomes, ['pl']);
+  const against = reports['omc-w']?.rivals?.['reverie-default'];
+
+  it('pairs the private questions one by one, with an interval', () => {
+    // Per question the gaps are 1 and 0: the mean is 0.5, and the resampled means span 0 to 1.
+    expect(against?.privateMrr8?.meanDiff).toBe(0.5);
+    expect(against?.privateMrr8?.lower95).toBe(0);
+    expect(against?.privateMrr8?.upper95).toBe(1);
+  });
+
+  it('keeps the private texts out of the report', () => {
+    expect(JSON.stringify(reports)).not.toContain('SECRET');
   });
 });
 

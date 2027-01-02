@@ -36,6 +36,7 @@ import { formatPageHistory, listPageVersions } from '../hooks/wiki/past-time.js'
 import { linkPage, unlinkPage } from '../hooks/wiki/relations.js';
 import type { WikiRoot } from '../hooks/wiki/storage.js';
 import { NO_PROJECT_REASON, noProjectOf, resolveMemoryLocation } from '../lib/memory-location.js';
+import { trustedDirectory } from '../lib/trusted-directory.js';
 import type { ToolDefinition } from './types.js';
 
 const WRITE_ACTIONS: ReadonlySet<string> = new Set(['edit', 'withdraw', 'undo', 'link', 'unlink']);
@@ -200,7 +201,7 @@ async function run(args: MemoryEntryArgs): Promise<ToolResult> {
     const refusal = memoryWriteRefusal();
     if (refusal !== null) return failure(refusal);
   }
-  const project = args.workingDirectory ?? process.cwd();
+  const project = args.workingDirectory ?? trustedDirectory();
   switch (args.action) {
     case 'show': {
       const id = need(args.action, args.id, 'id');

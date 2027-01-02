@@ -10,6 +10,7 @@
  */
 
 import { join } from 'node:path';
+import { memorySwitch } from '../../../scripts/lib/memory-switch.cjs';
 import { nativeMemoryDir } from '../../../scripts/lib/native-memory-dir.mjs';
 import { sha256Hex } from '../../hooks/wiki/history.js';
 import { localDay } from '../../hooks/wiki/lifecycle.js';
@@ -120,7 +121,7 @@ export function findSimilar(
     }
   }
 
-  const hits = rankMemory({ text, project: projectOfWiki(project), today }, [...sources.keys()]);
+  const hits = rankMemory({ text, project: projectOfWiki(project), today, memory: memorySwitch('memory', env) }, [...sources.keys()]);
   const similar: SimilarEntry[] = [];
   for (const hit of hits) {
     const source = sources.get(hit.candidate);

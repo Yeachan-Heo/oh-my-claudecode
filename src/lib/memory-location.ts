@@ -25,6 +25,7 @@ import {
   getProjectOmcDir,
   isSensitiveStateLocation,
 } from './worktree-paths.js';
+import { trustedDirectory } from './trusted-directory.js';
 
 export { isHomeOrFilesystemRoot };
 
@@ -196,7 +197,7 @@ export function noProjectOf(workingDirectory: string | undefined): NoProject | n
   if (!memorySwitch('memory', process.env)) return null;
   let dir: string;
   try {
-    dir = realpathSync.native(resolve(workingDirectory ?? process.cwd()));
+    dir = realpathSync.native(resolve(workingDirectory ?? trustedDirectory()));
   } catch {
     return null;
   }

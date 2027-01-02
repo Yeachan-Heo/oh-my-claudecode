@@ -30,7 +30,7 @@ vi.mock('../../../hooks/wiki/memory-index.js', async (importOriginal) => {
 });
 
 const ENV_KEYS = [
-  'OMC_HOME', 'OMC_MEMORY', 'OMC_MEMORY_INDEX', 'OMC_MEMORY_SCOPE', 'OMC_TEST_SQLITE_NO_FTS5', 'OMC_EMBED_URL', 'OMC_EMBED_MODEL', 'OMC_EMBED_KEY_ENV',
+  'OMC_HOME', 'OMC_MEMORY', 'OMC_MEMORY_INDEX', 'OMC_MEMORY_SCOPE', 'OMC_MEMORY_HISTORY', 'OMC_TEST_SQLITE_NO_FTS5', 'OMC_EMBED_URL', 'OMC_EMBED_MODEL', 'OMC_EMBED_KEY_ENV',
 ] as const;
 
 interface Captured {
@@ -286,6 +286,25 @@ describe('omc memory subcommands', () => {
     expect(text).toContain('missing:');
     expect(text).toContain('  sqlite: ');
     expect(out.lines[out.lines.length - 1]).toMatch(/^vectors: /);
+  });
+
+  it('status lists every store of the register with its state, under OMC_MEMORY=1 only', async () => {
+    page('deploy-plan.md', []);
+    const off = capture();
+    await memoryStatusCommand(root, off.logger);
+    expect(off.lines).not.toContain('stores:');
+
+    process.env.OMC_MEMORY = '1';
+    process.env.OMC_MEMORY_INDEX = '0';
+    process.env.OMC_TEST_SQLITE_NO_FTS5 = '1';
+    const on = capture();
+    await memoryStatusCommand(root, on.logger);
+
+    expect(on.lines).toContain('stores:');
+    expect(on.lines.some((line) => line.startsWith('  claude-memory-history (computer): disabled: OMC_MEMORY_HISTORY is not 1; '))).toBe(true);
+    expect(on.lines.some((line) => /^  wiki \(project\): \d+ items \(files and folders\) at /.test(line))).toBe(true);
+    expect(on.lines.some((line) => line.startsWith('    consent: under OMC_MEMORY=1 a page is recalled only'))).toBe(true);
+    expect(off.lines.some((line) => line.startsWith('    consent: '))).toBe(false);
   });
 
   it('status lists the global library apart from the project, with its waiting pages, under OMC_MEMORY=1 only', async () => {

@@ -10,6 +10,7 @@ import { teamStateRoot } from './state-paths.js';
 import type { WorkerTransport } from './types.js';
 import { INBOX_SECTION_DELIMITER, mergeWorkerInboxPreservingNotices, readExistingInbox, withWorkerInboxLock } from './worker-inbox.js';
 import { usesPromptMode } from './worker-transport.js';
+import { memorySwitch } from '../../scripts/lib/memory-switch.cjs';
 
 export interface WorkerBootstrapParams {
   teamName: string;
@@ -418,7 +419,7 @@ function agentTypeGuidance(agentType: CliAgentType, reviewerRole = false): strin
  * CRITICAL: All task content is sanitized via sanitizePromptContent() before embedding.
  * Does NOT mutate the project AGENTS.md.
  */
-export function generateWorkerOverlay(params: WorkerBootstrapParams): string {
+export function generateWorkerOverlay(params: WorkerBootstrapParams, memory: string | null = null): string {
   const { teamName, workerName, agentType, tasks, bootstrapInstructions, reviewerRole, prFlowBaseBranch, packagesNotLinked, workspaceRepoNames, transport } = params;
   const instructionStateRoot = params.instructionStateRoot ?? DEFAULT_INSTRUCTION_STATE_ROOT;
   const workspaceRepoNote = workspaceRepoNames !== undefined && workspaceRepoNames.length > 0
@@ -672,7 +673,7 @@ ${cursorReviewer
     ? `## BEFORE YOU YIELD\n${renderWorkerExitContract(agentType, false)}`
     : `## BEFORE YOU EXIT\n${renderWorkerExitContract(agentType, false)}\nIf you skip this step, the leader cannot track your work and the task will appear stuck.`}
 
-${bootstrapInstructions ? `## Role Context\n${bootstrapInstructions}\n` : ''}`;
+${memory === null ? '' : `## Memory\n${memory}\n\n`}${bootstrapInstructions ? `## Role Context\n${bootstrapInstructions}\n` : ''}`;
 }
 
 /**
@@ -745,18 +746,36 @@ export async function ensureWorkerStateDir(
 }
 
 /**
+ * The memory a worker starts with: the rules and the approved decisions that match the text of its tasks (taskMemoryText). Null without
+ * OMC_MEMORY=1, in which case the memory module is not loaded at all. A failure leaves the start without memory; it never stops the start.
+ * Every worker of one start has the same tasks, so the caller reads this once and passes the result to each writeWorkerOverlay.
+ */
+export async function workerMemoryText(params: Pick<WorkerBootstrapParams, 'cwd' | 'tasks'>): Promise<string | null> {
+  if (!memorySwitch('memory', process.env)) return null;
+  try {
+    const { taskMemoryText } = await import('../hooks/memory-context/index.js');
+    const task = params.tasks.map(item => `${item.subject}\n${item.description}`).join('\n');
+    return await taskMemoryText({ cwd: params.cwd, task });
+  } catch {
+    return null;
+  }
+}
+
+/**
  * Write worker overlay as an AGENTS.md file in the worker state dir.
  * This is separate from the project AGENTS.md — it will be passed to the worker via inbox.
+ * `memory` comes from workerMemoryText. The overlay of a remote worker is copied to its host, so its caller passes null.
  */
 export async function writeWorkerOverlay(
-  params: WorkerBootstrapParams
+  params: WorkerBootstrapParams,
+  memory: string | null = null,
 ): Promise<string> {
   const { teamName, workerName, cwd } = params;
   const root = teamStateRoot(cwd, sanitizeName(teamName));
   const overlayPath = join(root, 'workers', sanitizeName(workerName), 'AGENTS.md');
   if (params.readOnlyRole) await ensureReadOnlyWorkerFiles(teamName, workerName, cwd);
   // A read role names the team state root by its absolute path: Edit does not expand $OMC_TEAM_STATE_ROOT.
-  const overlay = generateWorkerOverlay(params.readOnlyRole ? { ...params, instructionStateRoot: root } : params);
+  const overlay = generateWorkerOverlay(params.readOnlyRole ? { ...params, instructionStateRoot: root } : params, memory);
   await mkdir(dirname(overlayPath), { recursive: true });
   await writeFile(overlayPath, overlay, 'utf-8');
   return overlayPath;

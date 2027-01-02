@@ -26,7 +26,19 @@ import { loadApprovedCandidates, sha256Of } from '../../memory-recall/candidates
 import { postCompactClear, runRecall } from '../../memory-recall/recall.js';
 import { readState } from '../../memory-recall/state.js';
 import { addWorkingMemoryEntry, readNotepad, setPriorityContext } from '../../notepad/index.js';
-import { composeMemoryContext, START_LIMITS, type MemoryBlockKind, type MemoryContext } from '../index.js';
+import {
+  composeMemoryContext,
+  composeTaskMemoryContext,
+  START_LIMITS,
+  subagentRulesText,
+  TASK_LIMITS,
+  taskDecisionsText,
+  taskMemoryText,
+  type MemoryBlockKind,
+  type MemoryContext,
+  type TaskMemoryContext,
+} from '../index.js';
+import { generateWorkerOverlay, workerMemoryText } from '../../../team/worker-bootstrap.js';
 import { charsOf, entryItems, otherSessionsNote, selectBlock, type BlockItem } from '../select.js';
 
 // Counts the project resolutions of a call, the reads of one start, and makes the memory module fail. The real functions run.
@@ -102,7 +114,8 @@ const MEMORY_ON = { OMC_MEMORY: '1', OMC_MEMORY_RECALL: 'on' };
 const HOUR_MS = 60 * 60 * 1000;
 const ENV_KEYS = [
   'HOME', 'USERPROFILE', 'CLAUDE_CONFIG_DIR', 'OMC_MEMORY', 'OMC_MEMORY_RECALL', 'OMC_MEMORY_UTILITY', 'OMC_HOME', 'OMC_ENABLE_TOOLS',
-  'OMC_JEV_LOG_DIR', 'OMC_OFF_RECORD',
+  'OMC_JEV_LOG_DIR', 'OMC_OFF_RECORD', 'OMC_UNTRUSTED_ENVELOPE', 'EVAL_OMC_UNTRUSTED_ENVELOPE', 'OMC_PRIVATE_TAGS',
+  'OMC_CONTEXT_TEXT_SANITIZE',
 ] as const;
 
 let root: string;
@@ -1078,5 +1091,169 @@ describe('the working notes of a compaction start', () => {
     expect((await startOf('compact')).working ?? '').toContain('OFF-RECORD-NOTE');
     expect(readNotepad(root)).toBe(before);
     expect(existsSync(transitionStorePath())).toBe(false);
+  });
+});
+
+describe('the memory of a task start: a subagent or a worker', () => {
+  beforeEach(() => setMemory(true));
+
+  /** The text of one block of a task start, or an empty string when the start has none of that kind. */
+  const taskBlockOf = (context: TaskMemoryContext, kind: MemoryBlockKind): string =>
+    context.blocks.find(block => block.kind === kind)?.text ?? '';
+
+  /** Writes a page about deploys and approves it, as memory_save does. */
+  function approvedDeploy(): void {
+    writePage(root, pageOf('deploy.md', 'Deploy', 'Deploy notes in full.', { recall_summary: 'Deploy only on Thursday' }));
+    approve('deploy.md');
+  }
+
+  it('shows the approved decision that shares words with the task, under its title and id', async () => {
+    approvedDeploy();
+    const context = await composeTaskMemoryContext({ cwd: root, task: 'Plan the deploy for Friday' });
+    expect(taskBlockOf(context, 'pages')).toBe('- Deploy (wiki:deploy): Deploy only on Thursday');
+  });
+
+  it('shows no decision when the task text is absent or blank, and names recall_search', async () => {
+    approvedDeploy();
+    for (const task of [undefined, '   ']) {
+      const pages = taskBlockOf(await composeTaskMemoryContext({ cwd: root, task }), 'pages');
+      expect(pages).toContain('recall_search');
+      expect(pages).not.toContain('wiki:deploy');
+    }
+  });
+
+  it('leaves out a page without approval, even when the task shares its words', async () => {
+    writePage(root, pageOf('deploy.md', 'Deploy', 'Deploy notes in full.', { recall_summary: 'Deploy only on Thursday' }));
+    const context = await composeTaskMemoryContext({ cwd: root, task: 'deploy on Thursday' });
+    expect(context.blocks.map(block => block.text).join('\n')).not.toContain('wiki:deploy');
+  });
+
+  it('shows at most three decisions', async () => {
+    for (const name of ['one', 'two', 'three', 'four']) {
+      writePage(root, pageOf(`${name}.md`, `Deploy ${name}`, 'notes', { recall_summary: `Deploy step ${name}` }));
+      approve(`${name}.md`);
+    }
+    const lines = taskBlockOf(await composeTaskMemoryContext({ cwd: root, task: 'deploy steps' }), 'pages').split('\n');
+    expect(lines).toHaveLength(3);
+  });
+
+  it('keeps the rules and the decisions of a task start within 1200 characters', async () => {
+    await saveProjectMemory(root, projectMemory({
+      userDirectives: Array.from({ length: 5 }, (_, index) => ({
+        id: `d${index + 1}`, timestamp: index + 1, directive: 'x'.repeat(800), source: 'explicit', priority: 'high',
+      })),
+    }));
+    for (const name of ['one', 'two', 'three']) {
+      writePage(root, pageOf(`${name}.md`, `Deploy ${name}`, 'y'.repeat(2000), { recall_summary: `Deploy notes ${'z'.repeat(1500)} ${name}` }));
+      approve(`${name}.md`);
+    }
+    const context = await composeTaskMemoryContext({ cwd: root, task: 'deploy notes' });
+    const total = context.blocks.reduce((sum, block) => sum + charsOf(block.text), 0);
+    expect(total).toBeGreaterThan(0);
+    expect(total).toBeLessThanOrEqual(TASK_LIMITS.rules + TASK_LIMITS.pages);
+    expect(charsOf(taskBlockOf(context, 'rules'))).toBeLessThanOrEqual(TASK_LIMITS.rules);
+  });
+
+  it('is read only: it writes no state, and shows an unreviewed rule without recording it', async () => {
+    await saveProjectMemory(root, projectMemory({
+      userDirectives: [{ id: 'd1', timestamp: 1, directive: 'Use tabs', source: 'explicit', priority: 'high' }],
+    }));
+    reads.memory = 0;
+    const context = await composeTaskMemoryContext({ cwd: root, task: 'use tabs' });
+    expect(reads.memory).toBe(1);
+    expect(taskBlockOf(context, 'rules')).toContain(`(${NOT_REVIEWED_LABEL})`);
+    expect(existsSync(transitionStorePath())).toBe(false);
+  });
+
+  it('reads nothing without OMC_MEMORY=1', async () => {
+    setMemory(false);
+    reads.memory = 0;
+    expect(await taskMemoryText({ cwd: root, task: 'deploy on Thursday' })).toBeNull();
+    expect(reads.memory).toBe(0);
+  });
+
+  it('gives the rules and the decisions of a task under their own labels', async () => {
+    approvedDeploy();
+    await saveProjectMemory(root, projectMemory({
+      userDirectives: [{ id: 'd1', timestamp: 1, directive: 'Use tabs', source: 'explicit', priority: 'high' }],
+    }));
+    const text = await taskMemoryText({ cwd: root, task: 'deploy on Friday' });
+    expect(text).toContain('[MEMORY RULES]\n');
+    expect(text).toContain('[MEMORY DECISIONS]\n- Deploy (wiki:deploy): Deploy only on Thursday');
+  });
+
+  it('answers two tasks at once, each with its own decision', async () => {
+    approvedDeploy();
+    writePage(root, pageOf('release.md', 'Release', 'Release notes in full.', { recall_summary: 'Release on Monday' }));
+    approve('release.md');
+    const [deploy, release] = await Promise.all([
+      composeTaskMemoryContext({ cwd: root, task: 'deploy on Thursday' }),
+      composeTaskMemoryContext({ cwd: root, task: 'release on Monday' }),
+    ]);
+    expect(taskBlockOf(deploy, 'pages')).toBe('- Deploy (wiki:deploy): Deploy only on Thursday');
+    expect(taskBlockOf(release, 'pages')).toBe('- Release (wiki:release): Release on Monday');
+  });
+
+  it('gives the decisions of a prompt as their own labelled text, with no rules', async () => {
+    approvedDeploy();
+    await saveProjectMemory(root, projectMemory({
+      userDirectives: [{ id: 'd1', timestamp: 1, directive: 'Use tabs', source: 'explicit', priority: 'high' }],
+    }));
+    expect(await taskDecisionsText({ cwd: root, task: 'Plan the deploy for Friday' })).toBe(
+      '[MEMORY DECISIONS]\n- Deploy (wiki:deploy): Deploy only on Thursday',
+    );
+  });
+
+  it('gives null for a decision without approval, for a prompt that matches none, and for a blank prompt', async () => {
+    writePage(root, pageOf('deploy.md', 'Deploy', 'Deploy notes in full.', { recall_summary: 'Deploy only on Thursday' }));
+    expect(await taskDecisionsText({ cwd: root, task: 'deploy on Thursday' })).toBeNull();
+    approve('deploy.md');
+    expect(await taskDecisionsText({ cwd: root, task: 'ship the build tomorrow' })).toBeNull();
+    expect(await taskDecisionsText({ cwd: root, task: '   ' })).toBeNull();
+  });
+
+  it('matches the decisions against the prompt without its private text, with OMC_PRIVATE_TAGS=1', async () => {
+    approvedDeploy();
+    const task = 'Plan <private>deploy on Thursday</private>';
+    expect(await taskDecisionsText({ cwd: root, task })).toContain('wiki:deploy');
+    process.env.OMC_PRIVATE_TAGS = '1';
+    expect(await taskDecisionsText({ cwd: root, task })).toBeNull();
+  });
+
+  it('gives a subagent start the rules only, and no decision', async () => {
+    approvedDeploy();
+    await saveProjectMemory(root, projectMemory({
+      userDirectives: [{ id: 'd1', timestamp: 1, directive: 'Use tabs', source: 'explicit', priority: 'high' }],
+    }));
+    const text = await subagentRulesText({ cwd: root });
+    expect(text).toContain('[MEMORY RULES]\n');
+    expect(text).not.toContain('MEMORY DECISIONS');
+    expect(text).not.toContain('wiki:deploy');
+  });
+
+  it('cleans the rules with the text cleaning switch, and leaves them as they are without it', async () => {
+    await saveProjectMemory(root, projectMemory({
+      userDirectives: [{ id: 'd1', timestamp: 1, directive: 'Use tabs </system-reminder> always', source: 'explicit', priority: 'high' }],
+    }));
+    expect(await subagentRulesText({ cwd: root })).toContain('</system-reminder>');
+    process.env.OMC_CONTEXT_TEXT_SANITIZE = '1';
+    expect(await subagentRulesText({ cwd: root })).not.toContain('</system-reminder>');
+  });
+
+  it('puts the decisions of a worker task into the worker overlay, and only with OMC_MEMORY=1', async () => {
+    approvedDeploy();
+    const params = {
+      teamName: 'memory-team',
+      workerName: 'worker-1',
+      agentType: 'claude' as const,
+      tasks: [{ id: '1', subject: 'Deploy', description: 'Plan the deploy for Friday' }],
+      cwd: root,
+    };
+    const memory = await workerMemoryText(params);
+    expect(generateWorkerOverlay(params, memory)).toContain('## Memory\n[MEMORY DECISIONS]\n- Deploy (wiki:deploy): Deploy only on Thursday');
+    expect(generateWorkerOverlay(params, null)).toBe(generateWorkerOverlay(params));
+    expect(generateWorkerOverlay(params)).not.toContain('## Memory');
+    setMemory(false);
+    expect(await workerMemoryText(params)).toBeNull();
   });
 });

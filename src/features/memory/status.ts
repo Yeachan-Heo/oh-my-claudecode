@@ -1,14 +1,14 @@
 /**
- * Memory status of a project: the switches, the places the memory lives in, the counts, and what is missing with the effect
- * of each gap. It only reads: it creates no file, directory or lock. It never returns a storage key, a digest, an embedding
+ * Memory status of a project: the switches, the places the memory lives in, the counts, the state of each store of the
+ * register (stores.ts), and what is missing with the effect of each gap. It only reads: it creates no file, directory or lock. It never returns a storage key, a digest, an embedding
  * key or entry text; a wiki page waiting for consent is named by its file name, any other entry by its kind.
  *
  * The switches and the runtime markers (CLAUDE_PLUGIN_ROOT, CLAUDE_CODE_SESSION_ID) come from `env`. The places follow the
  * rules of the commands, which read OMC_HOME and OMC_STATE_DIR from the process environment.
  */
 
-import { existsSync, readFileSync } from 'node:fs';
-import { join } from 'node:path';
+import { accessSync, closeSync, constants, existsSync, openSync, readdirSync, readFileSync, readSync, statSync } from 'node:fs';
+import { basename, join } from 'node:path';
 import { loadSqliteEngine } from '../../../scripts/lib/sqlite-engine.mjs';
 import {
   memorySwitch,
@@ -24,6 +24,7 @@ import { getClaudeConfigDir } from '../../utils/config-dir.js';
 import { approvalStorePath, approvedHashesOf, type ApprovedHashes } from './approvals.js';
 import { globalWikiOf } from './global.js';
 import { listProjects, projectRegistryPath, type ProjectEntry } from './projects.js';
+import { MEMORY_STORES, type MemoryStore, type Rule, type StoreScope } from './stores.js';
 import { notReviewedListGapOf } from './transition.js';
 
 // The switches in the order of SWITCH_VARIABLES, which lists the variable of each switch in the order of memory-switch.cjs.
@@ -71,11 +72,36 @@ export interface MemoryCounts {
   readonly waitingForConsentGlobal: string[] | null;
 }
 
+/**
+ * What a store holds in its places. `present` counts the items of its folders (the top-level files and folders; a file counts as
+ * one); `empty` has none; `no-location` means the directory has no memory location, so the store has no place there; `unreadable`
+ * gives the reason the store cannot be read, which names a file and never its text.
+ */
+export type StoreContent =
+  | { readonly kind: 'present'; readonly items: number; readonly places: readonly string[] }
+  | { readonly kind: 'empty'; readonly places: readonly string[] }
+  | { readonly kind: 'no-location'; readonly reason: string }
+  | { readonly kind: 'unreadable'; readonly reason: string };
+
+/** The state of one store of the register: its content, or, when its switch is off, the switch and the content it still has. */
+export type MemoryStoreState =
+  | StoreContent
+  | { readonly kind: 'disabled'; readonly switch: string; readonly content: StoreContent };
+
+export interface MemoryStoreStatus {
+  readonly id: string;
+  readonly scope: StoreScope;
+  /** The consent rule of the store, or none with its reason, as the register gives it. */
+  readonly consent: Rule;
+  readonly state: MemoryStoreState;
+}
+
 export interface MemoryStatus {
   readonly switches: readonly MemorySwitchStatus[];
   readonly places: MemoryPlaces;
   readonly indexPresent: boolean;
   readonly counts: MemoryCounts;
+  readonly stores: readonly MemoryStoreStatus[];
   readonly gaps: readonly MemoryGap[];
 }
 
@@ -135,6 +161,102 @@ function pluginStateOf(root: string, env: NodeJS.ProcessEnv): PluginState {
   ].map(enablesOmcPlugin);
   if (states.includes(true)) return 'enabled';
   return states.includes(null) ? 'unknown' : 'absent';
+}
+
+/** The text of the reason a locate throws for a directory with no memory location (resolveMemoryLocation refuses it). */
+const NO_LOCATION_REASON = 'Memory location refused';
+
+/** The first 16 bytes of every SQLite database file. */
+const SQLITE_HEADER = Buffer.from('SQLite format 3\u0000', 'latin1');
+
+function isJson(text: string): boolean {
+  try {
+    JSON.parse(text);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+/** The state files whose readers take an empty file as no state: the recall and utility state, and a session summary. */
+const EMPTY_STATE_FILE = /^(memory-recall|memory-utility|session-summary-.+)\.json$/;
+
+/**
+ * Throws when a JSON, JSONL or SQLite file cannot be parsed. The reason names the file and never its text, since a parser error
+ * can quote the text of an entry.
+ */
+function checkFormat(file: string): void {
+  if (file.endsWith('.json')) {
+    const text = readFileSync(file, 'utf-8');
+    if (text.trim() === '' && EMPTY_STATE_FILE.test(basename(file))) return;
+    if (!isJson(text)) throw new Error(`not valid JSON: ${file}`);
+  } else if (file.endsWith('.jsonl')) {
+    // The readers pass over a line that does not parse (inbox.ts, session-replay.ts), and a run that died mid-append leaves a torn
+    // last line. So a file is damaged only when a finished line exists and no line of the file parses.
+    const lines = readFileSync(file, 'utf-8').split('\n');
+    const finished = lines.slice(0, -1).some((line) => line.trim() !== '');
+    if (finished && !lines.some((line) => line.trim() !== '' && isJson(line))) {
+      throw new Error(`not valid JSON lines: ${file}`);
+    }
+  } else if (file.endsWith('.db') && statSync(file).size > 0) {
+    const head = Buffer.alloc(SQLITE_HEADER.length);
+    const fd = openSync(file, 'r');
+    try {
+      readSync(fd, head, 0, head.length, 0);
+    } finally {
+      closeSync(fd);
+    }
+    if (!head.equals(SQLITE_HEADER)) throw new Error(`not a SQLite database: ${file}`);
+  }
+}
+
+/**
+ * The items of one place: the top-level entries of a folder, or 1 for a file; 0 when the place does not exist. Throws when the place
+ * cannot be read or a file of a known format is damaged.
+ */
+function itemsAt(place: string): number {
+  let isDirectory: boolean;
+  try {
+    isDirectory = statSync(place).isDirectory();
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === 'ENOENT') return 0;
+    throw error;
+  }
+  if (isDirectory) return readdirSync(place).length;
+  accessSync(place, constants.R_OK);
+  checkFormat(place);
+  return 1;
+}
+
+/**
+ * What a store holds in its places. A place that does not exist holds nothing. A place that cannot be read, or a damaged file in it,
+ * makes the store unreadable; a project store in a directory with no memory location has no place at all, which is not damage.
+ */
+function contentOf(store: MemoryStore, root: string): StoreContent {
+  let places: readonly string[];
+  try {
+    places = store.locate(root);
+  } catch (error) {
+    const reason = errorText(error);
+    return reason.includes(NO_LOCATION_REASON) ? { kind: 'no-location', reason } : { kind: 'unreadable', reason };
+  }
+  try {
+    const items = places.reduce((sum, place) => sum + itemsAt(place), 0);
+    return items === 0 ? { kind: 'empty', places } : { kind: 'present', items, places };
+  } catch (error) {
+    return { kind: 'unreadable', reason: errorText(error) };
+  }
+}
+
+/**
+ * The state of one store of the register. A store whose switch is off names the switch and still reports what it holds: the switch
+ * says the store is not written, not that its items are gone.
+ */
+function storeStateOf(store: MemoryStore, root: string, env: NodeJS.ProcessEnv): MemoryStoreState {
+  const content = contentOf(store, root);
+  const gate = store.switch;
+  if (gate === undefined || gate.on(env[gate.variable])) return content;
+  return { kind: 'disabled', switch: gate.variable, content };
 }
 
 /**
@@ -282,6 +404,12 @@ export async function memoryStatus(root: string, env: NodeJS.ProcessEnv = proces
       globalWikiPages,
       waitingForConsentGlobal: waitingGlobal,
     },
+    stores: MEMORY_STORES.map((store) => ({
+      id: store.id,
+      scope: store.scope,
+      consent: store.consent,
+      state: storeStateOf(store, root, env),
+    })),
     gaps,
   };
 }

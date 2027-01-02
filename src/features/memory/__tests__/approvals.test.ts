@@ -16,6 +16,7 @@ import {
   approveEntry,
   approveGlobalEntries,
   approveGlobalEntry,
+  GLOBAL_STORAGE_KEY,
   isApproved,
   isGlobalApproved,
   removeProjectAndApprovals,
@@ -552,5 +553,46 @@ describe('global library approvals', () => {
     expect(isGlobalApproved('page-0.md', entries[0].sha256)).toBe(true);
     expect(isGlobalApproved('page-999.md', entries[999].sha256)).toBe(true);
     expect(isGlobalApproved('page-999.md', HASH_A)).toBe(false);
+  });
+});
+
+describe('approval store shape', () => {
+  // An approval the store reads as valid; each row changes one part of the document it is in.
+  function approval(changes: Record<string, unknown> = {}): Record<string, unknown> {
+    return { storageKey: GLOBAL_STORAGE_KEY, entryId: 'deploy.md', sha256: HASH_A, approvedAt: '2026-12-31T10:00:00.000Z', ...changes };
+  }
+
+  const BROKEN_STORES: Array<[string, () => unknown]> = [
+    ['a wrong schemaVersion', () => ({ schemaVersion: 2, approvals: [approval()] })],
+    ['no approvals list', () => ({ schemaVersion: 1 })],
+    ['an approvals object instead of a list', () => ({ schemaVersion: 1, approvals: { 'deploy.md': approval() } })],
+    ['a list instead of the document', () => [approval()]],
+    ['an empty storage key', () => ({ schemaVersion: 1, approvals: [approval({ storageKey: '' })] })],
+    ['an empty entry identifier', () => ({ schemaVersion: 1, approvals: [approval({ entryId: '' })] })],
+    ['an empty approval time', () => ({ schemaVersion: 1, approvals: [approval({ approvedAt: '' })] })],
+    ['an uppercase sha256', () => ({ schemaVersion: 1, approvals: [approval({ sha256: HASH_A.toUpperCase() })] })],
+    ['a short sha256', () => ({ schemaVersion: 1, approvals: [approval({ sha256: 'a'.repeat(63) })] })],
+    ['a sha256 that is not hex', () => ({ schemaVersion: 1, approvals: [approval({ sha256: 'g'.repeat(64) })] })],
+    ['a repeated approval of one entry', () => ({ schemaVersion: 1, approvals: [approval(), approval({ sha256: HASH_B })] })],
+  ];
+
+  it.each(BROKEN_STORES)('grants no library approval from a store with %s, and does not overwrite it', (_label, build) => {
+    const path = approvalStorePath();
+    mkdirSync(dirname(path), { recursive: true });
+    const damaged = JSON.stringify(build());
+    writeFileSync(path, damaged);
+
+    expect(() => isGlobalApproved('deploy.md', HASH_A)).toThrow(ApprovalError);
+    expect(() => approveGlobalEntry('use-pnpm.md', HASH_B)).toThrow(ApprovalError);
+    expect(() => revokeGlobalApproval('deploy.md')).toThrow(ApprovalError);
+    expect(readFileSync(path)).toEqual(Buffer.from(damaged));
+  });
+
+  it('reads a store and its approvals with unknown keys', () => {
+    const path = approvalStorePath();
+    mkdirSync(dirname(path), { recursive: true });
+    writeFileSync(path, JSON.stringify({ schemaVersion: 1, note: 'kept', approvals: [approval({ note: 'kept' })] }));
+
+    expect(isGlobalApproved('deploy.md', HASH_A)).toBe(true);
   });
 });

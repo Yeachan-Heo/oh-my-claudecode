@@ -171,6 +171,8 @@ export interface MemoryWikiOptions {
   category?: string;
   /** Kinds to search; wiki pages only when omitted. */
   kinds?: MemoryKind[];
+  /** The memory switch of the ranking (see MemoryRankQuery.memory). Default: the switch of the process environment. */
+  memory?: boolean;
   /** Scopes to search; read from OMC_MEMORY_SCOPE when omitted. */
   scopes?: MemoryScope[];
   /** Cancels index builds, vector filling and query embedding when the caller gives up. */
@@ -2030,6 +2032,7 @@ async function rankOpenedIndexes(
       project: root ?? '',
       today: utcDay(now),
       ...(meaningMin === null ? {} : { meaningMin }),
+      ...(options.memory === undefined ? {} : { memory: options.memory }),
     },
     docs.map(doc => rankCandidateOf(doc, root ?? '', vectorOf.get(doc.key)?.cos)),
   );

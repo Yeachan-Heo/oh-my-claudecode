@@ -16,6 +16,9 @@ import { removeWithPushGuards } from './push-guard-cleanup.js';
 // Tmux, the dispatch and the host preparation are mocked; git, the team state and the remote link file are real. The link is
 // written the way the bridge writes it: with the launch attempt of the panel, which the pane carries as OMC_WORKER_LAUNCH_ATTEMPT_ID.
 
+// The memory module is replaced by a fixed text, so an overlay shows whether the start put the memory in it.
+const MEMORY_TEXT = '[MEMORY RULES]\n- rule from the memory module';
+
 const mocks = vi.hoisted(() => ({
   createTeamSession: vi.fn(),
   spawnOwnedWorkerInPane: vi.fn(),
@@ -33,6 +36,7 @@ const mocks = vi.hoisted(() => ({
   deliverStartupInbox: vi.fn(async () => ({ ok: true, reason: 'sent' })),
   retryStartupInboxSubmit: vi.fn(),
   finalizeRemoteWorker: vi.fn(async (): Promise<RemoteFinalizeResult> => ({ outcome: 'removed', warnings: [] })),
+  taskMemoryText: vi.fn(async () => MEMORY_TEXT),
 }));
 
 const launchMocks = vi.hoisted(() => ({
@@ -107,6 +111,11 @@ vi.mock('../team-instance.js', async (importOriginal) => {
   const actual = await importOriginal<typeof import('../team-instance.js')>();
   return { ...actual, disposeTeamInstanceUnderLock: vi.fn(actual.disposeTeamInstanceUnderLock) };
 });
+
+vi.mock('../../hooks/memory-context/index.js', async (importOriginal) => ({
+  ...await importOriginal<typeof import('../../hooks/memory-context/index.js')>(),
+  taskMemoryText: mocks.taskMemoryText,
+}));
 
 const TEAM = 'remote-team-start';
 const WORKER = 'worker-1';
@@ -442,6 +451,56 @@ describe('team start with a remote worker', () => {
     expect(launch.launchArgs).not.toContain('remote-attach');
     const config = readJson(await readFile(absPath(cwd, TeamPaths.config(TEAM)), 'utf8'));
     expect(config.workers[0]).not.toHaveProperty('remote');
+  });
+
+  it('gives a local worker the memory under OMC_MEMORY=1', async () => {
+    vi.stubEnv('OMC_MEMORY', '1');
+    dispatchRunsNotify();
+    panelStarted = async (attemptId) => {
+      await publishStatus(cwd, attemptId);
+    };
+    const { startTeamV2 } = await import('../runtime-v2.js');
+
+    const runtime = await startTeamV2({
+      teamName: TEAM,
+      workerCount: 1,
+      agentTypes: ['claude'],
+      tasks: TASKS,
+      cwd,
+      pluginConfig: {},
+    });
+
+    expect(runtime.startupFailures ?? []).toEqual([]);
+    const overlay = await readFile(join(absPath(cwd, TeamPaths.workerDir(TEAM, WORKER)), 'AGENTS.md'), 'utf8');
+    expect(overlay).toContain('## Memory');
+    expect(overlay).toContain(MEMORY_TEXT);
+  });
+
+  it('keeps the memory out of the overlay of a remote worker, also under OMC_MEMORY=1', async () => {
+    vi.stubEnv('OMC_MEMORY', '1');
+    dispatchRunsNotify();
+    panelStarted = async (attemptId) => {
+      await publishLink(cwd, attemptId, 'connected', { started: true });
+      await publishStatus(cwd, attemptId);
+    };
+    const { startTeamV2 } = await import('../runtime-v2.js');
+
+    const runtime = await startTeamV2({
+      teamName: TEAM,
+      workerCount: 1,
+      agentTypes: ['gemini'],
+      workerHosts: [{ name: 'build' }],
+      tasks: TASKS,
+      cwd,
+      pluginConfig: {},
+    });
+
+    expect(runtime.startupFailures ?? []).toEqual([]);
+    // The memory is read for the start; the overlay of the remote worker is copied to its host, so the copy must not carry it.
+    expect(mocks.taskMemoryText).toHaveBeenCalled();
+    const overlay = await readFile(join(absPath(cwd, TeamPaths.workerDir(TEAM, WORKER)), 'AGENTS.md'), 'utf8');
+    expect(overlay).not.toContain('## Memory');
+    expect(overlay).not.toContain(MEMORY_TEXT);
   });
 
   it.each(['claude', 'codex'] as const)('starts a %s remote worker with no keys typed into its panel, and succeeds once the host reports it started', async (agentType) => {

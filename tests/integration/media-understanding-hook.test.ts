@@ -308,6 +308,8 @@ describe('media understanding hook: video speech', () => {
   const SILENT = ['  Duration: 00:00:20.00, start: 0.000000', '  Stream #0:0: Video: h264'];
   const ffmpegLog = () => join(paths.dir, 'ffmpeg.log');
   const requestLog = () => join(paths.dir, 'requests.log');
+  // One argument per line, as the fake writes them, so a whole argument is compared and not a part of a path.
+  const ffmpegArgs = (): string[] => readFileSync(ffmpegLog(), 'utf8').split('\n').filter(Boolean);
 
   /** A fake ffmpeg: its banner is printed on stderr, a sheet or a WAV is written to the last argument. */
   function fakeFfmpeg(banner: string[], wavBody = 'echo wav > "$last"'): void {
@@ -338,7 +340,7 @@ describe('media understanding hook: video speech', () => {
     const video = contextOf(runHook(`mira ${paths.video}`, env).stdout);
     expect(video).toContain('contact sheet (16 frames, 4x4)');
     expect(video).not.toContain('[Video speech]');
-    expect(readFileSync(ffmpegLog(), 'utf8')).not.toContain('-vn');
+    expect(ffmpegArgs()).not.toContain('-vn');
     expect(requests()).toBe(0);
     const audio = contextOf(runHook(`przeczytaj ${paths.audio}`, env).stdout);
     expect(audio).toContain('remote words');

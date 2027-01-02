@@ -11,6 +11,8 @@ import {
   pairedBootstrap,
   reciprocalRanks,
   type ResultItem,
+  scenarioMrrDiff,
+  scenarioOf,
   summarize,
 } from './metrics.js';
 
@@ -26,6 +28,7 @@ function filler(index: number): ResultItem {
 
 function judged(overrides: Partial<Judgement> & Pick<Judgement, 'kind' | 'ranking'>): Judgement {
   return {
+    scenario: 'q001',
     split: 'eval',
     answer: undefined,
     expected: [],
@@ -183,6 +186,53 @@ describe('mulberry32', () => {
   it('gives the pinned first values of the bootstrap seed', () => {
     const next = mulberry32(20261231);
     expect([next(), next(), next()]).toEqual([0.35256305104121566, 0.4703899398446083, 0.15913242287933826]);
+  });
+});
+
+describe('scenarioOf', () => {
+  it('gives the number that the language versions of one question share', () => {
+    expect(scenarioOf('pl-q001')).toBe('q001');
+    expect(scenarioOf('en-q001')).toBe('q001');
+    expect(scenarioOf('ko-q090')).toBe('q090');
+  });
+
+  it('keeps an id of another form as a scenario of its own', () => {
+    expect(scenarioOf('entry-7')).toBe('entry-7');
+  });
+});
+
+describe('scenarioMrrDiff', () => {
+  /** A judged answerable question of a scenario, answered at rank 1 or not at all. */
+  const answered = (scenario: string): Judgement =>
+    judged({ kind: 'other-words', answer: 'A', scenario, ranking: [item('e1', 'has A')] });
+  const missed = (scenario: string): Judgement =>
+    judged({ kind: 'other-words', answer: 'A', scenario, ranking: [item(null, 'no')] });
+
+  it('gives nine identical versions of every scenario the interval of one version', () => {
+    const one = [answered('s1'), missed('s2'), answered('s3')];
+    const other = [missed('s1'), missed('s2'), answered('s3')];
+    const nine = (list: Judgement[]): Judgement[] => list.flatMap(judgement => Array.from({ length: 9 }, () => judgement));
+    expect(scenarioMrrDiff(nine(one), nine(other))).toEqual(scenarioMrrDiff(one, other));
+    expect(scenarioMrrDiff(one, other)?.scenarios).toBe(3);
+  });
+
+  it('gives a scenario in two languages the weight of a scenario in nine', () => {
+    // Scenario x, in two languages, is answered by a and missed by b; scenario y, in nine, is answered by both.
+    // Each scenario counts once: (1 + 0) / 2, not the question mean (2 + 0) / 11.
+    const x2a = [answered('x'), answered('x')];
+    const x2b = [missed('x'), missed('x')];
+    const y9 = Array.from({ length: 9 }, () => answered('y'));
+    const diff = scenarioMrrDiff([...x2a, ...y9], [...x2b, ...y9]);
+    expect(diff?.meanDiff).toBe(0.5);
+    expect(diff?.scenarios).toBe(2);
+  });
+
+  it('refuses two participants judged on other questions', () => {
+    expect(() => scenarioMrrDiff([answered('s1')], [answered('s2')])).toThrow('the participants were judged on other questions');
+  });
+
+  it('is null without answerable questions', () => {
+    expect(scenarioMrrDiff([], [])).toBeNull();
   });
 });
 

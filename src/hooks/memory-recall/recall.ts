@@ -235,10 +235,10 @@ const PREVIEW_BEFORE = 60;
  * A window of masked content around the first query word, or around the original hit offset. The window and its two
  * ellipses fit within PREVIEW_CHARS.
  */
-function previewAround(content: string, query: string, hitOffset: number): string {
+function previewAround(content: string, query: string, hitOffset: number, memory: boolean): string {
   const lower = content.toLowerCase();
   let hit = -1;
-  for (const word of wordsOf(query)) {
+  for (const word of wordsOf(query, memory)) {
     const at = lower.indexOf(word);
     if (at !== -1 && (hit === -1 || at < hit)) hit = at;
   }
@@ -266,9 +266,10 @@ function rankedBy<T extends { id: string }>(
   query: string,
   project: string,
   now: number,
+  memory: boolean,
 ): Array<{ item: T; score: number }> {
   const byId = new Map(items.map(item => [item.id, item]));
-  return rankMemory({ text: query, project, today: dayOf(now, now) }, items.map(toRank)).flatMap(hit => {
+  return rankMemory({ text: query, project, today: dayOf(now, now), memory }, items.map(toRank)).flatMap(hit => {
     const item = byId.get(hit.candidate.id);
     return item ? [{ item, score: hit.score }] : [];
   });
@@ -286,6 +287,7 @@ async function freeHits(
   literals: readonly string[],
   local: boolean,
   egress: MemoryEgress,
+  memory: boolean,
   signal?: AbortSignal,
 ): Promise<FreeHit[]> {
   if (!memoryIndexEnabled()) return [];
@@ -296,6 +298,7 @@ async function freeHits(
       limit: SEARCH_LIMIT,
       kinds: ['wiki'],
       signal,
+      memory,
       mask: redactSecrets,
       localOnly: local,
       egress,
@@ -318,8 +321,8 @@ async function freeHits(
     hits.push({
       id: match.doc.id,
       title: maskMemoryText(match.doc.title, literals),
-      text: cpSlice(previewAround(maskedContent, query, match.citation.offset), PREVIEW_CHARS),
-      judgeText: cpSlice(previewAround(redactedContent, query, match.citation.offset), PREVIEW_CHARS),
+      text: cpSlice(previewAround(maskedContent, query, match.citation.offset, memory), PREVIEW_CHARS),
+      judgeText: cpSlice(previewAround(redactedContent, query, match.citation.offset, memory), PREVIEW_CHARS),
       recall: page.frontmatter.recall === true,
       // A page without an origin that an import wrote is marked by its imported tag, not taken for the owner's.
       origin: page.frontmatter.origin ?? (page.frontmatter.tags.includes('imported') ? 'imported' : 'owner'),
@@ -422,14 +425,14 @@ export async function runRecall(input: RecallInput): Promise<RecallResult> {
   const pastOK = gate !== 'escalate' || isPastQuestion(words);
   const query = sanitizeQuery(words);
   // The search and the ranking take the topic of the prompt: the words of a question are not counted against the entries.
-  const topic = topicQueryOf(query);
-  const queryWords = wordsOf(query);
+  const topic = topicQueryOf(query, memoryOn);
+  const queryWords = wordsOf(query, memoryOn);
   // The local gate ranks with memory-rank.ts, which drops a weak match; the other gates count the words they share.
   const scored = pastOK
     ? local
-      ? rankedBy(candidates, candidate => rankCandidateOf(candidate, input.root), topic, input.root, now)
+      ? rankedBy(candidates, candidate => rankCandidateOf(candidate, input.root), topic, input.root, now, memoryOn)
       : candidates
-        .map(candidate => ({ item: candidate, score: overlapScore(queryWords, candidate) }))
+        .map(candidate => ({ item: candidate, score: overlapScore(queryWords, candidate, memoryOn) }))
         .filter(hit => hit.score >= MIN_HIT)
         .sort((a, b) => b.score - a.score)
     : [];
@@ -456,12 +459,12 @@ export async function runRecall(input: RecallInput): Promise<RecallResult> {
     : null;
   if (pastOK && !strong && !deterministic && topic !== '') {
     // A wiki page that is already approved is injected from its approved text only, once.
-    const found = (await freeHits(input.root, topic, now, secrets.literals, local, egress, input.signal))
+    const found = (await freeHits(input.root, topic, now, secrets.literals, local, egress, memoryOn, input.signal))
       .filter(hit => !attenuated.has(hit.id) && !byId.has(hit.id) && !dedupedFreeRecently(state, hit.id))
       // The local gate and OMC_MEMORY=1 show no title of a page the team or an import wrote.
       .filter(hit => !(local || memoryOn) || (hit.origin !== 'team' && hit.origin !== 'imported'));
     // The local gate keeps the hits memory-rank.ts scores, best first; the other gates keep the search order.
-    const freeFound = local ? rankedBy(found, hit => freeRankOf(hit, input.root), topic, input.root, now).map(hit => hit.item) : found;
+    const freeFound = local ? rankedBy(found, hit => freeRankOf(hit, input.root), topic, input.root, now, memoryOn).map(hit => hit.item) : found;
     // The judge budget is what is left after the search.
     const timeoutMs = judgeBudget(input.deadline);
     if (freeFound.length > 0 && timeoutMs > 0 && memoryOn) {
