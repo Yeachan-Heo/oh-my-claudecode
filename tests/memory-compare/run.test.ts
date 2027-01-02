@@ -15,6 +15,7 @@ import {
   judge,
   measure,
   type CompareDataset,
+  type CompareQuery,
   type NamedDataset,
   type Participant,
   type ParticipantOutcome,
@@ -748,6 +749,11 @@ describe('checkScenarios', () => {
     entries: [],
     queries: questions.map(([id, kind, split]) => ({ id, project: 'p', lang: language, text: 't', kind, expected: [], split })),
   });
+  /** The set with one question changed by the given fields. */
+  const withQuery = (set: CompareDataset, id: string, fields: Partial<CompareQuery>): CompareDataset => ({
+    ...set,
+    queries: set.queries.map(query => (query.id === id ? { ...query, ...fields } : query)),
+  });
   const agreeing = [
     setOf('pl', [
       ['pl-q001', 'other-words', 'eval'],
@@ -799,6 +805,32 @@ describe('checkScenarios', () => {
       setOf('en', [['en-q001', 'other-words', 'eval']]),
     ];
     expect(messageOf(() => checkScenarios(sets))).toBe('scenario q001: holds two questions in pl');
+  });
+
+  it('refuses a mustHide entry whose number differs between the languages of one scenario', () => {
+    const sets = [
+      withQuery(agreeing[0], 'pl-q001', { mustHide: 'pl-e001' }),
+      withQuery(agreeing[1], 'en-q001', { mustHide: 'en-e002' }),
+    ];
+    expect(messageOf(() => checkScenarios(sets))).toBe('scenario q001: its languages disagree on the mustHide entry');
+  });
+
+  it('refuses an answer that one language of a scenario has and another lacks', () => {
+    const sets = [withQuery(agreeing[0], 'pl-q001', { answer: 'PL answer text' }), agreeing[1]];
+    expect(messageOf(() => checkScenarios(sets))).toBe('scenario q001: its languages disagree on having an answer');
+  });
+
+  it('refuses an asOf date that one language of a scenario has and another lacks', () => {
+    const sets = [withQuery(agreeing[0], 'pl-q001', { asOf: '2026-12-01' }), agreeing[1]];
+    expect(messageOf(() => checkScenarios(sets))).toBe('scenario q001: its languages disagree on asOf');
+  });
+
+  it('accepts answer texts that differ between the languages of one scenario', () => {
+    const sets = [
+      withQuery(agreeing[0], 'pl-q001', { answer: 'PL answer text' }),
+      withQuery(agreeing[1], 'en-q001', { answer: 'EN answer text' }),
+    ];
+    expect(() => checkScenarios(sets)).not.toThrow();
   });
 });
 

@@ -1461,20 +1461,27 @@ export async function importReverieDb(options: ReverieImportOptions): Promise<Re
     const counts: WriteCounts = { written: 0, journalOnly: 0, files: [] };
     const blocked: Array<{ from: string; reason: string }> = [];
     let applied = 0;
+    let completed = false;
     try {
       writePages(root, executed, store, counts, options.batchItems ?? REVERIE_IMPORT_BATCH_ITEMS, options.afterBatch, failures);
       applied = applyStates(root, executed, store, blocked, failures);
       // The links come after every page and state of the run, and before the approval: the approval names the file as it stands.
       const writtenLinks = planLinks(snapshot, mapping, executed.items);
       report.links = linkReportOf(writtenLinks, syncLinks(root, writtenLinks.pages, true, failures));
+      completed = true;
     } finally {
       // Approved last, and also when the run stops: a replacement writes the back link into the replacing page, so the sum is taken after
       // the states are set. Only a page whose state the plan after the run holds as the database gives is approved.
-      final = planNow();
-      const approvable = approvableFilesOf(final, presence);
-      report.approved = options.approve === true
-        ? approveWritten(root, counts.files.filter((page) => approvable.has(page.filename)), options.shown ?? [], failures)
-        : 0;
+      // An error here must not hide the error that stops the run. A plan that cannot be read approves nothing.
+      try {
+        final = planNow();
+        const approvable = approvableFilesOf(final, presence);
+        report.approved = options.approve === true
+          ? approveWritten(root, counts.files.filter((page) => approvable.has(page.filename)), options.shown ?? [], failures)
+          : 0;
+      } catch (error) {
+        if (completed) throw error;
+      }
     }
     report.written = counts.written;
     report.journalOnly = counts.journalOnly;

@@ -467,7 +467,7 @@ function printReverieReport(report: ReverieImportReport, asking = false): number
   const links = report.links;
   const notLinked = Object.values(links.notLinked).reduce((sum, count) => sum + count, 0);
   console.log(`links: ${links.source} in the database, linked ${links.linked} (created ${links.created}, removed ${links.removed}), not linked ${notLinked}: missing end ${links.notLinked.missingEnd}, self link ${links.notLinked.selfLink}, kind not a relation ${links.notLinked.unknownKind}, end not in sync ${links.notLinked.notSynced}, duplicate ${links.notLinked.duplicate}, write failed ${links.notLinked.failed}`);
-  if (asking) for (const sum of report.sums) console.log(`sum ${sum.filename} ${sum.sha256}`);
+  if (asking) for (const sum of report.sums) console.log(`sum ${sum.filename} ${sum.sha256}${sum.held === true ? ' (not approved)' : ''}`);
   if (report.approved > 0) console.log(`approved ${report.approved} pages, as shown`);
   if (report.secretIds.length > 0) console.log(`entries with a secret (values not shown): ${report.secretIds.join(', ')}`);
   for (const warning of report.warnings) console.error(`warning: ${warning}`);
@@ -498,7 +498,7 @@ async function askTerminal(question: string): Promise<boolean> {
 
 /**
  * `--as-owner` and `--approve` with `--apply`. The preview runs first, with the same origin, and prints the sums the write would use. Each
- * flag then asks one question, and a refused question writes nothing. The write gives the owner's origin only to the new pages the preview
+ * flag then asks one question when it has pages to act on (`--approve`: the pages that are not held), and a refused question writes nothing. The write gives the owner's origin only to the new pages the preview
  * listed, and approves only the pages whose text is the sum the preview showed.
  */
 async function reverieWithConsent(projectRoot: string, dbPath: string, options: MemoryImportFromOptions): Promise<number> {
@@ -512,8 +512,9 @@ async function reverieWithConsent(projectRoot: string, dbPath: string, options: 
     console.log('not applied: nothing written');
     return 1;
   }
-  if (options.approve === true && preview.sums.length > 0
-    && !(await ask(`Approve the ${preview.sums.length} pages shown above as they are shown; a page listed as held is not approved? [y/N] `))) {
+  const approvable = preview.sums.filter((sum) => sum.held !== true).length;
+  if (options.approve === true && approvable > 0
+    && !(await ask(`Approve the ${approvable} pages shown above as they are shown (not the ones marked "(not approved)")? [y/N] `))) {
     console.log('not applied: nothing written');
     return 1;
   }
