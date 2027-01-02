@@ -29,12 +29,14 @@ import {
   sessionAdvisorDir,
   updateAdvisorState,
 } from '../../scripts/lib/advisor.mjs';
+import { setOffRecord } from '../../scripts/lib/off-record-gate.mjs';
 import { processStartIdentity } from '../../scripts/lib/state-lock.mjs';
 import { readAdvisorView, renderAdvisorDump, renderAdvisorStatus } from '../cli/commands/advisor.ts';
 
 const REPO_ROOT = join(dirname(fileURLToPath(import.meta.url)), '..', '..');
 const POST_TOOL = join(REPO_ROOT, 'scripts', 'post-tool-verifier.mjs');
 const STOP = join(REPO_ROOT, 'scripts', 'persistent-mode.mjs');
+const RUN = join(REPO_ROOT, 'scripts', 'advisor-run.mjs');
 const SESSION = 'advisor-session';
 const OTHER_SESSION = 'advisor-session-2';
 
@@ -249,6 +251,51 @@ describe('advisor trigger', () => {
     await delay(1000);
     expect(existsSync(f.advisorDir)).toBe(false);
     expect(runArgs(f)).toHaveLength(0);
+  }, 120000);
+});
+
+describe('advisor and off-record sessions', () => {
+  // Runs one review as the hook starts it, but waits for its end.
+  function runReview(f, env) {
+    const dir = sessionDir(f);
+    mkdirSync(dir, { recursive: true });
+    const jobPath = join(dir, 'job-test.json');
+    writeFileSync(jobPath, JSON.stringify({ stateDir: dirname(f.advisorDir), directory: f.project, transcriptPath: f.transcript, sessionId: SESSION, reservedUsd: 0.25 }));
+    updateAdvisorState(dir, () => ({ reservedUsd: 0.25 }));
+    const result = spawnSync(process.execPath, [RUN, jobPath], { cwd: f.project, encoding: 'utf8', env, timeout: 60000 });
+    expect(result.status, result.stderr).toBe(0);
+  }
+
+  it('starts no review while the session is off-record, and none after it is on record again', async () => {
+    const f = makeFixture();
+    writeFileSync(f.output, verdictOutput('NO_CHANGE', 'nit', 'all good'));
+    const env = hookEnv(f, { OMC_OFF_RECORD: '1' });
+    setOffRecord({ sessionId: SESSION, offRecord: true }, env);
+    postTool(f, env);
+    setOffRecord({ sessionId: SESSION, offRecord: false }, env);
+    postTool(f, env);
+    // Another session of the project, on record, is reviewed: the switch belongs to one session.
+    postTool(f, env, { session_id: OTHER_SESSION });
+    await waitForRuns(f, 1, OTHER_SESSION);
+    expect(runArgs(f)).toHaveLength(1);
+    expect(existsSync(sessionDir(f))).toBe(false);
+  }, 120000);
+
+  it('a review that started before the switch sends nothing, and gives its reservation back', () => {
+    const f = makeFixture();
+    writeFileSync(f.output, verdictOutput('NO_CHANGE', 'nit', 'all good'));
+    const env = hookEnv(f, { OMC_OFF_RECORD: '1' });
+    setOffRecord({ sessionId: SESSION, offRecord: true }, env);
+    runReview(f, env);
+    expect(runArgs(f)).toHaveLength(0);
+    expect(readState(f)).toMatchObject({ runs: 1, costUsd: 0, reservedUsd: 0, lastError: null });
+  }, 120000);
+
+  it('the same review is sent when the session is on record', () => {
+    const f = makeFixture();
+    writeFileSync(f.output, verdictOutput('NO_CHANGE', 'nit', 'all good'));
+    runReview(f, hookEnv(f, { OMC_OFF_RECORD: '1' }));
+    expect(runArgs(f)).toHaveLength(1);
   }, 120000);
 });
 

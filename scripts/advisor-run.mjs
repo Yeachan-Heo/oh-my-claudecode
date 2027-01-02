@@ -6,6 +6,7 @@
  * the guidelines of advisor/WATCHDOG.md. The child session runs without hooks (DISABLE_OMC=1), without MCP servers and with
  * read-only tools. Its verdict is the structured_output field of the reply; a CORRECTION is appended to the inbox. A failed run
  * is recorded in state.json and leaves the offset where it was, so the same increment is read again after the retry hold.
+ * A session switched off-record after the start of the run is not sent either.
  */
 
 import { closeSync, existsSync, openSync, readFileSync, readSync, rmSync, statSync } from 'fs';
@@ -16,6 +17,7 @@ import { createRequire } from 'node:module';
 import { fileURLToPath, pathToFileURL } from 'url';
 import { advisorConfig, advisorDir, appendInboxEntry, capBytes, NOTE_MAX_BYTES, readAdvisorState, releaseRunLock, releaseReservation, SEVERITIES, updateAdvisorStateWhenFree, VERDICTS } from './lib/advisor.mjs';
 import { maskSecrets } from './lib/jev-mask.mjs';
+import { offRecordEverSync } from './lib/off-record-gate.mjs';
 import { hardenWindowsExeSearch } from './lib/windows-search.mjs';
 
 hardenWindowsExeSearch();
@@ -225,6 +227,16 @@ function parseVerdict(stdout) {
   return { verdict: verdict.verdict, severity: verdict.severity, note: verdict.note.trim(), costUsd: replyCostUsd(stdout) };
 }
 
+/** A run that ended without a call of claude: it is counted, and its reservation is given back. */
+function recordRunWithoutCall(dir, job) {
+  updateAdvisorStateWhenFree(dir, (current) => ({
+    runs: current.runs + 1,
+    ...settleRun(current, job.reservedUsd ?? 0, undefined),
+    lastError: null,
+    lastErrorAt: null,
+  }));
+}
+
 async function runReview(job, dir) {
   const config = advisorConfig(process.env);
   const size = statSync(job.transcriptPath).size;
@@ -232,12 +244,7 @@ async function runReview(job, dir) {
   const start = state.offset <= size ? state.offset : 0;
   const now = Date.now();
   if (start === size) {
-    updateAdvisorStateWhenFree(dir, (current) => ({
-      runs: current.runs + 1,
-      ...settleRun(current, job.reservedUsd ?? 0, undefined),
-      lastError: null,
-      lastErrorAt: null,
-    }));
+    recordRunWithoutCall(dir, job);
     return;
   }
   const rendered = renderTranscript(readIncrement(job.transcriptPath, start, size));
@@ -256,6 +263,11 @@ async function runReview(job, dir) {
     `${fence} end`,
     '',
   ].join('\n');
+  // The last check before the send: the user may have switched the session off-record after the hook started this run.
+  if (offRecordEverSync(job.sessionId)) {
+    recordRunWithoutCall(dir, job);
+    return;
+  }
   const reply = await askClaude(prompt, config, job.directory);
   let verdict;
   try {
