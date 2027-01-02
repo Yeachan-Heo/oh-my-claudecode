@@ -129,6 +129,36 @@ describe('omc delegate check (sub-step 4)', () => {
     expect(JSON.parse(logged.join('\n'))).toMatchObject({ ok: true, missing: [], policy: 'not-checked' });
   });
 
+  it('does not count a hard block with white space at level 3, and names it', () => {
+    writeConfig({ ...LEVEL3, hardBlocks: ['exporting contacts', 'mcp__gmail__export* ', 'export(all contacts)'] });
+    enableSandboxAndGuard();
+    writeFileSync(join(root, '.omc', 'standing-orders.md'), '# orders\n');
+    expect(delegateCheckCommand({ cwd: root, evidence: evidence() })).toBe(1);
+    expect(JSON.parse(logged.join('\n'))).toMatchObject({
+      ok: false,
+      missing: ['hardBlocks'],
+      warnings: [
+        'hardBlocks "exporting contacts" contains white space and matches no tool',
+        'hardBlocks "mcp__gmail__export* " contains white space and matches no tool',
+        'hardBlocks "export(all contacts)" contains white space and matches no tool',
+      ],
+    });
+  });
+
+  it.each(['mcp__gmail__export*', 'Bash(git push *)', 'Read(./Private Files (old) backup(2026)/**)'])('accepts level 3 with the hard block %s, and still names the sentence', (pattern) => {
+    writeConfig({ ...LEVEL3, hardBlocks: ['exporting contacts', pattern] });
+    enableSandboxAndGuard();
+    writeFileSync(join(root, '.omc', 'standing-orders.md'), '# orders\n');
+    expect(delegateCheckCommand({ cwd: root, evidence: evidence() })).toBe(0);
+    expect(JSON.parse(logged.join('\n'))).toMatchObject({ ok: true, missing: [], warnings: [expect.stringContaining('exporting contacts')] });
+  });
+
+  it.each([1, 2])('only warns of a hard block with white space at level %i', (level) => {
+    writeConfig({ level, hardBlocks: ['exporting contacts'] });
+    expect(delegateCheckCommand({ cwd: root, evidence: evidence() })).toBe(0);
+    expect(JSON.parse(logged.join('\n'))).toMatchObject({ ok: true, missing: [], warnings: [expect.stringContaining('exporting contacts')] });
+  });
+
   it('lists audit and standing-orders when they are missing or off', () => {
     writeConfig({ ...LEVEL3, hardBlocks: ['x'], audit: false });
     enableSandboxAndGuard();
