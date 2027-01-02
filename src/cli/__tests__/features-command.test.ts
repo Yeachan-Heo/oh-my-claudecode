@@ -732,7 +732,7 @@ describe('omc features', () => {
         settings: {},
         env: { OMC_HOMEASSISTANT: '0' },
         state: ['on'],
-        says: ['OMC_HOMEASSISTANT=1 (a project settings file): change it there.'],
+        says: ['OMC_HOMEASSISTANT=1 (.claude/settings.json): change it there.'],
         absent: ['the shell'],
       },
       {
@@ -821,7 +821,7 @@ describe('omc features', () => {
         project: { OMC_ENABLE_TOOLS: 'homeassistant' },
         settings: { OMC_HOMEASSISTANT: '1' },
         state: ['on'],
-        says: ['homeassistant in OMC_ENABLE_TOOLS (a project settings file): change it there.'],
+        says: ['homeassistant in OMC_ENABLE_TOOLS (.claude/settings.json): change it there.'],
         absent: ['the shell'],
       },
       {
@@ -930,7 +930,7 @@ describe('omc features', () => {
       await run('disable', 'plan-reminder', '--force');
       expect(exitCodeNow()).toBe(0);
       expect(settingsEnv()).toEqual({ OMC_PLAN_REMINDER: '0' });
-      expect(output()).toContain('OMC_PLAN_REMINDER (a project settings file): change it there.');
+      expect(output()).toContain('OMC_PLAN_REMINDER (.claude/settings.json): change it there.');
       expect(output()).not.toContain(TOKEN);
     });
 

@@ -11,6 +11,7 @@ import {
   createRalphLoopHook,
   readRalphState,
   findPrdPath,
+  formatPrd,
   getSessionPrdPath,
   initPrd,
   readPrd,
@@ -367,6 +368,7 @@ describe('Ralph PRD-Mandatory', () => {
 
         expect(createRalphLoopHook(testDir).startLoop(undefined, 'detached work')).toBe(true);
         expect(readPrd(testDir)?.branchName).toBe('');
+        expect(formatPrd(readPrd(testDir)!)).not.toContain('Branch:');
       });
 
       it('records the current branch name on an attached HEAD', () => {
@@ -375,6 +377,7 @@ describe('Ralph PRD-Mandatory', () => {
 
         expect(createRalphLoopHook(testDir).startLoop(undefined, 'attached work')).toBe(true);
         expect(readPrd(testDir)?.branchName).toBe('feature/startup');
+        expect(formatPrd(readPrd(testDir)!)).toContain('Branch: feature/startup');
       });
     });
 

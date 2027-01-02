@@ -447,11 +447,12 @@ function switchAfter(deps: PanelDeps, target: Change['target']): SwitchView | un
   return model.features.flatMap((view) => view.settings).find((setting) => setting.name === target.option)?.control;
 }
 
-/** One keeper as a line: its name, the place it sits in, and what removes it. */
+/** One keeper as a line: its name, the place it sits in, and what removes it. A project keeper's name already gives its file. */
 function keeperLine(keeper: Keeper): string {
   const place = SOURCE_TEXT[keeper.source];
   if (keeper.command !== undefined) return `${keeper.name} (${place}): run ${keeper.command}.`;
-  if (keeper.source === 'shell' || keeper.source === 'project') return `${keeper.name} (${place}): change it there.`;
+  if (keeper.source === 'project') return `${keeper.name}: change it there.`;
+  if (keeper.source === 'shell') return `${keeper.name} (${place}): change it there.`;
   return `${keeper.name} (${place}): change it by hand.`;
 }
 

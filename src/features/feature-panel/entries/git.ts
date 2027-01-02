@@ -181,7 +181,8 @@ const file: GroupFile = {
         },
       ],
       surface: 'session',
-      needs: [{ kind: 'env', anyOf: ['OMC_GH_WEB_COOKIE_FILE'] }],
+      // scripts/pr-evidence-upload.mjs reads it in the session, where Claude runs it (skills/pr/attachments.md).
+      needs: [{ kind: 'env', anyOf: ['OMC_GH_WEB_COOKIE_FILE'], readBy: 'session' }],
       docs: 'skills/pr/attachments.md',
     },
     {

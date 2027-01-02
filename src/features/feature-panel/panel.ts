@@ -296,26 +296,26 @@ function withProjectProblemNote(layers: Layers, resolved: Resolved): Resolved {
  * The variable of the env names of a need that only settings.json or a project file meets, and that omc does not load. The session
  * sees it; a plain shell does not, so the omc commands do not either.
  */
-function unloadedAmong(names: readonly string[], ctx: Ctx): string | undefined {
+function unloadedAmong(names: readonly string[], ctx: Ctx): string[] {
   const met = names.flatMap((name) => {
     const found = ctx.layers.lookup(name);
     if (found === undefined || typeof found.value !== 'string' || found.value === '') return [];
     return [{ name, source: found.source, value: found.value }];
   });
   // A shell value reaches the omc commands too, so the need is met for them.
-  if (met.some(({ source }) => source === 'shell')) return undefined;
-  return met.find(({ name, value }) => !loadedBySettings(ctx.deps.registry, name, value))?.name;
+  if (met.some(({ source }) => source === 'shell')) return [];
+  return met.filter(({ name, value }) => !loadedBySettings(ctx.deps.registry, name, value)).map(({ name }) => name);
 }
 
 /**
- * The variable that a need of a `both` feature leaves unmet for the omc commands. An env need names it. An `any` names it too, when
+ * The variables that a need of a `both` feature leaves unmet for the omc commands. An env need names them. An `any` names them too, when
  * no alternative holds otherwise: no config key of it holds. An `any` with an alternative that is neither an env nor a config need
  * names none, because that alternative cannot be read here.
  */
-function unloadedInNeed(need: Need, ctx: Ctx): string | undefined {
+function unloadedInNeed(need: Need, ctx: Ctx): string[] {
   if (need.kind === 'env') return unloadedAmong(need.anyOf, ctx);
-  if (need.kind !== 'any') return undefined;
-  if (need.of.some((member) => member.kind !== 'env' && member.kind !== 'config')) return undefined;
+  if (need.kind !== 'any') return [];
+  if (need.of.some((member) => member.kind !== 'env' && member.kind !== 'config')) return [];
   const configs: NeedContext = {
     envValue: () => undefined,
     processEnv: ctx.deps.env,
@@ -324,27 +324,23 @@ function unloadedInNeed(need: Need, ctx: Ctx): string | undefined {
     config: ctx.config,
   };
   const configHolds = need.of.some((member) => member.kind === 'config' && missingNeeds([member], configs).length === 0);
-  if (configHolds) return undefined;
+  if (configHolds) return [];
   return unloadedAmong(need.of.flatMap((member) => (member.kind === 'env' ? member.anyOf : [])), ctx);
 }
 
-/** The variable of a need of a `both` feature that only settings.json or a project file meets, see `unloadedInNeed`. */
-function unloadedNameOf(feature: FeatureEntry, ctx: Ctx): string | undefined {
-  if (feature.surface !== 'both') return undefined;
-  for (const need of feature.needs) {
-    const name = unloadedInNeed(need, ctx);
-    if (name !== undefined) return name;
-  }
-  return undefined;
+/** The variables of every need of a `both` feature that only settings.json or a project file meets, each named once, see `unloadedInNeed`. */
+function unloadedNamesOf(feature: FeatureEntry, ctx: Ctx): string[] {
+  if (feature.surface !== 'both') return [];
+  return [...new Set(feature.needs.flatMap((need) => unloadedInNeed(need, ctx)))];
 }
 
-/** Adds the note of `unloadedNameOf` to the switch of a `both` feature. */
+/** Adds the note of `unloadedNamesOf` to the switch of a `both` feature. */
 function withUnloadedNote(feature: FeatureEntry, ctx: Ctx, resolved: Resolved): Resolved {
   // A switch with a value the registry does not know keeps its own diagnosis: the doctor names that value, not the plain shell.
   if (resolved.state === 'custom') return resolved;
-  const name = unloadedNameOf(feature, ctx);
-  if (name === undefined) return resolved;
-  const note = `Commands in a plain shell do not see ${name}; set it in the shell too.`;
+  const names = unloadedNamesOf(feature, ctx);
+  if (names.length === 0) return resolved;
+  const note = `Commands in a plain shell do not see ${names.join(' and ')}; set ${names.length === 1 ? 'it' : 'them'} in the shell too.`;
   return { ...resolved, note: resolved.note === undefined ? note : `${resolved.note} ${note}` };
 }
 
@@ -1270,7 +1266,7 @@ function commandFor(registry: Registry, variable: string, item?: string): string
  * is added only when the layer is settings.json, the one the panel writes.
  */
 function keeperOf(registry: Registry, name: string, layer: Lookup, variable: string, item?: string): Keeper {
-  const named = layer.source === 'project' && layer.file !== undefined ? `${name} (${layer.file})` : name;
+  const named = layer.source === 'project' ? `${name} (${layer.file ?? '.claude/settings.json'})` : name;
   const command = layer.source === 'settings' ? commandFor(registry, variable, item) : undefined;
   return command === undefined ? { name: named, source: layer.source } : { name: named, source: layer.source, command };
 }

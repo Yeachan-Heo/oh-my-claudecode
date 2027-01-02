@@ -138,6 +138,13 @@ describe('autopilot descriptions match what the skill and the hooks do', () => {
   });
 });
 
+describe('session readers of a feature: a script that Claude runs reads its variable from settings.json too', () => {
+  it('declares OMC_GH_WEB_COOKIE_FILE as read by the session, since the upload script Claude runs reads it', () => {
+    const entry = FEATURE_REGISTRY.find((feature) => feature.id === 'pr-evidence-upload');
+    expect(entry?.needs).toEqual([{ kind: 'env', anyOf: ['OMC_GH_WEB_COOKIE_FILE'], readBy: 'session' }]);
+  });
+});
+
 describe('surface of a switch: an omc command reads settings.json and the shell, not the project files', () => {
   const surfaceFeature = (id: string, env: string, surface: FeatureEntry['surface']): FeatureEntry => ({
     ...sampleFeature(id, env),
@@ -213,6 +220,33 @@ describe('surface of a switch: an omc command reads settings.json and the shell,
     );
     expect(view?.note).toBe('Commands in a plain shell do not see OMC_ANY_NEED; set it in the shell too.');
     expect(JSON.stringify(view)).not.toContain('secret-value-any-4c1e');
+  });
+
+  /** The note of a `both` feature under the given feature, read with the user settings.json only. */
+  const noteOf = (feature: FeatureEntry): string | undefined =>
+    loadPanelWith({ registry: buildRegistry(sampleFiles([feature])), env: {}, cwd: home, home, adapters: ADAPTERS }).features.find(
+      (candidate) => candidate.id === feature.id,
+    )?.note;
+
+  it('names every variable that a needs of a both feature meets only in settings.json', () => {
+    writeUser({ OMC_TWO_NEEDS: '1', OMC_NEED_A: 'a-value', OMC_NEED_B: 'b-value' });
+    const feature: FeatureEntry = {
+      ...surfaceFeature('both-two-needs', 'OMC_TWO_NEEDS', 'both'),
+      needs: [
+        { kind: 'env', anyOf: ['OMC_NEED_A'] },
+        { kind: 'env', anyOf: ['OMC_NEED_B'] },
+      ],
+    };
+    expect(noteOf(feature)).toBe('Commands in a plain shell do not see OMC_NEED_A and OMC_NEED_B; set them in the shell too.');
+  });
+
+  it('names every variable of one anyOf that only settings.json sets', () => {
+    writeUser({ OMC_ONE_OF: '1', OMC_NEED_A: 'a-value', OMC_NEED_B: 'b-value' });
+    const feature: FeatureEntry = {
+      ...surfaceFeature('both-one-of', 'OMC_ONE_OF', 'both'),
+      needs: [{ kind: 'env', anyOf: ['OMC_NEED_A', 'OMC_NEED_B'] }],
+    };
+    expect(noteOf(feature)).toBe('Commands in a plain shell do not see OMC_NEED_A and OMC_NEED_B; set them in the shell too.');
   });
 });
 

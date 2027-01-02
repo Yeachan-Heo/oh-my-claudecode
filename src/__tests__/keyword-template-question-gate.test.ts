@@ -107,4 +107,24 @@ describe('templates/hooks/keyword-detector.mjs question gate', () => {
       expect(context).toContain('[MAGIC KEYWORD: RALPH]');
     });
   });
+
+  describe('Polish quotes', () => {
+    it('does not start autopilot for a keyword inside a Polish quote that holds a nested quote pair', () => {
+      const { context } = runTemplate('The old ticket said „please “use autopilot” on this task“ and closed.', undefined);
+
+      expect(context).not.toContain('[MAGIC KEYWORD: AUTOPILOT]');
+    });
+
+    it('still starts autopilot after a Polish quote that holds a nested quote pair', () => {
+      const { context } = runTemplate('Check „see “the FAQ” here“ first, then use autopilot on this task.', undefined);
+
+      expect(context).toContain('[MAGIC KEYWORD: AUTOPILOT]');
+    });
+
+    it('still starts autopilot next to a Polish quote without a nested pair', () => {
+      const { context } = runTemplate('Check „the FAQ” first, then use autopilot on this task.', undefined);
+
+      expect(context).toContain('[MAGIC KEYWORD: AUTOPILOT]');
+    });
+  });
 });
